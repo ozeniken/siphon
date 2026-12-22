@@ -44,8 +44,8 @@ through `recordDir`; nothing records until a directory is configured.
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ
   emotes, 7TV personal emotes and 7TV/BTTV live emote updates. Implemented;
   the Watch dock is in `crates/ui`.
-- `emote-rendering.md` — plan for animated, provider-agnostic emote rendering
-  and modifiers.
+- `emote-rendering.md` — animated, provider-agnostic emote rendering,
+  modifiers, badges and cheermotes; what is left to check on screen.
 - `audio-sync.md` — `crates/syncprobe`: cross-correlating co-located
   broadcasts (PDT acquisition + continuous GCC-PHAT/Kalman offset/skew
   tracking + warp), the capture layout, and the live-ring constraints.
