@@ -1722,10 +1722,7 @@ mod tests {
             "https://cdn.betterttv.net/emote/e1/2x.webp"
         );
         let spin = parsed.get("spin").expect("spin");
-        assert_eq!(
-            spin.url,
-            "https://cdn.betterttv.net/emote/e2/2x.webp"
-        );
+        assert_eq!(spin.url, "https://cdn.betterttv.net/emote/e2/2x.webp");
         assert!(spin.zero_width);
 
         // Real FFZ shapes (2026-12-15): `emoticons`, not `emotes`; global is

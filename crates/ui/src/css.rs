@@ -2334,39 +2334,164 @@ pub const SHEET: &str = css!(
     width: auto;
     pointer-events: none;
 }
-.chat-emote.fx-rainbow {
+/* FFZ's effects, ported from its `emotes.js`. The wrapper carries the flips
+   and the rainbow, the body one motion and the still filter, so none of them
+   replaces another. */
+.fx-outer,
+.fx-body {
+    display: block;
+}
+.fx-outer.fx-rainbow {
     animation: chatEmoteRainbow 2s linear infinite;
 }
 @keyframes chatEmoteRainbow {
     0% { filter: hue-rotate(0deg); }
     100% { filter: hue-rotate(360deg); }
 }
-.chat-emote.fx-rotate {
+.fx-appear {
+    animation: chatEmoteAppear 3s linear infinite;
+}
+@keyframes chatEmoteAppear {
+    0% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    19.99% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    20% { transform: translateX(-18px) scale(0.1, 0.1) translateY(0px); }
+    25% { transform: translateX(-16px) scale(0.2, 0.2) translateY(0.6px); }
+    30% { transform: translateX(-14px) scale(0.3, 0.3) translateY(-4px); }
+    35% { transform: translateX(-12px) scale(0.4, 0.4) translateY(0.6px); }
+    40% { transform: translateX(-10px) scale(0.5, 0.5) translateY(-4px); }
+    45% { transform: translateX(-8px) scale(0.6, 0.6) translateY(2px); }
+    50% { transform: translateX(-6px) scale(0.7, 0.7) translateY(-3px); }
+    55% { transform: translateX(-4px) scale(0.8, 0.8) translateY(2px); }
+    60% { transform: translateX(-2px) scale(0.9, 0.9) translateY(-3px); }
+    65% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    100% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+}
+.fx-leave {
+    animation: chatEmoteLeave 3s linear infinite;
+}
+@keyframes chatEmoteLeave {
+    0% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    39.99% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    40% { transform: translateX(0px) scale(-0.9, 0.9) translateY(-3px); }
+    45% { transform: translateX(-2px) scale(-0.8, 0.8) translateY(2px); }
+    50% { transform: translateX(-4px) scale(-0.7, 0.7) translateY(-3px); }
+    55% { transform: translateX(-6px) scale(-0.6, 0.6) translateY(2px); }
+    60% { transform: translateX(-8px) scale(-0.5, 0.5) translateY(-4px); }
+    65% { transform: translateX(-10px) scale(-0.4, 0.4) translateY(0.6px); }
+    70% { transform: translateX(-12px) scale(-0.3, 0.3) translateY(-4px); }
+    75% { transform: translateX(-14px) scale(-0.2, 0.2) translateY(0.6px); }
+    80% { transform: translateX(-16px) scale(-0.1, 0.1) translateY(0px); }
+    85% { transform: translateX(-18px) scale(-0.01, 0) translateY(0px); }
+    100% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+}
+.fx-inout {
+    animation: chatEmoteInOut 6s linear infinite;
+}
+@keyframes chatEmoteInOut {
+    0% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    9.995% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    10% { transform: translateX(-18px) scale(0.1, 0.1) translateY(0px); }
+    12.5% { transform: translateX(-16px) scale(0.2, 0.2) translateY(0.6px); }
+    15% { transform: translateX(-14px) scale(0.3, 0.3) translateY(-4px); }
+    17.5% { transform: translateX(-12px) scale(0.4, 0.4) translateY(0.6px); }
+    20% { transform: translateX(-10px) scale(0.5, 0.5) translateY(-4px); }
+    22.5% { transform: translateX(-8px) scale(0.6, 0.6) translateY(2px); }
+    25% { transform: translateX(-6px) scale(0.7, 0.7) translateY(-3px); }
+    27.5% { transform: translateX(-4px) scale(0.8, 0.8) translateY(2px); }
+    30% { transform: translateX(-2px) scale(0.9, 0.9) translateY(-3px); }
+    32.5% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    50% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    50% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    69.995% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    70% { transform: translateX(0px) scale(-0.9, 0.9) translateY(-3px); }
+    72.5% { transform: translateX(-2px) scale(-0.8, 0.8) translateY(2px); }
+    75% { transform: translateX(-4px) scale(-0.7, 0.7) translateY(-3px); }
+    77.5% { transform: translateX(-6px) scale(-0.6, 0.6) translateY(2px); }
+    80% { transform: translateX(-8px) scale(-0.5, 0.5) translateY(-4px); }
+    82.5% { transform: translateX(-10px) scale(-0.4, 0.4) translateY(0.6px); }
+    85% { transform: translateX(-12px) scale(-0.3, 0.3) translateY(-4px); }
+    87.5% { transform: translateX(-14px) scale(-0.2, 0.2) translateY(0.6px); }
+    90% { transform: translateX(-16px) scale(-0.1, 0.1) translateY(0px); }
+    92.5% { transform: translateX(-18px) scale(-0.01, 0) translateY(0px); }
+    100% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+}
+.fx-rotate {
     animation: chatEmoteRotate 1.5s linear infinite;
 }
 @keyframes chatEmoteRotate {
     0% { transform: rotate(0deg); }
     100% { transform: rotate(360deg); }
 }
-.chat-emote.fx-jam {
+.fx-shake {
+    animation: chatEmoteShake 0.1s linear infinite;
+}
+@keyframes chatEmoteShake {
+    0% { transform: translate(1px, 1px); }
+    10% { transform: translate(-1px, -2px); }
+    20% { transform: translate(-3px, 0px); }
+    30% { transform: translate(3px, 2px); }
+    40% { transform: translate(1px, -1px); }
+    50% { transform: translate(-1px, 2px); }
+    60% { transform: translate(-3px, 1px); }
+    70% { transform: translate(3px, 1px); }
+    80% { transform: translate(-1px, -1px); }
+    90% { transform: translate(1px, 2px); }
+    100% { transform: translate(1px, -2px); }
+}
+.fx-jam {
     animation: chatEmoteJam 0.6s linear infinite;
 }
 @keyframes chatEmoteJam {
     0% { transform: translate(-2px, -2px) rotate(-6deg); }
-    30% { transform: translate(3px, 2px) rotate(-6deg); }
+    10% { transform: translate(-1.5px, -2px) rotate(-8deg); }
+    20% { transform: translate(1px, -1.5px) rotate(-8deg); }
+    30% { transform: translate(3px, 2.5px) rotate(-6deg); }
+    40% { transform: translate(3px, 4px) rotate(-2deg); }
     50% { transform: translate(2px, 4px) rotate(3deg); }
+    60% { transform: translate(1px, 4px) rotate(3deg); }
+    70% { transform: translate(-0.5px, 3px) rotate(2deg); }
+    80% { transform: translate(-1.25px, 1px) rotate(0deg); }
+    90% { transform: translate(-1.75px, -0.5px) rotate(-2deg); }
     100% { transform: translate(-2px, -2px) rotate(-5deg); }
 }
-.chat-emote.fx-bounce {
+.fx-bounce {
     transform-origin: bottom center;
     animation: chatEmoteBounce 0.5s linear infinite;
 }
 @keyframes chatEmoteBounce {
     0% { transform: scale(0.8, 1); }
+    10% { transform: scale(0.9, 0.8); }
     20% { transform: scale(1, 0.4); }
+    25% { transform: scale(1.2, 0.3); }
+    25.001% { transform: scale(-1.2, 0.3); }
+    30% { transform: scale(-1, 0.4); }
+    40% { transform: scale(-0.9, 0.8); }
     50% { transform: scale(-0.8, 1); }
+    60% { transform: scale(-0.9, 0.8); }
+    70% { transform: scale(-1, 0.4); }
+    75% { transform: scale(-1.2, 0.3); }
+    75.001% { transform: scale(1.2, 0.3); }
     80% { transform: scale(1, 0.4); }
+    90% { transform: scale(0.9, 0.8); }
     100% { transform: scale(0.8, 1); }
+}
+/* Slide scrolls the picture through its own box: two copies, moved by one. */
+.fx-slide {
+    display: block;
+    overflow: hidden;
+    height: 26px;
+}
+.fx-track {
+    display: flex;
+    width: 200%;
+    animation: chatEmoteSlide 0.5s linear infinite;
+}
+.fx-track .chat-emote {
+    flex: none;
+}
+@keyframes chatEmoteSlide {
+    0% { transform: translateX(0%); }
+    100% { transform: translateX(-50%); }
 }
 .hidden {
     display: none;

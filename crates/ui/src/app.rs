@@ -27,6 +27,7 @@ use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_APPEAR;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_BOUNCE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
@@ -35,9 +36,12 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_GREYSCALE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_GROW_X;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_HYPER_RED;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_JAM;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_LEAVE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_RAINBOW;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
 use siphon_shared::settings::PreferredQuality;
@@ -6045,7 +6049,7 @@ fn ChatSegments(
 }
 
 /// FFZ effect transforms: horizontal/vertical flips (`ffzX`, `ffzY`) as one
-/// scale so they compose. `ffzW` is a layout width (`wide_emote_width`).
+/// scale so they compose. `ffzW` is a layout width (`emote_size`).
 fn emote_effects_transform(effects: u32) -> Option<String> {
     let mut sx = 1.0f32;
     let mut sy = 1.0f32;
@@ -6077,13 +6081,12 @@ fn emote_effects_filter(effects: u32) -> Option<String> {
     }
 }
 
-/// One picture of an emote: the base renders in flow, an overlay sits
-/// centered on it (see `.emote-stack .chat-emote.zw` in css.rs).
+/// The base picture of an emote, with its effects. The wrappers are what keeps a
+/// flip, a motion and a filter from replacing one another (see css.rs).
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn ChatEmoteView(
     picture: EmotePicture,
-    zero_width: bool,
     effects: u32,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
@@ -6095,26 +6098,89 @@ fn ChatEmoteView(
         ..
     } = picture;
     let wide = effects & FFZ_EFFECT_GROW_X != 0;
-    let width = emote_width(width, height, wide).map(|width| format!("{width}px"));
+    let slide = effects & FFZ_EFFECT_SLIDE != 0;
+    let size = emote_size(width, height, effects);
+    // All `Copy`, so that every binding below can take them.
+    let px = |length: Option<f32>| length.map(|length| format!("{length}px"));
+    let width = size.map(|size| size.0);
+    let height = size.map(|size| size.1);
+    // FFZ slides a 32px-wide emote once in half a second.
+    let slide_time = width.map(|width| 0.5 * width / 32.0);
+    let motion = motion_class(effects);
+    let source = move || images.with(|map| map.get(&image).cloned());
+    let missing = move || !images.with(|map| map.contains_key(&image));
+    view! {
+        box(
+            class = "fx-outer",
+            class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
+            class:hidden = missing,
+            style:transform = move || emote_effects_transform(effects)
+        ) {
+            box(class = format!("fx-body {motion}"), style:filter = move || emote_effects_filter(effects)) {
+                if move || slide {
+                    box(class = "fx-slide", style:width = move || px(width)) {
+                        box(class = "fx-track", style:animation-duration = move || slide_time.map(|seconds| format!("{seconds}s"))) {
+                            image(class = "chat-emote fx-wide", style:width = move || px(width), src = source)
+                            image(class = "chat-emote fx-wide", style:width = move || px(width), src = source)
+                        }
+                    }
+                } else {
+                    image(
+                        class = "chat-emote",
+                        class:fx-wide = move || wide,
+                        style:width = move || px(width),
+                        style:height = move || px(height),
+                        src = source
+                    )
+                }
+            }
+        }
+        text(class = "chat-emote-fallback", class:hidden = move || !missing()) {{code}}
+    }
+}
+
+/// A zero-width picture, centred over the base emote. Effects leave it alone, as
+/// in FFZ.
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatOverlayView(
+    picture: EmotePicture,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    let image = picture.image;
+    let width = emote_size(picture.width, picture.height, 0).map(|(width, _)| format!("{width}px"));
     view! {
         image(
-            class = "chat-emote",
-            class:zw = move || zero_width,
-            class:fx-wide = move || wide,
-            class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
-            class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
-            class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
-            class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
+            class = "chat-emote zw",
             class:hidden = move || !images.with(|map| map.contains_key(&image)),
             style:width = move || width.clone(),
-            style:transform = move || emote_effects_transform(effects),
-            style:filter = move || emote_effects_filter(effects),
             src = move || images.with(|map| map.get(&image).cloned())
         )
-        text(
-            class = "chat-emote-fallback",
-            class:hidden = move || images.with(|map| map.contains_key(&image))
-        ) {{code}}
+    }
+}
+
+/// The one motion an emote's effects ask for. FFZ applies them in this order and
+/// a later one replaces an earlier one; a sliding emote does not also rotate.
+const fn motion_class(effects: u32) -> &'static str {
+    const fn has(effects: u32, flag: u32) -> bool {
+        effects & flag != 0
+    }
+    if has(effects, FFZ_EFFECT_BOUNCE) {
+        "fx-bounce"
+    } else if has(effects, FFZ_EFFECT_JAM) {
+        "fx-jam"
+    } else if has(effects, FFZ_EFFECT_SHAKE) {
+        "fx-shake"
+    } else if has(effects, FFZ_EFFECT_ROTATE) && !has(effects, FFZ_EFFECT_SLIDE) {
+        "fx-rotate"
+    } else if has(effects, FFZ_EFFECT_APPEAR) && has(effects, FFZ_EFFECT_LEAVE) {
+        "fx-inout"
+    } else if has(effects, FFZ_EFFECT_APPEAR) {
+        "fx-appear"
+    } else if has(effects, FFZ_EFFECT_LEAVE) {
+        "fx-leave"
+    } else {
+        ""
     }
 }
 
@@ -6122,19 +6188,27 @@ fn ChatEmoteView(
 const CHAT_EMOTE_HEIGHT: f32 = 26.0;
 /// The widest a stretched emote gets, as FFZ limits it.
 const CHAT_EMOTE_MAX_WIDTH: f32 = 128.0;
+/// The widest a rotating emote gets, so that turning it stays on its line.
+const CHAT_EMOTE_ROTATE_WIDTH: f32 = 30.0;
 
-/// The layout width of an emote at chat height, doubled for `ffzW`; `None`
-/// when the daemon could not measure the picture.
-fn emote_width(width: u16, height: u16, wide: bool) -> Option<f32> {
+/// The layout size of an emote at chat height: doubled in width for `ffzW`,
+/// shrunk when it rotates. `None` when the daemon could not measure it.
+fn emote_size(width: u16, height: u16, effects: u32) -> Option<(f32, f32)> {
     if width == 0 || height == 0 {
         return None;
     }
-    let natural = CHAT_EMOTE_HEIGHT * f32::from(width) / f32::from(height);
-    Some(if wide {
-        (natural * 2.0).min(CHAT_EMOTE_MAX_WIDTH)
-    } else {
-        natural
-    })
+    let mut size = (
+        CHAT_EMOTE_HEIGHT * f32::from(width) / f32::from(height),
+        CHAT_EMOTE_HEIGHT,
+    );
+    if effects & FFZ_EFFECT_GROW_X != 0 {
+        size.0 = (size.0 * 2.0).min(CHAT_EMOTE_MAX_WIDTH);
+    }
+    if effects & FFZ_EFFECT_ROTATE != 0 && size.0 > CHAT_EMOTE_ROTATE_WIDTH {
+        let shrink = CHAT_EMOTE_ROTATE_WIDTH / size.0;
+        size = (CHAT_EMOTE_ROTATE_WIDTH, size.1 * shrink);
+    }
+    Some(size)
 }
 
 #[component]
@@ -6151,13 +6225,13 @@ fn ChatPieceView(
                 }
             },
             Piece::Emote { base, effects, overlays } => {
-                let stack_width = emote_width(base.width, base.height, effects & FFZ_EFFECT_GROW_X != 0)
-                    .map(|width| format!("{width}px"));
+                let stack_width = emote_size(base.width, base.height, effects)
+                    .map(|(width, _)| format!("{width}px"));
                 view! {
                     box(class = "emote-stack", style:width = move || stack_width.clone()) {
-                        ChatEmoteView(picture = base, zero_width = false, effects = effects, images = images)
+                        ChatEmoteView(picture = base, effects = effects, images = images)
                         for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
-                            ChatEmoteView(picture = item.1.clone(), zero_width = true, effects = 0, images = images)
+                            ChatOverlayView(picture = item.1.clone(), images = images)
                         }
                     }
                 }
@@ -6642,11 +6716,29 @@ mod tests {
 
     #[test]
     fn ffz_wide_doubles_the_layout_width_up_to_the_cap() {
-        assert_eq!(emote_width(56, 56, false), Some(26.0));
-        assert_eq!(emote_width(56, 56, true), Some(52.0));
-        assert_eq!(emote_width(600, 56, true), Some(CHAT_EMOTE_MAX_WIDTH));
-        assert_eq!(emote_width(56, 0, true), None);
+        let width = |width, height, effects| emote_size(width, height, effects).map(|size| size.0);
+        assert_eq!(width(56, 56, 0), Some(26.0));
+        assert_eq!(width(56, 56, FFZ_EFFECT_GROW_X), Some(52.0));
+        assert_eq!(
+            width(600, 56, FFZ_EFFECT_GROW_X),
+            Some(CHAT_EMOTE_MAX_WIDTH)
+        );
+        assert_eq!(width(56, 0, FFZ_EFFECT_GROW_X), None);
+        assert_eq!(
+            emote_size(112, 56, FFZ_EFFECT_ROTATE),
+            Some((CHAT_EMOTE_ROTATE_WIDTH, 15.0))
+        );
         assert_eq!(emote_effects_transform(FFZ_EFFECT_GROW_X), None);
+    }
+
+    #[test]
+    fn ffz_motions_exclude_each_other_as_ffz_does() {
+        assert_eq!(
+            motion_class(FFZ_EFFECT_APPEAR | FFZ_EFFECT_LEAVE),
+            "fx-inout"
+        );
+        assert_eq!(motion_class(FFZ_EFFECT_ROTATE | FFZ_EFFECT_SLIDE), "");
+        assert_eq!(motion_class(FFZ_EFFECT_SHAKE | FFZ_EFFECT_JAM), "fx-jam");
     }
 
     #[test]
