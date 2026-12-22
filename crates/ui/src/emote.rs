@@ -30,11 +30,45 @@ impl Piece {
     }
 }
 
-/// Stacks zero-width emotes and modifiers onto the emote before them. One
-/// with no emote to land on is drawn as an ordinary emote.
+/// Stacks zero-width emotes and FFZ modifiers onto the emote before them, and
+/// BTTV's prefix modifiers onto the emote after them. One with no emote to
+/// land on is drawn as it was typed.
 pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
     let mut pieces = Vec::with_capacity(segments.len());
+    // Prefix modifiers waiting for their emote: as typed, and their effects.
+    let mut waiting = String::new();
+    let mut waiting_effects = 0;
     for segment in segments {
+        match &segment {
+            ChatSegment::Modifier {
+                code,
+                effects,
+                before: true,
+                ..
+            } => {
+                waiting.push_str(code);
+                waiting_effects |= effects;
+                continue;
+            }
+            ChatSegment::Text(gap) if !waiting.is_empty() && gap.trim().is_empty() => {
+                waiting.push_str(gap);
+                continue;
+            }
+            ChatSegment::Emote {
+                picture,
+                zero_width: false,
+            } if !waiting.is_empty() => {
+                pieces.push(Piece::Emote {
+                    base: picture.clone(),
+                    effects: waiting_effects,
+                    overlays: Vec::new(),
+                });
+                waiting.clear();
+                waiting_effects = 0;
+                continue;
+            }
+            _ => flush(&mut pieces, &mut waiting, &mut waiting_effects),
+        }
         match segment {
             ChatSegment::Emote {
                 picture,
@@ -50,6 +84,7 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
                 code,
                 effects,
                 picture,
+                ..
             } => {
                 if let Some((applied, overlays)) = target(&mut pieces) {
                     *applied |= effects & !FFZ_EFFECT_HIDDEN;
@@ -65,7 +100,16 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
             plain => pieces.push(Piece::Plain(plain)),
         }
     }
+    flush(&mut pieces, &mut waiting, &mut waiting_effects);
     pieces
+}
+
+/// Draws prefix modifiers that found no emote as the text they are.
+fn flush(pieces: &mut Vec<Piece>, waiting: &mut String, effects: &mut u32) {
+    if !waiting.is_empty() {
+        pieces.push(Piece::Plain(ChatSegment::Text(std::mem::take(waiting))));
+        *effects = 0;
+    }
 }
 
 /// The trailing emote a stacked picture or modifier lands on, dropping the
@@ -114,6 +158,16 @@ mod tests {
             code: "mod".to_owned(),
             effects,
             picture: image.map(picture),
+            before: false,
+        }
+    }
+
+    fn prefix(code: &str, effects: u32) -> ChatSegment {
+        ChatSegment::Modifier {
+            code: code.to_owned(),
+            effects,
+            picture: None,
+            before: true,
         }
     }
 
@@ -165,6 +219,29 @@ mod tests {
                 Ok((1, 2 | 8 | 4, vec![2, 4])),
                 Err(" ".to_owned()),
                 Ok((5, 0, vec![])),
+            ]
+        );
+    }
+
+    #[test]
+    fn prefix_modifiers_stack_onto_the_emote_after_them() {
+        let got = shape(vec![
+            prefix("w!", 8),
+            space(),
+            prefix("h!", 2),
+            space(),
+            emote(1, false),
+            space(),
+            prefix("v!", 4),
+            ChatSegment::Text(" words".to_owned()),
+        ]);
+        assert_eq!(
+            got,
+            [
+                Ok((1, 8 | 2, vec![])),
+                Err(" ".to_owned()),
+                Err("v!".to_owned()),
+                Err(" words".to_owned()),
             ]
         );
     }

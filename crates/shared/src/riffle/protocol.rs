@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 16; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 17; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1020,6 +1020,12 @@ pub const FFZ_EFFECT_SHAKE: u32 = 8192;
 pub const FFZ_EFFECT_CURSED: u32 = 16384;
 pub const FFZ_EFFECT_JAM: u32 = 32768;
 pub const FFZ_EFFECT_BOUNCE: u32 = 65536;
+// BTTV's effects that FFZ has no flag for, above FFZ's own bits. Its other
+// modifiers use the FFZ flag with the same meaning.
+pub const BTTV_EFFECT_ROTATE_LEFT: u32 = 1 << 20;
+pub const BTTV_EFFECT_ROTATE_RIGHT: u32 = 1 << 21;
+pub const BTTV_EFFECT_PARTY: u32 = 1 << 22;
+pub const BTTV_EFFECT_ZERO_SPACE: u32 = 1 << 23;
 
 /// One picture of an emote: what to fetch and how much room it takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1052,7 +1058,8 @@ pub enum ChatSegment {
         /// Meant to be drawn over the emote before it.
         zero_width: bool,
     },
-    /// A modifier (`ffzW`, `ffzX`, …) acting on the emote before it.
+    /// A modifier: FFZ's (`ffzW`, `ffzX`, …) act on the emote before them,
+    /// BTTV's (`w!`, `h!`, …) on the emote after.
     Modifier {
         code: String,
         /// Bitmask (see `FFZ_EFFECT_*`), `HIDDEN` included.
@@ -1060,6 +1067,8 @@ pub enum ChatSegment {
         /// The modifier's own picture, once downloaded: drawn over the
         /// target unless hidden, or alone when there is no target.
         picture: Option<EmotePicture>,
+        /// Typed before its target.
+        before: bool,
     },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
@@ -1831,6 +1840,7 @@ mod tests {
                     code: "ffzW".to_owned(),
                     effects: FFZ_EFFECT_HIDDEN | FFZ_EFFECT_GROW_X,
                     picture: None,
+                    before: false,
                 },
                 ChatSegment::Mention {
                     login: "bob".to_owned(),

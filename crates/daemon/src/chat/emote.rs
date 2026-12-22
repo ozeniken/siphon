@@ -20,6 +20,15 @@ use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::EmotePicture;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ZERO_SPACE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_Y;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_GROW_X;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -35,6 +44,8 @@ pub struct GlobalEmotes {
     pub seven_tv_loaded: bool,
     pub bttv_loaded: bool,
     pub ffz_loaded: bool,
+    /// FFZ's supporter effect sets, by the login that may use them.
+    pub ffz_supporters: HashMap<String, HashMap<String, EmoteDef>>,
     /// Priority-resolved lookup table (FFZ > BTTV > 7TV); one hash lookup
     /// per token instead of probing each provider. Rebuilt when a set lands.
     resolved: HashMap<String, EmoteDef>,
@@ -105,6 +116,8 @@ pub struct LoadedSets {
     pub seven_tv_set_id: Option<String>,
     pub bttv: Option<HashMap<String, EmoteDef>>,
     pub ffz: Option<HashMap<String, EmoteDef>>,
+    /// Global loads only.
+    pub ffz_supporters: HashMap<String, HashMap<String, EmoteDef>>,
 }
 
 /// Resolves one code against the sender's 7TV personal emotes (only on that
@@ -152,6 +165,8 @@ pub struct PersonalEmotes {
     /// BTTV personal emotes per Twitch user (from `lookup_user` events);
     /// 7TV personal entries take precedence when both define a code.
     pub bttv_personal: HashMap<u64, HashMap<String, EmoteDef>>,
+    /// FFZ supporter effects per chatter, bounded by FFZ's supporter list.
+    ffz_personal: HashMap<u64, HashMap<String, EmoteDef>>,
     /// Insertion order for FIFO eviction.
     order: VecDeque<String>,
 }
@@ -272,8 +287,22 @@ impl PersonalEmotes {
         changed
     }
 
+    #[must_use]
+    pub fn has_ffz_personal(&self, owner: u64) -> bool {
+        self.ffz_personal.contains_key(&owner)
+    }
+
+    /// Stores the FFZ supporter effects one chatter may use.
+    pub fn set_ffz_personal(&mut self, owner: u64, map: HashMap<String, EmoteDef>) {
+        self.ffz_personal.insert(owner, map);
+        self.rebuild_owner(owner);
+    }
+
     fn rebuild_owner(&mut self, owner: u64) {
         let mut merged = HashMap::new();
+        if let Some(map) = self.ffz_personal.get(&owner) {
+            merged.extend(map.iter().map(|(code, def)| (code.clone(), def.clone())));
+        }
         if let Some(map) = self.bttv_personal.get(&owner) {
             merged.extend(map.iter().map(|(code, def)| (code.clone(), def.clone())));
         }
@@ -315,6 +344,7 @@ impl PersonalEmotes {
         }
         self.merged.remove(&owner);
         self.bttv_personal.remove(&owner);
+        self.ffz_personal.remove(&owner);
     }
 }
 
@@ -476,6 +506,15 @@ fn push_text_run(
         let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..token_len];
         rest = &rest[token_len..];
+        if third_party_on && let Some(effects) = bttv_modifier(token) {
+            segments.push(ChatSegment::Modifier {
+                code: token.to_owned(),
+                effects,
+                picture: None,
+                before: true,
+            });
+            continue;
+        }
         let third_party = third_party_on
             .then(|| resolve_third_party(token, room, global, personal))
             .flatten();
@@ -491,6 +530,7 @@ fn push_text_run(
                     code: token.to_owned(),
                     effects: def.modifier_flags,
                     picture,
+                    before: false,
                 });
             } else if let Some(picture) = picture {
                 segments.push(ChatSegment::Emote {
@@ -511,6 +551,23 @@ fn push_text_run(
             push_text(segments, token);
         }
     }
+}
+
+/// The effect of one of BTTV's prefix modifiers, which its client reads from
+/// the message itself (`src/modules/chat/index.js`).
+fn bttv_modifier(token: &str) -> Option<u32> {
+    Some(match token {
+        "w!" => FFZ_EFFECT_GROW_X,
+        "h!" => FFZ_EFFECT_FLIP_X,
+        "v!" => FFZ_EFFECT_FLIP_Y,
+        "c!" => FFZ_EFFECT_CURSED,
+        "s!" => FFZ_EFFECT_SHAKE,
+        "l!" => BTTV_EFFECT_ROTATE_LEFT,
+        "r!" => BTTV_EFFECT_ROTATE_RIGHT,
+        "p!" => BTTV_EFFECT_PARTY,
+        "z!" => BTTV_EFFECT_ZERO_SPACE,
+        _ => return None,
+    })
 }
 
 /// The host of a link-looking token, trimmed of trailing sentence
@@ -882,14 +939,18 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
     )
     .await
     .map(|body| parse_bttv_list(&body));
-    let ffz = load_provider_set(
+    let ffz_body = load_provider_set(
         "ffz-global",
         "FFZ",
         fetch_json(client, "https://api.frankerfacez.com/v1/set/global"),
     )
-    .await
-    .map(|body| parse_ffz_global(&body));
+    .await;
+    let ffz_supporters = ffz_body
+        .as_ref()
+        .map_or_else(HashMap::new, parse_ffz_supporters);
+    let ffz = ffz_body.map(|body| parse_ffz_global(&body));
     LoadedSets {
+        ffz_supporters,
         seven_tv: seven,
         seven_tv_set_id: None,
         bttv,
@@ -943,6 +1004,7 @@ pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets 
         seven_tv_set_id,
         bttv,
         ffz,
+        ffz_supporters: HashMap::new(),
     }
 }
 
@@ -1153,6 +1215,33 @@ pub fn parse_ffz_global(value: &Value) -> HashMap<String, EmoteDef> {
     out
 }
 
+/// The sets the global payload's `users` map (`{set id: [logins]}`) restricts
+/// to FFZ supporters, merged per login.
+#[must_use]
+pub fn parse_ffz_supporters(value: &Value) -> HashMap<String, HashMap<String, EmoteDef>> {
+    let mut out: HashMap<String, HashMap<String, EmoteDef>> = HashMap::new();
+    let Some(users) = value["users"].as_object() else {
+        return out;
+    };
+    for (set_id, logins) in users {
+        let (Some(set), Some(logins)) = (
+            value["sets"]
+                .as_object()
+                .and_then(|sets| sets.iter().find(|(id, _)| *id == set_id)),
+            logins.as_array(),
+        ) else {
+            continue;
+        };
+        let emotes = parse_ffz_list(&set.1["emoticons"]);
+        for login in logins.iter().filter_map(|login| login.as_str()) {
+            out.entry(login.to_owned())
+                .or_default()
+                .extend(emotes.iter().map(|(code, def)| (code.clone(), def.clone())));
+        }
+    }
+    out
+}
+
 /// Parses an FFZ room payload (`{sets: {<id>: {emoticons: […]}}}`): every
 /// set the room lists, merged by code.
 #[must_use]
@@ -1205,6 +1294,20 @@ mod tests {
             assert_eq!(still_url(&animated).as_deref(), Some(still));
         }
         assert_eq!(still_url("https://cdn.frankerfacez.com/emote/9/2"), None);
+    }
+
+    #[test]
+    fn ffz_supporter_sets_are_merged_per_login() {
+        let body: Value = sonic_rs::from_str(
+            r#"{"default_sets":[1],"users":{"2":["ann"],"3":["ann","bo"]},"sets":{
+                "2":{"emoticons":[{"name":"a","urls":{"2":"u/2"}}]},
+                "3":{"emoticons":[{"name":"b","urls":{"2":"u/3"}}]}}}"#,
+        )
+        .expect("the fixture is JSON");
+        let supporters = parse_ffz_supporters(&body);
+        assert_eq!(supporters["ann"].len(), 2);
+        assert!(supporters["bo"].contains_key("b"));
+        assert!(parse_ffz_global(&body).is_empty());
     }
 
     #[test]
@@ -1586,6 +1689,7 @@ mod tests {
                     code,
                     effects,
                     picture,
+                    ..
                 } => Some((
                     code.as_str(),
                     *effects,

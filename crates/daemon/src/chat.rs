@@ -1023,6 +1023,7 @@ impl App {
             seven_tv_set_id,
             bttv,
             ffz,
+            ffz_supporters: _,
         } = sets;
         {
             let Some(room) = self.chat.rooms.get_mut(&channel) else {
@@ -1059,6 +1060,7 @@ impl App {
             seven_tv_set_id: _,
             bttv,
             ffz,
+            ffz_supporters,
         } = sets;
         if let Some(map) = seven_tv {
             self.chat.globals.seven_tv = map;
@@ -1071,8 +1073,20 @@ impl App {
         if let Some(map) = ffz {
             self.chat.globals.ffz = map;
             self.chat.globals.ffz_loaded = true;
+            self.chat.globals.ffz_supporters = ffz_supporters;
         }
         self.chat.globals.rebuild();
+        // Messages that arrived before the list did.
+        let senders: Vec<(u64, String)> = self
+            .chat
+            .rooms
+            .values()
+            .flat_map(|room| room.messages.values())
+            .map(|msg| (msg.sender.id, msg.sender.login.clone()))
+            .collect();
+        for (owner, login) in senders {
+            self.note_ffz_supporter(owner, &login);
+        }
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
             self.republish_room_ring(channel);
@@ -1096,8 +1110,26 @@ impl App {
         }
     }
 
+    /// Gives a chatter the effects FFZ grants their login, if it grants any.
+    fn note_ffz_supporter(&mut self, owner: u64, login: &str) {
+        if owner == 0 || self.chat.personal.has_ffz_personal(owner) {
+            return;
+        }
+        let Some(map) = self.chat.globals.ffz_supporters.get(login) else {
+            return;
+        };
+        let map = map.clone();
+        if self.config.chat_third_party_emotes {
+            for def in map.values() {
+                self.kick_emote_image(&def.url);
+            }
+        }
+        self.chat.personal.set_ffz_personal(owner, map);
+    }
+
     /// Inserts one message into a room ring (evicting past the cap).
     fn insert_chat_msg(&mut self, channel: u64, msg: ChatMsg) {
+        self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
         let id = msg.id.clone();
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             if !room.messages.contains_key(&id) {
@@ -2709,6 +2741,7 @@ impl App {
             let image_url = emote::twitch_image_url(emote_id);
             self.kick_emote_image(&image_url);
         }
+        self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
         if self.config.chat_third_party_emotes {
             let sender_personal = self.chat.personal.for_owner(msg.sender.id);
             let third_party_urls: Vec<String> =

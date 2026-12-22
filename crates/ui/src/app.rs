@@ -27,6 +27,10 @@ use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ZERO_SPACE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_APPEAR;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_BOUNCE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
@@ -4942,8 +4946,10 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                 code,
                 effects,
                 picture,
+                before,
             } => {
                 mix(b"x");
+                mix(&[u8::from(*before)]);
                 mix(code.as_bytes());
                 mix(&effects.to_le_bytes());
                 mix(&picture
@@ -6051,6 +6057,14 @@ fn ChatSegments(
 /// FFZ effect transforms: horizontal/vertical flips (`ffzX`, `ffzY`) as one
 /// scale so they compose. `ffzW` is a layout width (`emote_size`).
 fn emote_effects_transform(effects: u32) -> Option<String> {
+    // BTTV's quarter turns, outside the flips.
+    let turn = if effects & BTTV_EFFECT_ROTATE_LEFT != 0 {
+        "rotate(-90deg) "
+    } else if effects & BTTV_EFFECT_ROTATE_RIGHT != 0 {
+        "rotate(90deg) "
+    } else {
+        ""
+    };
     let mut sx = 1.0f32;
     let mut sy = 1.0f32;
     if effects & FFZ_EFFECT_FLIP_X != 0 {
@@ -6060,9 +6074,9 @@ fn emote_effects_transform(effects: u32) -> Option<String> {
         sy = -sy;
     }
     if (sx - 1.0).abs() < f32::EPSILON && (sy - 1.0).abs() < f32::EPSILON {
-        None
+        (!turn.is_empty()).then(|| turn.trim_end().to_owned())
     } else {
-        Some(format!("scale({sx}, {sy})"))
+        Some(format!("{turn}scale({sx}, {sy})"))
     }
 }
 
@@ -6113,6 +6127,7 @@ fn ChatEmoteView(
         box(
             class = "fx-outer",
             class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
+            class:fx-party = move || effects & BTTV_EFFECT_PARTY != 0,
             class:hidden = missing,
             style:transform = move || emote_effects_transform(effects)
         ) {
@@ -6204,7 +6219,8 @@ fn emote_size(width: u16, height: u16, effects: u32) -> Option<(f32, f32)> {
     if effects & FFZ_EFFECT_GROW_X != 0 {
         size.0 = (size.0 * 2.0).min(CHAT_EMOTE_MAX_WIDTH);
     }
-    if effects & FFZ_EFFECT_ROTATE != 0 && size.0 > CHAT_EMOTE_ROTATE_WIDTH {
+    let turning = FFZ_EFFECT_ROTATE | BTTV_EFFECT_ROTATE_LEFT | BTTV_EFFECT_ROTATE_RIGHT;
+    if effects & turning != 0 && size.0 > CHAT_EMOTE_ROTATE_WIDTH {
         let shrink = CHAT_EMOTE_ROTATE_WIDTH / size.0;
         size = (CHAT_EMOTE_ROTATE_WIDTH, size.1 * shrink);
     }
@@ -6228,7 +6244,11 @@ fn ChatPieceView(
                 let stack_width = emote_size(base.width, base.height, effects)
                     .map(|(width, _)| format!("{width}px"));
                 view! {
-                    box(class = "emote-stack", style:width = move || stack_width.clone()) {
+                    box(
+                        class = "emote-stack",
+                        class:zero-space = move || effects & BTTV_EFFECT_ZERO_SPACE != 0,
+                        style:width = move || stack_width.clone()
+                    ) {
                         ChatEmoteView(picture = base, effects = effects, images = images)
                         for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
                             ChatOverlayView(picture = item.1.clone(), images = images)

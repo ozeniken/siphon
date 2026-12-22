@@ -2475,6 +2475,16 @@ pub const SHEET: &str = css!(
     90% { transform: scale(0.9, 0.8); }
     100% { transform: scale(0.8, 1); }
 }
+.fx-outer.fx-party {
+    animation: chatEmoteParty 1.5s linear infinite;
+}
+@keyframes chatEmoteParty {
+    0% { filter: sepia(0.5) hue-rotate(0deg) saturate(2.5); }
+    100% { filter: sepia(0.5) hue-rotate(360deg) saturate(2.5); }
+}
+.emote-stack.zero-space {
+    margin-left: -4px;
+}
 /* Slide scrolls the picture through its own box: two copies, moved by one. */
 .fx-slide {
     display: block;
