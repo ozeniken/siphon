@@ -41,6 +41,7 @@ use crate::picture::PictureCache;
 use crate::utils::Generation;
 
 pub mod bttv;
+pub mod cosmetics;
 pub mod emote;
 pub mod events;
 pub mod irc;
@@ -62,6 +63,7 @@ pub fn url() -> String {
 pub struct ChatState {
     /// Whether the global badges and cheermotes are loaded or loading.
     art_requested: bool,
+    cosmetics: cosmetics::Cosmetics,
     pub socket: ChatSocket,
     /// Superseded connect jobs are ignored by epoch.
     pub epoch: Generation,
@@ -146,6 +148,7 @@ impl ChatState {
     pub fn new(account_login: Option<String>, account_id: u64) -> Self {
         Self {
             art_requested: false,
+            cosmetics: cosmetics::Cosmetics::default(),
             socket: ChatSocket::Down {
                 retry_at: Instant::now(),
                 attempt: 0,
@@ -422,6 +425,10 @@ impl App {
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
+                .map(|mut view| {
+                    self.dress(&mut view);
+                    view
+                })
                 .collect();
             rooms.push(ChatRoomView {
                 channel,
@@ -447,7 +454,7 @@ impl App {
         let Some(msg) = room.messages.get(id) else {
             return;
         };
-        let view = msg.view(
+        let mut view = msg.view(
             channel,
             &self.chat.images,
             &room.emotes,
@@ -455,6 +462,7 @@ impl App {
             self.chat.personal.for_owner(msg.sender.id),
             self.config.chat_third_party_emotes,
         );
+        self.dress(&mut view);
         self.bus.publish(Update::ChatMessage(Box::new(view)));
     }
 
@@ -937,6 +945,9 @@ impl App {
                     .filter(|message_id| {
                         room.messages.get(*message_id).is_some_and(|msg| {
                             let sender_personal = personal.for_owner(msg.sender.id);
+                            if self.chat.cosmetics.badge_url(msg.sender.id) == Some(image_url) {
+                                return true;
+                            }
                             msg.twitch.iter().any(|(_, _, emote_id)| {
                                 emote::twitch_image_url(emote_id) == image_url
                             }) || msg
@@ -1247,6 +1258,7 @@ impl App {
     /// Inserts one message into a room ring (evicting past the cap).
     fn insert_chat_msg(&mut self, channel: u64, msg: ChatMsg) {
         self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+        self.want_cosmetic(msg.sender.id);
         let id = msg.id.clone();
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             if !room.messages.contains_key(&id) {
@@ -1382,6 +1394,7 @@ impl App {
         let own = ChatMsg {
             id: format!("local:{nonce}"),
             sender: ChatUserView {
+                seven_tv: None,
                 id: self.chat.account_id,
                 login: self.chat.account_login.clone().unwrap_or_default(),
                 display_name: self.chat.account_login.clone().unwrap_or_default(),
@@ -1586,6 +1599,7 @@ impl App {
         };
         for msg in &history {
             self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+            self.want_cosmetic(msg.sender.id);
         }
         let Some(room) = self.chat.rooms.get_mut(&channel) else {
             return;
@@ -2775,6 +2789,7 @@ impl App {
             .unwrap_or(&login)
             .to_owned();
         ChatUserView {
+            seven_tv: None,
             id: line
                 .tag("user-id")
                 .and_then(|raw| raw.parse().ok())
@@ -2799,21 +2814,17 @@ impl App {
         }
         let raw_text = line.trailing.clone().unwrap_or_default();
         let (text, kind, shift) = if notice {
-            let msg_id = line.tag("msg-id").unwrap_or_default().to_owned();
-            let kind = if msg_id == "announcement" {
-                ChatKind::Announcement
-            } else {
-                ChatKind::Notice(msg_id)
+            let Some(kind) = notice_kind(line) else {
+                return;
             };
-            let text = if raw_text.is_empty() {
-                line.tag("system-msg").unwrap_or_default().to_owned()
-            } else {
-                raw_text.clone()
-            };
-            (text, kind, 0usize)
+            (raw_text.clone(), kind, 0usize)
         } else if raw_text.starts_with("\u{1}ACTION ") && raw_text.ends_with('\u{1}') {
             let inner = raw_text[8..raw_text.len() - 1].to_owned();
             (inner, ChatKind::Action, 8usize)
+        } else if line.tag("msg-id") == Some("highlighted-message")
+            || line.tag("custom-reward-id").is_some()
+        {
+            (raw_text.clone(), ChatKind::Highlighted, 0usize)
         } else {
             (raw_text.clone(), ChatKind::Normal, 0usize)
         };
@@ -2908,6 +2919,7 @@ impl App {
             self.kick_emote_image(&image_url);
         }
         self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+        self.want_cosmetic(msg.sender.id);
         if self.config.chat_third_party_emotes {
             let sender_personal = self.chat.personal.for_owner(msg.sender.id);
             let third_party_urls: Vec<String> =
@@ -3010,6 +3022,54 @@ impl App {
         for id in ids {
             self.publish_chat_message(channel, &id);
         }
+        self.note_clearchat(channel, line);
+    }
+
+    /// The row saying what a `CLEARCHAT` did.
+    fn note_clearchat(&mut self, channel: u64, line: &irc::IrcLine) {
+        let Some(room) = self.chat.rooms.get(&channel) else {
+            return;
+        };
+        let target = line
+            .tag("target-user-id")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let name = target.map(|user| {
+            room.messages
+                .values()
+                .find(|msg| msg.sender.id == user)
+                .map(|msg| msg.sender.display_name.clone())
+                .or_else(|| line.trailing.clone())
+                .unwrap_or_default()
+        });
+        let seconds = line.tag("ban-duration").and_then(|raw| raw.parse().ok());
+        let sent_at_ms = line
+            .tag("tmi-sent-ts")
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or_else(crate::time::now_ms);
+        let msg = ChatMsg {
+            id: format!("clear:{sent_at_ms}:{}", target.unwrap_or(0)),
+            sender: ChatUserView {
+                seven_tv: None,
+                id: 0,
+                login: String::new(),
+                display_name: String::new(),
+                color: None,
+                badges: Vec::new(),
+            },
+            sent_at_ms,
+            kind: ChatKind::Notice(clear_sentence(name.as_deref(), seconds)),
+            text: String::new(),
+            twitch: Vec::new(),
+            reply: None,
+            bits: None,
+            first_msg: false,
+            deleted: false,
+            own: false,
+            source: None,
+        };
+        let id = msg.id.clone();
+        self.insert_chat_msg(channel, msg);
+        self.publish_chat_message(channel, &id);
     }
 
     fn on_roomstate(&mut self, line: &irc::IrcLine) {
@@ -3102,6 +3162,7 @@ fn pin_duration_ok(duration: Option<u32>) -> bool {
 fn pinned_user(value: &sonic_rs::Value, badges: Vec<ChatBadge>) -> ChatUserView {
     let login = value["login"].as_str().unwrap_or_default().to_owned();
     ChatUserView {
+        seven_tv: None,
         id: value["id"]
             .as_str()
             .and_then(|text| text.parse().ok())
@@ -3607,6 +3668,55 @@ fn prediction_from_gql(node: &sonic_rs::Value) -> Option<PredictionView> {
     })
 }
 
+/// How a `USERNOTICE` reads, or `None` for one not to show: a shared chat
+/// mirrors other rooms' subs and raids, and only announcements carry over.
+fn notice_kind(line: &irc::IrcLine) -> Option<ChatKind> {
+    let mut msg_id = line.tag("msg-id").unwrap_or_default();
+    if msg_id == "sharedchatnotice" {
+        msg_id = line.tag("source-msg-id").unwrap_or_default();
+        if line.tag("source-room-id") != line.tag("room-id") && msg_id != "announcement" {
+            return None;
+        }
+    }
+    if msg_id == "announcement" {
+        let color = match line.tag("msg-param-color") {
+            Some("BLUE") => "#00d6d6",
+            Some("GREEN") => "#00db84",
+            Some("ORANGE") => "#ffb31a",
+            _ => "#9146ff",
+        };
+        return Some(ChatKind::Announcement {
+            color: color.to_owned(),
+        });
+    }
+    let headline = line
+        .tag("system-msg")
+        .filter(|text| !text.is_empty())
+        .unwrap_or(msg_id);
+    Some(ChatKind::Notice(headline.to_owned()))
+}
+
+/// What a timeout (`seconds`), a ban or a cleared chat (no `name`) reads as.
+fn clear_sentence(name: Option<&str>, seconds: Option<u64>) -> String {
+    let Some(name) = name else {
+        return "Chat was cleared by a moderator.".to_owned();
+    };
+    let Some(seconds) = seconds else {
+        return format!("{name} was banned.");
+    };
+    let parts: Vec<String> = [
+        (seconds / 86_400, "day"),
+        (seconds / 3600 % 24, "hour"),
+        (seconds / 60 % 60, "minute"),
+        (seconds % 60, "second"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, unit)| format!("{count} {unit}{}", if count == 1 { "" } else { "s" }))
+    .collect();
+    format!("{name} was timed out for {}.", parts.join(" "))
+}
+
 /// The chat row for a `reward-redeemed` push.
 fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
     if pubsub["type"].as_str() != Some("reward-redeemed") {
@@ -3618,6 +3728,7 @@ fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
     Some(ChatMsg {
         id: format!("redeem:{}", redemption["id"].as_str()?),
         sender: ChatUserView {
+            seven_tv: None,
             id: user["id"]
                 .as_str()
                 .and_then(|id| id.parse().ok())
@@ -3880,6 +3991,19 @@ mod tests {
         // Hermes timestamps are seconds; the protocol carries ms.
         assert_eq!(pinned.starts_at_ms, 1_797_320_086_000);
         assert_eq!(pinned.ends_at_ms, Some(1_797_321_286_000));
+    }
+
+    #[test]
+    fn a_timeout_says_how_long() {
+        assert_eq!(
+            clear_sentence(Some("x"), Some(1800)),
+            "x was timed out for 30 minutes."
+        );
+        assert_eq!(
+            clear_sentence(Some("x"), Some(3601)),
+            "x was timed out for 1 hour 1 second."
+        );
+        assert_eq!(clear_sentence(Some("x"), None), "x was banned.");
     }
 
     #[test]

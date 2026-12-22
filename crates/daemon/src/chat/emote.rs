@@ -735,7 +735,11 @@ where
 
 /// One POST to 7TV's v4 GraphQL endpoint, returning the `data` payload.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch_seven_tv_gql(client: &Client, query: &str, variables: Value) -> Option<Value> {
+pub(super) async fn fetch_seven_tv_gql(
+    client: &Client,
+    query: &str,
+    variables: Value,
+) -> Option<Value> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "query": query,
         "variables": variables,

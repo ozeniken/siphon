@@ -1233,7 +1233,13 @@ impl UiState {
 
     /// As [`Self::ensure_emotes_in`], for a sender's badge pictures.
     fn ensure_badges(&self, sender: &ChatUserView) {
-        for image in sender.badges.iter().filter_map(|badge| badge.image) {
+        let seven_tv = sender.seven_tv.as_ref().and_then(|style| style.badge);
+        for image in sender
+            .badges
+            .iter()
+            .filter_map(|badge| badge.image)
+            .chain(seven_tv)
+        {
             self.ensure_emote(image);
         }
     }
@@ -1938,6 +1944,7 @@ mod tests {
             channel,
             id: id.to_owned(),
             sender: ChatUserView {
+                seven_tv: None,
                 id: 1,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),

@@ -91,6 +91,7 @@ pub use protocol::RoomModes;
 pub use protocol::RpcError;
 pub use protocol::SegmentRecord;
 pub use protocol::ServerMessage;
+pub use protocol::SevenTvStyle;
 pub use protocol::SharedSource;
 pub use protocol::Snapshot;
 pub use protocol::StreakAttempt;

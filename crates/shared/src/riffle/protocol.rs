@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 20; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 21; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -949,6 +949,15 @@ pub struct ChatBadge {
     pub image: Option<u128>,
 }
 
+/// A chatter's 7TV cosmetics. The paint and shadow are CSS values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SevenTvStyle {
+    pub badge: Option<u128>,
+    pub paint: Option<String>,
+    pub shadow: Option<String>,
+}
+
 /// A chat sender as the UI renders them: identity, chosen color, badges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -960,6 +969,8 @@ pub struct ChatUserView {
     /// never picked one (the UI falls back to a dim grey).
     pub color: Option<ChatColor>,
     pub badges: Vec<ChatBadge>,
+    /// The sender's 7TV cosmetics.
+    pub seven_tv: Option<Box<SevenTvStyle>>,
 }
 
 impl ChatUserView {
@@ -996,10 +1007,14 @@ pub enum ChatKind {
     Normal,
     /// An `/me` action (`PRIVMSG` with the `ACTION` wrapper).
     Action,
-    /// An announcement `USERNOTICE`.
-    Announcement,
-    /// Another `USERNOTICE`, named by its `msg-id` (`sub`, `raid`, ...).
+    /// An announcement, with its accent as a CSS colour.
+    Announcement { color: String },
+    /// An event Twitch words itself (a sub, a raid, a watch streak) or a
+    /// moderation action. The row's text is only what the chatter attached; a
+    /// row with no sender is moderation.
     Notice(String),
+    /// A message the chatter paid channel points to have stand out.
+    Highlighted,
     /// A channel-points reward someone redeemed, from Hermes. One that takes
     /// a message is followed by that message over IRC.
     Redemption { reward: String, cost: u64 },
@@ -1817,6 +1832,7 @@ mod tests {
             channel: 7,
             id: "m1".to_owned(),
             sender: ChatUserView {
+                seven_tv: None,
                 id: 42,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),

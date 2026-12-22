@@ -757,12 +757,12 @@ struct ChatReplyDraft {
     reason = "four independent row facts; each already travels in the key"
 )]
 struct ChatRowItem {
-    key: (String, u64, bool, bool, bool, bool),
+    key: (String, u64, bool, bool, &'static str, bool),
     msg: ChatMessageView,
     has_thread: bool,
     can_pin: bool,
     is_pinned: bool,
-    highlight: bool,
+    highlight: &'static str,
 }
 
 #[derive(Clone)]
@@ -3371,6 +3371,22 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             });
         },
     );
+    let seven_tv_badges = Binding::controlled(
+        Signal::derive_local(move || settings.with(|settings| settings.chat.seven_tv_badges)),
+        move |on: bool| {
+            crate::settings::update(settings, |settings| {
+                settings.chat.seven_tv_badges = on;
+            });
+        },
+    );
+    let seven_tv_paints = Binding::controlled(
+        Signal::derive_local(move || settings.with(|settings| settings.chat.seven_tv_paints)),
+        move |on: bool| {
+            crate::settings::update(settings, |settings| {
+                settings.chat.seven_tv_paints = on;
+            });
+        },
+    );
     let auth = state.auth;
     let avatars = state.avatars;
     let account = Signal::derive_local(move || {
@@ -3561,6 +3577,20 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 text(class = "s-sub") {"Resolve 7TV, BTTV and FFZ codes in chat."}
                             }
                             Switch(checked = third_party_emotes)
+                        }
+                        row(class = "setting-row") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"7TV badges"}
+                                text(class = "s-sub") {"Show the badge a chatter wears on 7TV."}
+                            }
+                            Switch(checked = seven_tv_badges)
+                        }
+                        row(class = "setting-row") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"7TV name paints"}
+                                text(class = "s-sub") {"Paint names as their owners chose on 7TV."}
+                            }
+                            Switch(checked = seven_tv_paints)
                         }
                         row(class = "setting-row last") {
                             column(class = "s-label") {
@@ -4978,6 +5008,10 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     for badge in &msg.sender.badges {
         mix(&badge.image.unwrap_or(0).to_le_bytes());
     }
+    if let Some(style) = &msg.sender.seven_tv {
+        mix(&style.badge.unwrap_or(0).to_le_bytes());
+        mix(style.paint.as_deref().unwrap_or_default().as_bytes());
+    }
     for segment in &msg.segments {
         match segment {
             ChatSegment::Text(text) => {
@@ -5055,6 +5089,32 @@ fn truncate(text: &str, n: usize) -> String {
     }
 }
 
+/// The class that marks a row out, or none.
+fn highlight_class(msg: &ChatMessageView, account_login: Option<&str>) -> &'static str {
+    let mentioned = account_login.is_some_and(|login| {
+        !login.is_empty()
+            && !msg.sender.login.eq_ignore_ascii_case(login)
+            && (msg
+                .text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word.eq_ignore_ascii_case(login))
+                || msg
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| reply.sender_login.eq_ignore_ascii_case(login)))
+    });
+    if mentioned {
+        return "hl-mention";
+    }
+    match msg.kind {
+        ChatKind::Announcement { .. } => "hl-announcement",
+        ChatKind::Notice(_) if msg.sender.id != 0 => "hl-event",
+        ChatKind::Redemption { .. } | ChatKind::Highlighted => "hl-points",
+        _ if msg.first_msg => "hl-first",
+        _ => "",
+    }
+}
+
 /// Builds the render items for a room's ring: thread/highlight/pin facts
 /// computed once per rebuild of the list.
 fn chat_row_items(
@@ -5077,15 +5137,7 @@ fn chat_row_items(
                             || reply.thread_root_id.as_deref() == Some(msg.id.as_str())
                     })
                 });
-            let mention = account_login.is_some_and(|login| {
-                !login.is_empty()
-                    && (msg.text.to_lowercase().contains(&format!("@{login}"))
-                        || msg
-                            .reply
-                            .as_ref()
-                            .is_some_and(|reply| reply.sender_login.eq_ignore_ascii_case(login)))
-            });
-            let highlight = mention || msg.first_msg;
+            let highlight = highlight_class(msg, account_login);
             ChatRowItem {
                 key: (
                     msg.id.clone(),
@@ -5940,11 +5992,14 @@ fn ChatMessageRow(
     let msg = item.msg.clone();
     let deleted = msg.deleted;
     let is_local = msg.id.starts_with("local:");
-    let kind_text = match &msg.kind {
-        ChatKind::Normal | ChatKind::Action | ChatKind::Redemption { .. } => None,
-        ChatKind::Announcement => Some("Announcement".to_owned()),
-        ChatKind::Notice(id) => Some(id.clone()),
+    // The line above the message: what happened, in Twitch's words.
+    let (headline, accent) = match &msg.kind {
+        ChatKind::Announcement { color } => (Some("Announcement".to_owned()), Some(color.clone())),
+        ChatKind::Notice(text) => (Some(text.clone()), None),
+        _ => (None, None),
     };
+    // A notice with nothing attached is its headline alone.
+    let has_message = headline.is_none() || !msg.text.is_empty();
     let is_action = msg.kind == ChatKind::Action;
     // A redemption reads as a sentence after the name, and takes no reply.
     let redeemed = match &msg.kind {
@@ -5959,6 +6014,19 @@ fn ChatMessageRow(
     let segments_sig = Signal::derive_local(move || segments.clone());
     let bits = msg.bits;
     let sent = msg.sent_at_ms;
+    let style = msg.sender.seven_tv.clone().unwrap_or_default();
+    let seven_tv_badge = style.badge;
+    let settings = state.settings;
+    let show_badges = Signal::derive_local(move || settings.with(|s| s.chat.seven_tv_badges));
+    let paint_value = style.paint.clone();
+    let paint = Signal::derive_local(move || {
+        settings
+            .with(|s| s.chat.seven_tv_paints)
+            .then(|| paint_value.clone())
+            .flatten()
+    });
+    let shadow_value = style.shadow;
+    let shadow = Signal::derive_local(move || paint.get().and_then(|_| shadow_value.clone()));
     let source_login = msg
         .source
         .as_ref()
@@ -5982,7 +6050,7 @@ fn ChatMessageRow(
         .map(|(index, (image, label))| (index, image, label))
         .collect();
     let reply_cond = reply_text.clone();
-    let kind_cond = kind_text.clone();
+    let headline_cond = headline.is_some();
     let source_cond = source_login.clone();
     let source_text = source_login.map_or_else(String::new, |source| format!("({source})"));
     let thread_root = msg
@@ -6031,25 +6099,41 @@ fn ChatMessageRow(
         column(
             class = "chat-msg",
             class:deleted = move || deleted,
-            class:highlight = move || item.highlight,
+            class:hl-mention = move || item.highlight == "hl-mention",
+            class:hl-announcement = move || item.highlight == "hl-announcement",
+            class:hl-event = move || item.highlight == "hl-event",
+            class:hl-points = move || item.highlight == "hl-points",
+            class:hl-first = move || item.highlight == "hl-first",
+            style:border-left-color = move || accent.clone(),
             class:action = move || is_action
         ) {
             if move || reply_cond.is_some() {
                 text(class = "chat-reply-quote") {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
             }
-            row(class = "chat-msg-line") {
+            if move || headline_cond {
+                row(class = "chat-notice") {
+                    if move || show_ts.get() && !has_message {
+                        text(class = "chat-time") {{crate::format::clock(sent)}}
+                    }
+                    text(class = "chat-notice-text") {{headline.clone().unwrap_or_default()}}
+                }
+            }
+            row(class = "chat-msg-line", class:hidden = move || !has_message) {
                 if move || show_ts.get() {
                     text(class = "chat-time") {{crate::format::clock(sent)}}
-                }
-                if move || kind_cond.is_some() {
-                    text(class = "chat-kind") {{kind_text.as_ref().map_or_else(String::new, Clone::clone)}}
                 }
                 for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String)| chip.0 {
                     ChatBadgeView(picture = chip.1, label = chip.2.clone(), images = images)
                 }
+                if move || seven_tv_badge.is_some() && show_badges.get() {
+                    ChatBadgeView(picture = seven_tv_badge, label = String::new(), images = images)
+                }
                 text(
                     class = "chat-sender",
-                    style:color = move || sender_color.clone()
+                    class:painted = move || paint.get().is_some(),
+                    style:color = move || sender_color.clone(),
+                    style:background-image = move || paint.get(),
+                    style:text-shadow = move || shadow.get()
                 ) {{sender_name}}
                 if move || source_cond.is_some() {
                     text(class = "chat-source") {{source_text.clone()}}
@@ -6058,16 +6142,12 @@ fn ChatMessageRow(
                 if move || is_redemption {
                     text(class = "chat-redeemed") {{redeemed.clone().unwrap_or_default()}}
                 }
-                if move || deleted {
-                    text(class = "chat-deleted") {"message deleted"}
-                } else {
-                    ChatSegments(segments = segments_sig, images = images)
-                }
+                ChatSegments(segments = segments_sig, images = images)
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
             }
-            if move || !deleted && !is_local {
+            if move || !deleted && !is_local && has_message {
                 row(class = "chat-msg-actions") {
                     control(
                         class = "msg-action",

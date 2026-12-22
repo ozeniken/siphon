@@ -2245,8 +2245,43 @@ pub const SHEET: &str = css!(
     border-radius: 4px;
     padding: 1px 2px;
 }
-.chat-msg.highlight {
-    background-color: oklch(0.42 0.09 80 / 0.35);
+.chat-msg.hl-mention,
+.chat-msg.hl-announcement,
+.chat-msg.hl-event,
+.chat-msg.hl-points,
+.chat-msg.hl-first {
+    border-left: 3px solid;
+    padding-left: 5px;
+}
+.chat-msg.hl-mention {
+    border-left-color: #f0484e;
+    background-color: oklch(0.45 0.16 25 / 0.3);
+}
+.chat-msg.hl-announcement {
+    border-left-color: #9146ff;
+    background-color: oklch(0.5 0.05 290 / 0.18);
+}
+.chat-msg.hl-event {
+    border-left-color: #9146ff;
+    background-color: oklch(0.45 0.14 295 / 0.22);
+}
+.chat-msg.hl-points {
+    border-left-color: #3fa9f5;
+    background-color: oklch(0.5 0.1 240 / 0.22);
+}
+.chat-msg.hl-first {
+    border-left-color: #2fd19a;
+    background-color: oklch(0.55 0.11 165 / 0.2);
+}
+.chat-notice {
+    display: block;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink-2);
+}
+.chat-sender.painted {
+    --zgui-text-fill: background;
+    display: inline-block;
 }
 .chat-msg.deleted {
     opacity: 0.45;

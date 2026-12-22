@@ -265,6 +265,7 @@ mod tests {
             channel: 7,
             id: id.to_owned(),
             sender: ChatUserView {
+                seven_tv: None,
                 id: 1,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),

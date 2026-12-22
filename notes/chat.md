@@ -479,7 +479,27 @@ each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
 the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
 `user.cheer`) become `Cheer` segments in messages that carried bits.
 
-### 7TV Paints (investigated 2026-12-15; not implemented)
+### 7TV paints and badges
+
+`chat/cosmetics.rs` asks v4 GQL what each chatter wears, 25 to a request, one
+request at a time, and remembers the answer until the cache passes 4096
+chatters. A change made while we run is therefore not seen; live updates need
+the presence post below. Each is a UI setting (`sevenTvBadges`,
+`sevenTvPaints`), and neither is looked up with third-party emotes off.
+
+Gradient paints become CSS on the name (`--zgui-text-fill: background`, on an
+inline-block so the name has its own line box). Image paints, and every layer
+but the first gradient, are not drawn: ZGUI cannot cut a picture to text.
+
+#### Notices and highlights
+
+`USERNOTICE` keeps Twitch's `system-msg` as a line above what the chatter
+attached. `CLEARCHAT` grays the messages and adds a row saying what happened.
+A shared chat's mirrored notices are dropped, except announcements. One
+highlight per row, in this order: mention, announcement, event, channel
+points, first message.
+
+#### What a paint is (investigated 2026-12-15)
 
 A 7TV **Paint** is a *user nametag cosmetic* — it recolors a chatter's
 **username**, never an emote image or message body. Assignment is a

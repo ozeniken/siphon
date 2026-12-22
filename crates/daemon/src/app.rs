@@ -221,6 +221,7 @@ pub enum JobDone {
     /// The global third-party emote set load finished.
     ChatGlobalEmotesLoaded(Box<crate::chat::emote::LoadedSets>),
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
+    ChatCosmetics(Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>),
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A room's pin snapshot fetch finished.
     /// A pin mutation finished; the error rides along for the composer notice.
@@ -1274,6 +1275,7 @@ impl App {
                 self.on_chat_emotes_loaded(channel, generation, *sets);
             }
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
+            JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
             JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
             JobDone::ChatGlobalEmotesLoaded(sets) => {
                 self.on_chat_global_emotes_loaded(*sets);
