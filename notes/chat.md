@@ -458,6 +458,14 @@ than copying it. The daemon asks for each provider's animated rendition; one
 over the cap falls back to the first-frame rendition (`emote::still_url`).
 ZGUI plays the frames (see `emote-rendering.md`).
 
+History: IRC replays nothing, so on creating a room the daemon asks GQL for
+`channel.recentChatMessages` under the signed-in token (it refuses anonymous
+callers) and puts the reply behind whatever arrived live. A signed-out daemon
+has no history. Replies, `/me` and bits are not carried over.
+
+Points icon: `communityPointsSettings.image`, loaded with the channel's badges
+and sent on the room as `points_icon`.
+
 Badges: the `badges` tag parses into `{set, version}` pairs. The daemon adds
 each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
 the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,

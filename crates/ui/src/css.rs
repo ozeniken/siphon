@@ -2161,6 +2161,11 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
     font-size: 12.5px;
 }
+.pb-icon {
+    width: 18px;
+    height: 18px;
+    align-self: center;
+}
 .pb-balance {
     font-weight: 700;
 }

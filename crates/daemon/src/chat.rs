@@ -427,6 +427,7 @@ impl App {
                 room_state: room.modes,
                 own_mod: room.own_mod,
                 own_vip: room.own_vip,
+                points_icon: self.points_icon(room),
                 pinned: room.pinned.clone(),
                 prediction: room.prediction.clone(),
                 poll: room.poll.clone(),
@@ -455,6 +456,12 @@ impl App {
         self.bus.publish(Update::ChatMessage(Box::new(view)));
     }
 
+    /// The channel's own points icon, once downloaded.
+    fn points_icon(&self, room: &Room) -> Option<u128> {
+        let url = room.emotes.twitch.points_icon.as_ref()?;
+        self.chat.images.get(url).map(|image| image.id)
+    }
+
     fn publish_room_state(&self, channel: u64) {
         let Some(room) = self.chat.rooms.get(&channel) else {
             return;
@@ -465,6 +472,7 @@ impl App {
             room_state: room.modes,
             own_mod: room.own_mod,
             own_vip: room.own_vip,
+            points_icon: self.points_icon(room),
         });
     }
 
@@ -515,6 +523,7 @@ impl App {
                 self.register_topic(crate::hermes::Topic::Polls(*channel))
                     .await;
                 self.start_pin_snapshot(*channel);
+                self.start_history(*channel);
                 self.start_prediction_snapshot(*channel);
             }
         }
@@ -911,6 +920,14 @@ impl App {
         let third_party_on = self.config.chat_third_party_emotes;
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
+            if self
+                .chat
+                .rooms
+                .get(&channel)
+                .is_some_and(|room| room.emotes.twitch.points_icon.as_deref() == Some(image_url))
+            {
+                self.publish_room_state(channel);
+            }
             let ids: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
                 room.ring
                     .iter()
@@ -1008,6 +1025,15 @@ impl App {
             self.chat.rooms.keys().copied().collect()
         };
         for channel in channels {
+            let icon = self
+                .chat
+                .rooms
+                .get(&channel)
+                .and_then(|room| room.emotes.twitch.points_icon.clone());
+            if let Some(url) = icon {
+                self.kick_emote_image(&url);
+                self.publish_room_state(channel);
+            }
             self.republish_room_ring(channel);
         }
     }
@@ -1559,6 +1585,47 @@ impl App {
             let pinned = fetch_pinned_snapshot(&client, auth.as_ref(), channel).await;
             JobDone::ChatPinSnapshot(channel, pinned)
         });
+    }
+
+    /// Fetches what the room said before we joined. Twitch's IRC replays
+    /// nothing, and its GQL history answers signed-in callers only.
+    fn start_history(&mut self, channel: u64) {
+        let Some(auth) = self.chat_gql_auth() else {
+            return;
+        };
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            JobDone::ChatHistory(channel, fetch_history(&client, &auth, channel).await)
+        });
+    }
+
+    /// History landed: it goes behind what has arrived live.
+    pub(crate) fn on_chat_history(&mut self, channel: u64, history: Result<Vec<ChatMsg>, String>) {
+        let history = match history {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::info!(target: "chat", "no chat history for {channel}: {error}");
+                return;
+            }
+        };
+        for msg in &history {
+            self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+        }
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        tracing::info!(target: "chat", "{} history messages for {channel}", history.len());
+        // Newest first, so each lands in front of the one after it.
+        for msg in history.into_iter().rev() {
+            if room.ring.len() >= CHAT_RING_CAP {
+                break;
+            }
+            if !room.messages.contains_key(&msg.id) {
+                room.ring.push_front(msg.id.clone());
+                room.messages.insert(msg.id.clone(), msg);
+            }
+        }
+        self.republish_room_ring(channel);
     }
 
     /// A pin snapshot landed: adopt it (ring-enriched) unless Hermes has
@@ -3251,6 +3318,54 @@ async fn post_chat_gql(
         status,
         sonic_rs::from_slice::<sonic_rs::Value>(&raw).unwrap_or_default(),
     ))
+}
+
+const HISTORY_QUERY: &str = "query SiphonChatHistory($channelID: ID!) { channel(id: $channelID) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
+
+/// The room's recent messages, oldest first.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_history(
+    client: &crate::http::Client,
+    auth: &ChatGqlAuth,
+    channel: u64,
+) -> Result<Vec<ChatMsg>, String> {
+    let body = sonic_rs::json!({
+        "operationName": "SiphonChatHistory",
+        "variables": { "channelID": channel.to_string() },
+        "query": HISTORY_QUERY,
+    });
+    let (status, value) = post_chat_gql(client, Some(auth), &body).await?;
+    if status != 200 {
+        return Err(format!("returned {status}"));
+    }
+    let Some(messages) = value["data"]["channel"]["recentChatMessages"].as_array() else {
+        return Err(value["errors"][0]["message"]
+            .as_str()
+            .unwrap_or("no messages in the reply")
+            .to_owned());
+    };
+    let mut history: Vec<ChatMsg> = messages.iter().filter_map(history_msg).collect();
+    history.sort_by_key(|msg| msg.sent_at_ms);
+    Ok(history)
+}
+
+fn history_msg(message: &sonic_rs::Value) -> Option<ChatMsg> {
+    let content = &message["content"];
+    let sender = &message["sender"];
+    Some(ChatMsg {
+        id: message["id"].as_str()?.to_owned(),
+        sender: pinned_user(sender, snapshot_badges(&sender["displayBadges"])),
+        sent_at_ms: iso_ms(&message["sentAt"])?,
+        kind: ChatKind::Normal,
+        text: content["text"].as_str()?.to_owned(),
+        twitch: fragment_twitch_ranges(content),
+        reply: None,
+        bits: None,
+        first_msg: false,
+        deleted: false,
+        own: false,
+        source: None,
+    })
 }
 
 /// Fetches the channel's current pin (the join snapshot).

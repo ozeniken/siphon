@@ -310,6 +310,7 @@ mod tests {
             room_state: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            points_icon: None,
         });
         bus.publish(Update::ChatNotice {
             channel: 7,

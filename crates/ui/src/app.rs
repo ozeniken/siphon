@@ -2558,7 +2558,7 @@ fn ChannelRow(
                     parts.push(format!("{} viewers", format_count(viewers)));
                 }
                 if let Some(balance) = points_balance.get() {
-                    parts.push(format!("◆ {} pts", format_balance(balance)));
+                    parts.push(format!("{} pts", format_balance(balance)));
                 }
                 if let Some(points) = c.points
                     && let Some(streak) = points.streak_value
@@ -3843,10 +3843,12 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
     let active_streak =
         Signal::derive_local(move || active_points.get().and_then(|points| points.streak_value));
-    let balance_label = Signal::derive_local(move || {
-        points_balance
-            .get()
-            .map(|balance| format!("◆ {}", format_balance(balance)))
+    let balance_label = Signal::derive_local(move || points_balance.get().map(format_balance));
+    let images = state.emote_images;
+    let room = active_room_signal(state.chat_rooms, active_chat);
+    let points_icon = Signal::derive_local(move || {
+        let id = room.get()?.points_icon?;
+        images.with(|map| map.get(&id).cloned())
     });
     let claimable = Signal::derive_local(move || {
         if !state.config.with(|config| config.watchpoints_active) {
@@ -4286,6 +4288,11 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                             text(class = "pb-guest") {"Points are not tracked yet."}
                         }
                         if move || points_balance.get().is_some() {
+                            image(
+                                class = "pb-icon",
+                                class:hidden = move || points_icon.get().is_none(),
+                                src = move || points_icon.get()
+                            )
                             text(class = "pb-balance") {{move || balance_label.get().unwrap_or_default()}}
                         }
                         if move || active_streak.get().is_some() {

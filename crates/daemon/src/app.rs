@@ -223,6 +223,7 @@ pub enum JobDone {
     ChatArtLoaded(Option<u64>, Option<Box<crate::chat::twitch_art::TwitchArt>>),
     /// A room's pin snapshot fetch finished.
     ChatPinSnapshot(u64, Option<Box<siphon_shared::riffle::PinnedChatView>>),
+    ChatHistory(u64, Result<Vec<crate::chat::ChatMsg>, String>),
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
     /// A prediction snapshot fetch finished.
@@ -1277,6 +1278,7 @@ impl App {
             JobDone::ChatGlobalEmotesLoaded(sets) => {
                 self.on_chat_global_emotes_loaded(*sets);
             }
+            JobDone::ChatHistory(channel, history) => self.on_chat_history(channel, history),
             JobDone::ChatPinSnapshot(channel, pinned) => {
                 self.on_chat_pin_snapshot(channel, pinned);
             }

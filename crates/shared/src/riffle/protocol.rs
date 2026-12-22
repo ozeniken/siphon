@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 17; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 18; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1281,6 +1281,8 @@ pub struct ChatRoomView {
     pub own_mod: bool,
     /// The signed-in account is a VIP here (`USERSTATE`).
     pub own_vip: bool,
+    /// The channel's own points icon, fetched like an emote's picture.
+    pub points_icon: Option<u128>,
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
@@ -1401,6 +1403,7 @@ pub enum Update {
         room_state: RoomModes,
         own_mod: bool,
         own_vip: bool,
+        points_icon: Option<u128>,
     },
     /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
     /// Append-only, like a log line.
@@ -1889,6 +1892,7 @@ mod tests {
             },
             own_mod: true,
             own_vip: false,
+            points_icon: None,
             pinned: Some(PinnedChatView {
                 pin_id: "pin".to_owned(),
                 message: message.clone(),

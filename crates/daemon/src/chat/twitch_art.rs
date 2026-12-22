@@ -13,7 +13,7 @@ use crate::chat::emote::CachedImage;
 use crate::http::Client;
 
 const GLOBAL_QUERY: &str = "query SiphonChatArt { badges { setID version imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }";
-const CHANNEL_QUERY: &str = "query SiphonChannelArt($id: ID!) { user(id: $id) { broadcastBadges { setID version imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } } }";
+const CHANNEL_QUERY: &str = "query SiphonChannelArt($id: ID!) { user(id: $id) { broadcastBadges { setID version imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } } }";
 
 /// One cheer prefix: where its pictures are and the amounts they change at.
 #[derive(Debug, Clone)]
@@ -29,6 +29,8 @@ pub struct TwitchArt {
     badges: HashMap<String, String>,
     /// Lower-case prefix to its cheermote.
     cheers: HashMap<String, Cheer>,
+    /// The channel's own points icon, when it has set one.
+    pub points_icon: Option<String>,
 }
 
 /// The URL of a badge, the channel's own over the global one.
@@ -118,6 +120,9 @@ pub fn apply_cheers(
 pub fn parse(data: &Value) -> TwitchArt {
     let mut art = TwitchArt::default();
     let user = &data["user"];
+    art.points_icon = user["channel"]["communityPointsSettings"]["image"]["url"]
+        .as_str()
+        .map(str::to_owned);
     let badges = data["badges"]
         .as_array()
         .or_else(|| user["broadcastBadges"].as_array());
@@ -175,7 +180,7 @@ pub async fn load(client: &Rc<Client>, channel: Option<u64>) -> Option<TwitchArt
         },
         |id| {
             (
-                format!("twitch-art-{id}"),
+                format!("twitch-art2-{id}"),
                 CHANNEL_QUERY,
                 sonic_rs::json!({ "id": id.to_string() }),
             )

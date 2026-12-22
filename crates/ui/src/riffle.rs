@@ -1125,6 +1125,9 @@ impl UiState {
         // Chat rooms resync whole: the snapshot's ring is authoritative, and
         // racing append-only updates dedupe by id as they land.
         for room in &state.chat_rooms {
+            if let Some(icon) = room.points_icon {
+                self.ensure_emote(icon);
+            }
             for message in &room.recent {
                 self.ensure_emotes_in(&message.segments);
                 self.ensure_badges(&message.sender);
@@ -1308,6 +1311,7 @@ impl UiState {
             room_state: siphon_shared::riffle::RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            points_icon: None,
             pinned: None,
             prediction: None,
             poll: None,
@@ -1331,7 +1335,10 @@ impl UiState {
             if let Some(existing) = room.recent.iter_mut().find(|m| m.id == message.id) {
                 *existing = message;
             } else {
-                room.recent.push(message);
+                let at = room
+                    .recent
+                    .partition_point(|m| m.sent_at_ms <= message.sent_at_ms);
+                room.recent.insert(at, message);
                 if room.recent.len() > RING_CAP {
                     let drop = room.recent.len() - RING_CAP;
                     room.recent.drain(..drop);
@@ -1532,12 +1539,17 @@ impl UiState {
                 room_state,
                 own_mod,
                 own_vip,
+                points_icon,
             } => {
+                if let Some(icon) = points_icon {
+                    self.ensure_emote(icon);
+                }
                 self.upsert_chat_room(channel, |room| {
                     room.status = status;
                     room.room_state = room_state;
                     room.own_mod = own_mod;
                     room.own_vip = own_vip;
+                    room.points_icon = points_icon;
                 });
             }
             Update::ChatNotice { channel, message } => {
@@ -2023,6 +2035,7 @@ mod tests {
                     room_state: siphon_shared::riffle::RoomModes::default(),
                     own_mod: false,
                     own_vip: false,
+                    points_icon: None,
                     pinned: None,
                     prediction: None,
                     poll: None,
