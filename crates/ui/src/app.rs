@@ -2271,6 +2271,47 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
+/// Keeps its scroll area at the newest line, until the reader scrolls up; back
+/// at the bottom, or in another room, it follows again.
+fn follow_newest(room: Signal<Option<ChatRoomView>, LocalStorage>) -> impl IntoView {
+    /// How far off the end still counts as at it, in device pixels.
+    const SLACK: f32 = 40.0;
+    let context = ScrollAreaContext::current();
+    let effect = RenderEffect::new(move |previous: Option<(Option<u64>, f32, bool)>| {
+        let channel = room.with(|room| room.as_ref().map(|room| room.channel));
+        let Some(context) = context else {
+            return (channel, 0.0, true);
+        };
+        let position = context.position();
+        let end = (position.content_size.height.0 - position.scrollport.height.0).max(0.0);
+        let offset = position.offset.y.0;
+        let (last_channel, last_end, followed) = previous.unwrap_or((None, 0.0, true));
+        // A scroll leaves the end where it was; new lines move it.
+        let moved = (end - last_end).abs() > 0.5;
+        let following = if channel != last_channel {
+            true
+        } else if moved {
+            followed
+        } else {
+            offset >= end - SLACK
+        };
+        if following && (moved || channel != last_channel) && offset < end {
+            context.viewport().scroll_to(
+                ScrollTarget::Offset(zgui::geom::Point::new(
+                    position.offset.x,
+                    zgui::geom::DevicePx(end),
+                )),
+                ScrollBehavior::Instant,
+            );
+        }
+        (channel, end, following)
+    });
+    let _effect = StoredValue::new_local(effect);
+    view! {
+        box(a11y:hidden = true)
+    }
+}
+
 #[component]
 fn ListThumb() -> impl IntoView {
     let context = ScrollAreaContext::current();
@@ -5214,6 +5255,7 @@ fn ChatDockBody(
             ChatThreadPanel(state = thread_state, view = thread_view, room = room)
             ScrollArea(class = "chat-messages") {
                 column(class = "chat-msg-list") {
+                    { follow_newest(room) }
                     if move || room.get().is_none() {
                         text(class = "chat-empty") {"Open a stream on the wall to join its chat."}
                     }
