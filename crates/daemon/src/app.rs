@@ -228,6 +228,7 @@ pub enum JobDone {
     ChatPinActionDone(u64, Result<(), String>),
     /// A prediction snapshot fetch finished.
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
+    ChatPollSnapshot(u64, Option<Box<siphon_shared::riffle::PollView>>),
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
@@ -1284,6 +1285,9 @@ impl App {
             }
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
+            }
+            JobDone::ChatPollSnapshot(channel, poll) => {
+                self.on_chat_poll_snapshot(channel, poll);
             }
             JobDone::ChatPredictionBetDone(channel, result) => match result {
                 Ok(()) => {

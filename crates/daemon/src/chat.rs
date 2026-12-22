@@ -526,6 +526,7 @@ impl App {
                 self.start_history(*channel);
                 self.spawn_points_context(*channel);
                 self.start_prediction_snapshot(*channel);
+                self.start_poll_snapshot(*channel);
             }
         }
         let mut lost: Vec<u64> = before.difference(&after).copied().collect();
@@ -1880,6 +1881,31 @@ impl App {
             room.poll = Some(view);
         }
         self.publish_poll(channel);
+    }
+
+    /// Fetches a poll already running when the room is joined; Hermes only
+    /// reports changes.
+    fn start_poll_snapshot(&mut self, channel: u64) {
+        let auth = self.chat_gql_auth();
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let poll = fetch_poll_snapshot(&client, auth.as_ref(), channel).await;
+            JobDone::ChatPollSnapshot(channel, poll)
+        });
+    }
+
+    /// A poll snapshot landed: adopt it unless Hermes got there first.
+    pub(crate) fn on_chat_poll_snapshot(&mut self, channel: u64, poll: Option<Box<PollView>>) {
+        let Some(poll) = poll else {
+            return;
+        };
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        if room.poll.is_none() {
+            room.poll = Some(*poll);
+            self.publish_poll(channel);
+        }
     }
 
     /// Starts the prediction snapshot fetch for a newly gained room (or a
@@ -3657,8 +3683,29 @@ fn prediction_from_gql(node: &sonic_rs::Value) -> Option<PredictionView> {
     })
 }
 
-/// Builds a poll view from any of the spellings the polls topic uses.
-/// Display-only in v1 (no join snapshot exists for polls).
+const POLL_QUERY: &str = "query ChannelPollSnapshot($channelID: ID!) { channel: user(id: $channelID) { viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } }";
+
+/// Fetches the channel's viewable poll.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn fetch_poll_snapshot(
+    client: &crate::http::Client,
+    auth: Option<&ChatGqlAuth>,
+    channel: u64,
+) -> Option<Box<PollView>> {
+    let body = sonic_rs::json!({
+        "operationName": "ChannelPollSnapshot",
+        "variables": { "channelID": channel.to_string() },
+        "query": POLL_QUERY,
+    });
+    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
+    if status != 200 {
+        tracing::info!(target: "chat", "poll snapshot for {channel} returned {status}");
+        return None;
+    }
+    poll_from_value(&value["data"]["channel"]["viewablePoll"]).map(Box::new)
+}
+
+/// Builds a poll view from any of the spellings the polls topic and GQL use.
 fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
     use siphon_shared::riffle::PollChoiceView;
     use siphon_shared::riffle::PollView;
@@ -3671,10 +3718,13 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| choice["id"].as_i64().map(|n| n.to_string()))?;
+            // GQL nests the counts under `votes`.
+            let votes = &choice["votes"];
             Some(PollChoiceView {
                 id,
                 title: choice["title"].as_str().unwrap_or_default().to_owned(),
-                votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"]),
+                votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"])
+                    .max(num_any(votes, &["total"])),
                 votes_bits: num_any(choice, &["votes_bits", "votesBits", "bit_votes"]),
                 votes_channel_points: num_any(
                     choice,
@@ -3683,13 +3733,15 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
                         "votesChannelPoints",
                         "channel_points_votes",
                     ],
-                ),
+                )
+                .max(num_any(votes, &["communityPoints"])),
                 voters: num_any(choice, &["voters", "total_voters", "totalVoters"]),
             })
         })
         .collect();
     let summed: u64 = choices.iter().map(|choice| choice.votes_total).sum();
-    let total = num_any(value, &["total_votes", "totalVotes"]);
+    let total =
+        num_any(value, &["total_votes", "totalVotes"]).max(num_any(&value["votes"], &["total"]));
     Some(PollView {
         id: value["id"].as_str()?.to_owned(),
         title: value["title"].as_str().unwrap_or_default().to_owned(),
@@ -3710,7 +3762,10 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
         ))
         .unwrap_or(u32::MAX),
         multi_choice: value["multi_choice"].as_bool().unwrap_or(false)
-            || value["multiChoice"].as_bool().unwrap_or(false),
+            || value["multiChoice"].as_bool().unwrap_or(false)
+            || value["settings"]["multichoice"]["isEnabled"]
+                .as_bool()
+                .unwrap_or(false),
     })
 }
 
@@ -3883,6 +3938,23 @@ mod tests {
         // Hermes timestamps are seconds; the protocol carries ms.
         assert_eq!(pinned.starts_at_ms, 1_797_320_086_000);
         assert_eq!(pinned.ends_at_ms, Some(1_797_321_286_000));
+    }
+
+    #[test]
+    fn a_gql_poll_reads_its_nested_counts() {
+        let value: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"id":"p","title":"t","status":"ACTIVE","durationSeconds":60,
+                "choices":[{"id":"a","title":"x","totalVoters":2,
+                            "votes":{"total":5,"communityPoints":3}}],
+                "votes":{"total":5},"settings":{"multichoice":{"isEnabled":true}}}"#,
+        )
+        .expect("the fixture is JSON");
+        let poll = poll_from_value(&value).expect("the poll parses");
+        assert_eq!(poll.total_votes, 5);
+        assert!(poll.multi_choice);
+        assert_eq!(poll.choices[0].votes_total, 5);
+        assert_eq!(poll.choices[0].votes_channel_points, 3);
+        assert_eq!(poll.choices[0].voters, 2);
     }
 
     #[test]

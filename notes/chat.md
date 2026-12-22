@@ -17,8 +17,7 @@ composer. Deviations from the plan as written:
   BTTV set on channel events. Both refetch whole on dispatch and
   republish the ring (incremental ChangeMap application is a later
   optimization). Sets still load on join with the 1 h disk cache.
-- Polls are display-only and have no join snapshot (the accepted gap
-  below); a running poll surfaces on its next Hermes update.
+- Polls are display-only.
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
   "needs a fresh sign-in" composer notice, never a silent no-op. The
   composer is disabled when `AuthView.chat_edit` is false.
@@ -362,12 +361,11 @@ exactly like a channel row:
   (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
   `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
   scope; the card reserves the action area but renders no create form.
-- Polls: same card treatment from the Hermes `polls` topic. Snapshot is
-  the one gap: `Channel`/`Stream` expose no active-poll field (probed);
-  `Query.poll(id)` exists and requires auth (TV token accepted), so a poll
-  seen on Hermes can be refetched by id, but a poll already running at join
-  only surfaces on its next Hermes update. Voting is the GQL `voteInPoll`
-  mutation; display-only in v1, voting rides the same probe as betting.
+- Polls: same card treatment from the Hermes `polls` topic. A poll already
+  running at join comes from `user(id) { viewablePoll }`, which answers
+  anonymously (probed 2026-12-22 with no poll running, so the populated shape
+  has not been seen live). Voting is the GQL `voteInPoll` mutation;
+  display-only in v1, voting rides the same probe as betting.
 
 ### Emotes
 
@@ -682,13 +680,6 @@ in the same panel.
   under the TV identity, but bogus ids only earn generic service errors.
   Confirming pin/unpin/re-time needs a channel the user moderates (or
   their own) — same Phase 0 consent probe.
-- Poll snapshot for a late joiner: no `Channel`/`Stream` field exists;
-  `Query.poll(id)` (authed) refetches by id once Hermes has named one. A
-  poll already running at join surfaces on its next Hermes update
-  (votes drive `POLL_UPDATE`s, so usually soon; a voteless poll may not
-  surface until someone votes). Accepted for v1.
-- Animated emotes need renderer support ZGUI doesn't have (first frame
-  only today); protocol already carries `animated` for when it lands.
 - EventSub migration trigger: if Twitch deprecates IRC login for
   third-party clients, the message model swaps transport behind
   `chat/irc.rs`'s seam — the protocol and UI do not change.
