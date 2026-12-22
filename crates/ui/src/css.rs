@@ -2538,6 +2538,10 @@ pub const SHEET: &str = css!(
     margin-right: 3px;
     vertical-align: middle;
 }
+.chat-redeemed {
+    margin-left: 4px;
+    color: var(--ink-2);
+}
 .chat-mention {
     color: var(--ink);
     font-weight: 700;

@@ -271,6 +271,8 @@ pub enum Topic {
     PredictionsChannel(u64),
     /// A channel's poll events (`polls`).
     Polls(u64),
+    /// A channel's reward redemptions (`community-points-channel-v1`).
+    PointsChannel(u64),
     /// The signed-in account's own prediction bets (`predictions-user-v1`).
     PredictionsUser(u64),
 }
@@ -303,6 +305,7 @@ impl core::fmt::Display for Topic {
             Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
             Self::PredictionsChannel(id) => write!(f, "predictions-channel-v1.{id}"),
             Self::Polls(id) => write!(f, "polls.{id}"),
+            Self::PointsChannel(id) => write!(f, "community-points-channel-v1.{id}"),
             Self::PredictionsUser(id) => write!(f, "predictions-user-v1.{id}"),
         }
     }
@@ -1643,6 +1646,9 @@ impl App {
             }
             Topic::Polls(id) => {
                 self.on_poll_event(id, &pubsub);
+            }
+            Topic::PointsChannel(id) => {
+                self.on_redemption(id, &pubsub);
             }
             Topic::PredictionsUser(_) => {
                 self.on_prediction_user(&pubsub);

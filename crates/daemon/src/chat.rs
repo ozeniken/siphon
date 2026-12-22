@@ -522,6 +522,8 @@ impl App {
                     .await;
                 self.register_topic(crate::hermes::Topic::Polls(*channel))
                     .await;
+                self.register_topic(crate::hermes::Topic::PointsChannel(*channel))
+                    .await;
                 self.start_pin_snapshot(*channel);
                 self.start_history(*channel);
                 self.spawn_points_context(*channel);
@@ -556,6 +558,7 @@ impl App {
             self.unregister_topic(crate::hermes::Topic::PinnedChatUpdates(channel));
             self.unregister_topic(crate::hermes::Topic::PredictionsChannel(channel));
             self.unregister_topic(crate::hermes::Topic::Polls(channel));
+            self.unregister_topic(crate::hermes::Topic::PointsChannel(channel));
         }
     }
 
@@ -1867,6 +1870,16 @@ impl App {
         if changed {
             self.publish_prediction(channel);
         }
+    }
+
+    /// One Hermes channel-points payload; only redemptions make a chat row.
+    pub(crate) fn on_redemption(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let Some(msg) = redemption_msg(pubsub) else {
+            return;
+        };
+        let id = msg.id.clone();
+        self.insert_chat_msg(channel, msg);
+        self.publish_chat_message(channel, &id);
     }
 
     /// One Hermes poll payload: whole-object upsert (display-only in v1).
@@ -3683,6 +3696,42 @@ fn prediction_from_gql(node: &sonic_rs::Value) -> Option<PredictionView> {
     })
 }
 
+/// The chat row for a `reward-redeemed` push.
+fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
+    if pubsub["type"].as_str() != Some("reward-redeemed") {
+        return None;
+    }
+    let redemption = &pubsub["data"]["redemption"];
+    let user = &redemption["user"];
+    let login = user["login"].as_str()?.to_owned();
+    Some(ChatMsg {
+        id: format!("redeem:{}", redemption["id"].as_str()?),
+        sender: ChatUserView {
+            id: user["id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .unwrap_or(0),
+            display_name: user["display_name"].as_str().unwrap_or(&login).to_owned(),
+            login,
+            color: None,
+            badges: Vec::new(),
+        },
+        sent_at_ms: iso_ms(&redemption["redeemed_at"]).unwrap_or_else(crate::time::now_ms),
+        kind: ChatKind::Redemption {
+            reward: redemption["reward"]["title"].as_str()?.to_owned(),
+            cost: redemption["reward"]["cost"].as_u64().unwrap_or(0),
+        },
+        text: String::new(),
+        twitch: Vec::new(),
+        reply: None,
+        bits: None,
+        first_msg: false,
+        deleted: false,
+        own: false,
+        source: None,
+    })
+}
+
 const POLL_QUERY: &str = "query ChannelPollSnapshot($channelID: ID!) { channel: user(id: $channelID) { viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } }";
 
 /// Fetches the channel's viewable poll.
@@ -3938,6 +3987,27 @@ mod tests {
         // Hermes timestamps are seconds; the protocol carries ms.
         assert_eq!(pinned.starts_at_ms, 1_797_320_086_000);
         assert_eq!(pinned.ends_at_ms, Some(1_797_321_286_000));
+    }
+
+    #[test]
+    fn a_redemption_becomes_a_chat_row() {
+        let value: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"type":"reward-redeemed","data":{"redemption":{"id":"r1",
+                "user":{"id":"7","login":"someone","display_name":"Someone"},
+                "reward":{"title":"chopped","cost":10},
+                "redeemed_at":"2026-12-22T16:00:00.000Z"}}}"#,
+        )
+        .expect("the fixture is JSON");
+        let msg = redemption_msg(&value).expect("the redemption parses");
+        assert_eq!(msg.id, "redeem:r1");
+        assert_eq!(msg.sender.id, 7);
+        assert_eq!(
+            msg.kind,
+            ChatKind::Redemption {
+                reward: "chopped".to_owned(),
+                cost: 10
+            }
+        );
     }
 
     #[test]

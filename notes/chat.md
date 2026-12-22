@@ -461,6 +461,10 @@ History: IRC replays nothing, so on creating a room the daemon asks GQL for
 callers) and puts the reply behind whatever arrived live. A signed-out daemon
 has no history. Replies, `/me` and bits are not carried over.
 
+Redemptions: the public `community-points-channel-v1.<channel>` Hermes topic
+(`reward-redeemed`) makes a row per redemption. A reward that takes a message
+is followed by that message over IRC. History has no redemptions.
+
 Points icon: `communityPointsSettings.image`, loaded with the channel's badges
 and sent on the room as `points_icon`.
 

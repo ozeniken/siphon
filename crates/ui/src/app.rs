@@ -5905,11 +5905,17 @@ fn ChatMessageRow(
     let deleted = msg.deleted;
     let is_local = msg.id.starts_with("local:");
     let kind_text = match &msg.kind {
-        ChatKind::Normal | ChatKind::Action => None,
+        ChatKind::Normal | ChatKind::Action | ChatKind::Redemption { .. } => None,
         ChatKind::Announcement => Some("Announcement".to_owned()),
         ChatKind::Notice(id) => Some(id.clone()),
     };
     let is_action = msg.kind == ChatKind::Action;
+    // A redemption reads as a sentence after the name, and takes no reply.
+    let redeemed = match &msg.kind {
+        ChatKind::Redemption { reward, cost } => Some(format!("redeemed {reward} · {cost}")),
+        _ => None,
+    };
+    let is_redemption = redeemed.is_some();
     let sender_name = msg.sender.display_name.clone();
     let sender_color = msg.sender.color.map(|color| color.to_string());
     let badges = msg.sender.badges.clone();
@@ -6012,7 +6018,10 @@ fn ChatMessageRow(
                 if move || source_cond.is_some() {
                     text(class = "chat-source") {{source_text.clone()}}
                 }
-                text(class = "chat-colon") {":"}
+                text(class = "chat-colon", class:hidden = move || is_redemption) {":"}
+                if move || is_redemption {
+                    text(class = "chat-redeemed") {{redeemed.clone().unwrap_or_default()}}
+                }
                 if move || deleted {
                     text(class = "chat-deleted") {"message deleted"}
                 } else {
@@ -6026,6 +6035,7 @@ fn ChatMessageRow(
                 row(class = "chat-msg-actions") {
                     control(
                         class = "msg-action",
+                        class:hidden = move || is_redemption,
                         tabindex = Focus::Sequential,
                         a11y:label = "Reply",
                         on:click = {

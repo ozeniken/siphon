@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 19; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 20; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1000,6 +1000,9 @@ pub enum ChatKind {
     Announcement,
     /// Another `USERNOTICE`, named by its `msg-id` (`sub`, `raid`, ...).
     Notice(String),
+    /// A channel-points reward someone redeemed, from Hermes. One that takes
+    /// a message is followed by that message over IRC.
+    Redemption { reward: String, cost: u64 },
 }
 
 /// FFZ modifier-effect flags (`modifier_flags` in the FFZ API).
