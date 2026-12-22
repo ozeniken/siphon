@@ -539,41 +539,7 @@ pub const SHEET: &str = css!(
     background-color: var(--line);
     pointer-events: none;
 }
-.list-thumb.chat-emote.fx-rainbow {
-    animation: chatEmoteRainbow 2s linear infinite;
-}
-@keyframes chatEmoteRainbow {
-    0% { filter: hue-rotate(0deg); }
-    100% { filter: hue-rotate(360deg); }
-}
-.chat-emote.fx-rotate {
-    animation: chatEmoteRotate 1.5s linear infinite;
-}
-@keyframes chatEmoteRotate {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
-}
-.chat-emote.fx-jam {
-    animation: chatEmoteJam 0.6s linear infinite;
-}
-@keyframes chatEmoteJam {
-    0% { transform: translate(-2px, -2px) rotate(-6deg); }
-    30% { transform: translate(3px, 2px) rotate(-6deg); }
-    50% { transform: translate(2px, 4px) rotate(3deg); }
-    100% { transform: translate(-2px, -2px) rotate(-5deg); }
-}
-.chat-emote.fx-bounce {
-    transform-origin: bottom center;
-    animation: chatEmoteBounce 0.5s linear infinite;
-}
-@keyframes chatEmoteBounce {
-    0% { transform: scale(0.8, 1); }
-    20% { transform: scale(1, 0.4); }
-    50% { transform: scale(-0.8, 1); }
-    80% { transform: scale(1, 0.4); }
-    100% { transform: scale(0.8, 1); }
-}
-.hidden {
+.list-thumb.hidden {
     display: none;
 }
 
@@ -2398,41 +2364,7 @@ pub const SHEET: &str = css!(
 }
 .msg-action.hidden,
 .chat-emote.hidden,
-.chat-emote-fallback.chat-emote.fx-rainbow {
-    animation: chatEmoteRainbow 2s linear infinite;
-}
-@keyframes chatEmoteRainbow {
-    0% { filter: hue-rotate(0deg); }
-    100% { filter: hue-rotate(360deg); }
-}
-.chat-emote.fx-rotate {
-    animation: chatEmoteRotate 1.5s linear infinite;
-}
-@keyframes chatEmoteRotate {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
-}
-.chat-emote.fx-jam {
-    animation: chatEmoteJam 0.6s linear infinite;
-}
-@keyframes chatEmoteJam {
-    0% { transform: translate(-2px, -2px) rotate(-6deg); }
-    30% { transform: translate(3px, 2px) rotate(-6deg); }
-    50% { transform: translate(2px, 4px) rotate(3deg); }
-    100% { transform: translate(-2px, -2px) rotate(-5deg); }
-}
-.chat-emote.fx-bounce {
-    transform-origin: bottom center;
-    animation: chatEmoteBounce 0.5s linear infinite;
-}
-@keyframes chatEmoteBounce {
-    0% { transform: scale(0.8, 1); }
-    20% { transform: scale(1, 0.4); }
-    50% { transform: scale(-0.8, 1); }
-    80% { transform: scale(1, 0.4); }
-    100% { transform: scale(0.8, 1); }
-}
-.hidden {
+.chat-emote-fallback.hidden {
     display: none;
 }
 .chat-mention {
