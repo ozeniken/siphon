@@ -32,7 +32,7 @@ pub const MAX_AVATAR: usize = 512 * 1024;
 /// Largest emote image [`Request::GetEmoteImage`] will return: an emote is a
 /// few kilobytes by design, so this cap only refuses a picture that was never
 /// an emote.
-pub const MAX_EMOTE_IMAGE: usize = 256 * 1024;
+pub const MAX_EMOTE_IMAGE: usize = 960 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///

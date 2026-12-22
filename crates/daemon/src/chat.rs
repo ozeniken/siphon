@@ -844,9 +844,13 @@ impl App {
         let client = Rc::clone(&self.client);
         let image_url = image_url.to_owned();
         self.spawn_job(async move {
-            let cached = EMOTE_CACHE
-                .ensure(&client, &image_url, siphon_shared::riffle::MAX_EMOTE_IMAGE)
-                .await;
+            let cap = siphon_shared::riffle::MAX_EMOTE_IMAGE;
+            let mut cached = EMOTE_CACHE.ensure(&client, &image_url, cap).await;
+            if cached.is_none()
+                && let Some(still) = emote::still_url(&image_url)
+            {
+                cached = EMOTE_CACHE.ensure(&client, &still, cap).await;
+            }
             let image = match cached {
                 Some(id) => Some(measure_emote(id).await),
                 None => None,

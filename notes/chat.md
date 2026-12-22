@@ -18,8 +18,6 @@ composer. Deviations from the plan as written:
   republish the ring (incremental ChangeMap application is a later
   optimization). Sets still load on join with the 1 h disk cache.
 - Badge images are not done: badges render as text chips (v1 as planned).
-- Animated emotes render their first frame (static renditions are what
-  the providers are asked for where they offer one).
 - Polls are display-only and have no join snapshot (the accepted gap
   below); a running poll surfaces on its next Hermes update.
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
@@ -48,7 +46,8 @@ signed-in TV credential:
 - show the live prediction (and, later, poll) card with totals, countdown,
   top predictors, result — and the signed-in user's own bet when known;
 - render Twitch emotes (from IRC tag ranges), cheers as plain text for now,
-  and third-party emotes from 7TV, BTTV and FFZ, static first-frame in v1.
+  and third-party emotes from 7TV, BTTV and FFZ, animated where the provider
+  offers an animation.
 
 ## Transport decisions
 
@@ -402,8 +401,8 @@ per token.
 Providers (concrete structs, no trait — the established chat design):
 
 - **Twitch**: no fetch for ranges; images at
-  `static-cdn.jtvnw.net/emoticons/v2/{id}/static/light/2.0` (static format
-  = first frame for animated emotes). Cheermotes (`bits` tag + `cheer100`
+  `static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/2.0` (`default` is
+  the animation when the emote has one). Cheermotes (`bits` tag + `cheer100`
   tokens) render as text in v1.
 - **7TV**: all REST reads use the current v4 GraphQL API
   (`POST https://api.7tv.app/v4/gql`, no auth; the v3 REST API is
@@ -411,8 +410,8 @@ Providers (concrete structs, no trait — the established chat design):
   `users.userByConnection(platform:TWITCH, platformId:<twitch id>)
   .style.activeEmoteSetId` for a channel; `emoteSets.emoteSet(id)` for a
   set (all pages, normalized to `{id, emotes:[{name,url,animated,
-  zero_width}]}`, cached under `7tv4-*` keys). Images select the 2x static
-  WebP (falling back to 2x WebP / 1x / any WebP); zero-width is the OR of
+  zero_width}]}`, cached under `7tv5-*` keys). Images select the 2x
+  WebP (falling back to 2x static / 1x / any WebP); zero-width is the OR of
   `EmoteSetEmote.flags.zeroWidth` and `Emote.flags.defaultZeroWidth`;
   the chat code is `alias` or `emote.defaultName`. Own personal set ids
   come from `userByConnection.emoteSets[] {id kind}` filtered to
@@ -429,7 +428,7 @@ Providers (concrete structs, no trait — the established chat design):
   ring messages.
 - **BTTV**: `GET api.betterttv.net/3/cached/emotes/global` and
   `…/cached/users/twitch/{id}` (channel + shared). Images
-  `cdn.betterttv.net/emote/{id}/2x.webp` (animated) or `/static/2x.webp`.
+  `cdn.betterttv.net/emote/{id}/2x.webp`.
   Live updates: `wss://sockets.betterttv.net/ws` with `join_channel` /
   `part_channel` per room (`twitch:<channel id>`); `emote_create` /
   `emote_update` / `emote_delete` for a room refetch that channel's BTTV
@@ -455,12 +454,11 @@ just renders fewer emotes, and one info log line says which provider failed.
 Images go through a picture cache mirroring avatars: daemon downloads once
 into `emotes/img/` named by xxh3-128 of the bytes (URL marker beside it),
 protocol carries the `u128` id, UI fetches with `Request::GetEmoteImage`
-(cap 256 KiB, `Response::EmoteImage`) and caches locally like avatars.
+(cap 960 KiB, `Response::EmoteImage`) and caches locally like avatars.
 Extract the shared cache core from `avatar.rs` into `picture.rs` rather
-than copying it. ZGUI's image decoder takes the first frame of GIF/WebP, so
-v1 emotes are static by construction — the segmented model carries an
-`animated` flag so a future animation-capable renderer needs no protocol
-change.
+than copying it. The daemon asks for each provider's animated rendition; one
+over the cap falls back to the first-frame rendition (`emote::still_url`).
+ZGUI plays the frames (see `emote-rendering.md`).
 
 Badges: v1 parses the `badges` tag into typed `{set, version}` pairs and the
 UI renders known sets as small text chips (broadcaster/moderator/vip/

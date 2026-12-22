@@ -318,10 +318,29 @@ impl PersonalEmotes {
     }
 }
 
-/// The image URL for a Twitch emote id: the static (first-frame) rendition.
+/// The image URL for a Twitch emote id: `default` is the animation when the
+/// emote has one and the still otherwise.
 #[must_use]
 pub fn twitch_image_url(id: &str) -> String {
-    format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/light/2.0")
+    format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/2.0")
+}
+
+/// The first-frame rendition of an animated picture's URL, for one that is
+/// over the size cap. `None` when the URL names no other rendition.
+#[must_use]
+pub fn still_url(url: &str) -> Option<String> {
+    let (from, to) = if url.starts_with("https://static-cdn.jtvnw.net/") {
+        ("/default/", "/static/")
+    } else if url.starts_with("https://cdn.7tv.app/") {
+        ("/2x.webp", "/2x_static.webp")
+    } else if url.starts_with("https://cdn.betterttv.net/") {
+        ("/2x.webp", "/static/2x.webp")
+    } else if url.starts_with("https://cdn.frankerfacez.com/") {
+        ("/animated/", "/")
+    } else {
+        return None;
+    };
+    url.contains(from).then(|| url.replacen(from, to, 1))
 }
 
 /// A downloaded emote picture: its content id and pixel size.
@@ -704,7 +723,7 @@ async fn fetch_seven_tv_gql(client: &Client, query: &str, variables: Value) -> O
 
 /// Parses one raw v4 `EmoteSetEmote` item into its chat emote definition.
 /// The set alias (or the emote's default name) is the chat code; the 2x
-/// static WebP is preferred since the UI draws a static frame.
+/// WebP is preferred, which is animated when the emote is.
 fn parse_seven_tv_v4_item(item: &Value) -> Option<(String, EmoteDef)> {
     let emote = &item["emote"];
     let code = item["alias"]
@@ -718,14 +737,14 @@ fn parse_seven_tv_v4_item(item: &Value) -> Option<(String, EmoteDef)> {
             img["scale"].as_u64() == Some(2)
                 && img["url"]
                     .as_str()
-                    .is_some_and(|url| url.ends_with("2x_static.webp"))
+                    .is_some_and(|url| url.ends_with("2x.webp"))
         })
         .or_else(|| {
             images.iter().find(|img| {
                 img["scale"].as_u64() == Some(2)
                     && img["url"]
                         .as_str()
-                        .is_some_and(|url| url.ends_with("2x.webp"))
+                        .is_some_and(|url| url.ends_with("2x_static.webp"))
             })
         })
         .or_else(|| {
@@ -853,7 +872,7 @@ async fn fetch_seven_tv_channel_set(client: &Client, channel_id: u64) -> Option<
     reason = "a cold set-loading job; boxing every provider future would churn the loader for no hot-path gain"
 )]
 pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
-    let seven = load_provider_set("7tv4-global", "7TV", fetch_seven_tv_global_set(client))
+    let seven = load_provider_set("7tv5-global", "7TV", fetch_seven_tv_global_set(client))
         .await
         .map(|body| parse_seven_tv_set(&body));
     let bttv = load_provider_set(
@@ -886,7 +905,7 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
 )]
 pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets {
     let seven_body = load_provider_set(
-        &format!("7tv4-{channel_id}"),
+        &format!("7tv5-{channel_id}"),
         "7TV",
         fetch_seven_tv_channel_set(client, channel_id),
     )
@@ -973,7 +992,7 @@ pub async fn refresh_seven_tv_set(
         return None;
     }
     if let Some(channel_id) = channel_id {
-        write_cached_set(&format!("7tv4-{channel_id}"), &body).await;
+        write_cached_set(&format!("7tv5-{channel_id}"), &body).await;
     }
     Some(parse_seven_tv_set(&body))
 }
@@ -1046,15 +1065,6 @@ pub fn parse_bttv_list(value: &Value) -> HashMap<String, EmoteDef> {
             continue;
         };
         let animated = entry["animated"].as_bool().unwrap_or(false);
-        // An animated BTTV emote has both a live `/2x.webp` and a
-        // `/static/2x.webp` first-frame rendition (the latter is what v1
-        // draws); a static emote only has `/2x.webp` — `/static/2x.webp`
-        // 404s for it. Verified against the CDN live.
-        let size = if animated {
-            "static/2x.webp"
-        } else {
-            "2x.webp"
-        };
         let zero_width = entry["modifier"].as_bool() == Some(true)
             || entry["modifiers"]
                 .as_array()
@@ -1063,7 +1073,7 @@ pub fn parse_bttv_list(value: &Value) -> HashMap<String, EmoteDef> {
             code.to_owned(),
             EmoteDef {
                 code: code.to_owned(),
-                url: format!("https://cdn.betterttv.net/emote/{id}/{size}"),
+                url: format!("https://cdn.betterttv.net/emote/{id}/2x.webp"),
                 animated,
                 zero_width,
                 modifier_flags: 0,
@@ -1083,6 +1093,11 @@ fn parse_ffz_list(value: &Value) -> HashMap<String, EmoteDef> {
         let Some(code) = entry["name"].as_str() else {
             continue;
         };
+        // `animated` is an object of URLs by scale, present only for an
+        // animation; `urls` are its stills.
+        let animation = entry["animated"]["2"]
+            .as_str()
+            .or_else(|| entry["animated"]["1"].as_str());
         let urls = &entry["urls"];
         let Some(url) = urls["2"].as_str().or_else(|| urls["1"].as_str()) else {
             continue;
@@ -1097,8 +1112,8 @@ fn parse_ffz_list(value: &Value) -> HashMap<String, EmoteDef> {
             code.to_owned(),
             EmoteDef {
                 code: code.to_owned(),
-                url: absolute_url(url),
-                animated: entry["animated"].as_bool().unwrap_or(false),
+                url: absolute_url(animation.unwrap_or(url)),
+                animated: animation.is_some(),
                 zero_width,
                 modifier_flags,
             },
@@ -1165,6 +1180,43 @@ mod tests {
             width: 56,
             height: 28,
         }
+    }
+
+    #[test]
+    fn an_animation_over_the_cap_falls_back_to_each_providers_still() {
+        for (animated, still) in [
+            (
+                twitch_image_url("25"),
+                "https://static-cdn.jtvnw.net/emoticons/v2/25/static/light/2.0",
+            ),
+            (
+                "https://cdn.7tv.app/emote/A/2x.webp".to_owned(),
+                "https://cdn.7tv.app/emote/A/2x_static.webp",
+            ),
+            (
+                "https://cdn.betterttv.net/emote/a/2x.webp".to_owned(),
+                "https://cdn.betterttv.net/emote/a/static/2x.webp",
+            ),
+            (
+                "https://cdn.frankerfacez.com/emote/9/animated/2".to_owned(),
+                "https://cdn.frankerfacez.com/emote/9/2",
+            ),
+        ] {
+            assert_eq!(still_url(&animated).as_deref(), Some(still));
+        }
+        assert_eq!(still_url("https://cdn.frankerfacez.com/emote/9/2"), None);
+    }
+
+    #[test]
+    fn an_ffz_animation_is_read_from_its_url_object() {
+        let list: Value = sonic_rs::from_str(
+            r#"[{"name":"wave","urls":{"2":"https://cdn.frankerfacez.com/emote/9/2"},
+                "animated":{"2":"https://cdn.frankerfacez.com/emote/9/animated/2"}}]"#,
+        )
+        .expect("the fixture is JSON");
+        let emote = &parse_ffz_list(&list)["wave"];
+        assert!(emote.animated);
+        assert_eq!(emote.url, "https://cdn.frankerfacez.com/emote/9/animated/2");
     }
 
     fn text_of(segments: &[ChatSegment]) -> String {
@@ -1351,7 +1403,7 @@ mod tests {
         .expect("json");
         let (code, def) = parse_seven_tv_v4_item(&animated).expect("animated item");
         assert_eq!(code, "wide");
-        assert_eq!(def.url, "https://cdn.7tv.app/emote/E1/2x_static.webp");
+        assert_eq!(def.url, "https://cdn.7tv.app/emote/E1/2x.webp");
         assert!(def.animated);
         assert!(def.zero_width);
 
@@ -1672,7 +1724,7 @@ mod tests {
         let spin = parsed.get("spin").expect("spin");
         assert_eq!(
             spin.url,
-            "https://cdn.betterttv.net/emote/e2/static/2x.webp"
+            "https://cdn.betterttv.net/emote/e2/2x.webp"
         );
         assert!(spin.zero_width);
 
