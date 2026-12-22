@@ -61,6 +61,8 @@ use crate::css::SHEET;
 use crate::css::THEME_CSS;
 use crate::decode::AudioTap;
 use crate::decode::align;
+use crate::emote::Piece;
+use crate::emote::compose;
 use crate::format::format_ago;
 use crate::format::format_bytes;
 use crate::format::format_count;
@@ -4925,15 +4927,25 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
             }
             ChatSegment::Emote {
                 picture,
-                effects,
-                overlays,
+                zero_width,
             } => {
                 mix(b"e");
+                mix(&picture.image.to_le_bytes());
+                mix(picture.code.as_bytes());
+                mix(&[u8::from(*zero_width)]);
+            }
+            ChatSegment::Modifier {
+                code,
+                effects,
+                picture,
+            } => {
+                mix(b"x");
+                mix(code.as_bytes());
                 mix(&effects.to_le_bytes());
-                for layer in std::iter::once(picture).chain(overlays) {
-                    mix(&layer.image.to_le_bytes());
-                    mix(layer.code.as_bytes());
-                }
+                mix(&picture
+                    .as_ref()
+                    .map_or(0, |picture| picture.image)
+                    .to_le_bytes());
             }
             ChatSegment::Mention { login, .. } => {
                 mix(b"m");
@@ -6025,8 +6037,8 @@ fn ChatSegments(
 ) -> impl IntoView {
     view! {
         row(class = "chat-segments") {
-            for item in move || segments.get().into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, ChatSegment)| item.0 {
-                ChatSegmentView(segment = item.1.clone(), images = images)
+            for item in move || compose(segments.get()).into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, Piece)| item.0 {
+                ChatPieceView(piece = item.1.clone(), images = images)
             }
         }
     }
@@ -6127,27 +6139,21 @@ fn emote_width(width: u16, height: u16, wide: bool) -> Option<f32> {
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatSegmentView(
-    segment: ChatSegment,
+fn ChatPieceView(
+    piece: Piece,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
     view! {
-        { match segment {
-            ChatSegment::Text(text) => view! { box(class = "chat-seg") { text {{text}} } },
-            ChatSegment::Mention { display_name, .. } => view! {
+        { match piece {
+            Piece::Plain(segment) => view! {
                 box(class = "chat-seg") {
-                    text(class = "chat-mention") {{format!("@{display_name}")}}
+                    text(class = plain_class(&segment)) {{plain_text(&segment)}}
                 }
             },
-            ChatSegment::Link { host } => view! {
-                box(class = "chat-seg") {
-                    text(class = "chat-link") {{host}}
-                }
-            },
-            ChatSegment::Emote { picture, effects, overlays } => view! {
+            Piece::Emote { base, effects, overlays } => view! {
                 box(class = "emote-stack") {
                     box(class = "chat-seg") {
-                        ChatEmoteView(picture = picture, zero_width = false, effects = effects, images = images)
+                        ChatEmoteView(picture = base, zero_width = false, effects = effects, images = images)
                     }
                     for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
                         box(class = "chat-seg") {
@@ -6157,6 +6163,25 @@ fn ChatSegmentView(
                 }
             },
         } }
+    }
+}
+
+const fn plain_class(segment: &ChatSegment) -> &'static str {
+    match segment {
+        ChatSegment::Mention { .. } => "chat-mention",
+        ChatSegment::Link { .. } => "chat-link",
+        _ => "",
+    }
+}
+
+/// What a segment reads as; [`compose`] leaves no emotes among the plain ones.
+fn plain_text(segment: &ChatSegment) -> String {
+    match segment {
+        ChatSegment::Text(text) => text.clone(),
+        ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
+        ChatSegment::Link { host } => host.clone(),
+        ChatSegment::Emote { picture, .. } => picture.code.clone(),
+        ChatSegment::Modifier { code, .. } => code.clone(),
     }
 }
 

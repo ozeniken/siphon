@@ -225,15 +225,14 @@ fn live_yugi2x_chat_flows() {
             for message in by_id.values() {
                 for segment in &message.segments {
                     if let ChatSegment::Emote {
-                        picture, overlays, ..
+                        picture,
+                        zero_width: zw,
                     } = segment
                     {
                         any_emote = true;
-                        zero_width |= !overlays.is_empty();
-                        for layer in std::iter::once(picture).chain(overlays) {
-                            if set_codes.contains(&layer.code) {
-                                seven_tv_hits.insert(layer.code.clone());
-                            }
+                        zero_width |= *zw;
+                        if set_codes.contains(&picture.code) {
+                            seven_tv_hits.insert(picture.code.clone());
                         }
                     }
                 }

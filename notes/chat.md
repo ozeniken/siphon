@@ -385,14 +385,13 @@ Message → segments (`ChatMsg::view`):
    BTTV personal emotes → FFZ channel → BTTV channel → 7TV channel → FFZ
    global → BTTV global → 7TV global.
 3. Zero-width/modifier emotes (7TV `ZeroWidth` flag, BTTV `modifier`, FFZ
-   modifiers) join the previous emote segment's `overlays` instead of
-   standing alone. FFZ modifier effects (`modifier_flags`: `ffzX`, `ffzY`, `ffzW`,
-   `ffzCursed`, …) attach their bitmask to the previous base emote's
-   `effects` field and hidden ones (`Hidden` bit) emit no segment; with no
-   target emote they render as ordinary emotes, matching the FFZ docs. The
-   UI maps flips to an initial `transform`, grow to a doubled layout width
-   (capped), filters to `filter`, and
-   animation flags to CSS animations.
+   modifiers) are sent in the order typed: `Emote { zero_width }` and
+   `Modifier { effects, picture }`. The UI composes them (`ui/src/emote.rs`):
+   each lands on the emote before it, hidden modifiers (`Hidden` bit) draw no
+   picture, and one with no target draws as an ordinary emote, matching the
+   FFZ docs. The UI maps flips to an initial `transform`, grow to a doubled
+   layout width (capped), filters to `filter`, and animation flags to CSS
+   animations.
 
 The channel provider sets are merged into one dense priority table per room
 (FFZ > BTTV > 7TV), and the globals into one table with the same order;
@@ -504,7 +503,7 @@ unauthenticated):
 - v3 flat fields use signed int32 RGBA colors and are deprecated in favor
   of `layers`; the v3 docs' `paints` query no longer exists (use v4).
 
-## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 15 for emote shape)
+## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 16 for emote shape)
 
 New types in `protocol.rs`, all ids typed (channel `u64`, message UUID
 `String`, image ids `u128`):
@@ -514,8 +513,9 @@ pub struct ChatBadge { pub set: String, pub version: String }
 pub struct ChatUserView { id, login, display_name, color: Option<ChatColor>,
                           badges: Vec<ChatBadge>, is_mod/vip/subscriber derived }
 pub enum ChatSegment { Text(String),
-                       Emote { picture: EmotePicture, effects: u32,
-                               overlays: Vec<EmotePicture> },
+                       Emote { picture: EmotePicture, zero_width: bool },
+                       Modifier { code: String, effects: u32,
+                                  picture: Option<EmotePicture> },
                        // EmotePicture { image, code, width, height, animated }
                        Mention { login: String, display_name: String },
                        Link { host: String } }   // link/mention detection from text runs

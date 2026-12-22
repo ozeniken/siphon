@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 15; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 16; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1001,10 +1001,9 @@ pub enum ChatKind {
 
 /// FFZ modifier-effect flags (`modifier_flags` in the FFZ API).
 ///
-/// Carried in [`ChatSegment::Emote`]'s `effects` after the daemon applies
-/// them to the target emote. `HIDDEN` is consumed by the daemon (the
-/// modifier's own icon is not emitted); the rest describe how the UI
-/// presents the target.
+/// Carried in [`ChatSegment::Modifier`]'s `effects`. `HIDDEN` means the
+/// modifier's own picture is not drawn over its target; the rest describe
+/// how the UI presents the target.
 pub const FFZ_EFFECT_HIDDEN: u32 = 1;
 pub const FFZ_EFFECT_FLIP_X: u32 = 2;
 pub const FFZ_EFFECT_FLIP_Y: u32 = 4;
@@ -1047,14 +1046,20 @@ pub struct EmotePicture {
 pub enum ChatSegment {
     /// Plain text (also the fallback while an emote image is in flight).
     Text(String),
-    /// An emote, from any provider, with everything stacked onto it.
+    /// An emote, from any provider.
     Emote {
         picture: EmotePicture,
-        /// Effect bitmask (see `FFZ_EFFECT_*`) from the modifiers that
-        /// followed it; zero for ordinary emotes.
+        /// Meant to be drawn over the emote before it.
+        zero_width: bool,
+    },
+    /// A modifier (`ffzW`, `ffzX`, …) acting on the emote before it.
+    Modifier {
+        code: String,
+        /// Bitmask (see `FFZ_EFFECT_*`), `HIDDEN` included.
         effects: u32,
-        /// Zero-width emotes drawn over it, bottom first.
-        overlays: Vec<EmotePicture>,
+        /// The modifier's own picture, once downloaded: drawn over the
+        /// target unless hidden, or alone when there is no target.
+        picture: Option<EmotePicture>,
     },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
@@ -1820,14 +1825,12 @@ mod tests {
                         height: 56,
                         animated: true,
                     },
-                    effects: 0,
-                    overlays: vec![EmotePicture {
-                        image: 10,
-                        code: "zw".to_owned(),
-                        width: 112,
-                        height: 56,
-                        animated: false,
-                    }],
+                    zero_width: false,
+                },
+                ChatSegment::Modifier {
+                    code: "ffzW".to_owned(),
+                    effects: FFZ_EFFECT_HIDDEN | FFZ_EFFECT_GROW_X,
+                    picture: None,
                 },
                 ChatSegment::Mention {
                     login: "bob".to_owned(),

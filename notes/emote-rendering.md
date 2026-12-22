@@ -1,7 +1,7 @@
 # Emote rendering
 
 Status: plan, written 2026-12-22. Built: the `ffzW` width and step 1 (protocol
-15). Nothing here has been profiled; budgets are starting points to measure
+16). Nothing here has been profiled; budgets are starting points to measure
 against.
 
 ## Done means
@@ -24,20 +24,24 @@ against.
 | FFZ supporter effect sets (`users` map) are not loaded | `parse_ffz_global` |
 | Slide, Appear, Leave, Shake, Rotate90, NoSpace are not drawn | `app.rs` |
 | An effect animation replaces the static flip or filter | `css.rs` |
-| Modifiers reach the base emote only; FFZ's handling of overlays is unchecked | `apply_emote_effects` |
+| Modifiers reach the base emote only; FFZ's handling of overlays is unchecked | `compose` |
 
 ## Model: provider-agnostic after parsing
 
-Providers differ only in the daemon's parsers. Past them there is one shape:
+Providers differ only in the daemon's parsers. It sends what was typed, in
+order, and composes nothing:
 
 ```
-Emote { picture: {image, code, width, height, animated}, effects, overlays: [picture] }
+Emote { picture: {image, code, width, height, animated}, zero_width }
+Modifier { code, effects, picture? }
 ```
 
 - `effects` is our own bitmask (today FFZ's bit values). Every provider's
   modifier syntax maps into it: FFZ suffix emotes, and BTTV's prefix codes
   (`w!`, `h!`, `v!`, …; confirm the list and behaviour before building).
-- The daemon groups zero-width overlays; the UI does not regroup segments.
+  Prefix codes precede their target, so `compose` must handle both directions.
+- The UI stacks overlays and applies effects (`ui/src/emote.rs`), so it can
+  show which modifiers were used and choose not to apply them.
 - The UI never branches on provider.
 
 The daemon reads dimensions from the PNG, GIF or WebP header (`picture.rs`);
@@ -94,7 +98,7 @@ video frames with a busy animated chat, not only chat CPU time.
 
 ## Order
 
-1. ~~Protocol shape, dimensions, daemon-side grouping.~~ Done.
+1. ~~Protocol shape, dimensions, composition in the UI.~~ Done.
 2. Inline layout.
 3. ZGUI decode and playback, then animated assets (including the FFZ parser).
 4. Effect composition, the missing effects, supporter sets, BTTV prefixes.
