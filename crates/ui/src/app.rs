@@ -6104,8 +6104,8 @@ fn ChatSegmentGroupView(
     }
 }
 
-/// FFZ effect transforms: horizontal/vertical flips and doubled width
-/// (`ffzX`, `ffzY`, `ffzW`) as one scale so combined modifiers compose.
+/// FFZ effect transforms: horizontal/vertical flips (`ffzX`, `ffzY`) as one
+/// scale so they compose. `ffzW` is a layout width (`wide_emote_width`).
 fn emote_effects_transform(effects: u32) -> Option<String> {
     let mut sx = 1.0f32;
     let mut sy = 1.0f32;
@@ -6114,9 +6114,6 @@ fn emote_effects_transform(effects: u32) -> Option<String> {
     }
     if effects & FFZ_EFFECT_FLIP_Y != 0 {
         sy = -sy;
-    }
-    if effects & FFZ_EFFECT_GROW_X != 0 {
-        sx *= 2.0;
     }
     if (sx - 1.0).abs() < f32::EPSILON && (sy - 1.0).abs() < f32::EPSILON {
         None
@@ -6144,6 +6141,59 @@ fn emote_effects_filter(effects: u32) -> Option<String> {
 /// overlay it centered (see `.emote-stack .chat-emote.zw` in css.rs).
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatEmoteView(
+    image: u128,
+    code: String,
+    zero_width: bool,
+    effects: u32,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    let wide = effects & FFZ_EFFECT_GROW_X != 0;
+    // Only a widened emote needs its picture's extent: a header read.
+    let width = move || {
+        if !wide {
+            return None;
+        }
+        let path = images.with(|map| map.get(&image).cloned())?;
+        let size = zgui_image::probe_file(std::path::Path::new(&path)).ok()?;
+        Some(format!("{}px", wide_emote_width(size.width, size.height)?))
+    };
+    view! {
+        image(
+            class = "chat-emote",
+            class:zw = move || zero_width,
+            class:fx-wide = move || wide,
+            class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
+            class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
+            class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
+            class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
+            class:hidden = move || !images.with(|map| map.contains_key(&image)),
+            style:width = width,
+            style:transform = move || emote_effects_transform(effects),
+            style:filter = move || emote_effects_filter(effects),
+            src = move || images.with(|map| map.get(&image).cloned())
+        )
+        text(
+            class = "chat-emote-fallback",
+            class:hidden = move || images.with(|map| map.contains_key(&image))
+        ) {{code}}
+    }
+}
+
+/// The height every chat emote is drawn at (`.chat-emote` in css.rs).
+const CHAT_EMOTE_HEIGHT: f32 = 26.0;
+/// The widest a stretched emote gets, as FFZ limits it.
+const CHAT_EMOTE_MAX_WIDTH: f32 = 128.0;
+
+/// The layout width of an `ffzW` emote: twice its width at chat height.
+#[allow(clippy::cast_precision_loss, reason = "emote extents are tiny")]
+fn wide_emote_width(width: u32, height: u32) -> Option<f32> {
+    (height != 0)
+        .then(|| (CHAT_EMOTE_HEIGHT * 2.0 * width as f32 / height as f32).min(CHAT_EMOTE_MAX_WIDTH))
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn ChatStackSegmentView(
     segment: ChatSegment,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
@@ -6152,22 +6202,7 @@ fn ChatStackSegmentView(
         { match segment {
             ChatSegment::Emote { image, code, zero_width, effects, .. } => view! {
                 box(class = "chat-seg") {
-                    image(
-                        class = "chat-emote",
-                        class:zw = move || zero_width,
-                        class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
-                        class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
-                        class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
-                        class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
-                        class:hidden = move || !images.with(|map| map.contains_key(&image)),
-                        style:transform = move || emote_effects_transform(effects),
-                        style:filter = move || emote_effects_filter(effects),
-                        src = move || images.with(|map| map.get(&image).cloned())
-                    )
-                    text(
-                        class = "chat-emote-fallback",
-                        class:hidden = move || images.with(|map| map.contains_key(&image))
-                    ) {{code}}
+                    ChatEmoteView(image = image, code = code, zero_width = zero_width, effects = effects, images = images)
                 }
             },
             other => view! {
@@ -6200,22 +6235,7 @@ fn ChatSegmentView(
             },
             ChatSegment::Emote { image, code, zero_width, effects, .. } => view! {
                 box(class = "chat-seg") {
-                    image(
-                        class = "chat-emote",
-                        class:zw = move || zero_width,
-                        class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
-                        class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
-                        class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
-                        class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
-                        class:hidden = move || !images.with(|map| map.contains_key(&image)),
-                        style:transform = move || emote_effects_transform(effects),
-                        style:filter = move || emote_effects_filter(effects),
-                        src = move || images.with(|map| map.get(&image).cloned())
-                    )
-                    text(
-                        class = "chat-emote-fallback",
-                        class:hidden = move || images.with(|map| map.contains_key(&image))
-                    ) {{code}}
+                    ChatEmoteView(image = image, code = code, zero_width = zero_width, effects = effects, images = images)
                 }
             },
         } }
@@ -6743,6 +6763,14 @@ mod tests {
     }
 
     #[test]
+    fn ffz_wide_doubles_the_layout_width_up_to_the_cap() {
+        assert_eq!(wide_emote_width(56, 56), Some(52.0));
+        assert_eq!(wide_emote_width(600, 56), Some(CHAT_EMOTE_MAX_WIDTH));
+        assert_eq!(wide_emote_width(56, 0), None);
+        assert_eq!(emote_effects_transform(FFZ_EFFECT_GROW_X), None);
+    }
+
+    #[test]
     fn ffz_effects_combine_into_transform_and_filter() {
         assert_eq!(
             emote_effects_transform(FFZ_EFFECT_FLIP_X),
@@ -6750,7 +6778,7 @@ mod tests {
         );
         assert_eq!(
             emote_effects_transform(FFZ_EFFECT_FLIP_X | FFZ_EFFECT_GROW_X),
-            Some("scale(-2, 1)".to_owned())
+            Some("scale(-1, 1)".to_owned())
         );
         assert_eq!(emote_effects_transform(0), None);
         assert!(

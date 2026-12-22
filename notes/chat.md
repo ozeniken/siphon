@@ -390,7 +390,8 @@ Message → segments (`ChatMsg::view`):
    `ffzCursed`, …) attach their bitmask to the previous base emote's
    `effects` field and hidden ones (`Hidden` bit) emit no segment; with no
    target emote they render as ordinary emotes, matching the FFZ docs. The
-   UI maps flips/grow to an initial `transform`, filters to `filter`, and
+   UI maps flips to an initial `transform`, grow to a doubled layout width
+   (capped), filters to `filter`, and
    animation flags to CSS animations.
 
 The channel provider sets are merged into one dense priority table per room

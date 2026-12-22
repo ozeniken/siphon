@@ -2304,6 +2304,9 @@ pub const SHEET: &str = css!(
     object-fit: contain;
     vertical-align: middle;
 }
+.chat-emote.fx-wide {
+    object-fit: fill;
+}
 .emote-stack {
     position: relative;
     display: inline-flex;

@@ -1621,6 +1621,45 @@ mod tests {
     }
 
     #[test]
+    fn ffz_modifiers_apply_to_every_providers_emote() {
+        let mut room = RoomEmotes::default();
+        room.seven_tv_channel
+            .insert("Seven".to_owned(), def("Seven", "https://cdn/7tv.webp"));
+        room.bttv_channel
+            .insert("Better".to_owned(), def("Better", "https://cdn/bttv.webp"));
+        let mut grow = def("ffzW", "https://cdn/ffzw.webp");
+        grow.zero_width = true;
+        grow.modifier_flags = 9; // Hidden | GrowX
+        room.ffz_channel.insert("ffzW".to_owned(), grow);
+        room.rebuild();
+        let images: HashMap<String, u128> = [
+            (twitch_image_url("25"), 1u128),
+            ("https://cdn/7tv.webp".to_owned(), 2),
+            ("https://cdn/bttv.webp".to_owned(), 3),
+        ]
+        .into_iter()
+        .collect();
+        let segments = build_segments(
+            "Kappa ffzW Seven ffzW Better ffzW",
+            &[(0, 5, "25".to_owned())],
+            None,
+            &images,
+            &room,
+            &GlobalEmotes::default(),
+            None,
+            true,
+        );
+        let widened: Vec<(u128, u32)> = segments
+            .iter()
+            .filter_map(|segment| match segment {
+                ChatSegment::Emote { image, effects, .. } => Some((*image, *effects)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(widened, [(1, 8), (2, 8), (3, 8)]);
+    }
+
+    #[test]
     fn bttv_personal_merges_below_seven_tv_for_the_owner() {
         let mut personal = PersonalEmotes::default();
         let mut bttv = HashMap::new();
