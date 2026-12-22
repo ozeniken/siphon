@@ -44,6 +44,8 @@ pub mod bttv;
 pub mod emote;
 pub mod events;
 pub mod irc;
+mod join;
+pub use join::Joined;
 pub mod twitch_art;
 
 /// The emote image cache: downloaded once under `emotes/img/`, served by
@@ -510,7 +512,7 @@ impl App {
             self.chat.rooms.insert(*channel, Room::new(status));
             self.publish_room_state(*channel);
             if !over_limit {
-                self.load_twitch_art(*channel);
+                self.load_global_art();
             }
             if self.config.chat_third_party_emotes && !over_limit {
                 self.start_room_emote_loads(*channel);
@@ -524,11 +526,8 @@ impl App {
                     .await;
                 self.register_topic(crate::hermes::Topic::PointsChannel(*channel))
                     .await;
-                self.start_pin_snapshot(*channel);
-                self.start_history(*channel);
+                self.start_join_query(*channel);
                 self.spawn_points_context(*channel);
-                self.start_prediction_snapshot(*channel);
-                self.start_poll_snapshot(*channel);
             }
         }
         let mut lost: Vec<u64> = before.difference(&after).copied().collect();
@@ -802,11 +801,10 @@ impl App {
             self.publish_room_state(channel);
         }
         // Rooms that existed while signed out had no token to fetch their
-        // pin/prediction snapshots with; fetch them now.
+        // history with; ask again now.
         if self.login_state.access.is_some() {
             for channel in rooms {
-                self.start_pin_snapshot(channel);
-                self.start_prediction_snapshot(channel);
+                self.start_join_query(channel);
             }
         }
         // Own-bet live events ride the OAuth-gated user topic.
@@ -987,46 +985,41 @@ impl App {
         });
     }
 
-    /// Loads a room's badges and cheermotes, and the global ones once. Twitch's
-    /// own, so the third-party switch leaves them alone.
+    /// Loads Twitch's global badges and cheermotes once; a room's own come
+    /// with its join query. The third-party switch leaves them alone.
     #[allow(
         clippy::large_futures,
         reason = "a cold set-loading job; the future is awaited once in a detached job"
     )]
-    fn load_twitch_art(&mut self, channel: u64) {
+    fn load_global_art(&mut self) {
         if !self.chat.art_requested {
             self.chat.art_requested = true;
             let client = Rc::clone(&self.client);
             self.spawn_job(async move {
-                JobDone::ChatArtLoaded(None, twitch_art::load(&client, None).await.map(Box::new))
+                JobDone::ChatGlobalArtLoaded(twitch_art::load_global(&client).await.map(Box::new))
             });
         }
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            let art = twitch_art::load(&client, Some(channel)).await;
-            JobDone::ChatArtLoaded(Some(channel), art.map(Box::new))
-        });
+    }
+
+    /// The global badges and cheermotes landed. Failing, the next room to join
+    /// asks again.
+    pub(crate) fn on_global_art_loaded(&mut self, art: Option<Box<twitch_art::TwitchArt>>) {
+        match art {
+            Some(art) => self.on_chat_art_loaded(None, *art),
+            None => self.chat.art_requested = false,
+        }
     }
 
     /// Badges and cheermotes landed, global (`None`) or one room's.
-    pub(crate) fn on_chat_art_loaded(
-        &mut self,
-        channel: Option<u64>,
-        art: Option<Box<twitch_art::TwitchArt>>,
-    ) {
-        let Some(art) = art else {
-            // The global set is asked for again by the next room to join.
-            self.chat.art_requested &= channel.is_some();
-            return;
-        };
+    pub(crate) fn on_chat_art_loaded(&mut self, channel: Option<u64>, art: twitch_art::TwitchArt) {
         let channels: Vec<u64> = if let Some(channel) = channel {
             let Some(room) = self.chat.rooms.get_mut(&channel) else {
                 return;
             };
-            room.emotes.twitch = *art;
+            room.emotes.twitch = art;
             vec![channel]
         } else {
-            self.chat.globals.twitch = *art;
+            self.chat.globals.twitch = art;
             self.chat.rooms.keys().copied().collect()
         };
         for channel in channels {
@@ -1582,28 +1575,6 @@ impl App {
         })
     }
 
-    /// Starts the `GetPinnedChat` snapshot fetch for a newly gained room.
-    fn start_pin_snapshot(&mut self, channel: u64) {
-        let auth = self.chat_gql_auth();
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            let pinned = fetch_pinned_snapshot(&client, auth.as_ref(), channel).await;
-            JobDone::ChatPinSnapshot(channel, pinned)
-        });
-    }
-
-    /// Fetches what the room said before we joined. Twitch's IRC replays
-    /// nothing, and its GQL history answers signed-in callers only.
-    fn start_history(&mut self, channel: u64) {
-        let Some(auth) = self.chat_gql_auth() else {
-            return;
-        };
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            JobDone::ChatHistory(channel, fetch_history(&client, &auth, channel).await)
-        });
-    }
-
     /// History landed: it goes behind what has arrived live.
     pub(crate) fn on_chat_history(&mut self, channel: u64, history: Result<Vec<ChatMsg>, String>) {
         let history = match history {
@@ -1894,17 +1865,6 @@ impl App {
             room.poll = Some(view);
         }
         self.publish_poll(channel);
-    }
-
-    /// Fetches a poll already running when the room is joined; Hermes only
-    /// reports changes.
-    fn start_poll_snapshot(&mut self, channel: u64) {
-        let auth = self.chat_gql_auth();
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            let poll = fetch_poll_snapshot(&client, auth.as_ref(), channel).await;
-            JobDone::ChatPollSnapshot(channel, poll)
-        });
     }
 
     /// A poll snapshot landed: adopt it unless Hermes got there first.
@@ -3109,11 +3069,6 @@ impl App {
     }
 }
 
-/// The `GetPinnedChat` snapshot query (raw text; the persisted hash works
-/// too, but a raw query needs no catalog lookup). Answered unauthenticated
-/// by Twitch, and under our TV identity when signed in.
-const PIN_SNAPSHOT_QUERY: &str = "query GetPinnedChat($channelID: ID!, $count: Int!) { channel(id: $channelID) { pinnedChatMessages(first: $count) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } } }";
-
 /// Quotes one GraphQL string literal (mutations here use inline literals,
 /// so no input-type names are needed).
 fn gql_quote(value: &str) -> String {
@@ -3360,35 +3315,6 @@ async fn post_chat_gql(
     ))
 }
 
-const HISTORY_QUERY: &str = "query SiphonChatHistory($channelID: ID!) { channel(id: $channelID) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
-
-/// The room's recent messages, oldest first.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch_history(
-    client: &crate::http::Client,
-    auth: &ChatGqlAuth,
-    channel: u64,
-) -> Result<Vec<ChatMsg>, String> {
-    let body = sonic_rs::json!({
-        "operationName": "SiphonChatHistory",
-        "variables": { "channelID": channel.to_string() },
-        "query": HISTORY_QUERY,
-    });
-    let (status, value) = post_chat_gql(client, Some(auth), &body).await?;
-    if status != 200 {
-        return Err(format!("returned {status}"));
-    }
-    let Some(messages) = value["data"]["channel"]["recentChatMessages"].as_array() else {
-        return Err(value["errors"][0]["message"]
-            .as_str()
-            .unwrap_or("no messages in the reply")
-            .to_owned());
-    };
-    let mut history: Vec<ChatMsg> = messages.iter().filter_map(history_msg).collect();
-    history.sort_by_key(|msg| msg.sent_at_ms);
-    Ok(history)
-}
-
 fn history_msg(message: &sonic_rs::Value) -> Option<ChatMsg> {
     let content = &message["content"];
     let sender = &message["sender"];
@@ -3408,24 +3334,9 @@ fn history_msg(message: &sonic_rs::Value) -> Option<ChatMsg> {
     })
 }
 
-/// Fetches the channel's current pin (the join snapshot).
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch_pinned_snapshot(
-    client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
-    channel: u64,
-) -> Option<Box<PinnedChatView>> {
-    let body = sonic_rs::json!({
-        "operationName": "GetPinnedChat",
-        "variables": { "channelID": channel.to_string(), "count": 1 },
-        "query": PIN_SNAPSHOT_QUERY,
-    });
-    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
-    if status != 200 {
-        tracing::info!(target: "chat", "pin snapshot for {channel} returned {status}");
-        return None;
-    }
-    let edges = value["data"]["channel"]["pinnedChatMessages"]["edges"].as_array()?;
+/// The current pin, from the join query's `channel`.
+fn pin_from_gql(channel: u64, channel_value: &sonic_rs::Value) -> Option<Box<PinnedChatView>> {
+    let edges = channel_value["pinnedChatMessages"]["edges"].as_array()?;
     let node = &edges.first()?["node"];
     if node.is_null() {
         return None;
@@ -3732,28 +3643,6 @@ fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
     })
 }
 
-const POLL_QUERY: &str = "query ChannelPollSnapshot($channelID: ID!) { channel: user(id: $channelID) { viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } }";
-
-/// Fetches the channel's viewable poll.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch_poll_snapshot(
-    client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
-    channel: u64,
-) -> Option<Box<PollView>> {
-    let body = sonic_rs::json!({
-        "operationName": "ChannelPollSnapshot",
-        "variables": { "channelID": channel.to_string() },
-        "query": POLL_QUERY,
-    });
-    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
-    if status != 200 {
-        tracing::info!(target: "chat", "poll snapshot for {channel} returned {status}");
-        return None;
-    }
-    poll_from_value(&value["data"]["channel"]["viewablePoll"]).map(Box::new)
-}
-
 /// Builds a poll view from any of the spellings the polls topic and GQL use.
 fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
     use siphon_shared::riffle::PollChoiceView;
@@ -3842,7 +3731,11 @@ async fn fetch_prediction_snapshot(
         tracing::info!(target: "chat", "prediction snapshot for {channel} returned {status}");
         return None;
     }
-    let channel_value = &value["data"]["channel"];
+    prediction_from_channel(&value["data"]["channel"])
+}
+
+/// The active (else locked) prediction of a GQL `channel`.
+fn prediction_from_channel(channel_value: &sonic_rs::Value) -> Option<Box<PredictionView>> {
     let node = channel_value["activePredictionEvents"]
         .as_array()
         .and_then(|list| list.first())

@@ -13,7 +13,6 @@ use crate::chat::emote::CachedImage;
 use crate::http::Client;
 
 const GLOBAL_QUERY: &str = "query SiphonChatArt { badges { setID version imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }";
-const CHANNEL_QUERY: &str = "query SiphonChannelArt($id: ID!) { user(id: $id) { broadcastBadges { setID version imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } } }";
 
 /// One cheer prefix: where its pictures are and the amounts they change at.
 #[derive(Debug, Clone)]
@@ -167,39 +166,23 @@ pub fn parse(data: &Value) -> TwitchArt {
     art
 }
 
-/// Loads the global pictures, or one channel's, through the provider disk cache.
+/// Loads the global pictures through the provider disk cache.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn load(client: &Rc<Client>, channel: Option<u64>) -> Option<TwitchArt> {
-    let (key, query, variables) = channel.map_or_else(
-        || {
-            (
-                "twitch-art-global".to_owned(),
-                GLOBAL_QUERY,
-                sonic_rs::json!({}),
-            )
-        },
-        |id| {
-            (
-                format!("twitch-art2-{id}"),
-                CHANNEL_QUERY,
-                sonic_rs::json!({ "id": id.to_string() }),
-            )
-        },
-    );
+pub async fn load_global(client: &Rc<Client>) -> Option<TwitchArt> {
     let fetch = async {
-        let body = sonic_rs::to_vec(&sonic_rs::json!({
-            "query": query,
-            "variables": variables,
-        }))
-        .ok()?;
+        let body = sonic_rs::to_vec(&sonic_rs::json!({ "query": GLOBAL_QUERY })).ok()?;
         let bytes = crate::gql::post_anonymous(client, &body).await.ok()?;
         let value: Value = sonic_rs::from_slice(&bytes).ok()?;
         let data = value["data"].clone();
         (!data.is_null()).then_some(data)
     };
-    Box::pin(crate::chat::emote::load_provider_set(&key, "Twitch", fetch))
-        .await
-        .map(|data| parse(&data))
+    Box::pin(crate::chat::emote::load_provider_set(
+        "twitch-art-global",
+        "Twitch",
+        fetch,
+    ))
+    .await
+    .map(|data| parse(&data))
 }
 
 #[cfg(test)]

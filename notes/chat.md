@@ -456,6 +456,12 @@ than copying it. The daemon asks for each provider's animated rendition; one
 over the cap falls back to the first-frame rendition (`emote::still_url`).
 ZGUI plays the frames (see `emote-rendering.md`).
 
+Join: a new room makes one GQL query (`chat/join.rs`) for its badges,
+cheermotes, points icon, poll, pin, predictions and history. Signed out, or
+when the token is refused, it leaves history out and asks anonymously. The
+points balance stays on its own persisted query (`watchpoints.rs`), and the
+global badges and cheermotes are loaded once and cached on disk.
+
 History: IRC replays nothing, so on creating a room the daemon asks GQL for
 `channel.recentChatMessages` under the signed-in token (it refuses anonymous
 callers) and puts the reply behind whatever arrived live. A signed-out daemon
