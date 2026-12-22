@@ -35,10 +35,10 @@ raw-window-handle = "0.6"
 siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }
-zgui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
+zgui = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
+zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
+zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
+zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
 
 # Audio output for the `video` feature (ALSA here; the crate carries the
 # Windows backend for when D3D12 Video lands).

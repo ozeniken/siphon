@@ -16,10 +16,9 @@ has been looked at on screen or profiled; budgets are starting points.
 
 - **See it.** Side by side with each provider's own client on a live channel:
   wrapping, baseline, the size of the box before a picture lands, every effect.
-- **ZGUI is a local branch.** `animated-images` in `../zgui`, used through a
-  `[patch]` in the workspace `Cargo.toml`. Nix and CI need it pushed to the fork
-  and the `rev` bumped. Its headless playback tests are on
-  `animated-images-headless-tests`, set aside for now.
+- **ZGUI** is pinned to the fork's `animated-images` branch, not yet upstream.
+  Its headless playback tests are on the local
+  `animated-images-headless-tests` branch in `../zgui`, set aside for now.
 - **Profile** dropped video frames with a busy animated chat, and a wall of
   `ffzRainbow`.
 - One scale (2x) for every display density.
