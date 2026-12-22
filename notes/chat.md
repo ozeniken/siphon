@@ -487,9 +487,13 @@ chatters. A change made while we run is therefore not seen; live updates need
 the presence post below. Each is a UI setting (`sevenTvBadges`,
 `sevenTvPaints`), and neither is looked up with third-party emotes off.
 
-Gradient paints become CSS on the name (`--zgui-text-fill: background`, on an
-inline-block so the name has its own line box). Image paints, and every layer
-but the first gradient, are not drawn: ZGUI cannot cut a picture to text.
+Every listed paint has one layer: a linear or radial gradient, or a picture
+(mostly animated). A gradient becomes CSS on the name
+(`--zgui-text-fill: background`); a picture is fetched like an emote and named
+on the name as `text-fill-src`, which the ZGUI fork stretches over the letters
+on top of their chat colour. Both need the name to be an inline-block, so that
+it has its own line box, and ZGUI's vector rasteriser attached to our renderer:
+without it, filled text is blank.
 
 #### Notices and highlights
 

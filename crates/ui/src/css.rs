@@ -2282,6 +2282,8 @@ pub const SHEET: &str = css!(
 .chat-sender.painted {
     --zgui-text-fill: background;
     display: inline-block;
+    /* ZGUI sits an inline-block high of the baseline its text should share. */
+    vertical-align: -1px;
 }
 .chat-msg.deleted {
     opacity: 0.45;

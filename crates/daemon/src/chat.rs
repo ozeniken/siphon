@@ -945,7 +945,7 @@ impl App {
                     .filter(|message_id| {
                         room.messages.get(*message_id).is_some_and(|msg| {
                             let sender_personal = personal.for_owner(msg.sender.id);
-                            if self.chat.cosmetics.badge_url(msg.sender.id) == Some(image_url) {
+                            if self.chat.cosmetics.wears(msg.sender.id, image_url) {
                                 return true;
                             }
                             msg.twitch.iter().any(|(_, _, emote_id)| {

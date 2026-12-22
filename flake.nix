@@ -74,8 +74,8 @@
           # whole source string rather than by crate name, and the value is the
           # tree hash of the pinned commit.
           cargoHashes = {
-            "git+https://github.com/sheoiken/zgui?rev=d24afb180b38289626d8e051cf073e6b9b64478b#d24afb180b38289626d8e051cf073e6b9b64478b" =
-              "sha256-SQi28iYhYdqpOcAICxMmEkOXJd/oms/qt185TbZBDqI=";
+            "git+https://github.com/sheoiken/zgui?rev=ed991389c9fadf9e6066dfee3a04a107a1be2830#ed991389c9fadf9e6066dfee3a04a107a1be2830" =
+              "sha256-2avNO8MIc80W6EObznI2Z2TTPsbuJEuqyryXtc/En8s=";
           };
           # crane splits a cargo invocation into a dependency layer and the
           # crates on top; cargo stays the resolver. The toolchain override is

@@ -35,10 +35,11 @@ raw-window-handle = "0.6"
 siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }
-zgui = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
-zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
-zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
-zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "d24afb180b38289626d8e051cf073e6b9b64478b" }
+zgui = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
+zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
+zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
+zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
+zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
 
 # Audio output for the `video` feature (ALSA here; the crate carries the
 # Windows backend for when D3D12 Video lands).

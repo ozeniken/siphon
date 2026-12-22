@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 21; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 22; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -955,6 +955,8 @@ pub struct ChatBadge {
 pub struct SevenTvStyle {
     pub badge: Option<u128>,
     pub paint: Option<String>,
+    /// The picture of an image paint.
+    pub image: Option<u128>,
     pub shadow: Option<String>,
 }
 

@@ -1233,7 +1233,11 @@ impl UiState {
 
     /// As [`Self::ensure_emotes_in`], for a sender's badge pictures.
     fn ensure_badges(&self, sender: &ChatUserView) {
-        let seven_tv = sender.seven_tv.as_ref().and_then(|style| style.badge);
+        let seven_tv = sender
+            .seven_tv
+            .iter()
+            .flat_map(|style| [style.badge, style.image])
+            .flatten();
         for image in sender
             .badges
             .iter()

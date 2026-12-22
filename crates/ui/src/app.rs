@@ -5011,6 +5011,7 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     if let Some(style) = &msg.sender.seven_tv {
         mix(&style.badge.unwrap_or(0).to_le_bytes());
         mix(style.paint.as_deref().unwrap_or_default().as_bytes());
+        mix(&style.image.unwrap_or(0).to_le_bytes());
     }
     for segment in &msg.segments {
         match segment {
@@ -6017,16 +6018,31 @@ fn ChatMessageRow(
     let style = msg.sender.seven_tv.clone().unwrap_or_default();
     let seven_tv_badge = style.badge;
     let settings = state.settings;
-    let show_badges = Signal::derive_local(move || settings.with(|s| s.chat.seven_tv_badges));
+    // Plain closures: a signal made per row can be read after its row is gone.
+    let show_badges = move || settings.with(|s| s.chat.seven_tv_badges);
     let paint_value = style.paint.clone();
-    let paint = Signal::derive_local(move || {
+    let paint = move || {
         settings
             .with(|s| s.chat.seven_tv_paints)
             .then(|| paint_value.clone())
             .flatten()
-    });
+    };
+    let picture_id = style.image;
+    let picture = move || {
+        settings
+            .with(|s| s.chat.seven_tv_paints)
+            .then(|| picture_id.and_then(|id| images.with(|map| map.get(&id).cloned())))
+            .flatten()
+    };
+    let painted = {
+        let paint = paint.clone();
+        move || paint().is_some() || picture().is_some()
+    };
     let shadow_value = style.shadow;
-    let shadow = Signal::derive_local(move || paint.get().and_then(|_| shadow_value.clone()));
+    let shadow = {
+        let painted = painted.clone();
+        move || painted().then(|| shadow_value.clone()).flatten()
+    };
     let source_login = msg
         .source
         .as_ref()
@@ -6125,15 +6141,16 @@ fn ChatMessageRow(
                 for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String)| chip.0 {
                     ChatBadgeView(picture = chip.1, label = chip.2.clone(), images = images)
                 }
-                if move || seven_tv_badge.is_some() && show_badges.get() {
+                if move || seven_tv_badge.is_some() && show_badges() {
                     ChatBadgeView(picture = seven_tv_badge, label = String::new(), images = images)
                 }
                 text(
                     class = "chat-sender",
-                    class:painted = move || paint.get().is_some(),
+                    class:painted = painted,
+                    attr:text-fill-src = picture,
                     style:color = move || sender_color.clone(),
-                    style:background-image = move || paint.get(),
-                    style:text-shadow = move || shadow.get()
+                    style:background-image = paint.clone(),
+                    style:text-shadow = shadow
                 ) {{sender_name}}
                 if move || source_cond.is_some() {
                     text(class = "chat-source") {{source_text.clone()}}
