@@ -937,13 +937,14 @@ pub struct UpdateView {
 }
 
 /// One badge on a chat sender, as `{set}-{version}` from the IRC `badges`
-/// tag (for example `subscriber/12`, `moderator/1`). Rendered as a text chip
-/// in v1; badge images are polish.
+/// tag (for example `subscriber/12`, `moderator/1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatBadge {
     pub set: String,
     pub version: String,
+    /// The badge's picture, once downloaded; fetched like an emote's.
+    pub image: Option<u128>,
 }
 
 /// A chat sender as the UI renders them: identity, chosen color, badges.
@@ -1070,6 +1071,9 @@ pub enum ChatSegment {
         /// Typed before its target.
         before: bool,
     },
+    /// A cheer token in a message that carried bits: its cheermote, then the
+    /// amount.
+    Cheer { picture: EmotePicture, bits: u32 },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
     /// A link, by its host (the text itself stays in the raw message).
@@ -1817,6 +1821,7 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 color: Some(ChatColor::Twitch(0xff_0000)),
                 badges: vec![ChatBadge {
+                    image: None,
                     set: "moderator".to_owned(),
                     version: "1".to_owned(),
                 }],

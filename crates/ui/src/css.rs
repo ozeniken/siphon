@@ -2511,6 +2511,28 @@ pub const SHEET: &str = css!(
 .chat-emote-fallback.hidden {
     display: none;
 }
+.chat-cheer {
+    color: #979797;
+    font-weight: 700;
+}
+.chat-cheer.purple {
+    color: #9c3ee8;
+}
+.chat-cheer.green {
+    color: #1db2a5;
+}
+.chat-cheer.blue {
+    color: #0099fe;
+}
+.chat-cheer.red {
+    color: #f43021;
+}
+.chat-badge-image {
+    width: 16px;
+    height: 16px;
+    margin-right: 3px;
+    vertical-align: middle;
+}
 .chat-mention {
     color: var(--ink);
     font-weight: 700;

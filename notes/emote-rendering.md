@@ -1,8 +1,7 @@
 # Emote rendering
 
-Status: plan, written 2026-12-22. Built: the `ffzW` width and step 1 (protocol
-16). Nothing here has been profiled; budgets are starting points to measure
-against.
+Status: written and built 2026-12-22, all five steps (protocol 17). Nothing
+has been looked at on screen or profiled; budgets are starting points.
 
 ## Done means
 
@@ -13,18 +12,22 @@ against.
 - Copies of one emote animate in step.
 - A still chat costs no frames; a hidden one costs no decode or redraw.
 
-## Gaps today
+## What is left
 
-| Gap | Where |
-|---|---|
-| Stills only: every provider is asked for a static rendition | `chat/emote.rs` |
-| FFZ `animated` is an object of URLs, read as a bool | `parse_ffz_list` |
-| ZGUI decodes the first frame only | `zgui-image` |
-| Each text run and emote is a flex item, so runs do not flow | `.chat-segments` |
-| FFZ supporter effect sets (`users` map) are not loaded | `parse_ffz_global` |
-| Slide, Appear, Leave, Shake, Rotate90, NoSpace are not drawn | `app.rs` |
-| An effect animation replaces the static flip or filter | `css.rs` |
-| Modifiers reach the base emote only; FFZ's handling of overlays is unchecked | `compose` |
+- **See it.** Side by side with each provider's own client on a live channel:
+  wrapping, baseline, the size of the box before a picture lands, every effect.
+- **ZGUI is a local branch.** `animated-images` in `../zgui`, used through a
+  `[patch]` in the workspace `Cargo.toml`. Nix and CI need it pushed to the fork
+  and the `rev` bumped. Its headless playback tests are on
+  `animated-images-headless-tests`, set aside for now.
+- **Profile** dropped video frames with a busy animated chat, and a wall of
+  `ffzRainbow`.
+- One scale (2x) for every display density.
+- Playback frames are not snapped to a shared tick, and a decoded animation is
+  held whole (16 MiB cap each) rather than budgeted as a group.
+- CSS effect animations start when their element does, so copies of an effect
+  are not in step the way copies of an animated picture are.
+- Rotate90 and NoSpace are not drawn; FFZ's client draws neither.
 
 ## Model: provider-agnostic after parsing
 
@@ -33,13 +36,14 @@ order, and composes nothing:
 
 ```
 Emote { picture: {image, code, width, height, animated}, zero_width }
-Modifier { code, effects, picture? }
+Modifier { code, effects, picture?, before }
+Cheer { picture, bits }
 ```
 
-- `effects` is our own bitmask (today FFZ's bit values). Every provider's
-  modifier syntax maps into it: FFZ suffix emotes, and BTTV's prefix codes
-  (`w!`, `h!`, `v!`, …; confirm the list and behaviour before building).
-  Prefix codes precede their target, so `compose` must handle both directions.
+- `effects` is our own bitmask (FFZ's bit values, BTTV's extras above them).
+  FFZ modifiers are suffix emotes. BTTV's prefix codes (`w!` wide, `h!` `v!`
+  flips, `c!` cursed, `l!` `r!` quarter turns, `p!` party, `s!` shake, `z!` no
+  space; from its `modules/chat/index.js`) are sent with `before` set.
 - The UI stacks overlays and applies effects (`ui/src/emote.rs`), so it can
   show which modifiers were used and choose not to apply them.
 - The UI never branches on provider.
@@ -49,10 +53,10 @@ both are zero when it cannot, and the UI then lets the picture size itself.
 
 ## Assets (daemon)
 
-- Fetch the animated rendition where one exists; keep the still as fallback.
-- One scale per display density (2x now; 4x for large or high-DPI chat).
-- `MAX_EMOTE_IMAGE` is 256 KiB. Measure the size spread of popular animated
-  emotes before picking the new cap. An oversized one falls back to its still.
+- The animated rendition where one exists; `still_url` names each provider's
+  first-frame fallback for one over the cap.
+- `MAX_EMOTE_IMAGE` is 960 KiB (under `MAX_FRAME`). Across 598 animated 7TV
+  emotes from cached channel sets: median 93 KiB, p90 315, p99 765, max 1703.
 
 ## Playback (ZGUI)
 
@@ -84,25 +88,16 @@ video frames with a busy animated chat, not only chat CPU time.
 
 ## Effects
 
-- Static first, animation on top: flips and filters must be part of every
-  keyframe of a motion effect, as FFZ does with `--ffz-effect-transforms` and
-  `--ffz-effect-filters`. Compose two boxes (outer motion, inner static) if
-  ZGUI lacks `var()` in keyframes.
-- Port keyframes from FFZ's `src/modules/chat/emotes.js`, including its
-  exclusions (Rotate with Slide, Appear with Leave). Slide scrolls the picture
-  as a background and needs ZGUI support or a clipped pair of images.
-- A CSS filter costs an offscreen group per emote. Measure a wall of
-  `ffzRainbow`; a per-sprite colour matrix in ZGUI is the fix if it hurts.
-- Load FFZ's supporter sets per sender, the way personal emotes are scoped.
-- Check against FFZ whether effects also apply to overlays.
-
-## Order
-
-1. ~~Protocol shape, dimensions, composition in the UI.~~ Done.
-2. Inline layout.
-3. ZGUI decode and playback, then animated assets (including the FFZ parser).
-4. Effect composition, the missing effects, supporter sets, BTTV prefixes.
-5. Badge images, cheermotes.
+- The base emote sits in two wrappers: the outer one carries flips, quarter
+  turns, rainbow and party; the inner one a single motion and the still filter;
+  so none replaces another. Overlays get no effects, as in FFZ.
+- A later motion replaces an earlier one, as in FFZ's `emotes.js`: appear,
+  leave, rotate, shake, jam, bounce. Slide excludes rotate. Slide is a clipped
+  pair of pictures.
+- FFZ's supporter sets (the global payload's `users` map, by login) are merged
+  into that chatter's personal emotes.
+- Badges and cheermotes come from Twitch GQL (`chat/twitch_art.rs`) and are
+  cached like emote pictures. They ignore the third-party switch.
 
 ## Checks
 

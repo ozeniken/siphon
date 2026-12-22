@@ -220,6 +220,7 @@ pub enum JobDone {
     ChatEmotesLoaded(u64, Generation, Box<crate::chat::emote::LoadedSets>),
     /// The global third-party emote set load finished.
     ChatGlobalEmotesLoaded(Box<crate::chat::emote::LoadedSets>),
+    ChatArtLoaded(Option<u64>, Option<Box<crate::chat::twitch_art::TwitchArt>>),
     /// A room's pin snapshot fetch finished.
     ChatPinSnapshot(u64, Option<Box<siphon_shared::riffle::PinnedChatView>>),
     /// A pin mutation finished; the error rides along for the composer notice.
@@ -1272,6 +1273,7 @@ impl App {
             JobDone::ChatEmotesLoaded(channel, generation, sets) => {
                 self.on_chat_emotes_loaded(channel, generation, *sets);
             }
+            JobDone::ChatArtLoaded(channel, art) => self.on_chat_art_loaded(channel, art),
             JobDone::ChatGlobalEmotesLoaded(sets) => {
                 self.on_chat_global_emotes_loaded(*sets);
             }

@@ -4927,6 +4927,9 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     };
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    for badge in &msg.sender.badges {
+        mix(&badge.image.unwrap_or(0).to_le_bytes());
+    }
     for segment in &msg.segments {
         match segment {
             ChatSegment::Text(text) => {
@@ -4956,6 +4959,11 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                     .as_ref()
                     .map_or(0, |picture| picture.image)
                     .to_le_bytes());
+            }
+            ChatSegment::Cheer { picture, bits } => {
+                mix(b"c");
+                mix(&picture.image.to_le_bytes());
+                mix(&bits.to_le_bytes());
             }
             ChatSegment::Mention { login, .. } => {
                 mix(b"m");
@@ -5904,10 +5912,16 @@ fn ChatMessageRow(
             truncate(&reply.body, 64)
         )
     });
-    let chips: Vec<(usize, String)> = badges
+    // A badge draws its picture, or its text chip until that arrives.
+    let chips: Vec<(usize, Option<u128>, String)> = badges
         .iter()
-        .filter_map(|badge| badge_chip(&badge.set).map(str::to_owned))
+        .filter_map(|badge| {
+            let label = badge_chip(&badge.set);
+            (label.is_some() || badge.image.is_some())
+                .then(|| (badge.image, label.unwrap_or_default().to_owned()))
+        })
         .enumerate()
+        .map(|(index, (image, label))| (index, image, label))
         .collect();
     let reply_cond = reply_text.clone();
     let kind_cond = kind_text.clone();
@@ -5972,8 +5986,8 @@ fn ChatMessageRow(
                 if move || kind_cond.is_some() {
                     text(class = "chat-kind") {{kind_text.as_ref().map_or_else(String::new, Clone::clone)}}
                 }
-                for chip in move || chips.clone(), key = |chip: &(usize, String)| chip.0 {
-                    text(class = "chat-badge") {{chip.1.clone()}}
+                for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String)| chip.0 {
+                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), images = images)
                 }
                 text(
                     class = "chat-sender",
@@ -6036,6 +6050,22 @@ fn ChatMessageRow(
                 }
             }
         }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatBadgeView(
+    picture: Option<u128>,
+    label: String,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    let source = move || picture.and_then(|id| images.with(|map| map.get(&id).cloned()));
+    let loaded = move || picture.is_some_and(|id| images.with(|map| map.contains_key(&id)));
+    let unlabelled = label.is_empty();
+    view! {
+        image(class = "chat-badge-image", class:hidden = move || !loaded(), src = source)
+        text(class = "chat-badge", class:hidden = move || unlabelled || loaded()) {{label}}
     }
 }
 
@@ -6264,6 +6294,13 @@ const fn plain_class(segment: &ChatSegment) -> &'static str {
     match segment {
         ChatSegment::Mention { .. } => "chat-mention",
         ChatSegment::Link { .. } => "chat-link",
+        ChatSegment::Cheer { bits, .. } => match *bits {
+            10_000.. => "chat-cheer red",
+            5000.. => "chat-cheer blue",
+            1000.. => "chat-cheer green",
+            100.. => "chat-cheer purple",
+            _ => "chat-cheer",
+        },
         _ => "",
     }
 }
@@ -6276,6 +6313,7 @@ fn plain_text(segment: &ChatSegment) -> String {
         ChatSegment::Link { host } => host.clone(),
         ChatSegment::Emote { picture, .. } => picture.code.clone(),
         ChatSegment::Modifier { code, .. } => code.clone(),
+        ChatSegment::Cheer { bits, .. } => bits.to_string(),
     }
 }
 

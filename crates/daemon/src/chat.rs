@@ -44,6 +44,7 @@ pub mod bttv;
 pub mod emote;
 pub mod events;
 pub mod irc;
+pub mod twitch_art;
 
 /// The emote image cache: downloaded once under `emotes/img/`, served by
 /// content id like avatars.
@@ -57,6 +58,8 @@ pub fn url() -> String {
 
 /// The chat subsystem's state, owned by `App` as one field.
 pub struct ChatState {
+    /// Whether the global badges and cheermotes are loaded or loading.
+    art_requested: bool,
     pub socket: ChatSocket,
     /// Superseded connect jobs are ignored by epoch.
     pub epoch: Generation,
@@ -140,6 +143,7 @@ impl SendGate {
 impl ChatState {
     pub fn new(account_login: Option<String>, account_id: u64) -> Self {
         Self {
+            art_requested: false,
             socket: ChatSocket::Down {
                 retry_at: Instant::now(),
                 attempt: 0,
@@ -265,6 +269,23 @@ pub struct ChatMsg {
 }
 
 impl ChatMsg {
+    /// The badge and cheermote pictures this message draws.
+    fn art_urls(&self, room: &emote::RoomEmotes, global: &emote::GlobalEmotes) -> Vec<String> {
+        let badges = self.sender.badges.iter().filter_map(|badge| {
+            twitch_art::badge_url(&room.twitch, &global.twitch, &badge.set, &badge.version).cloned()
+        });
+        let cheers = self
+            .bits
+            .is_some()
+            .then(|| self.text.split_whitespace())
+            .into_iter()
+            .flatten()
+            .filter_map(|token| {
+                twitch_art::cheer(&room.twitch, &global.twitch, token).map(|(url, _)| url)
+            });
+        badges.chain(cheers).collect()
+    }
+
     /// The protocol view, segments resolved against the image ids that have
     /// landed so far.
     #[must_use]
@@ -277,25 +298,36 @@ impl ChatMsg {
         personal: Option<&HashMap<String, emote::EmoteDef>>,
         third_party_on: bool,
     ) -> ChatMessageView {
+        let mut sender = self.sender.clone();
+        for badge in &mut sender.badges {
+            badge.image =
+                twitch_art::badge_url(&room.twitch, &global.twitch, &badge.set, &badge.version)
+                    .and_then(|url| images.get(url))
+                    .map(|image| image.id);
+        }
+        let mut segments = emote::build_segments(
+            &self.text,
+            &self.twitch,
+            self.reply
+                .as_ref()
+                .map(|reply| reply.sender_display_name.as_str()),
+            images,
+            room,
+            global,
+            personal,
+            third_party_on,
+        );
+        if self.bits.is_some() {
+            segments = twitch_art::apply_cheers(segments, &room.twitch, &global.twitch, images);
+        }
         ChatMessageView {
             channel,
             id: self.id.clone(),
-            sender: self.sender.clone(),
+            sender,
             sent_at_ms: self.sent_at_ms,
             kind: self.kind.clone(),
             text: self.text.clone(),
-            segments: emote::build_segments(
-                &self.text,
-                &self.twitch,
-                self.reply
-                    .as_ref()
-                    .map(|reply| reply.sender_display_name.as_str()),
-                images,
-                room,
-                global,
-                personal,
-                third_party_on,
-            ),
+            segments,
             reply: self.reply.clone(),
             bits: self.bits,
             first_msg: self.first_msg,
@@ -469,6 +501,9 @@ impl App {
             };
             self.chat.rooms.insert(*channel, Room::new(status));
             self.publish_room_state(*channel);
+            if !over_limit {
+                self.load_twitch_art(*channel);
+            }
             if self.config.chat_third_party_emotes && !over_limit {
                 self.start_room_emote_loads(*channel);
             }
@@ -884,16 +919,20 @@ impl App {
                             let sender_personal = personal.for_owner(msg.sender.id);
                             msg.twitch.iter().any(|(_, _, emote_id)| {
                                 emote::twitch_image_url(emote_id) == image_url
-                            }) || (third_party_on
-                                && msg.text.split_whitespace().any(|token| {
-                                    emote::resolve_third_party(
-                                        token,
-                                        &room.emotes,
-                                        globals,
-                                        sender_personal,
-                                    )
-                                    .is_some_and(|def| def.url == image_url)
-                                }))
+                            }) || msg
+                                .art_urls(&room.emotes, globals)
+                                .iter()
+                                .any(|url| url == image_url)
+                                || (third_party_on
+                                    && msg.text.split_whitespace().any(|token| {
+                                        emote::resolve_third_party(
+                                            token,
+                                            &room.emotes,
+                                            globals,
+                                            sender_personal,
+                                        )
+                                        .is_some_and(|def| def.url == image_url)
+                                    }))
                         })
                     })
                     .cloned()
@@ -924,6 +963,53 @@ impl App {
             let sets = emote::load_global_sets(&client).await;
             JobDone::ChatGlobalEmotesLoaded(Box::new(sets))
         });
+    }
+
+    /// Loads a room's badges and cheermotes, and the global ones once. Twitch's
+    /// own, so the third-party switch leaves them alone.
+    #[allow(
+        clippy::large_futures,
+        reason = "a cold set-loading job; the future is awaited once in a detached job"
+    )]
+    fn load_twitch_art(&mut self, channel: u64) {
+        if !self.chat.art_requested {
+            self.chat.art_requested = true;
+            let client = Rc::clone(&self.client);
+            self.spawn_job(async move {
+                JobDone::ChatArtLoaded(None, twitch_art::load(&client, None).await.map(Box::new))
+            });
+        }
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let art = twitch_art::load(&client, Some(channel)).await;
+            JobDone::ChatArtLoaded(Some(channel), art.map(Box::new))
+        });
+    }
+
+    /// Badges and cheermotes landed, global (`None`) or one room's.
+    pub(crate) fn on_chat_art_loaded(
+        &mut self,
+        channel: Option<u64>,
+        art: Option<Box<twitch_art::TwitchArt>>,
+    ) {
+        let Some(art) = art else {
+            // The global set is asked for again by the next room to join.
+            self.chat.art_requested &= channel.is_some();
+            return;
+        };
+        let channels: Vec<u64> = if let Some(channel) = channel {
+            let Some(room) = self.chat.rooms.get_mut(&channel) else {
+                return;
+            };
+            room.emotes.twitch = *art;
+            vec![channel]
+        } else {
+            self.chat.globals.twitch = *art;
+            self.chat.rooms.keys().copied().collect()
+        };
+        for channel in channels {
+            self.republish_room_ring(channel);
+        }
     }
 
     /// Starts one room's set loads, generation-tagged so a parted room's
@@ -987,6 +1073,13 @@ impl App {
                             urls.push(def.url.clone());
                         }
                     }
+                }
+            }
+        }
+        if let Some(room) = self.chat.rooms.get(&channel) {
+            for msg in room.messages.values() {
+                if only_sender.is_none_or(|owner| msg.sender.id == owner) {
+                    urls.extend(msg.art_urls(&room.emotes, &self.chat.globals));
                 }
             }
         }
@@ -2741,6 +2834,12 @@ impl App {
             let image_url = emote::twitch_image_url(emote_id);
             self.kick_emote_image(&image_url);
         }
+        let art: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
+            msg.art_urls(&room.emotes, &self.chat.globals)
+        });
+        for image_url in art {
+            self.kick_emote_image(&image_url);
+        }
         self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
         if self.config.chat_third_party_emotes {
             let sender_personal = self.chat.personal.for_owner(msg.sender.id);
@@ -2959,6 +3058,7 @@ fn hermes_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
         list.iter()
             .filter_map(|badge| {
                 badge["id"].as_str().map(|set| ChatBadge {
+                    image: None,
                     set: set.to_owned(),
                     version: badge["version"].as_str().unwrap_or_default().to_owned(),
                 })
@@ -2984,8 +3084,13 @@ fn snapshot_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
                         let version = parts.next().unwrap_or_default();
                         Some((set.to_owned(), version.to_owned()))
                     }) {
-                        Some((set, version)) => ChatBadge { set, version },
+                        Some((set, version)) => ChatBadge {
+                            set,
+                            version,
+                            image: None,
+                        },
                         None => ChatBadge {
+                            image: None,
                             set: raw.to_owned(),
                             version: badge["version"].as_str().unwrap_or_default().to_owned(),
                         },
@@ -3672,6 +3777,7 @@ mod tests {
         assert_eq!(
             badges,
             [ChatBadge {
+                image: None,
                 set: "partner".to_owned(),
                 version: "1".to_owned()
             }]

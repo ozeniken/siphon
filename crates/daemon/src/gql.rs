@@ -497,6 +497,12 @@ impl GqlUser {
     }
 }
 
+/// One signed-out query as the web client.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn post_anonymous(client: &Client, body: &[u8]) -> Result<Vec<u8>, GqlError> {
+    post(client, DEFAULT_CLIENT_ID, body).await
+}
+
 fn configured_client_id(configured: Option<&str>) -> &str {
     configured.unwrap_or(DEFAULT_CLIENT_ID)
 }

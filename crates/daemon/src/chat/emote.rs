@@ -33,6 +33,7 @@ use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 
+use crate::chat::twitch_art::TwitchArt;
 use crate::http::Client;
 
 /// The global emote sets, loaded once for every room.
@@ -44,6 +45,8 @@ pub struct GlobalEmotes {
     pub seven_tv_loaded: bool,
     pub bttv_loaded: bool,
     pub ffz_loaded: bool,
+    /// Twitch's global badges and cheermotes.
+    pub twitch: TwitchArt,
     /// FFZ's supporter effect sets, by the login that may use them.
     pub ffz_supporters: HashMap<String, HashMap<String, EmoteDef>>,
     /// Priority-resolved lookup table (FFZ > BTTV > 7TV); one hash lookup
@@ -73,6 +76,8 @@ impl GlobalEmotes {
 /// One room's third-party emote sets, by provider, plus which have landed.
 #[derive(Debug, Default)]
 pub struct RoomEmotes {
+    /// The channel's own badges and cheermotes.
+    pub twitch: TwitchArt,
     pub seven_tv_channel: HashMap<String, EmoteDef>,
     /// The 7TV emote-set id behind `seven_tv_channel`, for `EventAPI`
     /// subscriptions (`emote_set.update` by object id).
@@ -382,7 +387,7 @@ pub struct CachedImage {
 }
 
 impl CachedImage {
-    fn picture(self, code: &str, animated: bool) -> EmotePicture {
+    pub(super) fn picture(self, code: &str, animated: bool) -> EmotePicture {
         EmotePicture {
             image: self.id,
             code: code.to_owned(),
@@ -706,7 +711,7 @@ async fn fetch_json(client: &Client, url: &str) -> Option<Value> {
 /// One provider set's load: a still-fresh disk cache wins; otherwise fetch,
 /// cache, and fall back to whatever the disk holds when the fetch fails.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn load_provider_set<Fut>(key: &str, provider: &str, fetch: Fut) -> Option<Value>
+pub(super) async fn load_provider_set<Fut>(key: &str, provider: &str, fetch: Fut) -> Option<Value>
 where
     Fut: Future<Output = Option<Value>>,
 {
@@ -1327,7 +1332,9 @@ mod tests {
             .iter()
             .map(|segment| match segment {
                 ChatSegment::Text(text) => text.clone(),
-                ChatSegment::Emote { picture, .. } => picture.code.clone(),
+                ChatSegment::Emote { picture, .. } | ChatSegment::Cheer { picture, .. } => {
+                    picture.code.clone()
+                }
                 ChatSegment::Modifier { code, .. } => code.clone(),
                 ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
                 ChatSegment::Link { host } => host.clone(),

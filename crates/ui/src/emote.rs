@@ -97,6 +97,11 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
                     );
                 }
             }
+            // The cheermote, then its amount as coloured text.
+            ChatSegment::Cheer { picture, bits } => {
+                pieces.push(Piece::emote(picture.clone()));
+                pieces.push(Piece::Plain(ChatSegment::Cheer { picture, bits }));
+            }
             plain => pieces.push(Piece::Plain(plain)),
         }
     }

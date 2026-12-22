@@ -24,6 +24,7 @@ use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
@@ -1126,9 +1127,11 @@ impl UiState {
         for room in &state.chat_rooms {
             for message in &room.recent {
                 self.ensure_emotes_in(&message.segments);
+                self.ensure_badges(&message.sender);
             }
             if let Some(pinned) = &room.pinned {
                 self.ensure_emotes_in(&pinned.message.segments);
+                self.ensure_badges(&pinned.message.sender);
             }
         }
         sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
@@ -1229,12 +1232,20 @@ impl UiState {
         self.avatars.set(Rc::new(avatars));
     }
 
+    /// As [`Self::ensure_emotes_in`], for a sender's badge pictures.
+    fn ensure_badges(&self, sender: &ChatUserView) {
+        for image in sender.badges.iter().filter_map(|badge| badge.image) {
+            self.ensure_emote(image);
+        }
+    }
+
     /// Makes sure every emote image in these segments is cached or asked
     /// for, once per id (the avatar self-heal semantics: a failed fetch is
     /// forgotten, so the next publish carrying the id asks again).
     fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
         for segment in segments {
             if let ChatSegment::Emote { picture, .. }
+            | ChatSegment::Cheer { picture, .. }
             | ChatSegment::Modifier {
                 picture: Some(picture),
                 ..
@@ -1314,6 +1325,7 @@ impl UiState {
         const RING_CAP: usize = 200;
 
         self.ensure_emotes_in(&message.segments);
+        self.ensure_badges(&message.sender);
         let channel = message.channel;
         self.upsert_chat_room(channel, |room| {
             if let Some(existing) = room.recent.iter_mut().find(|m| m.id == message.id) {
@@ -1501,6 +1513,7 @@ impl UiState {
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
                     self.ensure_emotes_in(&pinned.message.segments);
+                    self.ensure_badges(&pinned.message.sender);
                 }
                 self.upsert_chat_room(channel, |room| room.pinned = pinned);
             }
@@ -1917,7 +1930,7 @@ mod tests {
         ChatMessageView {
             channel,
             id: id.to_owned(),
-            sender: siphon_shared::riffle::ChatUserView {
+            sender: ChatUserView {
                 id: 1,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),

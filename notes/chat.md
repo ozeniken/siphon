@@ -17,7 +17,6 @@ composer. Deviations from the plan as written:
   BTTV set on channel events. Both refetch whole on dispatch and
   republish the ring (incremental ChangeMap application is a later
   optimization). Sets still load on join with the 1 h disk cache.
-- Badge images are not done: badges render as text chips (v1 as planned).
 - Polls are display-only and have no join snapshot (the accepted gap
   below); a running poll surfaces on its next Hermes update.
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
@@ -402,8 +401,7 @@ Providers (concrete structs, no trait — the established chat design):
 
 - **Twitch**: no fetch for ranges; images at
   `static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/2.0` (`default` is
-  the animation when the emote has one). Cheermotes (`bits` tag + `cheer100`
-  tokens) render as text in v1.
+  the animation when the emote has one). Cheermotes are drawn from the pictures below.
 - **7TV**: all REST reads use the current v4 GraphQL API
   (`POST https://api.7tv.app/v4/gql`, no auth; the v3 REST API is
   maintenance mode). `emoteSets.global` for the global set;
@@ -460,11 +458,10 @@ than copying it. The daemon asks for each provider's animated rendition; one
 over the cap falls back to the first-frame rendition (`emote::still_url`).
 ZGUI plays the frames (see `emote-rendering.md`).
 
-Badges: v1 parses the `badges` tag into typed `{set, version}` pairs and the
-UI renders known sets as small text chips (broadcaster/moderator/vip/
-subscriber/…), unknown sets omitted. Badge *images* (the web client's GQL
-badge queries — `ChatList_Badges`/`GlobalBadges` in the public persisted-query
-catalog — cached like emote images) are phase 7 polish.
+Badges: the `badges` tag parses into `{set, version}` pairs. The daemon adds
+each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
+the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
+`user.cheer`) become `Cheer` segments in messages that carried bits.
 
 ### 7TV Paints (investigated 2026-12-15; not implemented)
 
