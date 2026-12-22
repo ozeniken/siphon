@@ -5044,12 +5044,6 @@ fn badge_chip(set: &str) -> Option<&'static str> {
     }
 }
 
-/// `HH:MM` (UTC) for a ms-epoch timestamp.
-fn fmt_clock(ms: i64) -> String {
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
-}
-
 /// Truncates to `n` chars with an ellipsis.
 fn truncate(text: &str, n: usize) -> String {
     if text.chars().count() <= n {
@@ -5468,7 +5462,7 @@ fn ChatPinCardBody(
             }
             if move || pinned.get().is_some_and(|pinned| pinned.ends_at_ms.is_some()) {
                 text(class = "pin-expiry") {{move || pinned.get().and_then(|pinned| pinned.ends_at_ms).map_or_else(String::new, |ends| {
-                    format!("until {}", fmt_clock(ends))
+                    format!("until {}", crate::format::clock(ends))
                 })}}
             }
         }
@@ -6045,7 +6039,7 @@ fn ChatMessageRow(
             }
             row(class = "chat-msg-line") {
                 if move || show_ts.get() {
-                    text(class = "chat-time") {{fmt_clock(sent)}}
+                    text(class = "chat-time") {{crate::format::clock(sent)}}
                 }
                 if move || kind_cond.is_some() {
                     text(class = "chat-kind") {{kind_text.as_ref().map_or_else(String::new, Clone::clone)}}

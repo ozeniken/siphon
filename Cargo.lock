@@ -4787,6 +4787,7 @@ dependencies = [
  "flate2",
  "fontique",
  "kanal",
+ "libc",
  "libplacebo-sys",
  "pollster",
  "raw-window-handle",
