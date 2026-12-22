@@ -2249,20 +2249,19 @@ pub const SHEET: &str = css!(
 .chat-msg.action .chat-sender {
     font-style: italic;
 }
+/* One inline flow: the name, badges, words and emotes wrap as a paragraph. */
 .chat-msg-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px;
+    display: block;
     font-size: 12.5px;
     line-height: 1.35;
 }
 .chat-time {
     color: var(--ink-3);
     font-size: 10.5px;
-    margin-right: 2px;
+    margin-right: 4px;
 }
 .chat-kind {
+    margin-right: 4px;
     color: var(--ink-3);
     font-size: 10px;
     font-weight: 700;
@@ -2276,42 +2275,49 @@ pub const SHEET: &str = css!(
     background-color: var(--ink-3);
     border-radius: 3px;
     padding: 1px 4px;
+    margin-right: 4px;
 }
 .chat-sender {
     font-weight: 700;
 }
 .chat-source {
+    margin-left: 4px;
     color: var(--ink-3);
     font-size: 11px;
 }
 .chat-colon {
     color: var(--ink-3);
-    margin-right: 2px;
+    margin-right: 4px;
 }
 .chat-segments {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 1px;
+    display: inline;
 }
 .chat-seg {
-    display: inline-flex;
-    align-items: center;
+    display: inline;
 }
 .chat-emote {
+    display: block;
     height: 26px;
     width: auto;
     object-fit: contain;
-    vertical-align: middle;
 }
 .chat-emote.fx-wide {
     object-fit: fill;
 }
+/* The emote's box has its final size before the picture arrives. */
 .emote-stack {
     position: relative;
-    display: inline-flex;
-    align-items: center;
+    display: inline-block;
+    vertical-align: middle;
     height: 26px;
+}
+.chat-emote-fallback {
+    font-size: 10px;
+    white-space: nowrap;
+    color: var(--ink-3);
+}
+.emote-stack .chat-emote.zw + .chat-emote-fallback {
+    display: none;
 }
 .emote-stack .chat-emote {
     height: 26px;
@@ -2454,13 +2460,11 @@ pub const SHEET: &str = css!(
     background-color: var(--dark-3);
 }
 .pin-body {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 3px;
+    display: block;
     font-size: 12.5px;
 }
 .pin-sender {
+    margin-right: 4px;
     font-weight: 700;
 }
 .pin-expiry {

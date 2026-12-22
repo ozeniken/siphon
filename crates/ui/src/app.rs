@@ -6036,7 +6036,7 @@ fn ChatSegments(
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
     view! {
-        row(class = "chat-segments") {
+        box(class = "chat-segments") {
             for item in move || compose(segments.get()).into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, Piece)| item.0 {
                 ChatPieceView(piece = item.1.clone(), images = images)
             }
@@ -6150,18 +6150,18 @@ fn ChatPieceView(
                     text(class = plain_class(&segment)) {{plain_text(&segment)}}
                 }
             },
-            Piece::Emote { base, effects, overlays } => view! {
-                box(class = "emote-stack") {
-                    box(class = "chat-seg") {
+            Piece::Emote { base, effects, overlays } => {
+                let stack_width = emote_width(base.width, base.height, effects & FFZ_EFFECT_GROW_X != 0)
+                    .map(|width| format!("{width}px"));
+                view! {
+                    box(class = "emote-stack", style:width = move || stack_width.clone()) {
                         ChatEmoteView(picture = base, zero_width = false, effects = effects, images = images)
-                    }
-                    for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
-                        box(class = "chat-seg") {
+                        for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
                             ChatEmoteView(picture = item.1.clone(), zero_width = true, effects = 0, images = images)
                         }
                     }
                 }
-            },
+            }
         } }
     }
 }

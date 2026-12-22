@@ -8,6 +8,15 @@ members = [
 ]
 resolver = "2"
 
+# The animated-image work is on the local `animated-images` branch of the fork
+# and is not pushed yet, so it builds from a checkout beside this one. Nix and CI
+# need it pushed and the `rev` in crates/ui/Cargo.toml bumped, and this removed.
+[patch."https://github.com/sheoiken/zgui"]
+zgui = { path = "../zgui/crates/zgui" }
+zgui-ui = { path = "../zgui/crates/zgui-ui" }
+zgui-ui-tokens = { path = "../zgui/crates/zgui-ui-tokens" }
+zgui-render-wgpu = { path = "../zgui/crates/zgui-render-wgpu" }
+
 [workspace.package]
 version = "0.5.1"
 license = "MIT OR Apache-2.0"
