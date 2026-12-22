@@ -524,6 +524,7 @@ impl App {
                     .await;
                 self.start_pin_snapshot(*channel);
                 self.start_history(*channel);
+                self.spawn_points_context(*channel);
                 self.start_prediction_snapshot(*channel);
             }
         }

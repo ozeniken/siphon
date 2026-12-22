@@ -76,7 +76,8 @@ pub struct StreakRow {
 /// `Config.watchpoints`): balance, the last streak reads, credited
 /// slots, farm stickiness and in-flight dedupe sets.
 pub struct Watchpoints {
-    balance: Option<u64>,
+    /// Each channel has its own points.
+    balances: HashMap<u64, u64>,
     rows: HashMap<u64, StreakRow>,
     due: HashSet<u64>,
     slots: HashMap<u64, Slot>,
@@ -92,7 +93,7 @@ pub struct Watchpoints {
 impl Default for Watchpoints {
     fn default() -> Self {
         Self {
-            balance: None,
+            balances: HashMap::new(),
             rows: HashMap::new(),
             due: HashSet::new(),
             slots: HashMap::new(),
@@ -108,12 +109,6 @@ impl Default for Watchpoints {
 }
 
 impl Watchpoints {
-    /// The account balance as last read or pushed.
-    #[must_use]
-    pub const fn balance(&self) -> Option<u64> {
-        self.balance
-    }
-
     /// When the next cycle is due, for the loop's deadline computation.
     #[must_use]
     pub const fn next_cycle(&self) -> Instant {
@@ -951,7 +946,7 @@ impl App {
                 return;
             }
         };
-        self.set_balance(context.balance);
+        self.set_balance(channel_id, context.balance);
         match &context.claim_id {
             Some(claim_id) => {
                 self.watchpoints.claim_channels.insert(channel_id);
@@ -1010,7 +1005,7 @@ impl App {
             .map_or_else(|| channel_id.to_string(), |detail| detail.login.clone());
         match result {
             Ok(outcome) => {
-                self.set_balance(outcome.current);
+                self.set_balance(channel_id, outcome.current);
                 if let Some(claim_id) = claim_id {
                     let claimed = &mut self.config.watchpoints.claimed;
                     if !claimed.contains(&claim_id) {
@@ -1049,8 +1044,10 @@ impl App {
             .or_else(|| num_field(&pubsub["channel"], &["id"]));
         match kind {
             "points-earned" => {
-                if let Some(balance) = num_field(pubsub, &["balance", "currentPoints"]) {
-                    self.set_balance(balance);
+                if let Some(channel_id) = channel_id
+                    && let Some(balance) = num_field(pubsub, &["balance", "currentPoints"])
+                {
+                    self.set_balance(channel_id, balance);
                 }
                 let reason =
                     str_field(pubsub, &["reason", "eventType", "event_type"]).unwrap_or_default();
@@ -1152,10 +1149,9 @@ impl App {
         self.sync_points_detail(channel_id);
     }
 
-    fn set_balance(&mut self, balance: u64) {
-        if self.watchpoints.balance != Some(balance) {
-            self.watchpoints.balance = Some(balance);
-            self.bus.publish(Update::PointsBalance(Some(balance)));
+    fn set_balance(&mut self, channel_id: u64, balance: u64) {
+        if self.watchpoints.balances.insert(channel_id, balance) != Some(balance) {
+            self.sync_points_detail(channel_id);
         }
     }
 
@@ -1167,6 +1163,7 @@ impl App {
         let due = self.watchpoints.due.contains(&channel_id);
         let credited = self.watchpoints.slots.contains_key(&channel_id);
         let claim = self.watchpoints.claim_channels.contains(&channel_id);
+        let balance = self.watchpoints.balances.get(&channel_id).copied();
         let config = self.channel_config(channel_id);
         let Some(detail) = self.channels_state.by_id.get_mut(&channel_id) else {
             return;
@@ -1175,6 +1172,7 @@ impl App {
             && detail.points_due == due
             && detail.points_credited == credited
             && detail.points_claim == claim
+            && detail.points_balance == balance
         {
             return;
         }
@@ -1182,6 +1180,7 @@ impl App {
         detail.points_due = due;
         detail.points_credited = credited;
         detail.points_claim = claim;
+        detail.points_balance = balance;
         let view = detail.view(config.as_ref());
         self.bus.publish(Update::ChannelUpsert(Box::new(view)));
     }

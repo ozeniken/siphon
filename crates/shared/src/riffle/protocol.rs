@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 18; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 19; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -775,6 +775,8 @@ pub struct PointsChannelView {
     pub credited: bool,
     /// A bonus chest is available to claim on this channel.
     pub claim_available: bool,
+    /// The account's points on this channel, when the daemon has read them.
+    pub balance: Option<u64>,
 }
 
 /// Lifecycle of a pipeline's scheduler.
@@ -1312,11 +1314,6 @@ pub struct Snapshot {
     /// auth surface yet) still parses as signed out.
     #[serde(default)]
     pub auth: AuthView,
-    /// The account's channel-points balance, when the daemon has read
-    /// one (a context read, a claim, or a points push). `None` while
-    /// signed out or before the first read lands.
-    #[serde(default)]
-    pub points_balance: Option<u64>,
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
     #[serde(default)]
@@ -1376,8 +1373,6 @@ pub enum Update {
     /// The login state moved: enrollment started/progressed/finished, or
     /// the credential stopped working.
     Auth(AuthView),
-    /// The account points balance moved.
-    PointsBalance(Option<u64>),
     /// One chat message in one room, upserted by `(channel, id)`: an enrich
     /// republish or a deletion replaces the row in place.
     ChatMessage(Box<ChatMessageView>),

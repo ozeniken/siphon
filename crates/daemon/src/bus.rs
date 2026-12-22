@@ -163,7 +163,6 @@ enum Key {
     Downloader,
     Error,
     Update,
-    PointsBalance,
     ChatMessage(u64, String),
     ChatPin(u64),
     ChatPrediction(u64),
@@ -189,7 +188,6 @@ impl Key {
             Update::Downloader(_) => Some(Self::Downloader),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
-            Update::PointsBalance(_) => Some(Self::PointsBalance),
             Update::ChatMessage(message) => {
                 Some(Self::ChatMessage(message.channel, message.id.clone()))
             }

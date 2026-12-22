@@ -2540,7 +2540,6 @@ fn ChannelRow(
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "No title".to_owned())
     });
-    let points_balance = state.points_balance;
     let meta = Signal::derive_local(move || {
         if let Some(error) = error.get() {
             return error;
@@ -2557,7 +2556,7 @@ fn ChannelRow(
                 if let Some(viewers) = c.viewers {
                     parts.push(format!("{} viewers", format_count(viewers)));
                 }
-                if let Some(balance) = points_balance.get() {
+                if let Some(balance) = c.points.and_then(|points| points.balance) {
                     parts.push(format!("{} pts", format_balance(balance)));
                 }
                 if let Some(points) = c.points
@@ -3832,7 +3831,6 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             .filter(|id| members.contains(id))
             .or_else(|| members.first().copied())
     });
-    let points_balance = state.points_balance;
     let active_points = Signal::derive_local(move || {
         let id = active_chat.get()?;
         channels
@@ -3843,7 +3841,9 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
     let active_streak =
         Signal::derive_local(move || active_points.get().and_then(|points| points.streak_value));
-    let balance_label = Signal::derive_local(move || points_balance.get().map(format_balance));
+    let balance =
+        Signal::derive_local(move || active_points.get().and_then(|points| points.balance));
+    let balance_label = Signal::derive_local(move || balance.get().map(format_balance));
     let images = state.emote_images;
     let room = active_room_signal(state.chat_rooms, active_chat);
     let points_icon = Signal::derive_local(move || {
@@ -4284,10 +4284,10 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         }
                     }
                     row(class = "points-bar") {
-                        if move || points_balance.get().is_none() {
+                        if move || balance.get().is_none() {
                             text(class = "pb-guest") {"Points are not tracked yet."}
                         }
-                        if move || points_balance.get().is_some() {
+                        if move || balance.get().is_some() {
                             image(
                                 class = "pb-icon",
                                 class:hidden = move || points_icon.get().is_none(),
@@ -4298,7 +4298,7 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         if move || active_streak.get().is_some() {
                             text(class = "pb-streak") {{move || format!("🔥 {}", active_streak.get().unwrap_or_default())}}
                         }
-                        if move || points_balance.get().is_some() {
+                        if move || balance.get().is_some() {
                             text(class = "pb-earning") {
                                 {move || if active_points.get().is_some_and(|points| points.credited) { "Earning" } else { "Not earning" }}
                             }
@@ -5559,7 +5559,16 @@ fn ChatBetForm(
 ) -> impl IntoView {
     let wall = view.wall.clone();
     let intents = Rc::clone(&view.intents);
-    let balance = state.points_balance;
+    // The points of the channel whose prediction this is.
+    let channels = state.channels;
+    let balance = Signal::derive_local(move || {
+        let id = room.get()?.channel;
+        channels
+            .get()
+            .iter()
+            .find(|row| row.with(|channel| channel.id) == id)?
+            .with(|channel| channel.points?.balance)
+    });
     let bet_amount_sig = wall.bet_amount;
     let place: Rc<dyn Fn()> = {
         let wall = wall.clone();
@@ -6155,6 +6164,9 @@ fn ChatEmoteView(
     let px = |length: Option<f32>| length.map(|length| format!("{length}px"));
     let width = size.map(|size| size.0);
     let height = size.map(|size| size.1);
+    // A picture's own proportions beat an explicit width and height in ZGUI's
+    // layout, so a stretched one has to state its ratio.
+    let ratio = move || size.map(|size| format!("{} / {}", size.0, size.1));
     // FFZ slides a 32px-wide emote once in half a second.
     let slide_time = width.map(|width| 0.5 * width / 32.0);
     let motion = motion_class(effects);
@@ -6172,8 +6184,8 @@ fn ChatEmoteView(
                 if move || slide {
                     box(class = "fx-slide", style:width = move || px(width)) {
                         box(class = "fx-track", style:animation-duration = move || slide_time.map(|seconds| format!("{seconds}s"))) {
-                            image(class = "chat-emote fx-wide", style:width = move || px(width), src = source)
-                            image(class = "chat-emote fx-wide", style:width = move || px(width), src = source)
+                            image(class = "chat-emote fx-wide", style:width = move || px(width), style:aspect-ratio = ratio, src = source)
+                            image(class = "chat-emote fx-wide", style:width = move || px(width), style:aspect-ratio = ratio, src = source)
                         }
                     }
                 } else {
@@ -6182,6 +6194,7 @@ fn ChatEmoteView(
                         class:fx-wide = move || wide,
                         style:width = move || px(width),
                         style:height = move || px(height),
+                        style:aspect-ratio = ratio,
                         src = source
                     )
                 }

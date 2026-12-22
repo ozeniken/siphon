@@ -1814,7 +1814,6 @@ impl App {
             error: self.error.clone(),
             update: self.updates.offer.as_ref().map(update::update_view),
             auth: self.login_state.view.clone(),
-            points_balance: self.watchpoints.balance(),
             chat_rooms: self.chat_snapshot_rooms(),
         }
     }
@@ -2345,6 +2344,7 @@ mod tests {
             points_due: false,
             points_credited: false,
             points_claim: false,
+            points_balance: None,
         }
     }
 
