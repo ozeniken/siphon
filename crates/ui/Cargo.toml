@@ -39,7 +39,6 @@ zgui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace
 zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
 zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-image = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
 
 # Audio output for the `video` feature (ALSA here; the crate carries the
 # Windows backend for when D3D12 Video lands).

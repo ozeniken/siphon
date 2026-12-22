@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 14; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 15; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1022,6 +1022,21 @@ pub const FFZ_EFFECT_CURSED: u32 = 16384;
 pub const FFZ_EFFECT_JAM: u32 = 32768;
 pub const FFZ_EFFECT_BOUNCE: u32 = 65536;
 
+/// One picture of an emote: what to fetch and how much room it takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmotePicture {
+    /// The content id the UI fetches like an avatar.
+    pub image: u128,
+    /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
+    pub code: String,
+    /// The picture's pixel size; both zero when the daemon could not read it.
+    pub width: u16,
+    pub height: u16,
+    /// The emote animates; v1 renders its first frame.
+    pub animated: bool,
+}
+
 /// One inline piece of a chat message, in display order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1032,18 +1047,14 @@ pub const FFZ_EFFECT_BOUNCE: u32 = 65536;
 pub enum ChatSegment {
     /// Plain text (also the fallback while an emote image is in flight).
     Text(String),
-    /// An emote image: the content id the UI fetches like an avatar.
+    /// An emote, from any provider, with everything stacked onto it.
     Emote {
-        image: u128,
-        /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
-        code: String,
-        /// The emote animates; v1 renders its first frame.
-        animated: bool,
-        /// A zero-width modifier stacked onto the previous emote.
-        zero_width: bool,
-        /// FFZ emote-effect bitmask (see `FFZ_EFFECT_*`), already applied to
-        /// the target emote; zero for ordinary emotes.
+        picture: EmotePicture,
+        /// Effect bitmask (see `FFZ_EFFECT_*`) from the modifiers that
+        /// followed it; zero for ordinary emotes.
         effects: u32,
+        /// Zero-width emotes drawn over it, bottom first.
+        overlays: Vec<EmotePicture>,
     },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
@@ -1802,11 +1813,21 @@ mod tests {
             segments: vec![
                 ChatSegment::Text("hi ".to_owned()),
                 ChatSegment::Emote {
-                    image: 9,
-                    code: "Kappa".to_owned(),
-                    animated: true,
-                    zero_width: false,
+                    picture: EmotePicture {
+                        image: 9,
+                        code: "Kappa".to_owned(),
+                        width: 56,
+                        height: 56,
+                        animated: true,
+                    },
                     effects: 0,
+                    overlays: vec![EmotePicture {
+                        image: 10,
+                        code: "zw".to_owned(),
+                        width: 112,
+                        height: 56,
+                        animated: false,
+                    }],
                 },
                 ChatSegment::Mention {
                     login: "bob".to_owned(),

@@ -214,8 +214,8 @@ pub enum JobDone {
     Registry(Job),
     /// A chat socket connect attempt finished (or failed, `socket: None`).
     ChatConnectFinished(Generation, Box<crate::chat::ChatConnectOutcome>),
-    /// One emote image download finished: its URL and content id, if any.
-    EmoteImageCached(String, Option<u128>),
+    /// One emote image download finished: its URL and picture, if any.
+    EmoteImageCached(String, Option<crate::chat::emote::CachedImage>),
     /// One room's third-party emote set load finished.
     ChatEmotesLoaded(u64, Generation, Box<crate::chat::emote::LoadedSets>),
     /// The global third-party emote set load finished.

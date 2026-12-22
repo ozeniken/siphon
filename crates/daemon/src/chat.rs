@@ -66,8 +66,8 @@ pub struct ChatState {
     pub conn_rooms: HashMap<usize, HashSet<u64>>,
     /// Rooms that lost their last watcher: `PART` them on the live socket.
     pub pending_parts: Vec<u64>,
-    /// Emote image URL -> content id, once downloaded.
-    pub images: HashMap<String, u128>,
+    /// Emote image URL -> content id and size, once downloaded.
+    pub images: HashMap<String, emote::CachedImage>,
     /// Image downloads in flight, by URL.
     pub images_pending: HashSet<String>,
     /// The global third-party sets, loaded once for every room.
@@ -271,7 +271,7 @@ impl ChatMsg {
     pub fn view(
         &self,
         channel: u64,
-        images: &HashMap<String, u128>,
+        images: &HashMap<String, emote::CachedImage>,
         room: &emote::RoomEmotes,
         global: &emote::GlobalEmotes,
         personal: Option<&HashMap<String, emote::EmoteDef>>,
@@ -304,6 +304,21 @@ impl ChatMsg {
             source: self.source.clone(),
         }
     }
+}
+
+/// Reads a cached emote picture's size from its header; zero when the file
+/// or its format cannot be read.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn measure_emote(id: u128) -> emote::CachedImage {
+    let bytes = match EMOTE_CACHE.path_for(id) {
+        Some(path) => compio::fs::read(path).await.ok(),
+        None => None,
+    };
+    let (width, height) = bytes
+        .as_deref()
+        .and_then(crate::picture::dimensions)
+        .unwrap_or_default();
+    emote::CachedImage { id, width, height }
 }
 
 /// The outcome of one chat socket connect attempt.
@@ -832,18 +847,26 @@ impl App {
             let cached = EMOTE_CACHE
                 .ensure(&client, &image_url, siphon_shared::riffle::MAX_EMOTE_IMAGE)
                 .await;
-            JobDone::EmoteImageCached(image_url, cached)
+            let image = match cached {
+                Some(id) => Some(measure_emote(id).await),
+                None => None,
+            };
+            JobDone::EmoteImageCached(image_url, image)
         });
     }
 
     /// An emote image landed: record it and republish every ring message
     /// that references it, so the text fallback becomes the image segment.
-    pub(crate) fn on_emote_image_cached(&mut self, image_url: &str, cached: Option<u128>) {
+    pub(crate) fn on_emote_image_cached(
+        &mut self,
+        image_url: &str,
+        cached: Option<emote::CachedImage>,
+    ) {
         self.chat.images_pending.remove(image_url);
-        let Some(id) = cached else {
+        let Some(image) = cached else {
             return;
         };
-        self.chat.images.insert(image_url.to_owned(), id);
+        self.chat.images.insert(image_url.to_owned(), image);
         let globals = &self.chat.globals;
         let personal = &self.chat.personal;
         let third_party_on = self.config.chat_third_party_emotes;

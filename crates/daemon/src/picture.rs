@@ -33,6 +33,41 @@ pub fn id(bytes: &[u8]) -> u128 {
     xxhash_rust::xxh3::xxh3_128(bytes)
 }
 
+/// The pixel size of a PNG, GIF or WebP, from its header.
+#[must_use]
+pub fn dimensions(bytes: &[u8]) -> Option<(u16, u16)> {
+    let at = |start: usize, len: usize| bytes.get(start..start + len);
+    let le = |start: usize, len: usize| {
+        at(start, len).map(|field| {
+            field
+                .iter()
+                .rev()
+                .fold(0_u32, |value, byte| (value << 8) | u32::from(*byte))
+        })
+    };
+    let (width, height) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let be = |start| at(start, 4)?.try_into().ok().map(u32::from_be_bytes);
+        (be(16)?, be(20)?)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        (le(6, 2)?, le(8, 2)?)
+    } else if bytes.starts_with(b"RIFF") && at(8, 4)? == b"WEBP" {
+        match at(12, 4)? {
+            b"VP8X" => (le(24, 3)? + 1, le(27, 3)? + 1),
+            b"VP8 " if at(23, 3)? == [0x9d, 0x01, 0x2a] => {
+                (le(26, 2)? & 0x3fff, le(28, 2)? & 0x3fff)
+            }
+            b"VP8L" if at(20, 1)? == [0x2f] => {
+                let bits = le(21, 4)?;
+                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
+            }
+            _ => return None,
+        }
+    } else {
+        return None;
+    };
+    Some((u16::try_from(width).ok()?, u16::try_from(height).ok()?))
+}
+
 /// One picture cache in its own subdirectory (`avatars`, `emotes/img`, ...).
 pub struct PictureCache {
     subdir: &'static str,
@@ -144,5 +179,35 @@ impl PictureCache {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dimensions;
+
+    fn webp(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        [b"RIFF\0\0\0\0WEBP".as_slice(), &kind, &[0; 4], body].concat()
+    }
+
+    #[test]
+    fn dimensions_come_from_each_formats_header() {
+        let png = [
+            b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".as_slice(),
+            &112_u32.to_be_bytes(),
+            &56_u32.to_be_bytes(),
+        ]
+        .concat();
+        assert_eq!(dimensions(&png), Some((112, 56)));
+        assert_eq!(dimensions(b"GIF89a\x70\0\x38\0"), Some((112, 56)));
+        let extended = webp(*b"VP8X", &[0, 0, 0, 0, 111, 0, 0, 55, 0, 0]);
+        assert_eq!(dimensions(&extended), Some((112, 56)));
+        let lossy = webp(*b"VP8 ", &[0, 0, 0, 0x9d, 0x01, 0x2a, 112, 0, 56, 0]);
+        assert_eq!(dimensions(&lossy), Some((112, 56)));
+        let bits = (0x6f_u32 | (0x37 << 14)).to_le_bytes();
+        let lossless = webp(*b"VP8L", &[&[0x2f], bits.as_slice()].concat());
+        assert_eq!(dimensions(&lossless), Some((112, 56)));
+        assert_eq!(dimensions(&png[..18]), None);
+        assert_eq!(dimensions(b"not a picture"), None);
     }
 }

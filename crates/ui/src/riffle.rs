@@ -1234,8 +1234,13 @@ impl UiState {
     /// forgotten, so the next publish carrying the id asks again).
     fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
         for segment in segments {
-            if let ChatSegment::Emote { image, .. } = segment {
-                self.ensure_emote(*image);
+            if let ChatSegment::Emote {
+                picture, overlays, ..
+            } = segment
+            {
+                for layer in std::iter::once(picture).chain(overlays) {
+                    self.ensure_emote(layer.image);
+                }
             }
         }
     }
@@ -2029,11 +2034,15 @@ mod tests {
             let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
             let mut msg = chat_msg("m1", "hi", 7);
             msg.segments = vec![ChatSegment::Emote {
-                image: 9,
-                code: "Kappa".to_owned(),
-                animated: false,
-                zero_width: false,
+                picture: siphon_shared::riffle::EmotePicture {
+                    image: 9,
+                    code: "Kappa".to_owned(),
+                    width: 56,
+                    height: 56,
+                    animated: false,
+                },
                 effects: 0,
+                overlays: Vec::new(),
             }];
             state.apply(Update::ChatMessage(Box::new(msg.clone())));
             let asked = intent_rx.try_recv().unwrap().expect("a request");

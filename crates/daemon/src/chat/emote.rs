@@ -3,7 +3,7 @@
 //! (7TV/BTTV/FFZ, in that fixed priority after the channel sets), then
 //! mentions and links. A token that resolves to an emote image becomes an
 //! `Emote` segment instead of text, and a zero-width emote stacks onto the
-//! previous one by carrying `zero_width` (the renderer overlays it).
+//! emote before it, joining that segment's `overlays`.
 //!
 //! Set loading lives here too: provider parsers (pure, fixture-tested),
 //! the fetch+disk-cache jobs, and the resolution order. Failures never
@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::EmotePicture;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_HIDDEN;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
@@ -324,6 +325,34 @@ pub fn twitch_image_url(id: &str) -> String {
     format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/light/2.0")
 }
 
+/// A downloaded emote picture: its content id and pixel size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedImage {
+    pub id: u128,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl CachedImage {
+    fn picture(self, code: &str, animated: bool) -> EmotePicture {
+        EmotePicture {
+            image: self.id,
+            code: code.to_owned(),
+            width: self.width,
+            height: self.height,
+            animated,
+        }
+    }
+}
+
+const fn emote_segment(picture: EmotePicture) -> ChatSegment {
+    ChatSegment::Emote {
+        picture,
+        effects: 0,
+        overlays: Vec::new(),
+    }
+}
+
 /// Builds the display segments for one message.
 ///
 /// `twitch` is `(byte_start, byte_end, emote_id)` ranges into `text`, sorted
@@ -339,7 +368,7 @@ pub fn build_segments(
     text: &str,
     twitch: &[(usize, usize, String)],
     reply_display_name: Option<&str>,
-    images: &HashMap<String, u128>,
+    images: &HashMap<String, CachedImage>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
     personal: Option<&HashMap<String, EmoteDef>>,
@@ -369,13 +398,7 @@ pub fn build_segments(
         let code = &text[start..end];
         let url = twitch_image_url(id);
         match images.get(&url) {
-            Some(image) => segments.push(ChatSegment::Emote {
-                image: *image,
-                code: code.to_owned(),
-                animated: false,
-                zero_width: false,
-                effects: 0,
-            }),
+            Some(image) => segments.push(emote_segment(image.picture(code, false))),
             None => push_text(&mut segments, code),
         }
         cursor = end;
@@ -416,32 +439,20 @@ fn take_modifier_gap(segments: &mut Vec<ChatSegment>) -> bool {
     true
 }
 
-/// ORs FFZ modifier flags (minus the consumed `Hidden` bit) into the base
-/// emote of the trailing stack.
+/// ORs modifier flags (minus the consumed `Hidden` bit) into the trailing
+/// emote.
 const fn apply_emote_effects(segments: &mut [ChatSegment], flags: u32) -> bool {
-    let Some(mut index) = segments.len().checked_sub(1) else {
+    let Some(ChatSegment::Emote { effects, .. }) = segments.last_mut() else {
         return false;
     };
-    if !matches!(segments[index], ChatSegment::Emote { .. }) {
-        return false;
-    }
-    while index > 0
-        && matches!(
-            segments[index],
-            ChatSegment::Emote {
-                zero_width: true,
-                ..
-            }
-        )
-        && matches!(segments[index - 1], ChatSegment::Emote { .. })
-    {
-        index -= 1;
-    }
-    if let ChatSegment::Emote { effects, .. } = &mut segments[index] {
-        *effects |= flags & !FFZ_EFFECT_HIDDEN;
-        true
-    } else {
-        false
+    *effects |= flags & !FFZ_EFFECT_HIDDEN;
+    true
+}
+
+/// Stacks a zero-width picture onto the trailing emote.
+fn push_overlay(segments: &mut [ChatSegment], picture: EmotePicture) {
+    if let Some(ChatSegment::Emote { overlays, .. }) = segments.last_mut() {
+        overlays.push(picture);
     }
 }
 
@@ -465,7 +476,7 @@ fn push_text_run(
     segments: &mut Vec<ChatSegment>,
     run: &str,
     strip_mention: Option<&str>,
-    images: &HashMap<String, u128>,
+    images: &HashMap<String, CachedImage>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
     personal: Option<&HashMap<String, EmoteDef>>,
@@ -501,39 +512,25 @@ fn push_text_run(
                     if def.modifier_flags & FFZ_EFFECT_HIDDEN == 0
                         && let Some(image) = images.get(&def.url)
                     {
-                        segments.push(ChatSegment::Emote {
-                            image: *image,
-                            code: token.to_owned(),
-                            animated: def.animated,
-                            zero_width: true,
-                            effects: 0,
-                        });
+                        push_overlay(segments, image.picture(token, def.animated));
                     }
                 } else if let Some(image) = images.get(&def.url) {
-                    segments.push(ChatSegment::Emote {
-                        image: *image,
-                        code: token.to_owned(),
-                        animated: def.animated,
-                        zero_width: false,
-                        effects: 0,
-                    });
+                    segments.push(emote_segment(image.picture(token, def.animated)));
                 } else {
                     push_text(segments, token);
                 }
             } else {
                 match images.get(&def.url) {
                     Some(image) => {
+                        let picture = image.picture(token, def.animated);
                         // A zero-width emote stacks onto the emote before it
                         // (`base WIDEALERT`), so the whitespace tokenizer
                         // emitted between the two must not split them.
-                        let attached = def.zero_width && take_modifier_gap(segments);
-                        segments.push(ChatSegment::Emote {
-                            image: *image,
-                            code: token.to_owned(),
-                            animated: def.animated,
-                            zero_width: attached,
-                            effects: 0,
-                        });
+                        if def.zero_width && take_modifier_gap(segments) {
+                            push_overlay(segments, picture);
+                        } else {
+                            segments.push(emote_segment(picture));
+                        }
                     }
                     None => push_text(segments, token),
                 }
@@ -1216,12 +1213,26 @@ mod tests {
 
     use super::*;
 
+    const fn cached(id: u128) -> CachedImage {
+        CachedImage {
+            id,
+            width: 56,
+            height: 28,
+        }
+    }
+
     fn text_of(segments: &[ChatSegment]) -> String {
         segments
             .iter()
             .map(|segment| match segment {
                 ChatSegment::Text(text) => text.clone(),
-                ChatSegment::Emote { code, .. } => code.clone(),
+                ChatSegment::Emote {
+                    picture, overlays, ..
+                } => std::iter::once(picture)
+                    .chain(overlays)
+                    .map(|layer| layer.code.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+"),
                 ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
                 ChatSegment::Link { host } => host.clone(),
             })
@@ -1246,7 +1257,7 @@ mod tests {
         assert_eq!(text_of(&early), text);
         // After: the image segment carries the code for fallback/tips.
         let mut images = HashMap::new();
-        images.insert(twitch_image_url("25"), 42u128);
+        images.insert(twitch_image_url("25"), cached(42));
         let late = build_segments(
             text,
             &ranges,
@@ -1259,7 +1270,7 @@ mod tests {
         );
         assert!(matches!(
             &late[1],
-            ChatSegment::Emote { image: 42, code, .. } if code == "Kappa"
+            ChatSegment::Emote { picture, .. } if picture.image == 42 && picture.code == "Kappa"
         ));
     }
 
@@ -1492,9 +1503,9 @@ mod tests {
         zw.zero_width = true;
         room.seven_tv_channel.insert("zw".to_owned(), zw);
         room.rebuild();
-        let images: HashMap<String, u128> = [
-            ("https://cdn/wide.webp".to_owned(), 1u128),
-            ("https://cdn/zw.webp".to_owned(), 2u128),
+        let images: HashMap<String, CachedImage> = [
+            ("https://cdn/wide.webp".to_owned(), cached(1)),
+            ("https://cdn/zw.webp".to_owned(), cached(2)),
         ]
         .into_iter()
         .collect();
@@ -1508,25 +1519,17 @@ mod tests {
             None,
             true,
         );
+        // The zero-width emote joins the emote before it, and the space typed
+        // between them is consumed.
         assert!(matches!(
             &segments[0],
-            ChatSegment::Emote {
-                image: 1,
-                zero_width: false,
-                ..
-            }
+            ChatSegment::Emote { picture, overlays, .. }
+                if picture.image == 1 && overlays.len() == 1 && overlays[0].image == 2
         ));
-        // The zero-width emote is adjacent to its base emote (the space
-        // between them was consumed), flagged for overlay by the renderer.
-        assert!(matches!(
-            &segments[1],
-            ChatSegment::Emote {
-                image: 2,
-                zero_width: true,
-                ..
-            }
-        ));
-        assert_eq!(text_of(&segments), "widezw done");
+        assert_eq!(
+            (segments.len(), text_of(&segments).as_str()),
+            (2, "wide+zw done")
+        );
         // Off means no third-party segments at all (Twitch ranges unaffected).
         let off = build_segments(
             "wide zw done",
@@ -1571,8 +1574,8 @@ mod tests {
 
         // Hidden modifiers apply even without their own image downloaded,
         // consume the separating whitespace, and emit no extra segment.
-        let mut images: HashMap<String, u128> = HashMap::new();
-        images.insert("https://cdn/cat.webp".to_owned(), 1);
+        let mut images: HashMap<String, CachedImage> = HashMap::new();
+        images.insert("https://cdn/cat.webp".to_owned(), cached(1));
         let segments = build_segments(
             "Cat ffzX ffzY ffzW",
             &[],
@@ -1586,19 +1589,19 @@ mod tests {
         assert_eq!(segments.len(), 1);
         match &segments[0] {
             ChatSegment::Emote {
-                image,
+                picture,
                 effects,
-                zero_width: false,
-                ..
+                overlays,
             } => {
-                assert_eq!(*image, 1);
+                assert_eq!(picture.image, 1);
+                assert_eq!(overlays.as_slice(), []);
                 assert_eq!(*effects, 2 | 4 | 8);
             }
             other => panic!("expected one effected emote, got {other:?}"),
         }
 
         // A modifier with no target emote renders as an ordinary emote.
-        images.insert("https://cdn/ffzx.webp".to_owned(), 2);
+        images.insert("https://cdn/ffzx.webp".to_owned(), cached(2));
         let standalone = build_segments(
             "ffzX",
             &[],
@@ -1611,12 +1614,7 @@ mod tests {
         );
         assert!(matches!(
             &standalone[0],
-            ChatSegment::Emote {
-                image: 2,
-                zero_width: false,
-                effects: 0,
-                ..
-            }
+            ChatSegment::Emote { picture, effects: 0, .. } if picture.image == 2
         ));
     }
 
@@ -1632,10 +1630,10 @@ mod tests {
         grow.modifier_flags = 9; // Hidden | GrowX
         room.ffz_channel.insert("ffzW".to_owned(), grow);
         room.rebuild();
-        let images: HashMap<String, u128> = [
-            (twitch_image_url("25"), 1u128),
-            ("https://cdn/7tv.webp".to_owned(), 2),
-            ("https://cdn/bttv.webp".to_owned(), 3),
+        let images: HashMap<String, CachedImage> = [
+            (twitch_image_url("25"), cached(1)),
+            ("https://cdn/7tv.webp".to_owned(), cached(2)),
+            ("https://cdn/bttv.webp".to_owned(), cached(3)),
         ]
         .into_iter()
         .collect();
@@ -1652,7 +1650,9 @@ mod tests {
         let widened: Vec<(u128, u32)> = segments
             .iter()
             .filter_map(|segment| match segment {
-                ChatSegment::Emote { image, effects, .. } => Some((*image, *effects)),
+                ChatSegment::Emote {
+                    picture, effects, ..
+                } => Some((picture.image, *effects)),
                 _ => None,
             })
             .collect();

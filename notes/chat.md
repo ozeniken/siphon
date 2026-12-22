@@ -385,8 +385,8 @@ Message → segments (`ChatMsg::view`):
    BTTV personal emotes → FFZ channel → BTTV channel → 7TV channel → FFZ
    global → BTTV global → 7TV global.
 3. Zero-width/modifier emotes (7TV `ZeroWidth` flag, BTTV `modifier`, FFZ
-   modifiers) stack onto the previous emote segment instead of standing
-   alone. FFZ modifier effects (`modifier_flags`: `ffzX`, `ffzY`, `ffzW`,
+   modifiers) join the previous emote segment's `overlays` instead of
+   standing alone. FFZ modifier effects (`modifier_flags`: `ffzX`, `ffzY`, `ffzW`,
    `ffzCursed`, …) attach their bitmask to the previous base emote's
    `effects` field and hidden ones (`Hidden` bit) emit no segment; with no
    target emote they render as ordinary emotes, matching the FFZ docs. The
@@ -504,7 +504,7 @@ unauthenticated):
 - v3 flat fields use signed int32 RGBA colors and are deprecated in favor
   of `layers`; the v3 docs' `paints` query no longer exists (use v4).
 
-## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13)
+## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 15 for emote shape)
 
 New types in `protocol.rs`, all ids typed (channel `u64`, message UUID
 `String`, image ids `u128`):
@@ -514,7 +514,9 @@ pub struct ChatBadge { pub set: String, pub version: String }
 pub struct ChatUserView { id, login, display_name, color: Option<ChatColor>,
                           badges: Vec<ChatBadge>, is_mod/vip/subscriber derived }
 pub enum ChatSegment { Text(String),
-                       Emote { image: u128, code: String, animated: bool, zero_width: bool },
+                       Emote { picture: EmotePicture, effects: u32,
+                               overlays: Vec<EmotePicture> },
+                       // EmotePicture { image, code, width, height, animated }
                        Mention { login: String, display_name: String },
                        Link { host: String } }   // link/mention detection from text runs
 pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,

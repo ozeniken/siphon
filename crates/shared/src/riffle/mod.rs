@@ -58,6 +58,7 @@ pub use protocol::ConnHealth;
 pub use protocol::ConnStats;
 pub use protocol::DiskView;
 pub use protocol::DownloaderSummary;
+pub use protocol::EmotePicture;
 pub use protocol::FetchOutcome;
 pub use protocol::LaneState;
 pub use protocol::LaneView;

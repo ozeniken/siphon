@@ -1,7 +1,8 @@
 # Emote rendering
 
-Status: plan, written 2026-12-22. Only the `ffzW` width is built. Nothing here
-has been profiled; budgets are starting points to measure against.
+Status: plan, written 2026-12-22. Built: the `ffzW` width and step 1 (protocol
+15). Nothing here has been profiled; budgets are starting points to measure
+against.
 
 ## Done means
 
@@ -20,7 +21,6 @@ has been profiled; budgets are starting points to measure against.
 | FFZ `animated` is an object of URLs, read as a bool | `parse_ffz_list` |
 | ZGUI decodes the first frame only | `zgui-image` |
 | Each text run and emote is a flex item, so runs do not flow | `.chat-segments` |
-| No dimensions in the protocol: boxes size themselves late | `ChatSegment::Emote` |
 | FFZ supporter effect sets (`users` map) are not loaded | `parse_ffz_global` |
 | Slide, Appear, Leave, Shake, Rotate90, NoSpace are not drawn | `app.rs` |
 | An effect animation replaces the static flip or filter | `css.rs` |
@@ -31,22 +31,22 @@ has been profiled; budgets are starting points to measure against.
 Providers differ only in the daemon's parsers. Past them there is one shape:
 
 ```
-Emote { image, width, height, animated, effects, overlays: [{image, width, height}] }
+Emote { picture: {image, code, width, height, animated}, effects, overlays: [picture] }
 ```
 
 - `effects` is our own bitmask (today FFZ's bit values). Every provider's
   modifier syntax maps into it: FFZ suffix emotes, and BTTV's prefix codes
   (`w!`, `h!`, `v!`, …; confirm the list and behaviour before building).
-- The daemon groups zero-width overlays, so the UI stops regrouping segments.
+- The daemon groups zero-width overlays; the UI does not regroup segments.
 - The UI never branches on provider.
 
-This is one protocol version bump, done first so later phases build on it.
+The daemon reads dimensions from the PNG, GIF or WebP header (`picture.rs`);
+both are zero when it cannot, and the UI then lets the picture size itself.
 
 ## Assets (daemon)
 
 - Fetch the animated rendition where one exists; keep the still as fallback.
 - One scale per display density (2x now; 4x for large or high-DPI chat).
-- Read width and height once at download and keep them beside the picture.
 - `MAX_EMOTE_IMAGE` is 256 KiB. Measure the size spread of popular animated
   emotes before picking the new cap. An oversized one falls back to its still.
 
@@ -76,8 +76,7 @@ video frames with a busy animated chat, not only chat CPU time.
 - Use ZGUI inline layout: text and atomic emote boxes in one inline flow.
   Test wrapping, baseline and selection there before switching.
 - Box size comes from the protocol, at one chat line height.
-- `ffzW` doubles the width, capped (done; drop the UI's header probe once
-  dimensions arrive).
+- `ffzW` doubles the width, capped (done).
 
 ## Effects
 
@@ -95,7 +94,7 @@ video frames with a busy animated chat, not only chat CPU time.
 
 ## Order
 
-1. Protocol shape, dimensions, daemon-side grouping.
+1. ~~Protocol shape, dimensions, daemon-side grouping.~~ Done.
 2. Inline layout.
 3. ZGUI decode and playback, then animated assets (including the FFZ parser).
 4. Effect composition, the missing effects, supporter sets, BTTV prefixes.
