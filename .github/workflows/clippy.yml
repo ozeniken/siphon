@@ -2,9 +2,9 @@ name: clippy
 
 # Lint the whole workspace natively and for the Windows target on every branch
 # push. Both jobs build a check from the flake, so they use the same rust
-# toolchain, MSVC CRT/SDK and libplacebo prefix the packages build with. Each
-# sits on a dependency layer of its own that is only type-checked, never
-# compiled (`mkLintDeps` in nix/cargo.nix), and each caches that layer.
+# toolchain, MSVC CRT/SDK and libplacebo prefix the packages build with,
+# and they reuse the dependency layer the binaries are built from (`cargoClippy`
+# on `cargoArtifacts`) instead of recompiling it.
 #
 # A docs-only push is skipped. A new push to the same ref cancels the previous
 # clippy run; it is a check, not a release.
@@ -29,7 +29,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Bump to invalidate both cache entries without touching the tree.
+  # Bump to invalidate both cache entries without touching the tree. Keep in
+  # sync with build.yml: the Windows jobs share one entry.
   CACHE_VERSION: v2
 
 jobs:
@@ -57,8 +58,8 @@ jobs:
         id: deps
         run: |
           set -euo pipefail
-          drv="$(nix eval --raw .#linux-lint-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
-          echo "key=nix-lint-linux-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
+          drv="$(nix eval --raw .#linux-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
+          echo "key=nix-clippy-linux-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
           sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
             'PRAGMA wal_checkpoint(TRUNCATE);'
 
@@ -67,7 +68,7 @@ jobs:
         uses: nix-community/cache-nix-action/restore@v7
         with:
           primary-key: ${{ steps.deps.outputs.key }}
-          restore-prefixes-first-match: nix-lint-linux-${{ env.CACHE_VERSION }}-
+          restore-prefixes-first-match: nix-clippy-linux-${{ env.CACHE_VERSION }}-
 
       # `inputDerivation` is the layer's build inputs as one store path: the
       # toolchain, the vendored crates and the C libraries nothing at run time
@@ -76,7 +77,7 @@ jobs:
       - name: build the dependency layer
         if: steps.cache.outputs.hit-primary-key != 'true'
         run: |
-          nix build .#linux-lint-deps .#linux-lint-deps.inputDerivation \
+          nix build .#linux-deps .#linux-deps.inputDerivation \
             --out-link "$RUNNER_TEMP/layer"
 
       # Saved before the workspace is compiled, so a commit that fails below
@@ -115,8 +116,8 @@ jobs:
         id: deps
         run: |
           set -euo pipefail
-          drv="$(nix eval --raw .#windows-lint-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
-          echo "key=nix-lint-windows-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
+          drv="$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
+          echo "key=nix-deps-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
           sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
             'PRAGMA wal_checkpoint(TRUNCATE);'
 
@@ -125,7 +126,15 @@ jobs:
         uses: nix-community/cache-nix-action/restore@v7
         with:
           primary-key: ${{ steps.deps.outputs.key }}
-          restore-prefixes-first-match: nix-lint-windows-${{ env.CACHE_VERSION }}-
+          restore-prefixes-first-match: |
+            nix-deps-${{ env.CACHE_VERSION }}-
+            nix-deps-v1-
+
+      - name: TEMP look for the pinned manifest
+        run: |
+          ls -ld /nix/store/*-channel /nix/store/*win-sdk* /nix/store/*xwin* || true
+          for f in /nix/store/*-channel; do [ -f "$f" ] && sha256sum "$f" && jq -c '.info, (.channelItems[] | select(.type == "Manifest") | [.id, .version, .payloads])' "$f"; done || true
+          du -sh /nix/store/*win-sdk* || true
 
       # `inputDerivation` is the layer's build inputs as one store path: the
       # toolchain, the vendored crates and the C libraries nothing at run time
@@ -134,7 +143,7 @@ jobs:
       - name: build the dependency layer
         if: steps.cache.outputs.hit-primary-key != 'true'
         run: |
-          nix build .#windows-lint-deps .#windows-lint-deps.inputDerivation \
+          nix build .#windows-deps .#windows-deps.inputDerivation \
             --out-link "$RUNNER_TEMP/layer"
 
       # Saved before the workspace is compiled, so a commit that fails below

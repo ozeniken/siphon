@@ -185,8 +185,8 @@
 
           # `default` and `linux` are the same derivation; name it once. The
           # installer consumes the Windows payload, so that is one binding too.
-          # Both Rust packages return `{ package, deps, clippy, lintDeps }`: each
-          # of the build and the lint sits on a dependency layer of its own.
+          # Both Rust packages return `{ package, clippy }`: the lint shares the
+          # dependency artifacts, so it does not recompile them.
           # The FFmpeg the UI's video path links: nixpkgs' headless build
           # with its default GPL licensing switched off, which is what keeps
           # the distribution LGPL (`notes/video-decode.md`). Every
@@ -261,11 +261,6 @@
             linux-deps = linux.deps;
             windows-deps = windows.deps;
             windows-zen4-deps = windows-zen4.deps;
-
-            # The lints' own, metadata-only layers (`mkLintDeps` in
-            # nix/cargo.nix), for the same reason.
-            linux-lint-deps = linux.lintDeps;
-            windows-lint-deps = windows.lintDeps;
 
             # The full-workspace lints. They are here as well as in `checks`
             # because `nix build .#foo` only inserts the system for `packages`

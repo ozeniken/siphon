@@ -230,11 +230,12 @@ sidesteps the question entirely: each derivation starts from an empty target dir
 ## Checks
 
 `checks.<system>.linux-clippy` and `checks.<system>.windows-clippy` are
-`craneLib.cargoClippy` in the same environment as the build, on a dependency
-layer of their own (`mkLintDeps`: `.#linux-lint-deps`, `.#windows-lint-deps`).
-Cargo keeps a dependency's `check` artifacts apart from its `build` ones, so on
-top of the binaries' layer the lint checked every dependency again on every run.
-The lint layer is only that check, with no codegen. CI builds exactly those two;
+`craneLib.cargoClippy` on the dependency layer, so the lint runs in the same
+environment as the build and reuses its artifacts. Cargo keeps a dependency's
+`check` artifacts apart from its `build` ones, so `mkDeps` makes both: without
+the `check` pass the lint checked every dependency again on every run. It is one
+layer rather than one each because GitHub's cache budget is per repository, and
+a third entry would push the other two out. CI builds exactly those two;
 locally the same command works:
 
 ```sh
@@ -257,8 +258,7 @@ compile per target.
 ## CI caching
 
 The dependency layers are packages of their own — `.#windows-deps`,
-`.#linux-lint-deps`, `.#windows-lint-deps` — so CI can cache exactly them and
-nothing that changes per commit. Each job that needs one does the same five
+`.#linux-deps` — so CI can cache exactly them and nothing that changes per commit. Each job that needs one does the same five
 steps:
 
 1. Evaluate the layer's derivation path and use its hash as the cache key.
@@ -275,8 +275,8 @@ steps:
 | job | layer | key prefix |
 |---|---|---|
 | `build.yml` `windows` | `.#windows-deps` | `nix-deps-` |
-| `clippy.yml` `linux` | `.#linux-lint-deps` | `nix-lint-linux-` |
-| `clippy.yml` `windows` | `.#windows-lint-deps` | `nix-lint-windows-` |
+| `clippy.yml` `linux` | `.#linux-deps` | `nix-clippy-linux-` |
+| `clippy.yml` `windows` | `.#windows-deps` | `nix-deps-`, the same entry |
 
 What an entry holds is decided by GC roots, not by a size cap. Step 3 links the
 layer and its `inputDerivation` — the layer's build inputs as one store path:

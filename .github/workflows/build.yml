@@ -202,7 +202,9 @@ jobs:
         uses: nix-community/cache-nix-action/restore@v7
         with:
           primary-key: ${{ steps.deps.outputs.key }}
-          restore-prefixes-first-match: nix-deps-${{ env.CACHE_VERSION }}-
+          restore-prefixes-first-match: |
+            nix-deps-${{ env.CACHE_VERSION }}-
+            nix-deps-v1-
 
       # `inputDerivation` is the layer's build inputs as one store path: the
       # toolchain, the vendored crates and the C libraries nothing at run time

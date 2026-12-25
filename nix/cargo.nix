@@ -28,30 +28,12 @@
         version = "0";
         src = depsSrc;
         doCheck = false;
-        # `buildDepsOnly` would run `cargo check` before `cargo build`, and the
-        # binaries only need the second pass. Replacing the check command leaves
-        # the build line (and `cargoExtraArgs`) alone.
-        cargoCheckCommand = "true";
-      }
-    );
-
-  # The lint's dependency layer. Clippy only type-checks, and Cargo keeps a
-  # dependency's `check` artifacts apart from its `build` ones, so linting on
-  # top of `mkDeps` compiled every crate there and then checked every crate
-  # again on each run. This layer is that check and nothing else: no codegen,
-  # and `--all-targets` so the dev-dependencies are in it too, which has to
-  # match what `cargoClippy` selects or Cargo resolves other features.
-  mkLintDeps =
-    commonArgs:
-    craneLib.buildDepsOnly (
-      commonArgs
-      // {
-        pname = "${commonArgs.pname}-lint";
-        version = "0";
-        src = depsSrc;
-        doCheck = false;
+        # `buildDepsOnly` runs `cargo check` and then `cargo build`, and both
+        # passes earn their place: Cargo keeps a dependency's `check` artifacts
+        # apart from its `build` ones, and the lint can only reuse the former.
+        # One layer with both is one cache entry per platform. `--all-targets`
+        # has to match what `cargoClippy` selects, dev-dependencies included.
         cargoCheckExtraArgs = "--all-targets";
-        cargoBuildCommand = "true";
       }
     );
 
@@ -87,7 +69,7 @@
       }
     );
 
-  # The workspace lint, on top of `mkLintDeps`.
+  # The workspace lint, on the same dependency layer the binaries use.
   mkClippy =
     {
       commonArgs,
