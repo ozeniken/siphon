@@ -416,7 +416,7 @@ fn watch_tick(
         let opened = {
             let mut cell = device.borrow_mut();
             if cell.is_none()
-                && let Ok(opened) = crate::decode::HwDevice::open_vaapi()
+                && let Ok(opened) = crate::decode::HwDevice::open()
             {
                 *cell = Some(Arc::new(opened));
             }
@@ -1332,7 +1332,8 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
 
     let window = {
         let (gpu, dmabuf) = crate::gpu::create()?;
-        if !dmabuf.supported() {
+        // VA-API frames arrive as dmabufs; Windows imports D3D12 textures.
+        if cfg!(target_os = "linux") && !dmabuf.supported() {
             // The window still works; only decoded video cannot reach it.
             // The player reports the same pair again, with the remedy, when
             // a lane is actually opened.
@@ -1636,7 +1637,7 @@ fn App(
             let device = {
                 let mut cell = watch_device.borrow_mut();
                 if cell.is_none() {
-                    match crate::decode::HwDevice::open_vaapi() {
+                    match crate::decode::HwDevice::open() {
                         Ok(opened) => *cell = Some(Arc::new(opened)),
                         Err(failure) => {
                             watch_status.set(format!("{failure}"));

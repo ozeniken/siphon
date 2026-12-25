@@ -2,9 +2,10 @@
 //!
 //! One backend per platform, picked by `#[cfg]` like `chain`, not a trait
 //! object: only one is ever linked (`notes/video-decode.md`). Linux decodes
-//! H.264/H.265 in hardware through VA-API (`linux`), with libavcodec doing
-//! the bitstream orchestration and libplacebo importing the resulting
-//! surfaces. There is no software fallback by design — a codec the GPU
+//! H.264/H.265 in hardware through VA-API (`linux`) and Windows through D3D12
+//! Video (`d3d12`), with libavcodec doing the bitstream orchestration. Each
+//! backend has a `Mapper` that hands its frames to libplacebo. There is no
+//! software fallback by design — a codec the GPU
 //! cannot decode means no video, reported at open time.
 //!
 //! Above the backend: the packet feed from `media`, the player clock and
@@ -15,30 +16,42 @@
 #![allow(dead_code)]
 
 pub mod align;
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(all(video_backend, target_os = "windows"))]
+mod d3d12;
+#[cfg(video_backend)]
+mod ffmpeg;
+#[cfg(all(video_backend, target_os = "linux"))]
 mod linux;
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
 mod player;
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
+mod slot;
+#[cfg(video_backend)]
 mod sys;
 mod tap;
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
 mod tempo;
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
+pub use backend::HwDevice;
+#[cfg(video_backend)]
+pub use backend::Mapper;
+#[cfg(all(video_backend, target_os = "windows"))]
+use d3d12 as backend;
+#[cfg(all(video_backend, target_os = "windows"))]
+pub use d3d12::Picture as DecodedFrame;
+#[cfg(all(video_backend, target_os = "linux"))]
+use linux as backend;
+#[cfg(all(video_backend, target_os = "linux"))]
 pub use linux::Frame as DecodedFrame;
-#[cfg(all(feature = "video", target_os = "linux"))]
-pub use linux::HwDevice;
-#[cfg(all(feature = "video", target_os = "linux"))]
-#[allow(unused_imports)]
-pub use linux::VideoSlot;
-#[cfg(all(feature = "video", target_os = "linux"))]
-#[allow(unused_imports)]
+#[cfg(video_backend)]
 pub use player::Player;
-#[cfg(not(all(feature = "video", target_os = "linux")))]
+#[cfg(video_backend)]
+pub use slot::VideoSlot;
+#[cfg(not(video_backend))]
 pub use stub::HwDevice;
-#[cfg(not(all(feature = "video", target_os = "linux")))]
+#[cfg(not(video_backend))]
 pub use stub::Player;
-#[cfg(not(all(feature = "video", target_os = "linux")))]
+#[cfg(not(video_backend))]
 pub use stub::VideoSlot;
 pub use tap::AudioTap;
 
@@ -98,19 +111,19 @@ pub struct Stats {
     pub resyncs: u64,
 }
 
-#[cfg(all(feature = "video", target_os = "linux"))]
-use linux::probe as probe_impl;
+#[cfg(video_backend)]
+use backend::probe as probe_impl;
 
-#[cfg(not(all(feature = "video", target_os = "linux")))]
+#[cfg(not(video_backend))]
 mod stub {
     use super::AudioTap;
     use super::Capabilities;
 
     /// No backend is linked on this build: the `video` feature is off, or
-    /// the platform's backend (Windows D3D12 Video) does not exist yet.
+    /// the platform has none.
     pub fn probe() -> Capabilities {
         Capabilities {
-            vaapi: false,
+            hardware: false,
             h264: false,
             hevc: false,
             reason: Some("video decoding is not available in this build".to_owned()),
@@ -123,7 +136,7 @@ mod stub {
     pub struct HwDevice;
 
     impl HwDevice {
-        pub fn open_vaapi() -> eros::Result<Self> {
+        pub fn open() -> eros::Result<Self> {
             eros::bail!("video decoding is not available in this build")
         }
     }
@@ -222,15 +235,14 @@ mod stub {
     }
 }
 
-#[cfg(not(all(feature = "video", target_os = "linux")))]
+#[cfg(not(video_backend))]
 use stub::probe as probe_impl;
 
-/// What this machine can decode, probed once: hardware decode through
-/// VA-API at all, and the two codecs Twitch actually sends.
+/// What this machine can decode, probed once: hardware decode at all, and the two codecs Twitch actually sends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
-    /// A VA-API device opened and a hardware pixel format negotiated.
-    pub vaapi: bool,
+    /// A hardware device opened and a hardware pixel format negotiated.
+    pub hardware: bool,
     /// H.264 hardware decode is among the device's profiles.
     pub h264: bool,
     /// H.265 hardware decode is among the device's profiles.

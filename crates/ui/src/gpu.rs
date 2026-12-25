@@ -46,6 +46,48 @@ impl DmabufImport {
     }
 }
 
+/// What Windows needs instead: importing D3D12's textures and fences.
+#[cfg(windows)]
+const WIN32_EXTENSIONS: [&CStr; 2] = [
+    c"VK_KHR_external_memory_win32",
+    c"VK_KHR_external_semaphore_win32",
+];
+
+/// The adapter the device was created on, for D3D12 to open the same one.
+#[cfg(windows)]
+static ADAPTER_LUID: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
+
+/// The LUID of the adapter [`create`] picked.
+#[cfg(windows)]
+pub fn adapter_luid() -> Option<[u8; 8]> {
+    ADAPTER_LUID.get().copied()
+}
+
+/// Records the adapter's LUID and returns which of [`WIN32_EXTENSIONS`] it has.
+#[cfg(windows)]
+fn win32_support(adapter: &wgpu::hal::vulkan::Adapter) -> Vec<&'static CStr> {
+    let instance = adapter.shared_instance().raw_instance();
+    let physical = adapter.raw_physical_device();
+    let mut id = vk::PhysicalDeviceIDProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+    // SAFETY: `physical` belongs to `instance`.
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    if id.device_luid_valid == vk::TRUE {
+        let _ = ADAPTER_LUID.set(id.device_luid);
+    }
+    // SAFETY: as above.
+    let advertised =
+        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    WIN32_EXTENSIONS
+        .into_iter()
+        .filter(|name| {
+            advertised
+                .iter()
+                .any(|extension| extension.extension_name_as_c_str() == Ok(*name))
+        })
+        .collect()
+}
+
 /// Creates the shared device, enabling the dmabuf import extensions the
 /// driver advertises and reporting which of them it had.
 pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
@@ -87,6 +129,9 @@ pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
         if imported.image_drm_format_modifier {
             extensions.push(DMA_BUF_EXTENSIONS[1]);
         }
+
+        #[cfg(windows)]
+        extensions.extend(win32_support(&hal_adapter));
 
         let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(move |args| {
             // The p_next chain points into this after the callback returns,

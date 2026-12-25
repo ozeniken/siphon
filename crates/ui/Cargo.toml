@@ -41,9 +41,8 @@ zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fa
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
 zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
 
-# Audio output for the `video` feature (ALSA here; the crate carries the
-# Windows backend for when D3D12 Video lands).
-[target.'cfg(target_os = "linux")'.dependencies]
+# Audio output for the `video` feature (ALSA on Linux, WASAPI on Windows).
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cpal = { version = "0.15", optional = true }
 
 # Local time and the locale's clock format.
@@ -61,6 +60,10 @@ windows = { version = "0.101.0", features = [
   "Foundation",
   "Graphics_Display",
   "System",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Security",

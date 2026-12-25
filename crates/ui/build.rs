@@ -32,6 +32,7 @@ use std::process::Command;
 fn main() {
     font();
     icon();
+    video_backend();
     libav();
     println!("cargo:rerun-if-env-changed=DEP_PLACEBO_LIBDIR");
     println!("cargo:rerun-if-env-changed=DEP_PLACEBO_RPATH");
@@ -53,6 +54,16 @@ fn main() {
             "cargo:rustc-link-arg=-Wl,-rpath,{}",
             Path::new(&dir).display()
         );
+    }
+}
+
+/// Sets `video_backend` where the `video` feature has a decoder behind it:
+/// VA-API on Linux, D3D12 Video on Windows.
+fn video_backend() {
+    println!("cargo:rustc-check-cfg=cfg(video_backend)");
+    let target = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if env::var_os("CARGO_FEATURE_VIDEO").is_some() && matches!(&*target, "linux" | "windows") {
+        println!("cargo:rustc-cfg=video_backend");
     }
 }
 
@@ -237,35 +248,28 @@ fn zip_entry(archive: &[u8], wanted: &str) -> Result<Vec<u8>, String> {
 /// (or the Nix derivation) provides. No libavformat: the daemon demuxes,
 /// the UI only decodes elementary streams.
 ///
-/// Linux only, matching the one backend that exists (`decode/`): on other
-/// targets the feature compiles the stub and there is nothing to generate.
-/// Headers are the caller's responsibility, as with libplacebo's probe —
-/// a missing `pkg-config` entry fails here with the package to install
-/// named, instead of as a wall of clang diagnostics.
+/// On Linux the headers come from pkg-config; on Windows from `FFMPEG_DIR`, a
+/// shared build whose `bin` directory holds the DLLs the program loads.
+/// Headers are the caller's responsibility, as with libplacebo's probe.
 fn libav() {
     if env::var_os("CARGO_FEATURE_VIDEO").is_none() {
         return;
     }
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
-        return;
-    }
-    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
-    println!("cargo:rerun-if-env-changed=PKG_CONFIG_SYSTEM_LIBRARY_PATH");
-    let output = Command::new("pkg-config")
-        .args(["--cflags", "libavcodec", "libavutil", "libswresample"])
-        .output()
-        .expect("run pkg-config for the libav headers (install ffmpeg-devel, or build inside `nix develop`)");
-    assert!(
-        output.status.success(),
-        "pkg-config cannot find the libav headers: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let cflags = String::from_utf8_lossy(&output.stdout);
-    let includes: Vec<PathBuf> = cflags
-        .split_whitespace()
-        .filter_map(|flag| flag.strip_prefix("-I"))
-        .map(PathBuf::from)
-        .collect();
+    let includes = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("linux") => pkg_config_includes(),
+        Ok("windows") => {
+            println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
+            let root = PathBuf::from(env::var_os("FFMPEG_DIR").expect(
+                "set FFMPEG_DIR to a shared FFmpeg build (include/ and lib/) for the video feature",
+            ));
+            println!(
+                "cargo:rustc-link-search=native={}",
+                root.join("lib").display()
+            );
+            vec![root.join("include")]
+        }
+        _ => return,
+    };
 
     let mut builder = bindgen::Builder::default()
         .header_contents(
@@ -273,10 +277,10 @@ fn libav() {
             "#include <libavcodec/avcodec.h>\n#include <libavcodec/packet.h>\n#include <libavutil/frame.h>\n#include <libavutil/hwcontext.h>\n#include <libavutil/channel_layout.h>\n#include <libavutil/samplefmt.h>\n#include <libswresample/swresample.h>\n",
         )
         .allowlist_function(
-            "avcodec_.*|av_packet_.*|av_frame_.*|av_hwdevice_.*|av_hwframe_.*|av_buffer_.*|av_channel_layout_.*|swr_.*|av_strerror|av_make_q|av_q2d|av_gcd_q|av_new_packet|av_malloc.*",
+            "avcodec_.*|av_packet_.*|av_frame_.*|av_hwdevice_.*|av_frame_copy_props|av_hwframe_.*|av_buffer_.*|av_channel_layout_.*|swr_.*|av_strerror|av_make_q|av_q2d|av_gcd_q|av_new_packet|av_malloc.*",
         )
         .allowlist_type(
-            "AVCodecContext|AVCodec|AVPacket|AVFrame|AVCodecParameters|AVCodecHWConfig|AVBufferRef|AVHWDeviceType|AVHWFramesContext|AVPixelFormat|AVSampleFormat|AVChannelLayout|AVRational|SwrContext|AVDictionary|AVCodecID|AVMediaType|AVFrameSideData",
+            "AVCodecContext|AVCodec|AVPacket|AVFrame|AVCodecParameters|AVCodecHWConfig|AVBufferRef|AVHWDeviceType|AVHWDeviceContext|AVHWFramesContext|AVPixelFormat|AVSampleFormat|AVChannelLayout|AVRational|SwrContext|AVDictionary|AVCodecID|AVMediaType|AVFrameSideData",
         )
         .allowlist_var(
             "AV_PIX_FMT_.*|AV_CODEC_ID_.*|AV_HWDEVICE_TYPE_.*|AV_SAMPLE_FMT_.*|AVERROR.*|AV_CHANNEL_ORDER.*|AV_EF_.*|AV_INPUT_BUFFER_PADDING_SIZE",
@@ -304,6 +308,25 @@ fn libav() {
     for library in ["avcodec", "avutil", "swresample"] {
         println!("cargo:rustc-link-lib={library}");
     }
+}
+
+fn pkg_config_includes() -> Vec<PathBuf> {
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
+    println!("cargo:rerun-if-env-changed=PKG_CONFIG_SYSTEM_LIBRARY_PATH");
+    let output = Command::new("pkg-config")
+        .args(["--cflags", "libavcodec", "libavutil", "libswresample"])
+        .output()
+        .expect("run pkg-config for the libav headers (install ffmpeg-devel, or build inside `nix develop`)");
+    assert!(
+        output.status.success(),
+        "pkg-config cannot find the libav headers: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split_whitespace()
+        .filter_map(|flag| flag.strip_prefix("-I"))
+        .map(PathBuf::from)
+        .collect()
 }
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
