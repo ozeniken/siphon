@@ -252,6 +252,12 @@ unsafe extern "C" fn pick_vaapi_format(
 /// Turns decoded frames into libplacebo frames for the renderer.
 pub struct Mapper;
 
+#[allow(
+    clippy::missing_const_for_fn,
+    clippy::needless_pass_by_ref_mut,
+    clippy::unused_self,
+    reason = "the signatures are the D3D12 mapper's, which keeps imports"
+)]
 impl Mapper {
     pub const fn new() -> Self {
         Self
@@ -259,7 +265,6 @@ impl Mapper {
 
     /// libplacebo derives a dmabuf texture per plane from the frame's
     /// DRM-format-modifier surface itself (see `notes/video-decode.md`).
-    #[allow(clippy::unused_self, reason = "the D3D12 mapper keeps imports")]
     pub fn map(&mut self, placebo: &Placebo, frame: &Frame) -> eros::Result<pl::pl_frame> {
         let mut out = pl::pl_frame::default();
         let params = pl::libav::pl_avframe_params {
@@ -281,18 +286,15 @@ impl Mapper {
     }
 
     /// Releases a mapped frame whose last GPU use has finished.
-    #[allow(clippy::unused_self, reason = "the D3D12 mapper keeps imports")]
     pub fn unmap(&mut self, placebo: &Placebo, mapped: &mut pl::pl_frame) {
         // SAFETY: `mapped` came from `map` on this GPU and is unmapped once.
         unsafe { pl::libav::pl_unmap_avframe(placebo.gpu(), mapped) };
     }
 
     /// Releases what closed decoders left behind: nothing here.
-    #[allow(clippy::unused_self, reason = "the D3D12 mapper keeps imports")]
     pub fn trim(&mut self, _placebo: &Placebo) {}
 
     /// Releases whatever the mapper holds, at renderer teardown.
-    #[allow(clippy::unused_self, reason = "the D3D12 mapper keeps imports")]
     pub fn destroy(&mut self, _placebo: &Placebo) {}
 }
 

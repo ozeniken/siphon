@@ -185,12 +185,13 @@ pub fn clock(ms: i64) -> String {
 #[must_use]
 pub fn clock(ms: i64) -> String {
     static TWELVE_HOUR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-        // SAFETY: called once, before anything else reads `LC_TIME`;
-        // `nl_langinfo` returns a NUL-terminated string.
-        let format = unsafe {
-            libc::setlocale(libc::LC_TIME, c"".as_ptr());
-            core::ffi::CStr::from_ptr(libc::nl_langinfo(libc::T_FMT))
-        };
+        // SAFETY: called once, before anything else reads `LC_TIME`.
+        unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
+        // SAFETY: `T_FMT` is a valid item.
+        let format = unsafe { libc::nl_langinfo(libc::T_FMT) };
+        // SAFETY: `nl_langinfo` returns a NUL-terminated string, and nothing
+        // changes the locale while it is read.
+        let format = unsafe { core::ffi::CStr::from_ptr(format) };
         let format = format.to_bytes();
         [b"%I", b"%l", b"%r"]
             .iter()
