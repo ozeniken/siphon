@@ -35,6 +35,26 @@
       }
     );
 
+  # The lint's dependency layer. Clippy only type-checks, and Cargo keeps a
+  # dependency's `check` artifacts apart from its `build` ones, so linting on
+  # top of `mkDeps` compiled every crate there and then checked every crate
+  # again on each run. This layer is that check and nothing else: no codegen,
+  # and `--all-targets` so the dev-dependencies are in it too, which has to
+  # match what `cargoClippy` selects or Cargo resolves other features.
+  mkLintDeps =
+    commonArgs:
+    craneLib.buildDepsOnly (
+      commonArgs
+      // {
+        pname = "${commonArgs.pname}-lint";
+        version = "0";
+        src = depsSrc;
+        doCheck = false;
+        cargoCheckExtraArgs = "--all-targets";
+        cargoBuildCommand = "true";
+      }
+    );
+
   # One binary on top of the layer. `env` is merged over the platform's, and an
   # install hook replaces crane's log-driven one (the Windows PDB has to be
   # normalised beside the executable and then moved out of `bin/`).
@@ -67,7 +87,7 @@
       }
     );
 
-  # The workspace lint, on the same dependency artifacts the binaries use.
+  # The workspace lint, on top of `mkLintDeps`.
   mkClippy =
     {
       commonArgs,

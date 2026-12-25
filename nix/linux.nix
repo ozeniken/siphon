@@ -86,6 +86,7 @@ let
   };
 
   deps = cargoLib.mkDeps commonArgs;
+  lintDeps = cargoLib.mkLintDeps commonArgs;
 
   # Select the same package set the dependency layer was built from. Cargo
   # unifies features per invocation, so `-p siphon-ui` alone would resolve a
@@ -105,8 +106,8 @@ let
     };
 in
 {
-  # The dependency layer on its own, so CI can cache exactly it.
-  inherit deps;
+  # The dependency layers on their own, so CI can cache exactly them.
+  inherit deps lintDeps;
 
   # What a shell needs to compile this tree; `devshell.nix` adds the libraries
   # that are only needed at run time.
@@ -133,9 +134,10 @@ in
     };
   };
 
-  # The lint CI runs, on the same dependency artifacts the binaries use.
+  # The lint CI runs, on its own metadata-only dependency layer.
   clippy = cargoLib.mkClippy {
-    inherit commonArgs deps;
+    inherit commonArgs;
+    deps = lintDeps;
     pname = "siphon";
   };
 }

@@ -19,12 +19,10 @@ name: build
 # compiler of its own, so the release and `nix build .#windows-installer` on a
 # dev box produce the same bytes.
 #
-# The build is split across two jobs so the store cache holds something stable.
-# `deps` builds `.#windows-deps` — every dependency crate — and caches it under
-# a key made of the lockfile and the flake pins; the layer only changes on a
-# dependency or toolchain bump. `windows` restores that entry, reads only
-# (`save: false`), and compiles the two binaries plus the installer, which
-# change on every commit and are therefore never cached.
+# The dependency layer is what gets cached: `.#windows-deps` is every dependency
+# crate, under a key made of its own derivation hash, so it only changes on a
+# dependency or toolchain bump. The two binaries and the installer change on
+# every commit and are therefore never cached.
 on:
   push:
     branches: ["main"]
@@ -48,15 +46,22 @@ on:
         type: string
 
 # Read-only by default. Only the job that publishes a release elevates, so a
-# compromised step in `gate` or `deps` cannot write to the repository.
+# compromised step in `gate` cannot write to the repository.
 permissions:
   contents: read
   actions: read
 
 env:
   CARGO_TERM_COLOR: always
-  # Bump to invalidate both cache entries without touching the tree.
-  CACHE_VERSION: v1
+  # Bump to invalidate the cache entry without touching the tree.
+  CACHE_VERSION: v2
+
+# A newer push to main replaces the build it supersedes. Only branch pushes
+# share a group: a release tag and a manual build get one of their own, so
+# nothing ever cancels them.
+concurrency:
+  group: build-${{ github.event_name == 'push' && github.ref_type == 'branch' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   # `git push origin main v1.2.3` produces two push events for one commit: the
@@ -94,8 +99,8 @@ jobs:
           fi
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
-  deps:
-    name: Windows dependency layer
+  windows:
+    name: Windows x64 installer, portable zip and symbols
     needs: gate
     if: needs.gate.outputs.build == 'true'
     # One build per commit at a time. A `vX.Y.Z` tag calls this workflow for a
@@ -103,7 +108,7 @@ jobs:
     # ref: the two runs take turns over the same tree instead of compiling it
     # twice at once on two runners against one cache entry. `queue: max` (with
     # cancellation off) keeps the later run's job queued rather than replacing
-    # the pending one, and the group is on the jobs rather than the workflow so
+    # the pending one, and the group is on the job rather than the workflow so
     # a called run and a pushed run use exactly the same group.
     concurrency:
       group: siphon-build-${{ inputs.commit || github.sha }}
@@ -111,54 +116,6 @@ jobs:
       queue: max
     runs-on: ubuntu-26.04
     timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.commit || github.sha }}
-
-      - uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-
-      # The entry holds the dependency layer plus everything it needed to be
-      # built: the MSVC CRT/SDK, the rust toolchain, the vendored crates and
-      # every compiled dependency. The key is `.#windows-deps`'s own derivation
-      # hash, so it is reused until the dependency set, a flake pin or the msvc
-      # environment changes -- and a release bump does not touch it.
-      - name: dependency layer key
-        id: deps
-        # The layer's own derivation names exactly the inputs that matter: the
-        # dependency set, the toolchain and the cross environment. Hashing the
-        # lockfile instead would also hash the workspace version, which
-        # `depsSrc` deliberately keeps out of the layer.
-        run: echo "drv=$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')" >> "$GITHUB_OUTPUT"
-
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-deps-${{ env.CACHE_VERSION }}-${{ steps.deps.outputs.drv }}
-          restore-prefixes-first-match: |
-            nix-deps-${{ env.CACHE_VERSION }}-
-          gc-max-store-size-linux: 8G
-          purge: true
-          purge-prefixes: nix-deps-
-          purge-last-accessed: P30D
-
-      - name: build the dependency layer
-        run: nix build .#windows-deps
-
-  windows:
-    name: Windows x64 installer, portable zip and symbols
-    needs: [gate, deps]
-    if: needs.gate.outputs.build == 'true'
-    # Same group as `deps`, for the same reason: this is the job that compiles
-    # the payload, and it must not run beside the other run's copy of it.
-    concurrency:
-      group: siphon-build-${{ inputs.commit || github.sha }}
-      cancel-in-progress: false
-      queue: max
-    runs-on: ubuntu-26.04
-    timeout-minutes: 40
     # The one job that writes: publishing the draft release. Everything else
     # stays at the workflow's read-only default.
     permissions:
@@ -204,23 +161,6 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      # Same key as the `deps` job: this restores the dependency layer and
-      # saves nothing, so the entry stays small and stable.
-      - name: dependency layer key
-        id: deps
-        # The layer's own derivation names exactly the inputs that matter: the
-        # dependency set, the toolchain and the cross environment. Hashing the
-        # lockfile instead would also hash the workspace version, which
-        # `depsSrc` deliberately keeps out of the layer.
-        run: echo "drv=$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')" >> "$GITHUB_OUTPUT"
-
-      - uses: nix-community/cache-nix-action@v7
-        with:
-          primary-key: nix-deps-${{ env.CACHE_VERSION }}-${{ steps.deps.outputs.drv }}
-          restore-prefixes-first-match: |
-            nix-deps-${{ env.CACHE_VERSION }}-
-          save: false
-
       # The runner image already has `/swapfile` active, so fallocate on it
       # fails with ETXTBSY. Report what is there and top it up to 8 GiB.
       - name: swap
@@ -239,6 +179,49 @@ jobs:
           fi
           swapon --show
           free -h
+
+      # The layer's own derivation names exactly the inputs that matter: the
+      # dependency set, the toolchain and the build environment. Hashing the
+      # lockfile instead would also hash the workspace version, which
+      # `depsSrc` deliberately keeps out of the layer.
+      #
+      # The restore below checkpoints Nix's database, and fails the job with
+      # "database is locked" if the daemon is still closing it after this
+      # evaluation. Checkpointing it here, with a timeout, waits that out.
+      - name: dependency layer key
+        id: deps
+        run: |
+          set -euo pipefail
+          drv="$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
+          echo "key=nix-deps-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
+          sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
+            'PRAGMA wal_checkpoint(TRUNCATE);'
+
+      - name: restore the dependency layer
+        id: cache
+        uses: nix-community/cache-nix-action/restore@v7
+        with:
+          primary-key: ${{ steps.deps.outputs.key }}
+          restore-prefixes-first-match: nix-deps-${{ env.CACHE_VERSION }}-
+
+      # `inputDerivation` is the layer's build inputs as one store path: the
+      # toolchain, the vendored crates and the C libraries nothing at run time
+      # refers to. The two result links make both GC roots, so the save below
+      # keeps them and drops everything else.
+      - name: build the dependency layer
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        run: |
+          nix build .#windows-deps .#windows-deps.inputDerivation \
+            --out-link "$RUNNER_TEMP/layer"
+
+      # Saved before the workspace is compiled, so a commit that fails below
+      # does not throw the layer away.
+      - name: save the dependency layer
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: ${{ steps.deps.outputs.key }}
+          gc-max-store-size-linux: 0
 
       - name: build the artifacts
         id: build

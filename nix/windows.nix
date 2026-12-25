@@ -89,6 +89,7 @@ let
   };
 
   deps = cargoLib.mkDeps commonArgs;
+  lintDeps = cargoLib.mkLintDeps commonArgs;
 
   # The install is spelled out instead of crane's log-driven default: the PDB
   # has to be normalized beside the executable and then moved out of `bin/`.
@@ -140,8 +141,8 @@ let
   };
 in
 {
-  # The dependency layer on its own, so CI can cache exactly it.
-  inherit deps;
+  # The dependency layers on their own, so CI can cache exactly them.
+  inherit deps lintDeps;
 
   # One output, as before: `bin/` holds the payload and `symbols/` the PDBs.
   package = symlinkJoin {
@@ -158,11 +159,12 @@ in
     };
   };
 
-  # Linting runs in the same cross environment and on the same dependency
-  # artifacts, so CI can gate on `nix build .#windows-clippy` instead of
+  # Linting runs in the same cross environment, on its own metadata-only
+  # dependency layer, so CI can gate on `nix build .#windows-clippy` instead of
   # setting up a second toolchain. `--all-targets` is crane's default; the
   # workspace root is what gets linted, not one package.
   clippy = cargoLib.mkClippy {
-    inherit commonArgs deps pname;
+    inherit commonArgs pname;
+    deps = lintDeps;
   };
 }

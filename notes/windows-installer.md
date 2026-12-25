@@ -162,17 +162,18 @@ crate, so the daemon's file is `siphon_daemon.pdb`, not `siphon-daemon.pdb`.
 ## Release
 
 `.github/workflows/release.yml` runs on a `vX.Y.Z` tag, calls `build.yml`, and
-refuses a tag that does not equal the workspace version. Two jobs, both just Nix:
+refuses a tag that does not equal the workspace version. One job, all of it just
+Nix:
 
 1. `cachix/install-nix-action` puts Nix on the runner; nothing else is
    installed — no compiler, no xwin, no meson.
-2. `deps` builds `.#windows-deps` and caches it under a key made of the
-   lockfile and the flake pins, so the MSVC CRT/SDK, shaderc, libplacebo, the
-   vendored sources and every compiled dependency survive between runs.
-3. `windows` restores that entry read-only (`save: false`) and runs
-   `nix build .#windows-installer`. The pins live in `nix/sources.nix` and
-   `flake.lock`, not in the workflow, and the shipped profile (fat LTO, one
-   codegen unit) is the derivation's `env`.
+2. `.#windows-deps` is restored from the Actions cache, or built and saved, under
+   a key made of its own derivation hash, so the MSVC CRT/SDK, shaderc,
+   libplacebo, the vendored sources and every compiled dependency survive
+   between runs (`notes/nix-build.md`, "CI caching").
+3. `nix build .#windows-installer` builds the rest. The pins live in
+   `nix/sources.nix` and `flake.lock`, not in the workflow, and the shipped
+   profile (fat LTO, one codegen unit) is the derivation's `env`.
 4. `softprops/action-gh-release` publishes the setup, the portable zip and the
    symbols zip as a draft; manual and nightly runs upload the same three as
    workflow artifacts instead, since they never create a tag.
