@@ -360,6 +360,15 @@ impl Dvr {
         self.changed();
     }
 
+    /// The chunk that holds `position_ms`, or the first one after it.
+    #[must_use]
+    pub fn chunk_at(&self, position_ms: u64) -> Option<DvrChunk> {
+        let state = self.state.borrow();
+        let segments = &state.source.timeline()?.segments;
+        let index = segments.partition_point(|segment| segment.meta.end_ms().get() <= position_ms);
+        segments.get(index).cloned()
+    }
+
     /// URL, playlist start and duration of the segment at `position_ms`.
     ///
     /// The playlist is replaced by the refresh task while VOD is playing, so a

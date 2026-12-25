@@ -463,8 +463,12 @@ impl Packer {
         self.lane
     }
 
+    /// Continues the ids of a lane's earlier packer.
+    pub const fn set_next_id(&mut self, next_id: u64) {
+        self.next_id = next_id;
+    }
+
     /// The id the next object will carry.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn next_id(&self) -> u64 {
         self.next_id

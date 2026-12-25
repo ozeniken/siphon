@@ -86,7 +86,7 @@ use self::index::SOURCE_LIVE;
 use self::index::SegmentRecord;
 use self::io::append_live_segment;
 use self::io::copy_between;
-use self::io::fetch_map;
+pub use self::io::fetch_map;
 use self::io::read_exact_at;
 use self::io::read_reader_bytes;
 use self::io::read_run_init;

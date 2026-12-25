@@ -44,6 +44,7 @@ use futures_util::FutureExt as _;
 use futures_util::future::Either;
 use futures_util::future::select;
 use futures_util::pin_mut;
+use kanal::AsyncSender;
 use siphon_shared::riffle::Class;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::StreamConfig;
@@ -54,10 +55,16 @@ use siphon_shared::riffle::object::DATAGRAM_HEADER;
 use siphon_shared::riffle::quic::Datagrams;
 use siphon_shared::wake::WakeList;
 use tracing::debug;
+use tracing::debug_span;
 use tracing::warn;
 
+use crate::arena::ArenaSet;
+use crate::constants::DVR_SLOTS_MAX;
+use crate::downloader::ToDownloader;
+use crate::http::Client;
 use crate::lane::LaneHandle;
 use crate::lane::Start;
+use crate::media::dvr::Dvr;
 use crate::media::wire::AccessUnit;
 use crate::media::wire::AccessUnits;
 use crate::media::wire::Container;
@@ -71,6 +78,8 @@ use crate::scheduler::LiveSegment;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
+use crate::spool::Spool;
+use crate::spool::WakeSet;
 
 /// One datagram's queue priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -501,13 +510,36 @@ pub struct LaneConsumer {
     /// ever wakes it (the disk consumer does not pause, which is why this
     /// only bites watch-only pipelines).
     pub reader_wake: Rc<ConsumerWake>,
+    /// Where the lane reads what the live window no longer holds.
+    pub vod: Option<Vod>,
+}
+
+/// The broadcast's VOD, for a lane that is further back than the live window.
+pub struct Vod {
+    pub dvr: Rc<Dvr>,
+    pub live_window: Rc<RefCell<Vec<LiveSegment>>>,
+    pub client: Rc<Client>,
+    /// VOD chunks are several times a live segment, so they get their own pool.
+    pub arena: Rc<ArenaSet>,
+    pub wakes: Rc<WakeSet>,
+    pub downloaders: AsyncSender<ToDownloader>,
+}
+
+impl Vod {
+    /// Where the live window begins, in broadcast milliseconds.
+    fn live_start_ms(&self) -> Option<u64> {
+        self.live_window
+            .borrow()
+            .first()
+            .map(|segment| segment.meta.start_ms.get())
+    }
 }
 
 /// A lane's input: the segment messages the scheduler dispatches to it.
 ///
 /// Registering is not a one-off. A producer that the push rule stops keeps
 /// its registration and drops incoming segment messages while paused (see
-/// `Producer::pause`), then re-registers with backlog replay when the
+/// `LaneProducer::wait_for_room`), then re-registers with backlog replay when the
 /// playhead has advanced — that is the "stop reading" half of the rule.
 struct SegmentStream {
     /// The pipeline's registration channel, for (re-)registering.
@@ -684,6 +716,14 @@ impl ConfigSink {
 /// The playhead advances by wall clock, so the deadline is computable, but a
 /// `StreamUpdate` or a seek can move it forward early and this keeps the
 /// estimate from being stale for long.
+/// Slack between a VOD chunk's end and a live segment's bounds: they are cut at
+/// the same places, but each playlist rounds its own durations.
+const VOD_SEAM_MS: u64 = 500;
+
+/// The least a VOD replay keeps ahead of the playhead, and no more for a client
+/// that asked for no buffer.
+const VOD_AHEAD_MS: u32 = 5_000;
+
 const PAUSE_RECHECK: Duration = Duration::from_millis(500);
 
 /// What feeding one segment ended with.
@@ -771,6 +811,12 @@ pub struct LaneProducer<S: Sink> {
     live_anchored: bool,
     /// A seek's start, until the segment that holds its keyframe arrives.
     start: Option<Start>,
+    vod: Option<Vod>,
+    /// The producer is replaying the VOD. It is behind by request, so nothing
+    /// is superseded, and the live registration's messages are dropped.
+    replaying: bool,
+    /// Live segments that end by here were already served from the VOD.
+    vod_floor_ms: u64,
     /// Per track, the last `(segment sequence, index within the segment)`
     /// this producer sent or deliberately dropped. Replay dedup must key on
     /// demux order, not on the scalar-max pts the handle keeps for buffer
@@ -793,6 +839,9 @@ pub struct LaneProducer<S: Sink> {
     stable_origin: Option<i64>,
 
     packer: Packer,
+    /// The lane's next object id, which outlives this producer: a client drops
+    /// ids it has already passed, so a restart continues where this one ends.
+    ids: Rc<Cell<u64>>,
     /// One segment's bytes, reused.
     segment: Vec<u8>,
     /// The packer's payload buffer, reused.
@@ -820,6 +869,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         consumer: LaneConsumer,
         sink: Rc<S>,
         lane: u64,
+        ids: Rc<Cell<u64>>,
         config: Option<ConfigSink>,
     ) -> Option<ProducerHandle> {
         // A lane at the live edge wants what is published from now on: anything
@@ -847,10 +897,14 @@ impl<S: Sink + 'static> LaneProducer<S> {
             sent_config: None,
             live_anchored: false,
             start,
+            vod: consumer.vod,
+            replaying: false,
+            vod_floor_ms: 0,
             sent_through: [None, None],
             video_gap: false,
             stable_origin: None,
-            packer: Packer::for_lane(lane_id, lane.wrapping_mul(LANE_ID_SPAN), budget),
+            packer: Packer::for_lane(lane_id, ids.get(), budget),
+            ids,
             segment: Vec::new(),
             scratch: Vec::new(),
             datagram: vec![0; budget],
@@ -864,8 +918,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
     }
 
     async fn run(mut self) {
+        // A seek to before the live window starts in the VOD.
+        if let Some(start) = self.start {
+            self.replay_vod(start.pts_ms, Some(start.pts_ms)).await;
+        }
         loop {
-            if self.stream.is_closed() {
+            if self.stopped() {
                 break;
             }
             let Some(message) = self.stream.next().await else {
@@ -874,6 +932,19 @@ impl<S: Sink + 'static> LaneProducer<S> {
             match message {
                 SegmentMessage::Init { reader } => self.read_init(reader).await,
                 SegmentMessage::Segment(segment) => {
+                    let end_ms = segment.meta.end_ms().get();
+                    if end_ms <= self.vod_floor_ms.saturating_add(VOD_SEAM_MS) {
+                        continue;
+                    }
+                    // A lane that stays further back than the window keeps
+                    // falling off its front; the VOD covers what it dropped.
+                    let sent_ms = self.handle.sent_ms();
+                    if self.handle.has_sent()
+                        && segment.meta.start_ms.get() > sent_ms.saturating_add(VOD_SEAM_MS)
+                        && self.replay_vod(sent_ms, None).await
+                    {
+                        continue;
+                    }
                     // A seek's window replay reaches back before the segment it
                     // picked, so whole segments are skipped until the one that
                     // holds the keyframe. A segment past it means the picked one
@@ -912,8 +983,13 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     if resume_seq.is_some_and(|seq| segment.meta.sequence < seq) {
                         continue;
                     }
-                    if !self.feed(segment, align).await {
-                        break;
+                    match self.feed(segment, align).await {
+                        Outcome::Done => {}
+                        Outcome::Closed => break,
+                        Outcome::Paused => {
+                            self.wait_for_room().await;
+                            self.reregister();
+                        }
                     }
                 }
                 SegmentMessage::Discontinuity() => {
@@ -935,13 +1011,145 @@ impl<S: Sink + 'static> LaneProducer<S> {
         debug!(channel = self.key.channel, "media: lane producer stopped");
     }
 
+    /// How far past the playhead this lane sends. The live edge paces itself;
+    /// the VOD arrives as fast as it downloads and would overrun the client.
+    fn ahead_ms(&self) -> u32 {
+        let buffer = self.handle.buffer_ms();
+        if self.replaying {
+            buffer.max(VOD_AHEAD_MS)
+        } else {
+            buffer
+        }
+    }
+
+    /// Whether the lane was closed or replaced. The stop channel is what says
+    /// so for good: the handle only ever closes the first registration.
+    fn stopped(&self) -> bool {
+        self.stream.is_closed() || self.stop.is_disconnected()
+    }
+
+    /// A stopped producer must not register again, or it would live on.
+    fn reregister(&mut self) {
+        if !self.stopped() {
+            self.stream.reregister();
+        }
+    }
+
+    /// Serves the VOD from `from_ms` until the live window covers the rest,
+    /// then registers again so the window replays. `false` when the VOD had
+    /// nothing to add, which leaves the lane as it was.
+    async fn replay_vod(&mut self, from_ms: u64, mut align: Option<u64>) -> bool {
+        let Some(vod) = self.vod.take() else {
+            return false;
+        };
+        let mut cursor = from_ms;
+        let mut map = None;
+        let mut served = false;
+        while !self.stopped() {
+            let Some(live_start) = vod.live_start_ms() else {
+                break;
+            };
+            if cursor >= live_start {
+                break;
+            }
+            let Some(chunk) = vod.dvr.chunk_at(cursor) else {
+                break;
+            };
+            if chunk.meta.start_ms.get() >= live_start {
+                break;
+            }
+            if !served {
+                served = true;
+                self.replaying = true;
+                self.start = None;
+                self.sent_through = [None, None];
+            }
+            if chunk.map != map {
+                if let Some(init) = &chunk.map {
+                    match crate::disk::fetch_map(&vod.client, init).await {
+                        Ok(bytes) => {
+                            self.demux.set_init(bytes);
+                            self.sent_config = None;
+                        }
+                        Err(error) => {
+                            warn!(%error, "media: VOD init fetch failed");
+                            break;
+                        }
+                    }
+                }
+                map.clone_from(&chunk.map);
+            }
+            let Ok((writer, reader)) = Spool::open_with_cap(&vod.arena, &vod.wakes, DVR_SLOTS_MAX)
+            else {
+                warn!("media: VOD spool allocation failed");
+                break;
+            };
+            let fetch = ToDownloader::FetchURL {
+                url: chunk.url.into(),
+                writer,
+                span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
+                done: None,
+                stats: None,
+            };
+            if vod.downloaders.send(fetch).await.is_err() {
+                break;
+            }
+            // `reader` never advances: a paused chunk is fed again from a
+            // fresh copy, and the dedup skips what already went.
+            loop {
+                self.drain_live().await;
+                let segment = LiveSegment {
+                    meta: chunk.meta,
+                    reader: reader.clone(),
+                };
+                match self.feed(segment, align).await {
+                    Outcome::Paused => self.wait_for_room().await,
+                    Outcome::Done | Outcome::Closed => break,
+                }
+                if self.stopped() {
+                    break;
+                }
+            }
+            cursor = chunk.meta.end_ms().get();
+            // Only the chunk a seek landed in starts at a keyframe inside it.
+            align = None;
+        }
+        self.vod = Some(vod);
+        if served {
+            self.replaying = false;
+            self.vod_floor_ms = cursor;
+            // Chunk and live sequence numbers are unrelated.
+            self.sent_through = [None, None];
+            self.reregister();
+        }
+        served
+    }
+
+    /// Drops what the live registration queued, so it pins no spools. Outside
+    /// a VOD replay, inits and discontinuities still apply to the demuxer.
+    async fn drain_live(&mut self) {
+        while let Some(message) = self.stream.try_next() {
+            match message {
+                SegmentMessage::Init { reader } if !self.replaying => {
+                    self.read_init(reader).await;
+                }
+                SegmentMessage::Discontinuity() if !self.replaying => {
+                    self.demux.reset();
+                    self.sent_config = None;
+                    self.sent_through = [None, None];
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Reads the whole of one spool into [`Self::segment`].
     ///
     /// `false` means the lane was closed while reading.
     async fn read_segment(&mut self, reader: &mut Reader) -> bool {
         self.segment.clear();
         loop {
-            if self.stream.is_closed() {
+            if self.stopped() {
                 return false;
             }
             let next = reader.next_view(&self.wake);
@@ -968,21 +1176,21 @@ impl<S: Sink + 'static> LaneProducer<S> {
         self.sent_config = None;
     }
 
-    /// Demuxes one segment and feeds its access units. `false` ends the lane.
+    /// Demuxes one segment and feeds its access units.
     ///
     /// `align` is the keyframe a seek starts at, when this is the segment that
     /// holds it.
-    async fn feed(&mut self, segment: LiveSegment, align: Option<u64>) -> bool {
+    async fn feed(&mut self, segment: LiveSegment, align: Option<u64>) -> Outcome {
         let LiveSegment { meta, mut reader } = segment;
         if !self.read_segment(&mut reader).await {
-            return false;
+            return Outcome::Closed;
         }
         let Some(container) = Container::detect(&self.segment) else {
             warn!(
                 channel = self.key.channel,
                 "media: unknown segment container"
             );
-            return true;
+            return Outcome::Done;
         };
         let previous = self.demux.source.as_ref().map(SegmentSource::container);
         if previous != Some(container) {
@@ -1000,17 +1208,17 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
                 Err(error) => {
                     warn!(%error, "media: cannot demux this segment");
-                    return true;
+                    return Outcome::Done;
                 }
             }
         }
         let Some(mut source) = self.demux.take_source() else {
-            return true;
+            return Outcome::Done;
         };
         if let Err(error) = source.feed(&self.segment) {
             warn!(%error, "media: segment refused");
             self.demux.restore(source);
-            return true;
+            return Outcome::Done;
         }
         // The configuration this segment proved, sent before its access
         // units are offered. A source that knows neither track yet (the
@@ -1061,14 +1269,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             )
             .await;
         self.demux.restore(source);
-        match outcome {
-            Outcome::Done => true,
-            Outcome::Closed => false,
-            Outcome::Paused => {
-                self.pause().await;
-                !self.stream.is_closed()
-            }
-        }
+        outcome
     }
 
     /// Packs and offers every access unit of one segment.
@@ -1135,7 +1336,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
 
             // The push rule first: a paused lane does not read at all, so
             // nothing here is a drop.
-            if !self.handle.may_send(now) {
+            if !self.handle.may_send_within(now, self.ahead_ms()) {
                 return Outcome::Paused;
             }
             // A replayed window starts with what this lane already has.
@@ -1163,7 +1364,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 continue;
             }
             // An access unit the playhead has passed is superseded whole.
-            if self.handle.superseded(media_ms, now) {
+            if !self.replaying && self.handle.superseded(media_ms, now) {
                 self.handle.note_drop(unit.track, now);
                 // Deliberately dropped for good (the playhead never goes
                 // back): advance the frontier so replays skip it by index
@@ -1191,7 +1392,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
             }
 
             let priority = Priority::of(unit.track.class(), self.handle.at_edge(now));
-            let fragments = match self.packer.pack(unit, &mut self.scratch) {
+            self.packer.set_next_id(self.ids.get());
+            let packed = self.packer.pack(unit, &mut self.scratch);
+            self.ids.set(self.packer.next_id());
+            let fragments = match packed {
                 Ok(fragments) => fragments,
                 Err(error) => {
                     warn!(%error, "media: access unit refused");
@@ -1262,13 +1466,13 @@ impl<S: Sink + 'static> LaneProducer<S> {
     /// `live_edge_ms` pinned at 0 while parked). Init and
     /// discontinuity messages still apply, so the demux state is
     /// current when the backlog replay on resume reaches the frontier.
-    async fn pause(&mut self) {
+    async fn wait_for_room(&mut self) {
         // Resume only once the buffer has drained a margin below full.
         // Resuming at the exact threshold replays the retained window to
         // send a handful of units, pauses again, and repeats — measured
         // at ~1 AU per replay cycle. The margin amortizes the replay
         // over seconds of media.
-        let buffer = u64::from(self.handle.buffer_ms());
+        let buffer = u64::from(self.ahead_ms());
         let resume_below = buffer.saturating_sub((buffer / 4).min(2_000));
         // Anti-deadlock: if the sent frontier has not moved for 10 s
         // while paused, the client's reported position is stale or
@@ -1286,20 +1490,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             {
                 break;
             }
-            while let Some(message) = self.stream.try_next() {
-                match message {
-                    SegmentMessage::Init { reader } => self.read_init(reader).await,
-                    SegmentMessage::Discontinuity() => {
-                        self.demux.reset();
-                        self.sent_config = None;
-                        self.sent_through = [None, None];
-                    }
-                    SegmentMessage::Segment(_)
-                    | SegmentMessage::Prefetch(..)
-                    | SegmentMessage::Seek(_)
-                    | SegmentMessage::Ad { .. } => {}
-                }
-            }
+            self.drain_live().await;
             let sleep = compio::time::sleep(self.pause_for(now, resume_below)).fuse();
             let stop = self.stop.recv().fuse();
             pin_mut!(sleep, stop);
@@ -1308,7 +1499,6 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 Either::Right(_) => return,
             }
         }
-        self.stream.reregister();
     }
 
     /// How long the playhead needs to advance before one more access unit fits.
@@ -1530,6 +1720,7 @@ mod tests {
                 slot: slot.clone(),
                 wake: ConsumerWake::new(),
                 reader_wake: ConsumerWake::new(),
+                vod: None,
             };
             let collector = Collector::with_budget(budget);
             let config_out: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
@@ -1545,6 +1736,7 @@ mod tests {
                 consumer,
                 Rc::clone(&collector),
                 0,
+                Rc::default(),
                 Some(config),
             )
             .expect("the producer registers");
@@ -1617,6 +1809,7 @@ mod tests {
                 slot: self.slot.clone(),
                 wake: ConsumerWake::new(),
                 reader_wake: ConsumerWake::new(),
+                vod: None,
             };
             let config = ConfigSink::new(
                 Rc::clone(&self.config_out),
@@ -1630,6 +1823,7 @@ mod tests {
                 consumer,
                 Rc::clone(&self.collector),
                 0,
+                Rc::default(),
                 Some(config),
             )
             .expect("the producer registers again");

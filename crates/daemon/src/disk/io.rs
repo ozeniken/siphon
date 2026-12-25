@@ -221,7 +221,7 @@ pub(super) async fn read_run_init(run: &RunData) -> Result<Option<Vec<u8>>, Disk
     Ok(Some(bytes))
 }
 
-pub(super) async fn fetch_map(client: &Client, map: &InitMap) -> Result<Vec<u8>, DiskOutputError> {
+pub async fn fetch_map(client: &Client, map: &InitMap) -> Result<Vec<u8>, DiskOutputError> {
     let range = map.byterange.map(|(offset, length)| {
         format!(
             "bytes={offset}-{}",

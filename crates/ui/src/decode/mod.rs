@@ -59,6 +59,8 @@ pub use tap::AudioTap;
 #[derive(Debug)]
 #[allow(variant_size_differences)]
 pub enum PlayerCmd {
+    /// A seek went to the daemon: flush, and hold the feed for its answer.
+    SeekSent,
     /// Restart from a daemon `StreamStarted` position: flush both
     /// decoders, discard buffered audio, and discard decoded frames
     /// before `target_ms` (broadcast milliseconds — the user's seek
@@ -177,6 +179,8 @@ mod stub {
         ) -> eros::Result<Self> {
             eros::bail!("video decoding is not available in this build")
         }
+
+        pub const fn seek_sent(&self, _target_ms: Option<u64>) {}
 
         pub const fn seek(&self, _target_ms: u64, _start_pts_ms: u64) {}
 

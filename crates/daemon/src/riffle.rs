@@ -8,6 +8,7 @@
 //! A listener task does one thing — accept — and hands the raw stream to the
 //! loop through a kanal queue.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io;
@@ -37,6 +38,7 @@ use tracing::warn;
 
 use crate::lane::Lanes;
 use crate::media::lane::ConfigSink;
+use crate::media::lane::LANE_ID_SPAN;
 use crate::media::lane::LaneProducer;
 use crate::media::lane::MediaSender;
 use crate::media::lane::PipeSignal;
@@ -241,7 +243,7 @@ pub struct Conn {
     media: Option<MediaSender>,
     /// One producer per attached lane, with the object-id lane it stamps on its
     /// objects. Dropping a handle stops its producer.
-    producers: HashMap<StreamKey, (u64, ProducerHandle)>,
+    producers: HashMap<StreamKey, (u64, Rc<Cell<u64>>, ProducerHandle)>,
     /// How many lanes this connection has opened, for the disjoint object-id
     /// range each one gets. A producer that is restarted for a seek keeps the
     /// lane it already had, so its ids stay in one monotonic range.
@@ -344,20 +346,26 @@ impl Conn {
         // Remove first: the old producer is stopped before the new one
         // registers, so the scheduler never has two live consumers for one lane
         // and nothing the replaced producer holds arrives after the restart.
-        let lane = if let Some((lane, _)) = self.producers.remove(&key) {
-            lane
+        let (lane, ids) = if let Some((lane, ids, _)) = self.producers.remove(&key) {
+            (lane, ids)
         } else {
             let lane = self.lanes_opened;
             self.lanes_opened = self.lanes_opened.wrapping_add(1);
-            lane
+            (lane, Rc::new(Cell::new(lane.wrapping_mul(LANE_ID_SPAN))))
         };
         let config = ConfigSink::new(Rc::clone(&self.out), wake, key.clone(), lane);
-        let Some(producer) =
-            LaneProducer::spawn(key.clone(), handle, consumer, sink, lane, Some(config))
-        else {
+        let Some(producer) = LaneProducer::spawn(
+            key.clone(),
+            handle,
+            consumer,
+            sink,
+            lane,
+            Rc::clone(&ids),
+            Some(config),
+        ) else {
             return false;
         };
-        self.producers.insert(key, (lane, producer));
+        self.producers.insert(key, (lane, ids, producer));
         true
     }
 
@@ -1016,7 +1024,7 @@ mod tests {
     /// source is created here and handed over.
     struct FixtureSource {
         fixture: kanal::Sender<crate::scheduler::SegmentMessage>,
-        consumers: Rc<std::cell::Cell<usize>>,
+        consumers: Rc<Cell<usize>>,
     }
 
     /// Builds the daemon both carrier tests share: a real [`App`], a registry

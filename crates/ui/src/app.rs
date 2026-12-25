@@ -532,12 +532,21 @@ fn watch_tick(
         && let Some((key, started)) = state.started.get_untracked()
         && key == anchor_key
     {
-        let target = match current.pending_seek.take() {
-            Some(PendingSeek::Precise(target)) => target,
-            _ => started.start_pts_ms,
-        };
-        if let Some(player) = current.players.get(&anchor_key) {
-            player.seek(target, started.start_pts_ms);
+        // A start past the target answers an earlier seek, unless the daemon
+        // says it had to clamp.
+        let earlier_answer = matches!(
+            current.pending_seek,
+            Some(PendingSeek::Precise(target))
+                if !started.trimmed && started.start_pts_ms > target
+        );
+        if !earlier_answer {
+            let target = match current.pending_seek.take() {
+                Some(PendingSeek::Precise(target)) => target,
+                _ => started.start_pts_ms,
+            };
+            if let Some(player) = current.players.get(&anchor_key) {
+                player.seek(target, started.start_pts_ms);
+            }
         }
     }
 
@@ -1742,7 +1751,12 @@ fn App(
             if let Some(current) = guard.as_mut()
                 && let Some(key) = current.anchor.clone()
             {
+                // The last seek's answer must not be taken for this one's.
+                state.started.set(None);
                 current.pending_seek = Some(PendingSeek::LiveEdge);
+                if let Some(player) = current.players.get(&key) {
+                    player.seek_sent(None);
+                }
                 intents.send(Request::StreamSeek {
                     key,
                     target: PlaybackPosition::Live,
@@ -1765,7 +1779,11 @@ fn App(
             let basis = current
                 .players
                 .get(&key)
-                .and_then(crate::decode::Player::position)
+                .and_then(|player| {
+                    player
+                        .position()
+                        .or_else(|| player.last_put_pts().and_then(|ms| i64::try_from(ms).ok()))
+                })
                 .or_else(|| {
                     state
                         .lanes
@@ -1777,7 +1795,11 @@ fn App(
                         })
                 });
             let target = u64::try_from((basis.unwrap_or(0) + delta).max(0)).unwrap_or(0);
+            state.started.set(None);
             current.pending_seek = Some(PendingSeek::Precise(target));
+            if let Some(player) = current.players.get(&key) {
+                player.seek_sent(Some(target));
+            }
             intents.send(Request::StreamSeek {
                 key,
                 target: PlaybackPosition::Absolute { pts_ms: target },
@@ -4234,17 +4256,22 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         control(
                             class = "btn",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Stop",
                             on:click = move |_| stop_player.run(())
                         ) {"Stop"}
                         control(
                             class = "btn",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Go live",
                             on:click = move |_| seek_live.run(())
                         ) {"Go live"}
                         control(
                             class = "btn",
                             class:on = move || catch_up_state.get(),
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
                             a11y:label = "Catch up to live edge",
                             on:click = toggle_catch_up
                         ) {
@@ -4257,11 +4284,15 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         control(
                             class = "btn-ghost-dark",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Back 30 seconds",
                             on:click = move |_| seek_rel.run(-30_000)
                         ) {"-30s"}
                         control(
                             class = "btn-ghost-dark",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Forward 30 seconds",
                             on:click = move |_| seek_rel.run(30_000)
                         ) {"+30s"}
                         text(class = "watch-status") {{move || watch_status.get()}}

@@ -39,6 +39,7 @@ use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
 use tracing::Instrument;
 use tracing::debug;
+use tracing::debug_span;
 use tracing::error;
 use tracing::info;
 use tracing::info_span;
@@ -47,12 +48,15 @@ use tracing::warn;
 use crate::app::JobDone;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
+use crate::constants::DVR_SLOTS_MAX;
 use crate::disk::DiskOptions;
 use crate::disk::DiskOutput;
 use crate::downloader::ToDownloader;
 use crate::http::Client;
 use crate::media::dvr::Dvr;
+use crate::media::dvr::DvrChunk;
 use crate::media::lane::LaneConsumer;
+use crate::media::lane::Vod;
 use crate::media::wire::Container;
 use crate::media::wire::SegmentSource;
 use crate::metrics::DiskMetrics;
@@ -64,6 +68,7 @@ use crate::scheduler::LiveSegment;
 use crate::scheduler::StreamScheduler;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
+use crate::spool::Spool;
 use crate::spool::WakeSet;
 /// Why a channel could not be resolved into a pipeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,6 +245,9 @@ pub struct StreamRuntime {
     /// What keeps this runtime alive: attached lanes and the disk recorder.
     consumers: RefCell<Consumers>,
     dvr_spawned: Cell<bool>,
+    /// For a lane reading the VOD: its chunk pool and the fetch workers.
+    vod_arena: Rc<ArenaSet>,
+    downloaders: AsyncSender<ToDownloader>,
     broadcast_id: NonZeroU64,
     /// `STABLE-VARIANT-ID` of the variant this runtime serves; names its
     /// recording directory.
@@ -314,12 +322,22 @@ impl StreamRuntime {
     /// fail the open rather than serve a lane that produces nothing.
     pub fn lane_consumer(&self) -> Option<LaneConsumer> {
         let slot = self.registration.borrow().clone()?;
+        // Watching needs the VOD too: a rewind goes past the live window.
+        self.ensure_dvr();
         let wake = ConsumerWake::new();
         self.wakes.register(&wake);
         Some(LaneConsumer {
             slot,
             wake,
             reader_wake: Rc::clone(&self.reader_wake),
+            vod: Some(Vod {
+                dvr: Rc::clone(&self.dvr),
+                live_window: Rc::clone(&self.live_window),
+                client: Rc::clone(&self.client),
+                arena: Rc::clone(&self.vod_arena),
+                wakes: Rc::clone(&self.wakes),
+                downloaders: self.downloaders.clone(),
+            }),
         })
     }
 
@@ -341,6 +359,36 @@ impl StreamRuntime {
             Some(self.login.clone()),
             Rc::clone(&self.dvr),
         );
+    }
+
+    /// [`seek_point`] inside a VOD chunk, which has to be fetched to find the
+    /// keyframe: chunks are several GOPs long.
+    async fn vod_seek_point(
+        &self,
+        chunk: DvrChunk,
+        init: Option<&Reader>,
+        target_ms: u64,
+    ) -> Option<SeekPoint> {
+        let (writer, reader) =
+            Spool::open_with_cap(&self.vod_arena, &self.wakes, DVR_SLOTS_MAX).ok()?;
+        let fetch = ToDownloader::FetchURL {
+            url: chunk.url.into(),
+            writer,
+            span: debug_span!("vod seek", sequence = chunk.meta.sequence),
+            done: None,
+            stats: None,
+        };
+        self.downloaders.send(fetch).await.ok()?;
+        // `seek_point` only reads finished spools, so wait for the last byte.
+        let wake = ConsumerWake::new();
+        self.wakes.register(&wake);
+        let mut arriving = reader.clone();
+        while arriving.next_view(&wake).await.is_some() {}
+        let segment = LiveSegment {
+            meta: chunk.meta,
+            reader,
+        };
+        seek_point(&[segment], init, target_ms, &self.wakes).await
     }
 
     /// Where this pipeline is right now: the live edge, the retained window's
@@ -388,6 +436,13 @@ impl StreamRuntime {
         // length of the request and nothing longer.
         let window: Vec<LiveSegment> = self.live_window.borrow().clone();
         let init = self.init.borrow().clone();
+        if let Some(live_start) = window.first().map(|segment| segment.meta.start_ms.get())
+            && target_ms < live_start
+            && let Some(chunk) = self.dvr.chunk_at(target_ms)
+            && chunk.meta.start_ms.get() < live_start
+        {
+            return self.vod_seek_point(chunk, init.as_ref(), target_ms).await;
+        }
         seek_point(&window, init.as_ref(), target_ms, &self.wakes).await
     }
 }
@@ -922,6 +977,8 @@ impl Registry {
             reader_wake,
             consumers: RefCell::new(Consumers::default()),
             dvr_spawned: Cell::new(false),
+            vod_arena: Rc::new(ArenaSet::new()),
+            downloaders: self.downloaders.clone(),
             broadcast_id: data.broadcast_id,
             variant: variant.id.clone(),
             variant_kind: variant.kind.clone(),
@@ -1753,7 +1810,7 @@ mod tests {
     /// Writes one segment into a closed spool and hands back the reader the
     /// scheduler gives a consumer. A closed spool is a complete segment.
     fn spooled(arena: &Rc<ArenaSet>, wakes: &Rc<WakeSet>, bytes: &[u8]) -> Reader {
-        let (mut writer, reader) = crate::spool::Spool::open(arena, wakes).expect("spool");
+        let (mut writer, reader) = Spool::open(arena, wakes).expect("spool");
         let mut offset = 0;
         while offset < bytes.len() {
             let tail = writer.tail().expect("spool capacity");

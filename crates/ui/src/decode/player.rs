@@ -526,6 +526,10 @@ struct Counters {
     /// consumed position reported to the daemon for flow control.
     /// `i64::MIN` until the first put.
     last_put_pts: AtomicI64,
+    /// Where a seek starts, while the decode thread has not taken it yet, else
+    /// `i64::MIN`. The playhead still shows the old position until then, and
+    /// the daemon would take that for the client being ahead of the replay.
+    seeking_to: AtomicI64,
     /// The video config's broadcast-timeline origin (see
     /// `VideoConfig::origin_ms`), added to container pts when
     /// reporting (unless a seek already anchored the clock to
@@ -547,6 +551,7 @@ impl Default for Counters {
             gain: AtomicU32::new(1.0f32.to_bits()),
             pan: AtomicU32::new(0.0f32.to_bits()),
             last_put_pts: AtomicI64::new(i64::MIN),
+            seeking_to: AtomicI64::new(i64::MIN),
             video_origin_ms: AtomicI64::new(0),
         }
     }
@@ -714,6 +719,9 @@ impl Player {
             pending_anchor_ms: None,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
+            held: VecDeque::new(),
+            holding: None,
+            awaiting_config: false,
             tap: Arc::clone(&tap),
             tempo: None,
             tempo_out: Vec::with_capacity(8192),
@@ -738,6 +746,21 @@ impl Player {
             gain: AtomicU32::new(1.0f32.to_bits()),
             pan: AtomicU32::new(0.0f32.to_bits()),
         })
+    }
+
+    /// A seek went to the daemon: clear what is playing and hold what arrives,
+    /// which can be the new position already, until [`Self::seek`] says where
+    /// that starts. `target_ms` is `None` for the live edge.
+    pub fn seek_sent(&self, target_ms: Option<u64>) {
+        if let Some(tx) = &self.cmd {
+            self.counters.seeking_to.store(
+                target_ms.map_or(i64::MIN, |ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+                Ordering::Relaxed,
+            );
+            if !matches!(tx.try_send(PlayerCmd::SeekSent), Ok(true)) {
+                self.counters.seeking_to.store(i64::MIN, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Seeks: `target_ms` is the user's target (broadcast ms, for the
@@ -823,6 +846,9 @@ impl Player {
     /// it. `None` on a live lane (the heartbeat reports `Live`).
     #[must_use]
     pub fn position(&self) -> Option<i64> {
+        if self.counters.seeking_to.load(Ordering::Relaxed) != i64::MIN {
+            return None;
+        }
         self.clock.broadcast_ms(&self.ring)
     }
 
@@ -864,7 +890,13 @@ impl Player {
     /// `None` until the first put.
     #[must_use]
     pub fn last_put_pts(&self) -> Option<u64> {
-        match self.counters.last_put_pts.load(Ordering::Relaxed) {
+        let seeking_to = self.counters.seeking_to.load(Ordering::Relaxed);
+        let pts = if seeking_to == i64::MIN {
+            self.counters.last_put_pts.load(Ordering::Relaxed)
+        } else {
+            seeking_to
+        };
+        match pts {
             i64::MIN => None,
             pts => u64::try_from(pts).ok(),
         }
@@ -1016,6 +1048,11 @@ fn build_stream(
     Ok(stream)
 }
 
+/// The most feed messages a seek holds, and for how long, before playing them
+/// without an answer.
+const HELD_MAX: usize = 8192;
+const HELD_FOR: Duration = Duration::from_secs(10);
+
 /// What the decode thread wakes for: a feed message or a command,
 /// merged onto one blocking inbox (see `Player::start` — a timed wait
 /// on either channel alone busy-yields a core in kanal's backoff).
@@ -1067,6 +1104,12 @@ struct Runner {
     /// video batches). Drained one per loop pass once `pending`
     /// drops below the bound.
     deferred: VecDeque<Packet>,
+    /// The feed since a seek was sent, while its answer is out.
+    held: VecDeque<FeedMsg>,
+    /// When that seek was sent.
+    holding: Option<Instant>,
+    /// Packets are dropped until the restarted lane's configuration.
+    awaiting_config: bool,
     /// Real-time WSOLA tempo stretcher feeding the audio ring, and its
     /// reusable output scratch. `None` until an audio track is opened.
     tempo: Option<TempoStretcher>,
@@ -1205,12 +1248,9 @@ impl Runner {
                 true
             }
             InMsg::Cmd(PlayerCmd::Close) => false,
-            InMsg::Cmd(PlayerCmd::Seek {
-                target_ms,
-                start_pts_ms,
-            }) => {
-                self.on_seek(target_ms, start_pts_ms);
-                self.deferred.clear();
+            InMsg::Cmd(PlayerCmd::SeekSent) => {
+                self.flush_for_seek();
+                self.holding = Some(Instant::now());
                 if *stream_started {
                     *stream_started = false;
                     if let Some(out) = stream
@@ -1221,6 +1261,21 @@ impl Runner {
                 }
                 true
             }
+            InMsg::Cmd(PlayerCmd::Seek {
+                target_ms,
+                start_pts_ms,
+            }) => {
+                // Without the announcement there is still the old position to drop.
+                if self.holding.is_none() {
+                    self.flush_for_seek();
+                }
+                let announced = self.holding.is_some();
+                self.on_seek(target_ms, start_pts_ms);
+                if announced {
+                    self.drop_old_feed();
+                }
+                self.release_held(stream, stream_started)
+            }
             InMsg::Cmd(PlayerCmd::Audible(audible)) => {
                 // Mixer routing only: the callback ramps gain to zero or
                 // back without stopping ring consumption, so the audio
@@ -1230,13 +1285,25 @@ impl Runner {
                 tracing::debug!(target: "media", channel = self.key.channel, audible, "audio routing");
                 true
             }
+            InMsg::Feed(message) if self.holding.is_some() => {
+                self.held.push_back(message);
+                // A seek the daemon never answered must not hold for good.
+                if self.held.len() > HELD_MAX
+                    || self.holding.is_some_and(|since| since.elapsed() > HELD_FOR)
+                {
+                    return self.release_held(stream, stream_started);
+                }
+                true
+            }
             InMsg::Feed(FeedMsg::Config { lane, key, config }) => {
                 if key == self.key {
+                    self.awaiting_config = false;
                     self.bound_lane = Some(lane);
                     self.on_config(config);
                 }
                 true
             }
+            InMsg::Feed(FeedMsg::Packet(_)) if self.awaiting_config => true,
             InMsg::Feed(FeedMsg::Packet(packet)) => {
                 if packet.class == Class::Video
                     && (self.pending.len() >= DEFER_BOUND || !self.deferred.is_empty())
@@ -1347,9 +1414,7 @@ impl Runner {
         }
     }
 
-    fn on_seek(&mut self, target_ms: u64, start_pts_ms: u64) {
-        self.discard_before_ms = i64::try_from(target_ms).unwrap_or(i64::MAX);
-        self.pending_anchor_ms = Some(start_pts_ms);
+    fn flush_for_seek(&mut self) {
         if let Some(video) = &mut self.video {
             video.flush();
         }
@@ -1359,11 +1424,51 @@ impl Runner {
         self.ring.discard_all();
         self.slot.clear();
         self.pending.clear();
+        self.deferred.clear();
+        self.held.clear();
+        self.awaiting_config = false;
         self.clock.clear();
         self.clock.set_speed(self.speed);
         if let Some(tempo) = self.tempo.as_mut() {
             tempo.clear();
         }
+    }
+
+    /// A seek restarts the lane, and the new one opens with its configuration:
+    /// whatever came before that is from the position being left.
+    fn drop_old_feed(&mut self) {
+        let start = self
+            .held
+            .iter()
+            .position(|message| matches!(message, FeedMsg::Config { key, .. } if *key == self.key));
+        if let Some(start) = start {
+            self.held.drain(..start);
+        } else {
+            self.held.clear();
+            self.awaiting_config = true;
+        }
+    }
+
+    fn on_seek(&mut self, target_ms: u64, start_pts_ms: u64) {
+        self.discard_before_ms = i64::try_from(target_ms).unwrap_or(i64::MAX);
+        self.pending_anchor_ms = Some(start_pts_ms);
+        // Until the first new frame, the start is where playback is.
+        self.counters.last_put_pts.store(
+            i64::try_from(start_pts_ms).unwrap_or(i64::MAX),
+            Ordering::Relaxed,
+        );
+        self.counters.seeking_to.store(i64::MIN, Ordering::Relaxed);
+    }
+
+    /// Handles what a seek held back, in arrival order; `false` as [`Self::handle`].
+    fn release_held(&mut self, stream: Option<&cpal::Stream>, stream_started: &mut bool) -> bool {
+        self.holding = None;
+        while let Some(message) = self.held.pop_front() {
+            if !self.handle(InMsg::Feed(message), stream, stream_started) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The clock's playhead in broadcast ms (anchored offset applied,
