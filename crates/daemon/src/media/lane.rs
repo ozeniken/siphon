@@ -33,6 +33,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::task::Poll;
@@ -724,6 +725,9 @@ const VOD_SEAM_MS: u64 = 500;
 /// that asked for no buffer.
 const VOD_AHEAD_MS: u32 = 5_000;
 
+/// Prefetches held for their turn; a playlist announces two at a time.
+const AHEAD_MAX: usize = 4;
+
 const PAUSE_RECHECK: Duration = Duration::from_millis(500);
 
 /// What feeding one segment ended with.
@@ -839,6 +843,12 @@ pub struct LaneProducer<S: Sink> {
     stable_origin: Option<i64>,
 
     packer: Packer,
+    /// Prefetches waiting for the segment before them to be fed.
+    ahead: VecDeque<LiveSegment>,
+    /// The last live sequence fed whole: a prefetch is only taken in order.
+    fed_through: Option<u64>,
+    /// The last sequence fed as a prefetch, which its playlist entry repeats.
+    prefetched_through: Option<u64>,
     /// The lane's next object id, which outlives this producer: a client drops
     /// ids it has already passed, so a restart continues where this one ends.
     ids: Rc<Cell<u64>>,
@@ -905,6 +915,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
             stable_origin: None,
             packer: Packer::for_lane(lane_id, ids.get(), budget),
             ids,
+            ahead: VecDeque::with_capacity(AHEAD_MAX),
+            fed_through: None,
+            prefetched_through: None,
             segment: Vec::new(),
             scratch: Vec::new(),
             datagram: vec![0; budget],
@@ -926,6 +939,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             if self.stopped() {
                 break;
             }
+            self.feed_ahead().await;
             let Some(message) = self.stream.next().await else {
                 break;
             };
@@ -934,6 +948,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 SegmentMessage::Segment(segment) => {
                     let end_ms = segment.meta.end_ms().get();
                     if end_ms <= self.vod_floor_ms.saturating_add(VOD_SEAM_MS) {
+                        continue;
+                    }
+                    let sequence = segment.meta.sequence;
+                    if self.prefetched_through.is_some_and(|fed| sequence <= fed) {
                         continue;
                     }
                     // A lane that stays further back than the window keeps
@@ -984,7 +1002,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                         continue;
                     }
                     match self.feed(segment, align).await {
-                        Outcome::Done => {}
+                        Outcome::Done => self.fed_through = Some(sequence),
                         Outcome::Closed => break,
                         Outcome::Paused => {
                             self.wait_for_room().await;
@@ -1000,15 +1018,119 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     self.demux.reset();
                     self.sent_config = None;
                     self.sent_through = [None, None];
+                    self.forget_order();
                 }
-                // A prefetch pointer, an ad marker and a control-plane seek
-                // carry no media this producer owns.
-                SegmentMessage::Prefetch(..)
-                | SegmentMessage::Seek(_)
-                | SegmentMessage::Ad { .. } => {}
+                SegmentMessage::Prefetch(segment) => {
+                    if self.ahead.len() == AHEAD_MAX {
+                        self.ahead.pop_front();
+                    }
+                    self.ahead.push_back(segment);
+                }
+                SegmentMessage::Ad { .. } => self.forget_order(),
+                // A control-plane seek carries no media this producer owns.
+                SegmentMessage::Seek(_) => {}
             }
         }
         debug!(channel = self.key.channel, "media: lane producer stopped");
+    }
+
+    /// Drops the prefetch bookkeeping when the sequence stops being one run.
+    fn forget_order(&mut self) {
+        self.ahead.clear();
+        self.fed_through = None;
+        self.prefetched_through = None;
+    }
+
+    /// Feeds the prefetches that are next in line, each as it downloads. The
+    /// playlist only lists a segment once it is complete, a segment's length
+    /// after its bytes began arriving. MPEG-TS only, and only once a whole
+    /// segment has anchored the clock.
+    async fn feed_ahead(&mut self) {
+        while let Some(next) = self.fed_through.map(|fed| fed + 1) {
+            while self
+                .ahead
+                .front()
+                .is_some_and(|segment| segment.meta.sequence < next)
+            {
+                self.ahead.pop_front();
+            }
+            if self.start.is_some() || self.demux.shared_anchor.is_none() {
+                return;
+            }
+            let Some(segment) = self
+                .ahead
+                .pop_front_if(|segment| segment.meta.sequence == next)
+            else {
+                return;
+            };
+            match self.feed_growing(segment).await {
+                Outcome::Done => {
+                    self.fed_through = Some(next);
+                    self.prefetched_through = Some(next);
+                }
+                Outcome::Closed => return,
+                // The window replay covers it once the playlist lists it.
+                Outcome::Paused => {
+                    self.ahead.clear();
+                    self.wait_for_room().await;
+                    self.reregister();
+                    return;
+                }
+            }
+        }
+    }
+
+    /// [`Self::feed`] for a segment that is still downloading.
+    async fn feed_growing(&mut self, segment: LiveSegment) -> Outcome {
+        let LiveSegment { meta, mut reader } = segment;
+        let Some(mut source) = self.demux.take_source() else {
+            return Outcome::Closed;
+        };
+        if !source.begin() {
+            self.demux.restore(source);
+            return Outcome::Closed;
+        }
+        let mut seen = [0; 2];
+        let mut taken = 0;
+        let outcome = loop {
+            let view = {
+                let next = reader.next_view(&self.wake);
+                let stop = self.stop.recv();
+                pin_mut!(next, stop);
+                match select(next, stop).await {
+                    Either::Left((view, _)) => view,
+                    Either::Right(_) => break Outcome::Closed,
+                }
+            };
+            if let Some(view) = &view {
+                source.push(view.as_init());
+            } else {
+                source.finish();
+            }
+            let units = source.access_units_from(taken);
+            if units.len() > 0 {
+                taken += units.len();
+                self.announce(&source, Container::Ts);
+                let outcome = self
+                    .feed_units(
+                        units,
+                        &mut seen,
+                        meta.sequence,
+                        meta.start_ms.get(),
+                        None,
+                        Container::Ts,
+                    )
+                    .await;
+                if !matches!(outcome, Outcome::Done) {
+                    break outcome;
+                }
+            }
+            if view.is_none() {
+                break Outcome::Done;
+            }
+        };
+        self.demux.restore(source);
+        outcome
     }
 
     /// How far past the playhead this lane sends. The live edge paces itself;
@@ -1220,6 +1342,26 @@ impl<S: Sink + 'static> LaneProducer<S> {
             self.demux.restore(source);
             return Outcome::Done;
         }
+        self.announce(&source, container);
+        // The iterator borrows the source, which is out of `self` for exactly
+        // this reason: packing needs `self` mutably.
+        let outcome = self
+            .feed_units(
+                source.access_units(),
+                &mut [0; 2],
+                meta.sequence,
+                meta.start_ms.get(),
+                align,
+                container,
+            )
+            .await;
+        self.demux.restore(source);
+        outcome
+    }
+
+    /// Sends the configuration ahead of the access units that need it, and
+    /// sizes the packer to the carrier.
+    fn announce(&mut self, source: &SegmentSource, container: Container) {
         // The configuration this segment proved, sent before its access
         // units are offered. A source that knows neither track yet (the
         // first TS segment before its parameter sets) sends nothing, and
@@ -1257,37 +1399,26 @@ impl<S: Sink + 'static> LaneProducer<S> {
         if self.datagram.len() < budget {
             self.datagram.resize(budget, 0);
         }
-        // The iterator borrows the source, which is out of `self` for exactly
-        // this reason: packing needs `self` mutably.
-        let outcome = self
-            .feed_units(
-                source.access_units(),
-                meta.sequence,
-                meta.start_ms.get(),
-                align,
-                container,
-            )
-            .await;
-        self.demux.restore(source);
-        outcome
     }
 
-    /// Packs and offers every access unit of one segment.
+    /// Packs and offers every access unit of one segment. `seen` counts each
+    /// track's units, across calls for one segment.
     async fn feed_units(
         &mut self,
         units: AccessUnits<'_>,
+        seen: &mut [u64; 2],
         sequence: u64,
         segment_ms: u64,
         align: Option<u64>,
         container: Container,
     ) -> Outcome {
-        let (mut seen_v, mut seen_a) = (0u64, 0u64);
         for unit in units {
-            if unit.track == Track::Video {
-                seen_v += 1;
-            } else {
-                seen_a += 1;
-            }
+            let slot = match unit.track {
+                Track::Video => 0,
+                Track::Audio => 1,
+            };
+            let idx = seen[slot];
+            seen[slot] += 1;
             if self.stream.is_closed() {
                 return Outcome::Closed;
             }
@@ -1347,15 +1478,6 @@ impl<S: Sink + 'static> LaneProducer<S> {
             // producer on a lane a previous one served), the handle's pts
             // frontier is the only record; it can only over-skip within
             // the first segment it serves.
-            let slot = match unit.track {
-                Track::Video => 0,
-                Track::Audio => 1,
-            };
-            let idx = if unit.track == Track::Video {
-                seen_v - 1
-            } else {
-                seen_a - 1
-            };
             let already = match self.sent_through[slot] {
                 Some((seq, through)) => sequence < seq || (sequence == seq && idx <= through),
                 None => self.handle.already_sent(unit.track, media_ms),
@@ -2021,6 +2143,47 @@ mod tests {
             // stamps its sticky origin, so the re-send is identical.
             assert_eq!(harness.sent_configs()[2].1, harness.sent_configs()[1].1);
             let _ = config;
+            harness.stop();
+        });
+    }
+
+    #[test]
+    fn a_prefetch_is_sent_as_it_arrives_and_not_again() {
+        let Some(bytes) = ts_fixture() else {
+            println!("captures/ is absent; skipping the prefetch test");
+            return;
+        };
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let mut harness = Harness::new(0, 1.0, 30_000, 1_182);
+            harness.segment_at(&bytes, 1, 0);
+            until(|| harness.collector.count() > 0).await;
+            compio::time::sleep(Duration::from_millis(100)).await;
+            let listed = harness.collector.count();
+
+            let wakes = WakeSet::new();
+            let (mut writer, reader) = Spool::open(&harness.arena, &wakes).expect("spool");
+            let mut segment = spooled_at(&harness.arena, &[], 2, 2_000);
+            segment.reader = reader.clone();
+            let _ = harness
+                .feed
+                .try_send(SegmentMessage::Prefetch(segment.clone()));
+            write(&mut writer, &bytes[..bytes.len() / 2]);
+            until(|| harness.collector.count() > listed).await;
+            write(&mut writer, &bytes[bytes.len() / 2..]);
+            drop(writer);
+            compio::time::sleep(Duration::from_millis(100)).await;
+            let prefetched = harness.collector.count();
+            assert!(prefetched > listed);
+
+            segment.reader = reader;
+            let _ = harness.feed.try_send(SegmentMessage::Segment(segment));
+            compio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                harness.collector.count(),
+                prefetched,
+                "its playlist entry repeats it"
+            );
             harness.stop();
         });
     }
