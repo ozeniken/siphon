@@ -17,6 +17,14 @@ let
 
   shadercVersion = "2026.4";
 
+  # The FFmpeg the Windows UI links and the installer ships: BtbN's
+  # `lgpl-shared` build, never a GPL one (`notes/video-decode.md`). Pin a
+  # month-end `autobuild-*` tag: BtbN deletes the daily ones after two weeks.
+  # `decode/d3d12.rs` spells out two structs of `hwcontext_d3d12va.h` by hand,
+  # so check them against the new headers on a bump.
+  ffmpegWindowsTag = "autobuild-2026-11-30-12-45";
+  ffmpegWindowsVersion = "n9.1-7-gb19b76de55";
+
   # One checkout of the Microsoft Software License Terms covers the CRT and the
   # SDK. Both derivations that carry those files say so, and the flake's
   # `allowUnfreePredicate` names them.
@@ -141,6 +149,12 @@ let
     hash = "sha256-MUxvpgRE42wQQKa54oMjIZt9WmQNjBuK7DbS0DxtkXk=";
   };
 
+  # Headers, import libraries, DLLs and `LICENSE.txt`.
+  ffmpegWindows = pkgs.fetchzip {
+    url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/${ffmpegWindowsTag}/ffmpeg-${ffmpegWindowsVersion}-win64-lgpl-shared-9.1.zip";
+    hash = "sha256-xoCdWrd9qS9CM3knMEZmBKbrBHGzAVBklpt1T5biWOU=";
+  };
+
   # Pinned to the same revision as `LIBPLACEBO_REV` in the workflows. The Windows
   # prefix is cross-built from this checkout; the Linux build uses nixpkgs'.
   libplaceboRev = "b785229836d6879249ecb21551ba098ed549b5f6";
@@ -209,6 +223,9 @@ in
 {
   inherit
     chillax
+    ffmpegWindows
+    ffmpegWindowsTag
+    ffmpegWindowsVersion
     libplacebo
     libplaceboRev
     msvcSdk

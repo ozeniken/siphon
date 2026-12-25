@@ -74,8 +74,9 @@ subset without extensions and without ICE validation.
   LICENSE-libplacebo.txt  LICENSE-shaderc.txt  LICENSE-glslang.txt
   LICENSE-SPIRV-Tools.txt  LICENSE-SPIRV-Headers.txt
   LICENSE-fast_float.txt  LICENSE-Vulkan-Headers.txt
-  [av*.dll]                    only when libplacebo-sys/libav is on
-  [LICENSE-FFmpeg.txt]
+  avcodec-63.dll  avutil-61.dll  swresample-7.dll
+  LICENSE-FFmpeg.txt  LICENSE-GPL-3.0.txt
+  THIRD-PARTY-NOTICES.txt
   README.md
   uninstall.exe
 ```
@@ -95,8 +96,8 @@ autostart value), and leaves that data alone.
   button show. The installer's own icon is the separate `MUI_ICON` in
   `installer/siphon.nsi`, which covers setup and uninstall.
 - **libplacebo.** The UI links libplacebo's archive, because the flake asks
-  `nix/msvc.nix` for `libplaceboLink = "static"`. There is no DLL to harvest and
-  the payload stays two files; a `shared` cross environment still works —
+  `nix/msvc.nix` for `libplaceboLink = "static"`. There is no libplacebo DLL to
+  harvest; a `shared` cross environment still works —
   `libplacebo-sys` copies `libplacebo-<api>.dll` next to the UI and the packager
   would take it — but the shipped artifact is static. Under
   LGPL-2.1-or-later that is §6, so the payload owes relink material: the sources
@@ -109,17 +110,14 @@ autostart value), and leaves that data alone.
   Vulkan headers are in the same image too; every one of their texts lands in the
   payload beside `LICENSE-libplacebo.txt`, and `README.md` has the component
   table.
-- **FFmpeg.** Nothing links it until the UI enables libplacebo's `libav`
-  feature, and the Nix payload ships none of it yet. When it does, the packaging
-  derivation has to copy the `av*` DLLs from a Nix-built FFmpeg and the license
-  text with them.
-  Use BtbN's `lgpl-shared` build or configure with `--disable-gpl
-  --disable-nonfree --disable-version3 --enable-shared --disable-static`.
-  `nvdec`, `nvenc`, `cuvid` and `cuda` are **not** on FFmpeg's nonfree list
-  (`nv-codec-headers` is MIT and the driver blob is loaded at run time, not
-  distributed); the nonfree list is `cuda_nvcc`, `cuda_sdk`, `libnpp`,
-  `libfdk_aac` and `openssl`, and the GPL list is x264/x265 and friends.
-  `--enable-d3d12va` is the Windows D3D12 decode acceleration and is LGPL.
+- **FFmpeg.** The UI's `video` feature links it dynamically, and the three DLLs
+  `siphon.exe` needs come unmodified from the BtbN `win64-lgpl-shared` build
+  pinned in `nix/sources.nix` (`notes/video-decode.md`). `nix/windows.nix` puts
+  them in the payload's `bin/`; the packaging derivation copies them with
+  `LICENSE-FFmpeg.txt` (the build's LGPL-3.0 text) and `LICENSE-GPL-3.0.txt`,
+  which LGPL-3.0 builds on. `nix/notices.nix` writes the source pointer (the
+  FFmpeg commit and the BtbN tag) into `THIRD-PARTY-NOTICES.txt`. Never a GPL
+  build: x264/x265 would make the whole distribution GPL.
 - **CRT.** The payload uses the dynamic CRT. The UCRT (`ucrtbase.dll` and the
   `api-ms-win-crt-*` forwarders) ships with Windows 10/11 and is never bundled;
   the VCRuntime and C++ runtime (`vcruntime140.dll`, `vcruntime140_1.dll`,

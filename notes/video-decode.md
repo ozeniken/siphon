@@ -143,8 +143,22 @@ software decode. `VK_LOADER_DRIVERS_SELECT=*amd*` (or `*nv*`) picks the GPU.
 
 Off by default, as on Linux: `cargo build --workspace --features
 siphon-ui/video`, with `FFMPEG_DIR` naming a shared FFmpeg whose `bin` is on
-`PATH` at run time. The Nix payload and installer do not carry FFmpeg yet; they
-need an LGPL shared build (see above), never a GPL "full" one.
+`PATH` at run time.
+
+The Nix payload and installer build with the feature on and ship FFmpeg:
+`nix/sources.nix` pins BtbN's `win64-lgpl-shared` 9.1 build, `nix/msvc.nix`
+exports it as `FFMPEG_DIR` (so `nix develop .#windows` has it too; the feature
+flag stays on the command line), and `siphon.exe` gets `avcodec-63.dll`,
+`avutil-61.dll` and `swresample-7.dll` beside it. That build is configured
+`--enable-version3`, so it is LGPL-**3.0**-or-later, and it links a long list of
+third-party codec libraries into `avcodec` that Siphon never calls (`avcodec` is
+about 91 MB uncompressed). BtbN ships no notices for those; a decode-only
+FFmpeg of our own would drop both the size and that gap.
+
+On a pin bump, take a month-end `autobuild-*` tag (the daily ones are deleted
+after two weeks) and re-check `AVD3D12VADeviceContext` and the leading fields of
+`AVD3D12VAFrame` in `hwcontext_d3d12va.h` against `decode/d3d12.rs`. Both match
+n9.1-7.
 
 **No fallback.** Old GPUs and some IGP drivers expose D3D11 decode with no
 usable D3D12 video device. That is reported at open time, not worked around.
@@ -184,7 +198,7 @@ audio-master clock in `player.rs`).
 3. Linux zero-copy path end to end: a captured TS file first, then a live channel
    off Riffle's media lane (`notes/riffle.md`).
 4. Windows D3D12 Video. (Decode and import are tested; playing a live channel
-   in the window, and packaging, are not done.)
+   in the window is not done.)
 5. Delete `crates/video`. (Done; the crate is gone.)
 
 ## Measured live (2026-12-14)

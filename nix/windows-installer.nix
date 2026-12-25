@@ -29,6 +29,7 @@
   label ? "",
   notices,
   sources,
+  spdx-license-list-data,
 }:
 
 let
@@ -63,6 +64,12 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$stage" "$dist"
 
     cp ${windows}/bin/siphon.exe ${windows}/bin/siphon-daemon.exe "$stage/"
+    # FFmpeg, unmodified and dynamically linked, with its license: LGPL-3.0 is a
+    # set of permissions on top of GPL-3.0, so both texts travel. The source
+    # pointer is in THIRD-PARTY-NOTICES.txt.
+    cp ${windows}/bin/{avcodec,avutil,swresample}-*.dll "$stage/"
+    cp ${sources.ffmpegWindows}/LICENSE.txt "$stage/LICENSE-FFmpeg.txt"
+    cp ${spdx-license-list-data.text}/text/GPL-3.0-only.txt "$stage/LICENSE-GPL-3.0.txt"
 
     # The Rust crates' notices; the C libraries' texts are copied below. Both
     # live beside the executables, which is where the tray's "Third-party
