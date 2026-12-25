@@ -139,6 +139,18 @@ done.
 planes back through libplacebo and compares them byte for byte with `FFmpeg`'s
 software decode. `VK_LOADER_DRIVERS_SELECT=*amd*` (or `*nv*`) picks the GPU.
 
+### Measured live (2026-12-25, RTX 3060 Ti, one 1080p60 channel, ~40 s)
+
+- Packet to decoded and copied, waited for on the CPU: 1.9 ms mean, 5.1 ms max.
+  The decode thread's wait before the next packet never passed 0.04 ms.
+- Queued for the renderer: 1.5 ms mean, 6 ms max, never more than one frame
+  behind. 60 presented/s, 0 late, 0 underruns.
+- A frame is drawn about 43 ms ahead of the audio clock: `flush_pending`
+  releases frames up to 50 ms early (shared with Linux).
+- Behind the daemon's newest live edge: roughly 1.6-2.6 s.
+
+Not measured: present-to-photon, and audio device latency.
+
 ### Building it
 
 Off by default, as on Linux: `cargo build --workspace --features
@@ -197,8 +209,7 @@ audio-master clock in `player.rs`).
    `PL_HANDLE_DMA_BUF` import cap, with the RPM Fusion hint on failure.
 3. Linux zero-copy path end to end: a captured TS file first, then a live channel
    off Riffle's media lane (`notes/riffle.md`).
-4. Windows D3D12 Video. (Decode and import are tested; playing a live channel
-   in the window is not done.)
+4. Windows D3D12 Video. (Done, a live channel plays.)
 5. Delete `crates/video`. (Done; the crate is gone.)
 
 ## Measured live (2026-12-14)
