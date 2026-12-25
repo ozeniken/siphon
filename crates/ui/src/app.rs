@@ -2181,6 +2181,8 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                     class = "seg-btn",
                     class:on = move || mode.get() == Mode::Manage,
                     tabindex = Focus::Sequential,
+                    a11y:role = Role::Tab,
+                    a11y:label = "Manage",
                     on:pointer_down = no_drag,
                     on:click = move |_| mode.set(Mode::Manage)
                 ) {"Manage"}
@@ -2188,6 +2190,8 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                     class = "seg-btn",
                     class:on = move || mode.get() == Mode::Watch,
                     tabindex = Focus::Sequential,
+                    a11y:role = Role::Tab,
+                    a11y:label = "Watch",
                     on:pointer_down = no_drag,
                     on:click = move |_| mode.set(Mode::Watch)
                 ) {"Watch"}
@@ -2765,6 +2769,7 @@ fn ChannelRow(
                         control(
                             class = "watch-row-btn",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
                             a11y:label = move || format!("Watch {}", display_name.get()),
                             on:click = move |_| start_watch.run(id)
                         ) {
@@ -2779,6 +2784,7 @@ fn ChannelRow(
                     control(
                         class = "row-remove-btn",
                         tabindex = Focus::Sequential,
+                        a11y:role = Role::Button,
                         a11y:label = move || format!("Remove {}", display_name.get()),
                         on:click = remove_click
                     ) {
