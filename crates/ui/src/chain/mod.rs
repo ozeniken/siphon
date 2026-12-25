@@ -1,11 +1,15 @@
-//! The presentation seam: libplacebo owns a Vulkan swapchain on ZGUI's surface.
+//! The presentation seam: what a finished frame is drawn into and shown with.
 //!
 //! Everything above the chain — the ZGUI compose into a `Bgra8Unorm` texture,
-//! the overlay parts and libplacebo's render call — is shared. Both platforms
-//! use the same WSI chain; only the surface handle differs (Win32 `HWND` vs
-//! Wayland `wl_surface`). The chain follows the surface extent exactly: WSI
-//! scales a mismatched image instead of cropping it, so there is no larger
-//! canvas to settle back from.
+//! the overlay parts and libplacebo's render call — is shared. Windows presents
+//! through a composition swapchain (`composition.rs`). Linux, and a Windows that
+//! cannot do that, use a Vulkan swapchain libplacebo owns (`wsi.rs`). Either way
+//! a frame is exactly the window's extent.
+//!
+//! The buffers pace presentation, not ZGUI's surface callbacks. Do not call
+//! `Surface::present_now()` for it: besides answering whether a callback is
+//! owed, it marks the frame as held in ZGUI's pacer, which only a renderer that
+//! finishes held frames can release.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,9 +31,27 @@ use crate::renderer::UiRenderer;
 use crate::renderer::VideoRect;
 
 #[cfg(windows)]
+mod composition;
+#[cfg(windows)]
 mod display;
+#[cfg(windows)]
+mod windows;
 mod wsi;
+#[cfg(not(windows))]
 pub use wsi::Chain;
+
+#[cfg(windows)]
+pub use self::windows::Chain;
+
+/// Whether to present in HDR now: the setting allows it and the display the
+/// window is on is in HDR. Only Windows says whether a display is.
+fn wants_hdr(display: &crate::settings::Display) -> bool {
+    #[cfg(windows)]
+    let on = display::display_hdr();
+    #[cfg(not(windows))]
+    let on = false;
+    on && display.present().hdr != siphon_shared::settings::HdrMode::Off
+}
 
 /// The frame a chain acquired for this presentation, and the extent of the
 /// image it draws into. The overlay parts are expressed in that extent.

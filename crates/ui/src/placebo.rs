@@ -252,6 +252,30 @@ impl Placebo {
         unsafe { pl::pl_vulkan_hold_ex(self.gpu, &params) }
     }
 
+    /// Takes a wrapped image back for another API to read: released to the
+    /// external queue family in the general layout, once `semaphore` reaches
+    /// `value`.
+    #[cfg(windows)]
+    pub fn hold_external(&self, texture: pl::pl_tex, semaphore: vk::Semaphore, value: u64) -> bool {
+        let params = pl::pl_vulkan_hold_params {
+            tex: texture,
+            layout: pl::VkImageLayout::VK_IMAGE_LAYOUT_GENERAL,
+            qf: vk::QUEUE_FAMILY_EXTERNAL,
+            semaphore: pl::pl_vulkan_sem {
+                sem: semaphore.as_raw() as usize as *mut pl::VkSemaphore_T,
+                value,
+            },
+            ..Default::default()
+        };
+        // SAFETY: libplacebo owns the texture and signals the live timeline
+        // semaphore when it is done with it.
+        let held = unsafe { pl::pl_vulkan_hold_ex(self.gpu, &params) };
+        // The other API waits on the GPU, so the work must have been submitted.
+        // SAFETY: the GPU is live.
+        unsafe { pl::pl_gpu_flush(self.gpu) };
+        held
+    }
+
     /// A timeline semaphore for the wrap/hold handovers.
     pub fn create_semaphore(&self) -> pl::VkSemaphore {
         let params = pl::pl_vulkan_sem_params {

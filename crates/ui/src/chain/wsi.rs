@@ -1,6 +1,7 @@
 //! The Vulkan WSI chain: libplacebo owns a `VkSwapchainKHR` on ZGUI's surface.
 //!
-//! Both platforms use the same chain. The surface handle differs — Wayland
+//! Linux always uses this chain, and Windows does where the composition
+//! swapchain (`composition.rs`) is unavailable. The surface handle differs — Wayland
 //! gives us a `wl_surface`, Win32 an `HWND` — but everything after that is the
 //! same Vulkan instance, the same libplacebo swapchain and the same mailbox
 //! present. The interface is drawn once into the acquired image; there is no
@@ -8,7 +9,6 @@
 
 #![expect(
     clippy::unused_self,
-    clippy::needless_pass_by_ref_mut,
     reason = "the chain interface is shared by both surface backends"
 )]
 
@@ -239,7 +239,7 @@ impl Chain {
 
         // HDR is a surface-format hint: libplacebo picks a PQ/BT.2020 format
         // when the display advertises one and stays SDR when it does not.
-        let hdr = cfg!(windows) && display.present().hdr != siphon_shared::settings::HdrMode::Off;
+        let hdr = super::wants_hdr(display);
         if hdr {
             hint_hdr(swapchain);
         }
@@ -322,20 +322,14 @@ impl Chain {
         }
     }
 
-    /// Presentation is paced by the Vulkan mailbox, not by ZGUI's surface
-    /// callbacks. Do not call `Surface::present_now()` here: besides answering
-    /// whether a callback is owed, it marks the frame as held in ZGUI's pacer,
-    /// which only a renderer that finishes held frames can release.
-    pub const fn request_frame(&self) {}
-
-    /// Follows the HDR setting: when it flips, the swapchain is re-hinted
+    /// Follows the HDR setting and the display's own state (the window can move
+    /// to another monitor): when either flips, the swapchain is re-hinted
     /// and resized, which makes libplacebo recreate the underlying
     /// `VkSwapchainKHR` with the new surface format now — without this the
     /// creation-time format stuck until the window was restarted. Called
     /// before a frame is acquired, so no frame is in flight across it.
     pub fn apply_display(&mut self) {
-        let want =
-            cfg!(windows) && self.display.present().hdr != siphon_shared::settings::HdrMode::Off;
+        let want = super::wants_hdr(&self.display);
         if want == self.hdr {
             return;
         }
@@ -358,10 +352,6 @@ impl Chain {
         );
     }
 
-    pub const fn wait_for_frame(&self, _timeout_ms: u32) -> bool {
-        true
-    }
-
     /// Declares the window extent before the swapchain has followed a resize.
     pub fn declare(&self, width: u32, height: u32, scale: f32) {
         self.surface.pre_present_frame(
@@ -376,8 +366,6 @@ impl Chain {
         }
         (self.width, self.height)
     }
-
-    pub const fn settle(&mut self, _ui: (u32, u32)) {}
 
     pub fn resize(&mut self, width: u32, height: u32) -> bool {
         let mut width = i32::try_from(width.max(1)).unwrap_or(i32::MAX);

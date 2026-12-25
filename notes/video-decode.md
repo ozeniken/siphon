@@ -101,7 +101,7 @@ the binaries that do not play video.
 
 ## Windows: D3D12 Video
 
-`decode/d3d12.rs`. The window presents through Vulkan WSI, so D3D12 only
+`decode/d3d12.rs`. libplacebo draws through Vulkan, so D3D12 only
 decodes, on a device opened on the Vulkan adapter's LUID, and each frame
 crosses into Vulkan:
 

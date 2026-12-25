@@ -1,0 +1,155 @@
+//! Which chain a Windows window presents with: the composition swapchain, or
+//! the Vulkan one where that is unavailable or has failed.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use tracing::info;
+use tracing::warn;
+use zgui::platform::GpuSurface;
+use zgui::platform::Surface;
+use zgui_render_wgpu::Gpu;
+
+use super::Acquired;
+use super::composition::Composition;
+use super::display;
+use super::wsi;
+use crate::placebo::Placebo;
+
+enum Backend {
+    Composition(Box<Composition>),
+    Vulkan(wsi::Chain),
+    /// Between the two, or after the second also failed.
+    None,
+}
+
+pub struct Chain {
+    backend: Backend,
+    gpu: Arc<Gpu>,
+    placebo: Rc<Placebo>,
+    surface: Arc<dyn Surface>,
+    gpu_surface: Arc<dyn GpuSurface>,
+    display: Rc<crate::settings::Display>,
+    size: (u32, u32),
+}
+
+impl Chain {
+    pub fn new(
+        gpu: &Arc<Gpu>,
+        placebo: &Rc<Placebo>,
+        surface: &Arc<dyn Surface>,
+        gpu_surface: &Arc<dyn GpuSurface>,
+        width: u32,
+        height: u32,
+        display: &Rc<crate::settings::Display>,
+    ) -> eros::Result<Self> {
+        let mut this = Self {
+            backend: Backend::None,
+            gpu: Arc::clone(gpu),
+            placebo: Rc::clone(placebo),
+            surface: Arc::clone(surface),
+            gpu_surface: Arc::clone(gpu_surface),
+            display: Rc::clone(display),
+            size: (width, height),
+        };
+        // SIPHON_PRESENT=vulkan: the Vulkan chain, to compare the two.
+        if std::env::var_os("SIPHON_PRESENT").is_none_or(|value| value != "vulkan") {
+            match Composition::new(placebo, surface, gpu_surface, width, height, display) {
+                Ok(chain) => {
+                    this.backend = Backend::Composition(Box::new(chain));
+                    return Ok(this);
+                }
+                Err(error) => {
+                    info!(target: "ui", "no composition swapchain, using Vulkan's: {error}");
+                }
+            }
+        }
+        this.backend = Backend::Vulkan(this.vulkan()?);
+        Ok(this)
+    }
+
+    fn vulkan(&self) -> eros::Result<wsi::Chain> {
+        wsi::Chain::new(
+            &self.gpu,
+            &self.placebo,
+            &self.surface,
+            &self.gpu_surface,
+            self.size.0,
+            self.size.1,
+            &self.display,
+        )
+    }
+
+    #[allow(clippy::unused_self, reason = "the seam's signature")]
+    pub fn sdr_white(&self) -> f32 {
+        display::sdr_white()
+    }
+
+    pub fn hdr(&self) -> bool {
+        match &self.backend {
+            Backend::Composition(chain) => chain.hdr(),
+            Backend::Vulkan(chain) => chain.hdr(),
+            Backend::None => false,
+        }
+    }
+
+    #[allow(clippy::unused_self, reason = "the seam's signature")]
+    pub fn peak(&self) -> f32 {
+        display::max_nits()
+    }
+
+    /// Follows the display before a frame is acquired, and replaces a
+    /// composition swapchain that has failed.
+    pub fn apply_display(&mut self) {
+        if matches!(&self.backend, Backend::Composition(chain) if chain.failed()) {
+            // The window has to be free of the old chain first.
+            self.backend = Backend::None;
+            match self.vulkan() {
+                Ok(chain) => self.backend = Backend::Vulkan(chain),
+                Err(error) => warn!(target: "ui", "no Vulkan swapchain either: {error:?}"),
+            }
+        }
+        match &mut self.backend {
+            Backend::Composition(chain) => chain.apply_display(),
+            Backend::Vulkan(chain) => chain.apply_display(),
+            Backend::None => {}
+        }
+    }
+
+    pub fn declare(&self, width: u32, height: u32, scale: f32) {
+        if let Backend::Vulkan(chain) = &self.backend {
+            chain.declare(width, height, scale);
+        }
+    }
+
+    pub fn configure(&mut self, ui: (u32, u32)) -> (u32, u32) {
+        self.size = match &mut self.backend {
+            Backend::Composition(chain) => chain.configure(ui),
+            Backend::Vulkan(chain) => chain.configure(ui),
+            Backend::None => ui,
+        };
+        self.size
+    }
+
+    pub fn begin(&self, ui: (u32, u32)) -> Option<Acquired> {
+        match &self.backend {
+            Backend::Composition(chain) => chain.begin(),
+            Backend::Vulkan(chain) => chain.begin(ui),
+            Backend::None => None,
+        }
+    }
+
+    pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
+        match &self.backend {
+            Backend::Composition(chain) => chain.end(width, height, scale),
+            Backend::Vulkan(chain) => chain.end(width, height, scale),
+            Backend::None => false,
+        }
+    }
+
+    pub fn present_failed(&self) {
+        if let Backend::Vulkan(chain) = &self.backend {
+            chain.present_failed();
+        }
+    }
+}
