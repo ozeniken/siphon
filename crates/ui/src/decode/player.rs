@@ -529,6 +529,7 @@ struct Counters {
     /// Where a seek starts, while the decode thread has not taken it yet, else
     /// `i64::MIN`. The playhead still shows the old position until then, and
     /// the daemon would take that for the client being ahead of the replay.
+    newest_ms: AtomicI64,
     seeking_to: AtomicI64,
     /// The video config's broadcast-timeline origin (see
     /// `VideoConfig::origin_ms`), added to container pts when
@@ -551,6 +552,7 @@ impl Default for Counters {
             gain: AtomicU32::new(1.0f32.to_bits()),
             pan: AtomicU32::new(0.0f32.to_bits()),
             last_put_pts: AtomicI64::new(i64::MIN),
+            newest_ms: AtomicI64::new(0),
             seeking_to: AtomicI64::new(i64::MIN),
             video_origin_ms: AtomicI64::new(0),
         }
@@ -751,6 +753,15 @@ impl Player {
     /// A seek went to the daemon: clear what is playing and hold what arrives,
     /// which can be the new position already, until [`Self::seek`] says where
     /// that starts. `target_ms` is `None` for the live edge.
+    /// Broadcast milliseconds of the newest video received, which runs ahead
+    /// of the playlist's edge while a segment is still downloading.
+    #[must_use]
+    pub fn newest_pts(&self) -> Option<u64> {
+        u64::try_from(self.counters.newest_ms.load(Ordering::Relaxed))
+            .ok()
+            .filter(|ms| *ms > 0)
+    }
+
     pub fn seek_sent(&self, target_ms: Option<u64>) {
         if let Some(tx) = &self.cmd {
             self.counters.seeking_to.store(
@@ -1305,6 +1316,7 @@ impl Runner {
             }
             InMsg::Feed(FeedMsg::Packet(_)) if self.awaiting_config => true,
             InMsg::Feed(FeedMsg::Packet(packet)) => {
+                self.note_newest(&packet);
                 if packet.class == Class::Video
                     && (self.pending.len() >= DEFER_BOUND || !self.deferred.is_empty())
                 {
@@ -1414,7 +1426,28 @@ impl Runner {
         }
     }
 
+    fn note_newest(&self, packet: &Packet) {
+        if packet.class != Class::Video || self.bound_lane != Some(packet.lane) {
+            return;
+        }
+        let Some(video) = self
+            .config
+            .as_ref()
+            .and_then(|config| config.video.as_ref())
+        else {
+            return;
+        };
+        let offset = if self.clock.anchored() {
+            self.clock.lock().offset_ms
+        } else {
+            video.origin_ms
+        };
+        let pts_ms = ticks_to_ms(packet.pts, video.timescale).saturating_add(offset);
+        self.counters.newest_ms.fetch_max(pts_ms, Ordering::Relaxed);
+    }
+
     fn flush_for_seek(&mut self) {
+        self.counters.newest_ms.store(0, Ordering::Relaxed);
         if let Some(video) = &mut self.video {
             video.flush();
         }

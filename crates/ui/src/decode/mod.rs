@@ -180,6 +180,11 @@ mod stub {
             eros::bail!("video decoding is not available in this build")
         }
 
+        #[must_use]
+        pub const fn newest_pts(&self) -> Option<u64> {
+            None
+        }
+
         pub const fn seek_sent(&self, _target_ms: Option<u64>) {}
 
         pub const fn seek(&self, _target_ms: u64, _start_pts_ms: u64) {}

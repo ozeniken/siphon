@@ -139,6 +139,12 @@ struct CatchUp {
     current_speed: f32,
     last_decision: Option<std::time::Instant>,
     samples: std::collections::VecDeque<(std::time::Instant, f64)>,
+    /// The streaming target in seconds behind the newest media.
+    floor: f64,
+    /// The player's underrun count when last seen.
+    underruns: Option<u64>,
+    /// When the floor last moved.
+    floor_moved: Option<std::time::Instant>,
 }
 
 // The prototype's 0.5 s target assumes a continuously available edge.
@@ -146,6 +152,16 @@ struct CatchUp {
 // the newest segment would run past its end and wait for the next listing;
 // 1.5 s keeps at least ~0.5 s of available media at the bottom of the step.
 const CATCH_UP_TARGET_REMAINING: f64 = 1.5;
+// Media past the listed edge means segments are arriving as they download,
+// without the steps: catch-up then plays as close behind the newest of it as
+// it can. The floor starts low and rises each time the audio runs dry.
+const CATCH_UP_FLOOR_START: f64 = 0.15;
+const CATCH_UP_FLOOR_STEP: f64 = 0.1;
+const CATCH_UP_FLOOR_MAX: f64 = 1.5;
+/// A floor raised by a network hiccup comes back down after this long without
+/// another.
+const CATCH_UP_FLOOR_DECAY: Duration = Duration::from_secs(20);
+const CATCH_UP_STREAMING_RESPONSE_K: f64 = 0.3;
 const CATCH_UP_MIN_SPEED: f32 = 0.9;
 const CATCH_UP_MAX_SPEED: f32 = 2.0;
 const CATCH_UP_DEADZONE_OUTER: f64 = 0.03;
@@ -162,6 +178,9 @@ impl Default for CatchUp {
             current_speed: 1.0,
             last_decision: None,
             samples: std::collections::VecDeque::new(),
+            floor: CATCH_UP_FLOOR_START,
+            underruns: None,
+            floor_moved: None,
         }
     }
 }
@@ -174,7 +193,26 @@ impl CatchUp {
             self.correction_active = true;
             self.last_decision = None;
             self.samples.clear();
+            self.underruns = None;
         }
+    }
+
+    /// Moves the streaming floor by whether the audio ran dry since the last
+    /// look, and returns it.
+    fn floor(&mut self, now: std::time::Instant, underruns: u64) -> f64 {
+        let moved = *self.floor_moved.get_or_insert(now);
+        if self.underruns.is_some_and(|seen| underruns > seen) {
+            // One raise per dry spell, however many callbacks it spans.
+            if now.saturating_duration_since(moved) >= CATCH_UP_SAMPLE_WINDOW {
+                self.floor = (self.floor + CATCH_UP_FLOOR_STEP).min(CATCH_UP_FLOOR_MAX);
+                self.floor_moved = Some(now);
+            }
+        } else if now.saturating_duration_since(moved) >= CATCH_UP_FLOOR_DECAY {
+            self.floor = (self.floor - CATCH_UP_FLOOR_STEP / 2.0).max(CATCH_UP_FLOOR_START);
+            self.floor_moved = Some(now);
+        }
+        self.underruns = Some(underruns);
+        self.floor
     }
 
     /// Disables the servo; returns `true` when the caller must send 1.0x.
@@ -190,10 +228,21 @@ impl CatchUp {
 
     /// One observation of remaining seconds to the live edge. Returns the
     /// new speed when it changed by more than the prototype's 0.01 step.
-    fn update(&mut self, now: std::time::Instant, remaining: f64) -> Option<f32> {
+    fn update(
+        &mut self,
+        now: std::time::Instant,
+        remaining: f64,
+        streaming: bool,
+        underruns: u64,
+    ) -> Option<f32> {
         if !self.enabled {
             return None;
         }
+        let (target, response) = if streaming {
+            (self.floor(now, underruns), CATCH_UP_STREAMING_RESPONSE_K)
+        } else {
+            (CATCH_UP_TARGET_REMAINING, CATCH_UP_RESPONSE_K)
+        };
         self.samples.push_back((now, remaining));
         while self
             .samples
@@ -213,7 +262,7 @@ impl CatchUp {
         } else {
             self.samples.iter().map(|(_, value)| *value).sum::<f64>() / self.samples.len() as f64
         };
-        let error = average - CATCH_UP_TARGET_REMAINING;
+        let error = average - target;
         let abs_error = error.abs();
         let speed = if self.correction_active {
             if abs_error <= CATCH_UP_DEADZONE_INNER {
@@ -224,12 +273,12 @@ impl CatchUp {
                 }
                 return None;
             }
-            (CATCH_UP_RESPONSE_K * error)
+            (response * error)
                 .exp()
                 .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
         } else if abs_error >= CATCH_UP_DEADZONE_OUTER {
             self.correction_active = true;
-            (CATCH_UP_RESPONSE_K * error)
+            (response * error)
                 .exp()
                 .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
         } else {
@@ -578,8 +627,14 @@ fn watch_tick(
             // media and runs the ring dry.
             let edge_now = current.live_edge.map(|(edge, _)| edge);
             if let (Some(edge_ms), Some(position_ms)) = (edge_now, player.last_put_pts()) {
-                let remaining = (edge_ms as f64 - position_ms as f64) / 1000.0;
-                if let Some(speed) = current.catch_up.update(catch_now, remaining) {
+                let newest_ms = player.newest_pts().unwrap_or(0);
+                let remaining = (edge_ms.max(newest_ms) as f64 - position_ms as f64) / 1000.0;
+                if let Some(speed) = current.catch_up.update(
+                    catch_now,
+                    remaining,
+                    newest_ms > edge_ms,
+                    player.stats().underruns,
+                ) {
                     player.set_speed(speed);
                     wall.catch_up_speed.set(speed);
                     tracing::debug!(
@@ -6971,6 +7026,18 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_catch_up_floor_rises_when_audio_runs_dry_and_settles_back() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut catch_up = CatchUp::default();
+        let first = catch_up.floor(at(0), 1);
+        let raised = catch_up.floor(at(2), 4);
+        assert!(raised > first, "a dry spell raises it");
+        assert!((catch_up.floor(at(3), 4) - raised).abs() < 1e-9);
+        assert!(catch_up.floor(at(30), 4) < raised, "and quiet lowers it");
+    }
+
     use super::*;
 
     #[test]
