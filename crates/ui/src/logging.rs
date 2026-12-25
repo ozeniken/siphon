@@ -66,7 +66,26 @@ pub fn init() {
         // itself one of the JSON events, not a stray text line.
         tracing::error!(target: "logging", path = %path.display(), "could not open the ui log; output is discarded");
     }
+    log_panics();
     tracing::info!(target: "logging", path = %path.display(), "ui log");
+}
+
+/// Writes a panic's message to the log before the process aborts: the default
+/// hook prints to stderr, which a release build does not have. wgpu reports a
+/// fatal GPU error this way, so this is where its description lands.
+fn log_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        tracing::error!(
+            target: "panic",
+            thread = thread.name().unwrap_or("<unnamed>"),
+            location = info.location().map(tracing::field::display),
+            "{}",
+            info.payload_as_str().unwrap_or("non-string panic payload"),
+        );
+        previous(info);
+    }));
 }
 
 /// Opens the log for appending, rotating a full one out of the way first.

@@ -35,11 +35,11 @@ raw-window-handle = "0.6"
 siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }
-zgui = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
-zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
-zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
-zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
-zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "ed991389c9fadf9e6066dfee3a04a107a1be2830" }
+zgui = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
 
 # Audio output for the `video` feature (ALSA on Linux, WASAPI on Windows).
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
