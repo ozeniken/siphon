@@ -5,7 +5,6 @@
 //! textures per plane), so a decoded frame is the `AVFrame` reference.
 
 use std::ffi::CString;
-use std::os::raw::c_int;
 use std::path::Path;
 use std::ptr;
 
