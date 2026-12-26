@@ -63,8 +63,8 @@ impl Class {
 pub struct Flags(u8);
 
 impl Flags {
-    pub const NONE: Self = Self(0);
     pub const KEYFRAME: Self = Self(1 << 1);
+    pub const NONE: Self = Self(0);
 
     #[must_use]
     pub const fn bits(self) -> u8 {
