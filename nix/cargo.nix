@@ -100,11 +100,13 @@
       commonArgs,
       deps,
       pname,
+      env ? { },
     }:
     craneLib.cargoTest (
       commonArgs
       // {
         inherit pname;
+        env = (commonArgs.env or { }) // env;
         cargoArtifacts = deps;
         doCheck = true;
         cargoTestExtraArgs = lib.concatStringsSep " " (

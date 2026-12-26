@@ -11,6 +11,7 @@
   cargoLib,
   rustPlatform,
   pkg-config,
+  cacert,
   clang,
   symlinkJoin,
   libplacebo,
@@ -155,5 +156,8 @@ in
   tests = cargoLib.mkTests {
     inherit commonArgs deps;
     pname = "siphon";
+    # Every TLS client the daemon builds loads the system's CA certificates,
+    # even one that only talks to a server on localhost, and the sandbox has none.
+    env.SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
   };
 }
