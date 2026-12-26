@@ -174,7 +174,7 @@ impl Body {
                 break;
             }
             if out.len() + read > limit {
-                return Err(Error::Protocol("body exceeds limit"));
+                return Err(Error::TooLarge(limit));
             }
             out.extend_from_slice(&scratch[..read]);
         }
