@@ -7,11 +7,16 @@
 use std::path::PathBuf;
 
 /// The endpoint for one app id: a pipe name on Windows, a socket path on Unix.
+///
+/// Fixed for one user, so there is one daemon to find and only one can have it.
+/// Pipe names are shared by everybody logged in to a Windows machine, so that
+/// name carries a hash of the user's own data directory.
 #[must_use]
 pub fn admin_endpoint(app_id: &str) -> String {
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\siphon-{app_id}")
+        let user = crate::fnv1a(data_dir(app_id).to_string_lossy().as_bytes());
+        format!(r"\\.\pipe\siphon-{app_id}-{user:016x}")
     }
     #[cfg(unix)]
     {

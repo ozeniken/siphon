@@ -2,8 +2,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use kanal::AsyncReceiver;
-use siphon_shared::riffle::FetchOutcome;
-use siphon_shared::riffle::SegmentRecord;
 use thiserror::Error;
 use tracing::Instrument;
 use tracing::Span;
@@ -12,8 +10,6 @@ use tracing::warn;
 use crate::constants::DOWNLOAD_RETRIES;
 use crate::http::Client;
 use crate::http::StatusCode;
-use crate::metrics::DownloaderMetrics;
-use crate::metrics::FetchStats;
 use crate::spool::ArenaFull;
 use crate::spool::Writer;
 
@@ -43,6 +39,13 @@ impl FetchError {
     }
 }
 
+/// Terminal outcome of one fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FetchOutcome {
+    Complete,
+    Failed,
+}
+
 /// One object to stream into a spool.
 pub struct FetchRequest {
     pub url: Rc<str>,
@@ -51,45 +54,27 @@ pub struct FetchRequest {
     /// Receives the terminal outcome, for a caller that must know why a spool
     /// ended before it reads the end.
     pub done: Option<kanal::Sender<FetchOutcome>>,
-    /// Live telemetry for the segment ring; `None` for whatever is not part of
-    /// the live pipeline (DVR chunks, init segments).
-    pub stats: Option<FetchStats>,
 }
 
-pub fn spawn_downloaders<const N: usize>(
-    client: &Rc<Client>,
-    rx: &kanal::Receiver<FetchRequest>,
-    metrics: &Rc<DownloaderMetrics>,
-) {
+pub fn spawn_downloaders<const N: usize>(client: &Rc<Client>, rx: &kanal::Receiver<FetchRequest>) {
     for _ in 0..N {
         let rx = rx.clone().to_async();
         let client = Rc::clone(client);
-        let metrics = Rc::clone(metrics);
         compio::runtime::spawn(async move {
-            worker(rx, &client, &metrics).await;
+            worker(rx, &client).await;
         })
         .detach();
     }
 }
 
-async fn worker(
-    rx: AsyncReceiver<FetchRequest>,
-    client: &Rc<Client>,
-    metrics: &Rc<DownloaderMetrics>,
-) {
+async fn worker(rx: AsyncReceiver<FetchRequest>, client: &Rc<Client>) {
     while let Ok(request) = rx.recv().await {
-        metrics
-            .queued
-            .set(u32::try_from(rx.len()).unwrap_or(u32::MAX));
         let FetchRequest {
             url,
             mut writer,
             span,
             done,
-            stats,
         } = request;
-        metrics.in_flight.set(metrics.in_flight.get() + 1);
-        let started = std::time::Instant::now();
 
         let mut attempt = 0;
         let mut outcome = FetchOutcome::Complete;
@@ -111,7 +96,6 @@ async fn worker(
                         break;
                     }
                     attempt += 1;
-                    metrics.retries.set(metrics.retries.get() + 1);
                     if attempt > DOWNLOAD_RETRIES {
                         warn!(%url, %error, attempt, "download failed, giving up");
                         outcome = FetchOutcome::Failed;
@@ -122,21 +106,6 @@ async fn worker(
                     compio::time::sleep(backoff).await;
                 }
             }
-        }
-        metrics
-            .in_flight
-            .set(metrics.in_flight.get().saturating_sub(1));
-        if let Some(stats) = stats {
-            stats.metrics.push_segment(SegmentRecord {
-                sequence: stats.meta.sequence,
-                timestamp_ms: stats.meta.start_ms.get(),
-                duration_ms: stats.meta.duration_ms,
-                pdt_ms: stats.meta.pdt_ms.map_or(0, crate::media::WallMs::get),
-                bytes: u64::try_from(writer.published()).unwrap_or(u64::MAX),
-                elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                retries: attempt,
-                outcome,
-            });
         }
         if let Some(done) = done {
             let _ = done.send(outcome);

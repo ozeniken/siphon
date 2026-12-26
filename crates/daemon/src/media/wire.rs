@@ -482,8 +482,7 @@ impl Packer {
     /// copied once into the caller's reusable buffer, and the returned
     /// [`Fragments`] borrows it, so nothing is allocated per access unit once
     /// `scratch` has grown. Video sets [`Flags::KEYFRAME`] where the demuxer
-    /// said so; the last fragment is marked [`Flags::LAST_FRAGMENT`] as well as
-    /// being derivable from `total_len`.
+    /// said so; `total_len` tells which fragment is the last.
     ///
     /// # Errors
     ///
@@ -571,15 +570,10 @@ impl<'a> Iterator for Fragments<'a> {
         let payload = self.payload.get(start..end)?;
         let len = u32::try_from(payload.len()).ok()?;
 
-        let mut flags = self.flags;
-        if end == self.payload.len() {
-            flags = flags.union(Flags::LAST_FRAGMENT);
-        }
-
         let object = Object {
             class: self.class,
             lane: self.lane,
-            flags,
+            flags: self.flags,
             obj_id: self.obj_id,
             total_len: self.total_len,
             frag_offset: self.frag_offset,
@@ -688,11 +682,6 @@ mod tests {
                     "a fragment is {} bytes, past the budget",
                     object.payload.len()
                 );
-                assert_eq!(
-                    object.flags.contains(Flags::LAST_FRAGMENT),
-                    object.is_last(),
-                    "the last fragment is the one that ends the object"
-                );
                 if object.frag_offset == 0 {
                     assert_eq!(
                         timestamps(object.payload),
@@ -791,7 +780,6 @@ mod tests {
         let object = objects[0];
         assert_eq!(object.class, Class::Video);
         assert!(object.flags.contains(Flags::KEYFRAME));
-        assert!(object.flags.contains(Flags::LAST_FRAGMENT));
         assert_eq!(
             object.total_len,
             u32::try_from(TIMESTAMP_PREFIX).unwrap() + 8
@@ -878,9 +866,6 @@ mod tests {
             objects[2].payload.len(),
             usize::try_from(total_len).unwrap() - 2 * FRAGMENT_PAYLOAD
         );
-        assert!(!objects[0].is_last());
-        assert!(!objects[1].is_last());
-        assert!(objects[2].is_last());
 
         let mut joined = Vec::new();
         for object in &objects {

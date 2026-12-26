@@ -95,7 +95,7 @@ arms its own 10 s timeout, since it has no loop ticking.
 
 ### Constants
 
-Tunables live in `constants.rs`: segment ring, RPC backlog cap, log cap,
+Tunables live in `constants.rs`: RPC backlog cap, log cap,
 notification cap, edge poll bounds, scheduler backoff, Hermes liveness, update
 cadence. Format-local values (TS packet size, NAL types, index magic) stay in
 their modules.

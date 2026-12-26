@@ -1523,7 +1523,6 @@ impl Runner {
                 false
             }
             Class::Audio => self.on_audio(packet),
-            _ => false,
         }
     }
 
