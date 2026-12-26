@@ -106,12 +106,15 @@ fn main() {
         })
         .expect("rpc thread");
 
-    if let Err(error) = app::run(event_rx, intents) {
-        tracing::error!(target: "app", "{error:?}");
+    match app::run(event_rx, intents) {
+        // However the window went away (its close button, the window manager,
+        // the tray's Quit), the daemon goes down with it.
+        Ok(()) => {
+            service::stop();
+        }
+        // A window that never opened leaves a daemon that may be recording.
+        Err(error) => tracing::error!(target: "app", "{error:?}"),
     }
-    // However the window went away (its close button, the window manager, the
-    // tray's Quit), the daemon goes down with it.
-    service::stop();
     #[cfg(windows)]
     {
         drop(tray);
