@@ -60,8 +60,8 @@ let
     inherit version;
     src = cargoSrc;
 
-    # The tests bind loopback sockets and read the built `captures/servermock`
-    # fixtures, neither of which exists in the sandbox.
+    # The tests have a derivation of their own (`tests` below), so a failing one
+    # does not take the packages down with it.
     doCheck = false;
 
     inherit nativeBuildInputs buildInputs;
@@ -85,7 +85,10 @@ let
     };
   };
 
-  deps = cargoLib.mkDeps commonArgs;
+  deps = cargoLib.mkDeps {
+    inherit commonArgs;
+    tests = true;
+  };
 
   # Select the same package set the dependency layer was built from. Cargo
   # unifies features per invocation, so `-p siphon-ui` alone would resolve a
@@ -135,6 +138,21 @@ in
 
   # The lint CI runs, on the same dependency artifacts the binaries use.
   clippy = cargoLib.mkClippy {
+    inherit commonArgs deps;
+    pname = "siphon";
+  };
+
+  # The same lint without `video`: what a plain `cargo build` compiles, and the
+  # only build of the stub in `decode/mod.rs`.
+  clippyNoVideo = cargoLib.mkClippy {
+    inherit deps;
+    commonArgs = commonArgs // {
+      cargoExtraArgs = "--locked";
+    };
+    pname = "siphon-no-video";
+  };
+
+  tests = cargoLib.mkTests {
     inherit commonArgs deps;
     pname = "siphon";
   };

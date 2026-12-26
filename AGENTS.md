@@ -64,7 +64,7 @@ through `recordDir`; nothing records until a directory is configured.
   workflow installs Nix and calls it, so there are no xwin/shaderc/libplacebo
   shell scripts to keep in sync. `notes/nix-build.md` has the pieces and pins.
 - Build/check: `cargo clippy --workspace --all-targets`, `cargo build --workspace`
-- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy` and `.#windows-clippy`, which reuse the dependency layer.
+- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy`, `.#linux-clippy-no-video` and `.#windows-clippy`, which reuse the dependency layer.
 - **Always invoke cargo workspace-wide** (`--workspace --all-targets` for
   check/clippy — `--all-targets` is what keeps `#[cfg(test)]` code linted;
   plain `--workspace` for test/build; `--workspace --bin <name>` to build
@@ -86,7 +86,7 @@ through `recordDir`; nothing records until a directory is configured.
   The shipped binaries come from `nix build .#windows`, whose derivation sets
   `CARGO_PROFILE_RELEASE_LTO=fat` and `..._CODEGEN_UNITS=1`, so a Nix build is
   much slower than the local one and is worth backgrounding.
-- Tests: `cargo test --workspace` (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
+- Tests: `cargo test --workspace`; CI runs `nix build .#linux-tests`, the same with `siphon-ui/video` on (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace
   --all-targets --features siphon-ui/video` (or `nix build .#windows` for the payload). The shell exports
