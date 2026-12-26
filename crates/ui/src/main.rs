@@ -107,8 +107,8 @@ fn main() {
         .expect("rpc thread");
 
     match app::run(event_rx, intents) {
-        // However the window went away (its close button, the window manager,
-        // the tray's Quit), the daemon goes down with it.
+        // The daemon goes down with the window. The close button and the tray's
+        // Quit stopped it already; the window manager's close did not.
         Ok(()) => {
             service::stop();
         }
