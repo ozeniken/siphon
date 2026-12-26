@@ -191,10 +191,17 @@ pub enum JobDone {
     /// The enrollment exchange (validate + avatar) finished.
     LoginExchangeFinished(Generation, Result<crate::login::Enrollment, String>),
     /// A TV refresh-token exchange finished.
-    TvRefreshed(Result<crate::auth::TokenGrant, String>),
+    TvRefreshed(
+        Generation,
+        Result<crate::auth::TokenGrant, crate::auth::TokenError>,
+    ),
     /// The startup validation of the stored TV access token finished:
     /// the token it validated and the account it reports, or the failure.
-    TvAccessValidated(String, Result<crate::auth::Validation, String>),
+    TvAccessValidated(
+        Generation,
+        String,
+        Result<crate::auth::Validation, crate::auth::TokenError>,
+    ),
     /// The startup account-avatar backfill finished: the user id it was
     /// for and the picture's content id, if one resolved.
     AccountAvatarResolved(u64, Option<u128>),
@@ -409,7 +416,7 @@ impl App {
             account
                 .avatar
                 .as_ref()
-                .is_none_or(|id| !crate::avatar::cached(*id))
+                .is_none_or(|id| !crate::avatar::CACHE.cached(*id))
         });
         // Seed the signed-in identity from the config cache only when a
         // credential is actually stored to validate at startup. With
@@ -486,7 +493,9 @@ impl App {
                 access: seed_access,
                 refresh: seed_refresh,
                 refreshing: false,
-                refresh_due: has_tv_credential,
+                credential: Generation::default(),
+                check_at: has_tv_credential.then(Instant::now),
+                check_attempt: 0,
                 avatar_due: account_avatar_due,
                 view: auth,
                 scopes: Vec::new(),
@@ -513,9 +522,12 @@ impl App {
         ops.push(job_op(&self.jobs));
 
         loop {
-            if self.login_state.refresh_due {
-                self.login_state.refresh_due = false;
-                self.request_startup_tv_token();
+            if self
+                .login_state
+                .check_at
+                .is_some_and(|at| Instant::now() >= at)
+            {
+                self.check_credential();
             }
             if self.login_state.avatar_due {
                 self.login_state.avatar_due = false;
@@ -722,6 +734,9 @@ impl App {
         }
         if let Some(open) = self.hermes_state.socket.open() {
             at = at.min(open.dead_at());
+        }
+        if let Some(check) = self.login_state.check_at {
+            at = at.min(check);
         }
         if self.login_state.access.is_some() {
             at = at.min(self.watchpoints.next_cycle());
@@ -1254,11 +1269,12 @@ impl App {
             JobDone::LoginExchangeFinished(epoch, result) => {
                 self.on_login_exchange_finished(epoch, result).await;
             }
-            JobDone::TvRefreshed(result) => {
-                self.on_tv_refreshed(result).await;
+            JobDone::TvRefreshed(credential, result) => {
+                self.on_tv_refreshed(credential, result).await;
             }
-            JobDone::TvAccessValidated(access, result) => {
-                self.on_tv_access_validated(access, result).await;
+            JobDone::TvAccessValidated(credential, access, result) => {
+                self.on_tv_access_validated(credential, access, result)
+                    .await;
             }
             JobDone::AccountAvatarResolved(user_id, avatar) => {
                 self.on_account_avatar_resolved(user_id, avatar);
@@ -3176,13 +3192,15 @@ mod tests {
 ///
 /// The read is asynchronous, like every other file the daemon touches: the app
 /// loop is the reactor's own task, and a picture is a disk read rather than a
-/// `memcpy`. The id is checked against [`crate::avatar::path_for`] first, because
+/// `memcpy`. The id is checked against [`crate::picture::PictureCache::path_for`] first, because
 /// it arrives from the client and becomes a path.
 ///
 /// Nothing is re-encoded or resized: the daemon has no image encoder, so the
 /// bytes are the ones it downloaded and the client scales them where it draws.
 async fn get_avatar(id: u128) -> Result<Response, RpcError> {
-    let path = crate::avatar::path_for(id).ok_or(RpcError::NotFound)?;
+    let path = crate::avatar::CACHE
+        .path_for(id)
+        .ok_or(RpcError::NotFound)?;
     let metadata = compio::fs::metadata(&path)
         .await
         .map_err(|_| RpcError::NotFound)?;

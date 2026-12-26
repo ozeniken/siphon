@@ -246,7 +246,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     let debug = debug_mode(cfg);
     // The flag is the ad-hoc mode's token; it is also written to `auth.json`,
     // which is how a daemon start learns it without a command-line secret.
-    let auth_token = auth::resolve(args.auth_token.clone());
+    let auth_token = auth::resolve(args.auth_token.clone()).await;
 
     let (variants, broadcast_id, unavailable) =
         resolve_record_variants(cfg, auth_token.as_deref(), &client, &login, args).await?;

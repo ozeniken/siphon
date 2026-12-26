@@ -320,8 +320,9 @@ mod tests {
 
     #[test]
     fn decodes_base64_and_round_trips() {
-        for case in [&b""[..], b"f", b"fo", b"foo", b"foob", b"foo\r\nbar"] {
-            assert_eq!(base64_decode(&base64_encode(case)).as_deref(), Some(case));
+        for length in 0..=32u8 {
+            let bytes: Vec<u8> = (0..length).map(|value| value.wrapping_mul(7)).collect();
+            assert_eq!(base64_decode(&base64_encode(&bytes)), Some(bytes));
         }
         assert_eq!(base64_decode("Zm9v"), Some(b"foo".to_vec()));
         assert_eq!(base64_decode("Zm9v\n"), Some(b"foo".to_vec()));

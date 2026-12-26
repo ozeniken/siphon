@@ -43,6 +43,9 @@ tracing = { workspace = true }
 rustls-platform-verifier = "0.7"
 xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 
+[dev-dependencies]
+rcgen = { workspace = true }
+
 # `fcntl(F_SETPIPE_SZ)` sizes the copy pipe; the crate is already in the tree
 # through compio, so this only unlocks the feature.
 [target.'cfg(target_os = "linux")'.dependencies]
