@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::future::poll_fn;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -37,7 +38,6 @@ use siphon_shared::riffle::PipelineView;
 pub use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::Snapshot;
-use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::riffle::StreamKey;
@@ -61,6 +61,10 @@ use crate::media::MediaView;
 /// connection's packet feed, which by construction has exactly one reader.
 #[derive(Debug)]
 pub enum UiEvent {
+    /// A connection is up, and this is everything its daemon knows.
+    Connected(Box<Snapshot>),
+    /// The same state again on the connection that is already up, because
+    /// updates were dropped. Its lanes and their players are untouched.
     Snapshot(Box<Snapshot>),
     Update(Box<Update>),
     /// One avatar's bytes landed in this client's cache: the content id and the
@@ -137,13 +141,23 @@ impl Wake {
 }
 
 /// One thing the window asks the RPC worker to do.
-///
-/// An RPC intent travels to the daemon; the pairing steps are the worker's own
-/// business, because the provisional connection and this client's identity live
-/// there and nothing about them is on the wire until the code matches.
 #[derive(Debug, Clone)]
 pub enum Intent {
+    /// Travels to the daemon this window is connected to.
     Rpc(Request),
+    /// Stays with the worker, which owns the connection.
+    Daemon(DaemonStep),
+}
+
+/// One step towards using another daemon.
+///
+/// The pairing steps are the worker's own business, because the provisional
+/// connection and this client's identity live there and nothing about them is on
+/// the wire until the code matches.
+#[derive(Debug, Clone)]
+pub enum DaemonStep {
+    /// Goes back to this machine's own daemon.
+    UseLocal,
     /// Completes a provisional handshake with a daemon's pairing window.
     PairBegin {
         endpoint: String,
@@ -185,7 +199,7 @@ impl IntentSender {
     /// the worker answers it as [`UiEvent::PairCode`] and waits for
     /// [`Self::pair_confirm`].
     pub fn pair_begin(&self, endpoint: String, pin: siphon_shared::riffle::quic::Pin) {
-        self.queue(Intent::PairBegin { endpoint, pin });
+        self.queue(Intent::Daemon(DaemonStep::PairBegin { endpoint, pin }));
     }
 
     /// Sends the code a person read off the daemon's terminal.
@@ -193,21 +207,27 @@ impl IntentSender {
     /// The worker compares it with the one it derived before spending the one
     /// attempt the pairing window allows.
     pub fn pair_confirm(&self, code: siphon_shared::riffle::quic::Sas) {
-        self.queue(Intent::PairConfirm { code });
+        self.queue(Intent::Daemon(DaemonStep::PairConfirm { code }));
+    }
+
+    /// Goes back to this machine's own daemon.
+    pub fn use_local_daemon(&self) {
+        self.queue(Intent::Daemon(DaemonStep::UseLocal));
     }
 
     /// Asks the worker for one avatar's bytes.
     ///
     /// A query rather than an intent, but it travels the same queue: the worker
     /// fetches it in the background and reports the local path as
-    /// [`UiEvent::Avatar`], so the frame loop never waits on a picture.
-    pub fn fetch_avatar(&self, id: u128) {
-        let _ = self.send(Request::GetAvatar { id });
+    /// [`UiEvent::Avatar`], so the frame loop never waits on a picture. `false`
+    /// as for [`Self::send`].
+    pub fn fetch_avatar(&self, id: u128) -> bool {
+        self.send(Request::GetAvatar { id })
     }
 
     /// Asks the worker for one emote's bytes.
-    pub fn fetch_emote(&self, id: u128) {
-        let _ = self.send(Request::GetEmoteImage { id });
+    pub fn fetch_emote(&self, id: u128) -> bool {
+        self.send(Request::GetEmoteImage { id })
     }
 }
 
@@ -243,21 +263,14 @@ const fn chat_request_channel(request: &Request) -> Option<u64> {
 const NOTIFICATION_CAP: usize = 64;
 const LOG_CAP: usize = 512;
 
-/// A fresh snapshot for the first frame.
-#[must_use]
-pub fn empty_snapshot() -> Snapshot {
-    Snapshot::default()
-}
-
 /// How many events may sit between the RPC worker and the UI thread.
 ///
 /// Past this the UI is further behind than a replay can fix, so further updates
 /// are dropped and a snapshot is requested once there is room again.
 pub const EVENT_QUEUE_CAP: usize = 512;
 /// How many configured packets may queue for the decoder. At 60 fps video
-/// this is a few seconds of frames — past that the player has fallen behind
-/// past saving, and the feed sink drops (and counts) rather than the worker
-/// blocking on a decoder that is not draining.
+/// this is a few seconds of frames. Past that the feed sink keeps the rest and
+/// stops taking media in until the player has caught up.
 const FEED_CAP: usize = 256;
 /// How many lane configurations may queue for the media task. One per lane
 /// per (re)configuration; this is headroom, not a buffer.
@@ -274,14 +287,14 @@ enum End {
     UiGone,
     /// The backend went away; reconnect to the same connection.
     Lost(String),
-    /// A pairing succeeded: that daemon is this client's connection now.
-    Paired(Target),
+    /// The person chose another daemon: it is this client's connection now.
+    Switch(Target),
 }
 
 /// Where the worker connects.
 ///
 /// Resolved once from the client document — the settings file is not polled:
-/// the pairing event is the one thing that changes it while the window runs.
+/// a [`DaemonStep`] is the one thing that changes it while the window runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
     /// This install's pipe, or its socket on Unix.
@@ -336,69 +349,471 @@ pub async fn run(
     notify: Option<kanal::Sender<crate::notify::NotifyEvent>>,
 ) {
     let settings = siphon_shared::settings::load(crate::service::APP_ID);
+    let target = Target::of(settings.active(), crate::service::APP_ID);
     // The per-stream feed registry the media task routes through: created
     // once for the window's life (players register/unregister against it),
     // announced before the first connect so a watch start can use it.
     let feed_sinks: crate::media::FeedSinks = Arc::new(Mutex::new(HashMap::new()));
-    if events
-        .as_async()
-        .send(UiEvent::FeedSinks(Arc::clone(&feed_sinks)))
-        .await
-        .is_err()
-    {
+    if !send_event(&events, UiEvent::FeedSinks(Arc::clone(&feed_sinks))).await {
         return;
     }
-    let mut target = Target::of(settings.active(), crate::service::APP_ID);
-    let mut backoff = Duration::from_secs(1);
-    loop {
-        tracing::info!(target: "riffle", endpoint = target.describe(), "backend");
-        let failure = match connect(&target).await {
-            Ok((client, snapshot)) => {
-                backoff = Duration::from_secs(1);
-                // This snapshot is the whole reconnect resync. A full queue
-                // (a window left in the tray draws no frames) must not silently
-                // drop it: old rows would keep rendering as if nothing happened.
-                // Waiting here is safe — only the worker parks, and the frame
-                // pump that drains the queue runs on the UI thread.
-                if events
-                    .as_async()
-                    .send(UiEvent::Snapshot(Box::new(snapshot)))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-                match serve_connection(
-                    client,
-                    &intents,
-                    &wake,
-                    &events,
-                    notify.as_ref(),
-                    &feed_sinks,
-                )
-                .await
-                {
-                    End::UiGone => return,
-                    // The window has already been told, and the file it writes
-                    // is what a later start reads; this connection is finished.
-                    End::Paired(next) => {
-                        target = next;
-                        backoff = Duration::from_secs(1);
-                        continue;
+    let worker = Worker {
+        intents,
+        wake,
+        events,
+        notify,
+        feed_sinks,
+        provisional: Rc::new(RefCell::new(None)),
+    };
+    worker.run(target).await;
+}
+
+/// Delivers an event that must not be lost, waiting for room. `false` means the
+/// window is gone.
+///
+/// The window drains its queue once per frame, and one hidden in the tray may
+/// not draw any, so only what nothing else repairs is worth the wait.
+async fn send_event(events: &kanal::Sender<UiEvent>, event: UiEvent) -> bool {
+    events.as_async().send(event).await.is_ok()
+}
+
+/// The RPC thread's side of the window's channels, for the window's life.
+struct Worker {
+    intents: kanal::Receiver<Intent>,
+    wake: Arc<Wake>,
+    events: kanal::Sender<UiEvent>,
+    notify: Option<kanal::Sender<crate::notify::NotifyEvent>>,
+    feed_sinks: crate::media::FeedSinks,
+    /// The provisional connection, if the window is between the two steps of a
+    /// pairing. It lives across intents because the handshake has to finish
+    /// before the code exists, and the code comes back in a later one; and
+    /// across connections, because the reason to pair can be that the current
+    /// daemon is gone.
+    provisional: Rc<RefCell<Option<Provisional>>>,
+}
+
+impl Worker {
+    async fn run(&self, mut target: Target) {
+        const MAX_BACKOFF: Duration = Duration::from_secs(2);
+
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            tracing::info!(target: "riffle", endpoint = target.describe(), "backend");
+            let end = match self.while_offline(connect(&target)).await {
+                Ok(Ok((client, snapshot))) => {
+                    backoff = Duration::from_secs(1);
+                    // This snapshot is the whole reconnect resync: old rows
+                    // would keep rendering as if nothing happened without it.
+                    if !send_event(&self.events, UiEvent::Connected(Box::new(snapshot))).await {
+                        return;
                     }
-                    End::Lost(message) => Some(message),
+                    let client = Rc::new(client);
+                    let end = self.serve_connection(&client).await;
+                    // Tasks of this connection still hold it. Without this its
+                    // lanes would go on feeding the players of the next one.
+                    client.close();
+                    end
+                }
+                Ok(Err(error)) => End::Lost(format!("backend: {error}")),
+                Err(next) => End::Switch(next),
+            };
+            // Every end is published, a switch as well: what the window keeps in
+            // step per connection (its chat rooms) is keyed on this change.
+            let connecting = Update::Conn(ConnHealth::Connecting);
+            if !send_event(&self.events, UiEvent::Update(Box::new(connecting))).await {
+                return;
+            }
+            let failure = match end {
+                End::UiGone => return,
+                End::Switch(next) => {
+                    target = next;
+                    backoff = Duration::from_secs(1);
+                    continue;
+                }
+                End::Lost(failure) => failure,
+            };
+            self.report(failure);
+            if let Err(next) = self.while_offline(compio::time::sleep(backoff)).await {
+                target = next;
+                backoff = Duration::from_secs(1);
+                continue;
+            }
+            backoff = (backoff * 2).min(MAX_BACKOFF);
+        }
+    }
+
+    /// Shows one failure in the window's error line.
+    fn report(&self, message: String) {
+        let update = Update::Error(Some(message));
+        let _ = self.events.try_send(UiEvent::Update(Box::new(update)));
+    }
+
+    /// Runs `future` while there is no connection, answering what the window
+    /// asks for meanwhile. `Err` is the daemon it asked to use instead.
+    async fn while_offline<T>(&self, future: impl Future<Output = T>) -> Result<T, Target> {
+        let mut future = std::pin::pin!(future);
+        loop {
+            let done = poll_fn(|context| {
+                if let Poll::Ready(done) = future.as_mut().poll(context) {
+                    return Poll::Ready(Some(done));
+                }
+                let asked = || !self.intents.is_empty();
+                if !asked() {
+                    self.wake.park(context);
+                    if !asked() {
+                        return Poll::Pending;
+                    }
+                }
+                Poll::Ready(None)
+            })
+            .await;
+            if let Some(done) = done {
+                return Ok(done);
+            }
+            while let Ok(Some(intent)) = self.intents.try_recv() {
+                match intent {
+                    Intent::Rpc(request) => self.refuse(&request),
+                    Intent::Daemon(step) => {
+                        if let Some(next) = self.choose_daemon(step).await {
+                            return Err(next);
+                        }
+                    }
                 }
             }
-            Err(error) => Some(format!("backend: {error}")),
-        };
-        let _ = events.try_send(UiEvent::Update(Box::new(Update::Conn(
-            ConnHealth::Connecting,
-        ))));
-        if let Some(message) = failure {
-            let _ = events.try_send(UiEvent::Update(Box::new(Update::Error(Some(message)))));
         }
-        compio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(2));
+    }
+
+    /// Answers a request that has no connection to go to.
+    ///
+    /// Nothing is kept for later. By the time a daemon is back the person has
+    /// moved on, and it may be another daemon: a chat message, a bet or a
+    /// recording must not happen then.
+    fn refuse(&self, request: &Request) {
+        const OFFLINE: &str = "not connected to the daemon, so nothing was done";
+
+        match request {
+            // Forgotten, so the next row that carries it asks again.
+            Request::GetAvatar { id } => {
+                let _ = self.events.try_send(UiEvent::Avatar {
+                    id: *id,
+                    path: None,
+                });
+            }
+            Request::GetEmoteImage { id } => {
+                let _ = self.events.try_send(UiEvent::EmoteImage {
+                    id: *id,
+                    path: None,
+                });
+            }
+            // The window sends these on its own, and again once it is connected.
+            Request::ChatSetRooms { .. }
+            | Request::StreamOpen { .. }
+            | Request::StreamUpdate { .. }
+            | Request::StreamClose { .. } => {}
+            request => match chat_request_channel(request) {
+                Some(channel) => {
+                    let update = Update::ChatNotice {
+                        channel,
+                        message: OFFLINE.to_owned(),
+                    };
+                    let _ = self.events.try_send(UiEvent::Update(Box::new(update)));
+                }
+                None => self.report(OFFLINE.to_owned()),
+            },
+        }
+    }
+
+    /// One step towards another daemon. Returns it once this client can use it.
+    ///
+    /// These are the worker's own business, with or without a connection: they
+    /// are the way out when the current daemon is not coming back.
+    async fn choose_daemon(&self, step: DaemonStep) -> Option<Target> {
+        match step {
+            DaemonStep::UseLocal => {
+                crate::service::ensure_running();
+                Some(Target::of(&Connection::default(), crate::service::APP_ID))
+            }
+            DaemonStep::PairBegin { endpoint, pin } => {
+                // A second attempt replaces the first: the daemon has room
+                // for one provisional connection at a time, and dropping it
+                // here is what tears the old one down.
+                let previous = self.provisional.borrow_mut().take();
+                drop(previous);
+                let slot = Rc::clone(&self.provisional);
+                let events = self.events.clone();
+                compio::runtime::spawn(async move {
+                    let event = match begin_pairing(endpoint.clone(), pin).await {
+                        Ok(hold) => {
+                            let sas = *hold.pairing.sas();
+                            // Stored before the event: the confirm that
+                            // follows the code has to find it.
+                            *slot.borrow_mut() = Some(hold);
+                            UiEvent::PairCode { sas }
+                        }
+                        Err(error) => UiEvent::PairFailed(format!("{endpoint}: {error}")),
+                    };
+                    send_event(&events, event).await;
+                })
+                .detach();
+                None
+            }
+            DaemonStep::PairConfirm { code } => {
+                let taken = self.provisional.borrow_mut().take();
+                let (event, next) = match confirm_pairing(taken, code).await {
+                    Ok((endpoint, pin)) => (
+                        UiEvent::Paired {
+                            label: endpoint.clone(),
+                            endpoint: endpoint.clone(),
+                            fingerprint: pin,
+                        },
+                        Some(Target::Remote { endpoint, pin }),
+                    ),
+                    Err(error) => (UiEvent::PairFailed(error), None),
+                };
+                send_event(&self.events, event).await;
+                next
+            }
+        }
+    }
+
+    /// Serves one connection until the backend or the UI goes away.
+    async fn serve_connection(&self, client: &Rc<Client>) -> End {
+        let Self {
+            intents,
+            wake,
+            events,
+            notify,
+            feed_sinks,
+            ..
+        } = self;
+        // Media rides the same connection as the control plane on both carriers: a
+        // QUIC datagram channel, or class-1 frames on the pipe. The receiver is its
+        // own task, so a media burst never holds up the control-plane events, and it
+        // ends when the carrier closes.
+        let source = client.datagrams().map_or_else(
+            || client.frames().cloned().map(crate::media::Source::Frames),
+            |datagrams| Some(crate::media::Source::Datagrams(datagrams)),
+        );
+        // The feed from the media task to the decoders, and the config tap that
+        // feeds it: per-stream channels are registered by the app in the shared
+        // `feed_sinks` registry as players start (see `UiState::register_feed`),
+        // so this connection routes into whichever players exist. Without a
+        // media source there is nothing to feed and the queued media holds.
+        let (config_tx, config_rx) = kanal::bounded(CONFIG_CAP);
+        if let Some(source) = source {
+            let events = events.clone();
+            compio::runtime::spawn(crate::media::run(
+                source,
+                events,
+                Arc::clone(feed_sinks),
+                config_rx,
+            ))
+            .detach();
+        }
+        let stream = client.events().clone();
+        let queue: Rc<RefCell<VecDeque<ClientEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
+        let closed = Rc::new(Cell::new(false));
+        // Set whenever an event had to be dropped. The next event that does fit
+        // then asks for a snapshot, which supersedes everything that was lost.
+        let lost = Rc::new(Cell::new(false));
+
+        // The forwarder owns the async receive; the worker drains its queue. A
+        // select between the two receivers would drop a completed receive.
+        let feed_queue = Rc::clone(&queue);
+        let feed_closed = Rc::clone(&closed);
+        let feed_lost = Rc::clone(&lost);
+        let feed_wake = Arc::clone(wake);
+        compio::runtime::spawn(async move {
+            while let Ok(event) = stream.recv().await {
+                if feed_queue.borrow().len() >= IN_FLIGHT_CAP {
+                    // Bound the buffer even while the window is in the tray: the
+                    // oldest events go, and the snapshot below repairs the state.
+                    feed_queue.borrow_mut().pop_front();
+                    feed_lost.set(true);
+                }
+                feed_queue.borrow_mut().push_back(event);
+                feed_wake.wake();
+            }
+            feed_closed.set(true);
+            feed_wake.wake();
+        })
+        .detach();
+
+        loop {
+            wait(wake, || {
+                closed.get() || !queue.borrow().is_empty() || !intents.is_empty()
+            })
+            .await;
+
+            let disconnected = closed.get() && queue.borrow().is_empty();
+
+            while let Ok(Some(intent)) = intents.try_recv() {
+                // A picture is the one request whose answer is the point, so it is
+                // fetched on its own task: the update stream keeps flowing while the
+                // bytes arrive.
+                match intent {
+                    Intent::Rpc(Request::GetAvatar { id }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let path = crate::avatar::fetch(&client, id).await;
+                            send_event(&events, UiEvent::Avatar { id, path }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(Request::GetEmoteImage { id }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let path = crate::avatar::fetch_emote(&client, id).await;
+                            send_event(&events, UiEvent::EmoteImage { id, path }).await;
+                        })
+                        .detach();
+                    }
+                    // `StreamStarted` is a query's answer rather than an entity
+                    // update, so it waits on its own task too: the lane rows keep
+                    // flowing while the daemon says where it will start.
+                    Intent::Rpc(Request::StreamSeek { key, target }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let request = Request::StreamSeek {
+                                key: key.clone(),
+                                target,
+                            };
+                            match client.request(request).await {
+                                Ok(Response::StreamStarted(started)) => {
+                                    let _ = events.try_send(UiEvent::Started { key, started });
+                                }
+                                Ok(_) => {}
+                                Err(error) => {
+                                    let _ = events.try_send(UiEvent::Update(Box::new(
+                                        Update::Error(Some(error.to_string())),
+                                    )));
+                                }
+                            }
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(request) => {
+                        // Chat actions can be refused with a typed error (missing
+                        // `chat:edit`, rate queue full, stale reply target, ...):
+                        // wait for that answer on its own task and report it as a
+                        // composer notice instead of dropping it. Success needs no
+                        // handling — the resulting state arrives as `Update`s.
+                        if let Some(channel) = chat_request_channel(&request) {
+                            let client = Rc::clone(client);
+                            let events = events.clone();
+                            compio::runtime::spawn(async move {
+                                if let Err(error) = client.request(request).await {
+                                    let _ = events.try_send(UiEvent::Update(Box::new(
+                                        Update::ChatNotice {
+                                            channel,
+                                            message: error.to_string(),
+                                        },
+                                    )));
+                                }
+                            })
+                            .detach();
+                        } else if let Err(error) = client.send(request) {
+                            // Fire and forget: a slow handler must not stall the
+                            // update stream, and the ack would be discarded anyway.
+                            self.report(error.to_string());
+                        }
+                    }
+                    Intent::Daemon(step) => {
+                        if let Some(next) = self.choose_daemon(step).await {
+                            return End::Switch(next);
+                        }
+                    }
+                }
+            }
+
+            loop {
+                let event = queue.borrow_mut().pop_front();
+                let Some(event) = event else { break };
+                // The OS toast is raised from `notify`'s own thread, fed here —
+                // before the UI-bound queue below, which a window hidden in the
+                // tray may stop draining for as long as it stays hidden. A clone is
+                // the price of one transition; the queue is bounded and drops the
+                // newest when full, because a toast is best-effort.
+                if let ClientEvent::Update(update) = &event
+                    && let Some(tx) = notify
+                {
+                    match &**update {
+                        Update::StreamEvent(stream) => {
+                            let _ =
+                                tx.try_send(crate::notify::NotifyEvent::Stream((**stream).clone()));
+                        }
+                        // An impossible reaches the log panel as an entry; the
+                        // toast is its interruption, fed here before the queue
+                        // for the same reason transitions are.
+                        Update::Log(entry) if crate::notify::is_impossible(entry) => {
+                            let _ =
+                                tx.try_send(crate::notify::NotifyEvent::Impossible(entry.clone()));
+                        }
+                        _ => {}
+                    }
+                }
+                // A lane configuration goes to the media task as well as to the
+                // window: the reassembler holds that lane's packets behind it,
+                // and on QUIC the control copy can land after the datagrams.
+                // The key rides along: packets name only the lane number.
+                if let ClientEvent::Update(update) = &event
+                    && let Update::StreamConfig { key, lane, config } = &**update
+                {
+                    let _ = config_tx.try_send((*lane, key.clone(), config.clone()));
+                }
+                let forwarded = match event {
+                    ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),
+                    ClientEvent::Update(update) => events.try_send(UiEvent::Update(update)),
+                };
+                match forwarded {
+                    // Room again: replace whatever was dropped with one snapshot.
+                    Ok(true) => {
+                        if lost.replace(false) {
+                            // `send` would leave no waiter, so the daemon's
+                            // `Response::Snapshot` would be discarded by the client.
+                            // A real request registers the waiter; its answer is a
+                            // snapshot event on its own task, like an avatar or a seek.
+                            let client = Rc::clone(client);
+                            let events = events.clone();
+                            let wake = Arc::clone(wake);
+                            let lost = Rc::clone(&lost);
+                            compio::runtime::spawn(async move {
+                                match client.request(Request::GetSnapshot).await {
+                                    Ok(Response::Snapshot(snapshot)) => {
+                                        send_event(&events, UiEvent::Snapshot(snapshot)).await;
+                                        wake.wake();
+                                    }
+                                    Ok(_) => {}
+                                    Err(error) => {
+                                        // Still unrepaired: the next event that
+                                        // fits asks again.
+                                        lost.set(true);
+                                        let _ = events.try_send(UiEvent::Update(Box::new(
+                                            Update::Error(Some(error.to_string())),
+                                        )));
+                                        wake.wake();
+                                    }
+                                }
+                            })
+                            .detach();
+                        }
+                    }
+                    Ok(false) => lost.set(true),
+                    // The UI is gone; the loop below reports it.
+                    Err(_) => {}
+                }
+            }
+
+            if disconnected {
+                return End::Lost("backend disconnected".to_owned());
+            }
+            if (intents.is_closed() && intents.is_empty()) || events.is_closed() {
+                return End::UiGone;
+            }
+        }
     }
 }
 
@@ -449,318 +864,30 @@ async fn begin_pairing(
     })
 }
 
-/// Serves one connection until the backend or the UI goes away.
-async fn serve_connection(
-    client: Client,
-    intents: &kanal::Receiver<Intent>,
-    wake: &Arc<Wake>,
-    events: &kanal::Sender<UiEvent>,
-    notify: Option<&kanal::Sender<crate::notify::NotifyEvent>>,
-    feed_sinks: &crate::media::FeedSinks,
-) -> End {
-    let client = Rc::new(client);
-    // Media rides the same connection as the control plane on both carriers: a
-    // QUIC datagram channel, or class-1 frames on the pipe. The receiver is its
-    // own task, so a media burst never holds up the control-plane events, and it
-    // ends when the carrier closes.
-    let source = client.datagrams().map_or_else(
-        || client.frames().cloned().map(crate::media::Source::Frames),
-        |datagrams| Some(crate::media::Source::Datagrams(datagrams)),
-    );
-    // The feed from the media task to the decoders, and the config tap that
-    // feeds it: per-stream channels are registered by the app in the shared
-    // `feed_sinks` registry as players start (see `UiState::register_feed`),
-    // so this connection routes into whichever players exist. Without a
-    // media source there is nothing to feed and the queued media holds.
-    let (config_tx, config_rx) = kanal::bounded(CONFIG_CAP);
-    if let Some(source) = source {
-        let events = events.clone();
-        compio::runtime::spawn(crate::media::run(
-            source,
-            events,
-            Arc::clone(feed_sinks),
-            config_rx,
-        ))
-        .detach();
+/// Sends the typed code back, and returns the daemon that accepted it.
+///
+/// Awaited by the worker rather than on a task of its own: the answer is the
+/// worker's next connection. The timeout is what keeps a daemon that never
+/// answers from parking it for good.
+async fn confirm_pairing(
+    provisional: Option<Provisional>,
+    code: siphon_shared::riffle::quic::Sas,
+) -> Result<(String, siphon_shared::riffle::quic::Pin), String> {
+    let Provisional {
+        pairing,
+        endpoint,
+        pin,
+    } = provisional.ok_or("no pairing is in progress")?;
+    // Nothing is sent on a code that does not match: the provisional connection
+    // is dropped instead, and the daemon never hears a confirmation for this
+    // attempt.
+    if code != *pairing.sas() {
+        return Err("that is not the code this handshake derived".to_owned());
     }
-    let stream = client.events().clone();
-    let queue: Rc<RefCell<VecDeque<ClientEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
-    let closed = Rc::new(Cell::new(false));
-    // Set whenever an event had to be dropped. The next event that does fit
-    // then asks for a snapshot, which supersedes everything that was lost.
-    let lost = Rc::new(Cell::new(false));
-
-    // The forwarder owns the async receive; the worker drains its queue. A
-    // select between the two receivers would drop a completed receive.
-    let feed_queue = Rc::clone(&queue);
-    let feed_closed = Rc::clone(&closed);
-    let feed_lost = Rc::clone(&lost);
-    let feed_wake = Arc::clone(wake);
-    compio::runtime::spawn(async move {
-        while let Ok(event) = stream.recv().await {
-            if feed_queue.borrow().len() >= IN_FLIGHT_CAP {
-                // Bound the buffer even while the window is in the tray: the
-                // oldest events go, and the snapshot below repairs the state.
-                feed_queue.borrow_mut().pop_front();
-                feed_lost.set(true);
-            }
-            feed_queue.borrow_mut().push_back(event);
-            feed_wake.wake();
-        }
-        feed_closed.set(true);
-        feed_wake.wake();
-    })
-    .detach();
-
-    // The provisional connection, if the window is between the two steps of a
-    // pairing. It lives across intents because the handshake has to finish
-    // before the code exists, and the code comes back in a later one.
-    let provisional: Rc<RefCell<Option<Provisional>>> = Rc::new(RefCell::new(None));
-
-    loop {
-        wait(wake, || {
-            closed.get() || !queue.borrow().is_empty() || !intents.is_empty()
-        })
-        .await;
-
-        let disconnected = closed.get() && queue.borrow().is_empty();
-
-        while let Ok(Some(intent)) = intents.try_recv() {
-            // A picture is the one request whose answer is the point, so it is
-            // fetched on its own task: the update stream keeps flowing while the
-            // bytes arrive.
-            match intent {
-                Intent::Rpc(Request::GetAvatar { id }) => {
-                    let client = Rc::clone(&client);
-                    let events = events.clone();
-                    compio::runtime::spawn(async move {
-                        let path = crate::avatar::fetch(&client, id).await;
-                        let _ = events.try_send(UiEvent::Avatar { id, path });
-                    })
-                    .detach();
-                }
-                Intent::Rpc(Request::GetEmoteImage { id }) => {
-                    let client = Rc::clone(&client);
-                    let events = events.clone();
-                    compio::runtime::spawn(async move {
-                        let path = crate::avatar::fetch_emote(&client, id).await;
-                        let _ = events.try_send(UiEvent::EmoteImage { id, path });
-                    })
-                    .detach();
-                }
-                // `StreamStarted` is a query's answer rather than an entity
-                // update, so it waits on its own task too: the lane rows keep
-                // flowing while the daemon says where it will start.
-                Intent::Rpc(Request::StreamSeek { key, target }) => {
-                    let client = Rc::clone(&client);
-                    let events = events.clone();
-                    compio::runtime::spawn(async move {
-                        let request = Request::StreamSeek {
-                            key: key.clone(),
-                            target,
-                        };
-                        match client.request(request).await {
-                            Ok(Response::StreamStarted(started)) => {
-                                let _ = events.try_send(UiEvent::Started { key, started });
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                let _ = events.try_send(UiEvent::Update(Box::new(Update::Error(
-                                    Some(error.to_string()),
-                                ))));
-                            }
-                        }
-                    })
-                    .detach();
-                }
-                Intent::Rpc(request) => {
-                    // Chat actions can be refused with a typed error (missing
-                    // `chat:edit`, rate queue full, stale reply target, ...):
-                    // wait for that answer on its own task and report it as a
-                    // composer notice instead of dropping it. Success needs no
-                    // handling — the resulting state arrives as `Update`s.
-                    if let Some(channel) = chat_request_channel(&request) {
-                        let client = Rc::clone(&client);
-                        let events = events.clone();
-                        compio::runtime::spawn(async move {
-                            if let Err(error) = client.request(request).await {
-                                let _ = events.try_send(UiEvent::Update(Box::new(
-                                    Update::ChatNotice {
-                                        channel,
-                                        message: error.to_string(),
-                                    },
-                                )));
-                            }
-                        })
-                        .detach();
-                    } else if let Err(error) = client.send(request) {
-                        // Fire and forget: a slow handler must not stall the
-                        // update stream, and the ack would be discarded anyway.
-                        let _ = events.try_send(UiEvent::Update(Box::new(Update::Error(Some(
-                            error.to_string(),
-                        )))));
-                    }
-                }
-                Intent::PairBegin { endpoint, pin } => {
-                    // A second attempt replaces the first: the daemon has room
-                    // for one provisional connection at a time, and dropping it
-                    // here is what tears the old one down.
-                    let previous = provisional.borrow_mut().take();
-                    drop(previous);
-                    let slot = Rc::clone(&provisional);
-                    let events = events.clone();
-                    compio::runtime::spawn(async move {
-                        match begin_pairing(endpoint.clone(), pin).await {
-                            Ok(hold) => {
-                                let sas = *hold.pairing.sas();
-                                // Stored before the event: the confirm that
-                                // follows the code has to find it.
-                                *slot.borrow_mut() = Some(hold);
-                                let _ = events.try_send(UiEvent::PairCode { sas });
-                            }
-                            Err(error) => {
-                                let _ = events
-                                    .try_send(UiEvent::PairFailed(format!("{endpoint}: {error}")));
-                            }
-                        }
-                    })
-                    .detach();
-                }
-                Intent::PairConfirm { code } => {
-                    let taken = provisional.borrow_mut().take();
-                    let Some(Provisional {
-                        pairing,
-                        endpoint,
-                        pin,
-                    }) = taken
-                    else {
-                        let _ = events
-                            .try_send(UiEvent::PairFailed("no pairing is in progress".to_owned()));
-                        continue;
-                    };
-                    // Nothing is sent on a code that does not match: the
-                    // provisional connection is dropped instead, and the daemon
-                    // never hears a confirmation for this attempt.
-                    if code != *pairing.sas() {
-                        let _ = events.try_send(UiEvent::PairFailed(
-                            "that is not the code this handshake derived".to_owned(),
-                        ));
-                        continue;
-                    }
-                    let confirmed =
-                        compio::time::timeout(PAIR_CONFIRM_TIMEOUT, pairing.confirm(PAIRING_NAME))
-                            .await;
-                    // Awaited here rather than spawned on its own task: the
-                    // answer is this connection's replacement, which is a return
-                    // value and not something an event could carry. The timeout
-                    // is what keeps a daemon that never answers from parking the
-                    // worker for good.
-                    match confirmed {
-                        Ok(Ok(_)) => {
-                            let _ = events.try_send(UiEvent::Paired {
-                                label: endpoint.clone(),
-                                endpoint: endpoint.clone(),
-                                fingerprint: pin,
-                            });
-                            return End::Paired(Target::Remote { endpoint, pin });
-                        }
-                        Ok(Err(error)) => {
-                            let _ = events.try_send(UiEvent::PairFailed(error.to_string()));
-                        }
-                        Err(_) => {
-                            let _ = events.try_send(UiEvent::PairFailed(
-                                "the daemon did not answer the confirmation".to_owned(),
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        loop {
-            let event = queue.borrow_mut().pop_front();
-            let Some(event) = event else { break };
-            // The OS toast is raised from `notify`'s own thread, fed here —
-            // before the UI-bound queue below, which a window hidden in the
-            // tray stops draining for as long as it stays hidden. A clone is
-            // the price of one transition; the queue is bounded and drops the
-            // newest when full, because a toast is best-effort.
-            if let ClientEvent::Update(update) = &event
-                && let Some(tx) = notify
-            {
-                match &**update {
-                    Update::StreamEvent(stream) => {
-                        let _ = tx.try_send(crate::notify::NotifyEvent::Stream((**stream).clone()));
-                    }
-                    // An impossible reaches the log panel as an entry; the
-                    // toast is its interruption, fed here before the queue
-                    // for the same reason transitions are.
-                    Update::Log(entry) if crate::notify::is_impossible(entry) => {
-                        let _ = tx.try_send(crate::notify::NotifyEvent::Impossible(entry.clone()));
-                    }
-                    _ => {}
-                }
-            }
-            // A lane configuration goes to the media task as well as to the
-            // window: the reassembler holds that lane's packets behind it,
-            // and on QUIC the control copy can land after the datagrams.
-            // The key rides along: packets name only the lane number.
-            if let ClientEvent::Update(update) = &event
-                && let Update::StreamConfig { key, lane, config } = &**update
-            {
-                let _ = config_tx.try_send((*lane, key.clone(), config.clone()));
-            }
-            let forwarded = match event {
-                ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),
-                ClientEvent::Update(update) => events.try_send(UiEvent::Update(update)),
-            };
-            match forwarded {
-                // Room again: replace whatever was dropped with one snapshot.
-                Ok(true) => {
-                    if lost.replace(false) {
-                        // `send` would leave no waiter, so the daemon's
-                        // `Response::Snapshot` would be discarded by the client.
-                        // A real request registers the waiter; its answer is a
-                        // snapshot event on its own task, like an avatar or a seek.
-                        let client = Rc::clone(&client);
-                        let events = events.clone();
-                        let wake = Arc::clone(wake);
-                        compio::runtime::spawn(async move {
-                            match client.request(Request::GetSnapshot).await {
-                                Ok(Response::Snapshot(snapshot)) => {
-                                    if events
-                                        .as_async()
-                                        .send(UiEvent::Snapshot(snapshot))
-                                        .await
-                                        .is_ok()
-                                    {
-                                        wake.wake();
-                                    }
-                                }
-                                Ok(_) => {}
-                                Err(error) => {
-                                    let _ = events.try_send(UiEvent::Update(Box::new(
-                                        Update::Error(Some(error.to_string())),
-                                    )));
-                                    wake.wake();
-                                }
-                            }
-                        })
-                        .detach();
-                    }
-                }
-                Ok(false) => lost.set(true),
-                // The UI is gone; the loop below reports it.
-                Err(_) => {}
-            }
-        }
-
-        if disconnected {
-            return End::Lost("backend disconnected".to_owned());
-        }
-        if (intents.is_closed() && intents.is_empty()) || events.is_closed() {
-            return End::UiGone;
-        }
+    match compio::time::timeout(PAIR_CONFIRM_TIMEOUT, pairing.confirm(PAIRING_NAME)).await {
+        Ok(Ok(_)) => Ok((endpoint, pin)),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err("the daemon did not answer the confirmation".to_owned()),
     }
 }
 
@@ -816,10 +943,6 @@ pub struct UiState {
     /// What the receive half has assembled so far: its counters and the last
     /// unit's lane and `pts`. Client-side numbers, not the daemon's `ConnStats`.
     pub media: RwSignal<Option<MediaView>, LocalStorage>,
-    /// Each lane's latest configuration, keyed by its stream, with the lane
-    /// number its objects carry. The daemon sends one per (re)configuration;
-    /// removing a lane drops its entry.
-    pub configs: RwSignal<Configs, LocalStorage>,
     /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
     /// shared with the media task. Not a signal: handles, not state the
     /// view renders.
@@ -832,7 +955,7 @@ pub struct UiState {
     pub logs: RwSignal<Rc<Vec<LogEntry>>, LocalStorage>,
     /// Where each avatar's bytes live in this client's cache, keyed by the
     /// content id a row carries. A row draws its initials until its id is here.
-    pub avatars: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    pub avatars: Pictures,
     /// The pairing panel's state: what its button does and what its status line
     /// says. Driven by the worker's pairing events.
     pub pair: RwSignal<PairPhase, LocalStorage>,
@@ -840,18 +963,12 @@ pub struct UiState {
     /// state a test builds: the assertion is the signal, and no test may
     /// overwrite the person's document.
     app_id: Option<&'static str>,
-    /// Avatar ids this session has already asked for, so a viewer-count tick
-    /// does not ask again. A snapshot clears it: requests a dropped connection
-    /// never answered have to be made again.
-    avatar_requests: Rc<RefCell<HashSet<u128>>>,
     /// Chat rooms by channel, each row replaced whole when its pin,
     /// prediction or modes move; messages upsert into the row's ring.
     pub chat_rooms: RwSignal<Rc<Vec<RwSignal<ChatRoomView, LocalStorage>>>, LocalStorage>,
     /// Where each emote's bytes live in this client's cache, keyed by the
     /// content id a segment carries. Mirrors `avatars`.
-    pub emote_images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-    /// Emote ids already asked for this session (cleared on snapshot).
-    emote_requests: Rc<RefCell<HashSet<u128>>>,
+    pub emotes: Pictures,
     /// The latest refused-send notice per channel, for the composer line.
     pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
@@ -861,6 +978,66 @@ pub struct UiState {
     muted: Rc<RefCell<HashMap<u64, i64>>>,
     /// The next notification-center id.
     notice_seq: Rc<Cell<u64>>,
+}
+
+/// One kind of picture, by content id: where each one's bytes live in this
+/// client's cache, and which ones are on their way.
+///
+/// A picture is asked for once, so a viewer-count tick does not ask again. An
+/// attempt that failed is forgotten: the next row that carries the id asks
+/// again, and by then the daemon may have the picture.
+#[derive(Clone)]
+pub struct Pictures {
+    pub paths: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    requests: Rc<RefCell<HashSet<u128>>>,
+    cached: fn(u128) -> Option<String>,
+    fetch: fn(&IntentSender, u128) -> bool,
+}
+
+impl Pictures {
+    fn new(cached: fn(u128) -> Option<String>, fetch: fn(&IntentSender, u128) -> bool) -> Self {
+        Self {
+            paths: RwSignal::new_local(Rc::new(HashMap::new())),
+            requests: Rc::default(),
+            cached,
+            fetch,
+        }
+    }
+
+    /// Makes sure one picture is in the cache or on its way.
+    fn ensure(&self, id: u128, intents: &IntentSender) {
+        if self.paths.with_untracked(|paths| paths.contains_key(&id))
+            || self.requests.borrow().contains(&id)
+        {
+            return;
+        }
+        // A picture an earlier run cached needs no round trip at all.
+        if let Some(path) = (self.cached)(id) {
+            self.answer(id, Some(path));
+        } else if (self.fetch)(intents, id) {
+            self.requests.borrow_mut().insert(id);
+        }
+    }
+
+    /// Records where a picture's bytes are, which is what the image element was
+    /// waiting for, or that the attempt failed.
+    fn answer(&self, id: u128, path: Option<String>) {
+        self.requests.borrow_mut().remove(&id);
+        let Some(path) = path else { return };
+        if self
+            .paths
+            .with_untracked(|paths| paths.get(&id) == Some(&path))
+        {
+            return;
+        }
+        let mut paths = (*self.paths.get_untracked()).clone();
+        paths.insert(id, path);
+        self.paths.set(Rc::new(paths));
+    }
+
+    fn forget_requests(&self) {
+        self.requests.borrow_mut().clear();
+    }
 }
 
 /// One entry of the notification center.
@@ -903,10 +1080,6 @@ impl PairPhase {
         matches!(self, Self::Connecting | Self::Confirming)
     }
 }
-
-/// One lane's configuration with the lane number its objects carry, keyed
-/// by stream: the map behind [`UiState::configs`].
-type Configs = Rc<HashMap<StreamKey, (u16, StreamConfig)>>;
 
 /// A list of rows, each behind its own signal.
 ///
@@ -996,13 +1169,6 @@ fn order_key(channel: &ChannelView, pins: &[u64]) -> (bool, bool, i64) {
     )
 }
 
-/// Whether two keys are already in display order (pinned, live, recency, all
-/// descending). `reorder` checks this before sorting, so an upsert that only
-/// changed a viewer count does not allocate or rebuild the key list.
-fn in_order(earlier: (bool, bool, i64), later: (bool, bool, i64)) -> bool {
-    (earlier.0, earlier.1, earlier.2) >= (later.0, later.1, later.2)
-}
-
 fn order_channels(
     rows: &[RwSignal<ChannelView, LocalStorage>],
     pins: &[u64],
@@ -1011,13 +1177,8 @@ fn order_channels(
         .iter()
         .map(|row| (row.with_untracked(|channel| order_key(channel, pins)), *row))
         .collect();
-    ordered.sort_by(|(left, _), (right, _)| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| right.2.cmp(&left.2))
-    });
+    // Stable, so rows with equal keys keep their order.
+    ordered.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
     ordered.into_iter().map(|(_, row)| row).collect()
 }
 
@@ -1035,7 +1196,7 @@ impl UiState {
     /// The state a window starts with, before the first snapshot arrives.
     #[must_use]
     pub fn new(settings: RwSignal<ClientSettings, LocalStorage>, intents: IntentSender) -> Self {
-        let state = empty_snapshot();
+        let state = Snapshot::default();
         let pins = pinned_ids(&settings.get_untracked());
         Self {
             conn: RwSignal::new_local(state.conn),
@@ -1051,19 +1212,16 @@ impl UiState {
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: RwSignal::new_local(None),
             media: RwSignal::new_local(None),
-            configs: RwSignal::new_local(Rc::new(HashMap::new())),
             feed_sinks: Rc::new(RefCell::new(None)),
             arena: RwSignal::new_local(state.arena),
             downloader: RwSignal::new_local(state.downloader),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
             logs: RwSignal::new_local(Rc::new(state.logs)),
-            avatars: RwSignal::new_local(Rc::new(HashMap::new())),
+            avatars: Pictures::new(crate::avatar::cached, IntentSender::fetch_avatar),
             pair: RwSignal::new_local(PairPhase::Idle),
             app_id: Some(crate::service::APP_ID),
-            avatar_requests: Rc::new(RefCell::new(HashSet::new())),
             chat_rooms: RwSignal::new_local(Rc::new(Vec::new())),
-            emote_images: RwSignal::new_local(Rc::new(HashMap::new())),
-            emote_requests: Rc::new(RefCell::new(HashSet::new())),
+            emotes: Pictures::new(crate::avatar::cached_emote, IntentSender::fetch_emote),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
@@ -1071,7 +1229,25 @@ impl UiState {
         }
     }
 
-    /// Everything, from a snapshot: the first connect, or a reconnect.
+    /// Drops what belonged to the connection before this one.
+    fn forget_connection(&self) {
+        // The new receiver starts its counters from zero.
+        self.media.set(None);
+        // Lane numbers start again too, so nothing may reach a player that was
+        // opened on the old connection. The window opens its players again when
+        // it sees that their lanes are gone.
+        if let Some(sinks) = self.feed_sinks.borrow().as_ref() {
+            sinks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+        }
+        // Whatever the old connection never answered is still unanswered.
+        self.avatars.forget_requests();
+        self.emotes.forget_requests();
+    }
+
+    /// Everything, from a snapshot: a new connection, or a resync of this one.
     fn reset(&self, state: Snapshot) {
         // Captured before the moves below: the account's picture id, from
         // the authoritative auth view or the config cache behind it.
@@ -1092,23 +1268,6 @@ impl UiState {
         self.update.set(state.update);
         self.auth.set(state.auth);
         self.config.set(state.config);
-        // A snapshot is a new connection, and its receiver starts its counters
-        // from zero. The old numbers described a connection that is gone.
-        self.media.set(None);
-        // Likewise its lanes' configs: the new connection's producers
-        // re-send them. Feed senders clear with the old connection;
-        // players re-register on their next start.
-        self.configs.set(Rc::new(HashMap::new()));
-        if let Some(sinks) = self.feed_sinks.borrow().as_ref() {
-            sinks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clear();
-        }
-        // A reconnect is the one moment to re-ask: whatever a dropped connection
-        // never answered is still unanswered.
-        self.avatar_requests.borrow_mut().clear();
-        self.emote_requests.borrow_mut().clear();
         self.ensure_account_avatar(account_avatar);
         self.ensure_avatars(&state.channels);
         sync_rows(self.channels, state.channels, |channel| channel.id);
@@ -1185,10 +1344,8 @@ impl UiState {
         });
     }
 
-    /// Makes sure the signed-in account's picture is fetched like a row's:
-    /// the top bar and the Settings account row draw from the same cache,
-    /// and nothing else ever asked for this id, so the avatar circle kept
-    /// its initial even though the daemon had the bytes.
+    /// Makes sure the signed-in account's picture is fetched like a row's: the
+    /// top bar and the Settings account row draw from the same cache.
     fn ensure_account_avatar(&self, id: Option<u128>) {
         if let Some(id) = id {
             self.ensure_avatar(id);
@@ -1206,29 +1363,7 @@ impl UiState {
     }
 
     fn ensure_avatar(&self, id: u128) {
-        if self.avatars.get_untracked().contains_key(&id) {
-            return;
-        }
-        if !self.avatar_requests.borrow_mut().insert(id) {
-            return;
-        }
-        // A picture an earlier run cached needs no round trip at all.
-        if let Some(path) = crate::avatar::cached(id) {
-            self.set_avatar(id, path);
-            return;
-        }
-        self.intents.fetch_avatar(id);
-    }
-
-    /// Records where one avatar's bytes are: what the row's image element was
-    /// waiting for, and the reason a row needs no republish to show a picture.
-    fn set_avatar(&self, id: u128, path: String) {
-        let mut avatars = (*self.avatars.get_untracked()).clone();
-        if avatars.get(&id) == Some(&path) {
-            return;
-        }
-        avatars.insert(id, path);
-        self.avatars.set(Rc::new(avatars));
+        self.avatars.ensure(id, &self.intents);
     }
 
     /// As [`Self::ensure_emotes_in`], for a sender's badge pictures.
@@ -1249,8 +1384,7 @@ impl UiState {
     }
 
     /// Makes sure every emote image in these segments is cached or asked
-    /// for, once per id (the avatar self-heal semantics: a failed fetch is
-    /// forgotten, so the next publish carrying the id asks again).
+    /// for.
     fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
         for segment in segments {
             if let ChatSegment::Emote { picture, .. }
@@ -1266,26 +1400,7 @@ impl UiState {
     }
 
     fn ensure_emote(&self, id: u128) {
-        if self.emote_images.get_untracked().contains_key(&id) {
-            return;
-        }
-        if !self.emote_requests.borrow_mut().insert(id) {
-            return;
-        }
-        if let Some(path) = crate::avatar::cached_emote(id) {
-            self.set_emote(id, path);
-            return;
-        }
-        self.intents.fetch_emote(id);
-    }
-
-    fn set_emote(&self, id: u128, path: String) {
-        let mut images = (*self.emote_images.get_untracked()).clone();
-        if images.get(&id) == Some(&path) {
-            return;
-        }
-        images.insert(id, path);
-        self.emote_images.set(Rc::new(images));
+        self.emotes.ensure(id, &self.intents);
     }
 
     /// Clears one channel's composer notice (after a send, or a tab switch).
@@ -1306,7 +1421,7 @@ impl UiState {
         {
             let mut room = row.get_untracked();
             change(&mut room);
-            if room != row.get_untracked() {
+            if row.with_untracked(|current| *current != room) {
                 row.set(room);
             }
             return;
@@ -1398,7 +1513,7 @@ impl UiState {
         let mut previous = None;
         for row in rows.iter() {
             let current = row.with_untracked(|channel| order_key(channel, &pins));
-            if previous.is_some_and(|earlier| !in_order(earlier, current)) {
+            if previous.is_some_and(|earlier| earlier < current) {
                 let ordered = order_channels(&rows, &pins);
                 self.channels.set(Rc::new(ordered));
                 return;
@@ -1472,18 +1587,6 @@ impl UiState {
             }
             Update::LaneRemove(key) => {
                 retain_rows(self.lanes, |lane| lane.key != key);
-                let mut configs = (*self.configs.get_untracked()).clone();
-                if configs.remove(&key).is_some() {
-                    self.configs.set(Rc::new(configs));
-                }
-            }
-            // The lane's latest configuration, replacing any earlier one: a
-            // re-send after a discontinuity carries the same value and is
-            // stored the same way (the flush it cues is the feed's affair).
-            Update::StreamConfig { key, lane, config } => {
-                let mut configs = (*self.configs.get_untracked()).clone();
-                configs.insert(key, (lane, config));
-                self.configs.set(Rc::new(configs));
             }
             Update::Arena(arena) => {
                 if self.arena.get_untracked() != arena {
@@ -1519,8 +1622,9 @@ impl UiState {
                 self.ensure_account_avatar(account_avatar);
                 self.auth.set(auth);
             }
-            // The segment ring is queried on demand by the detail view.
-            Update::Segment { .. } => {}
+            // The configuration is the media task's, which got it from the
+            // worker. The segment ring is queried on demand by the detail view.
+            Update::StreamConfig { .. } | Update::Segment { .. } => {}
             Update::ChatMessage(message) => self.apply_chat_message(*message),
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
@@ -1568,29 +1672,14 @@ impl UiState {
     /// Applies one event to the signals the view reads.
     pub fn apply_event(&self, event: UiEvent) {
         match event {
+            UiEvent::Connected(state) => {
+                self.forget_connection();
+                self.reset(*state);
+            }
             UiEvent::Snapshot(state) => self.reset(*state),
             UiEvent::Update(update) => self.apply(*update),
-            UiEvent::Avatar { id, path } => {
-                if let Some(path) = path {
-                    self.set_avatar(id, path);
-                } else {
-                    // The daemon could not serve this id (its cache lost
-                    // the file). Forget the attempt so the next publish
-                    // carrying the id — e.g. the daemon's backfill after
-                    // re-caching it — asks again instead of the row
-                    // keeping its initials for the whole session.
-                    self.avatar_requests.borrow_mut().remove(&id);
-                }
-            }
-            UiEvent::EmoteImage { id, path } => {
-                if let Some(path) = path {
-                    self.set_emote(id, path);
-                } else {
-                    // Same self-heal as avatars: forget the attempt so the
-                    // next message carrying this emote asks again.
-                    self.emote_requests.borrow_mut().remove(&id);
-                }
-            }
+            UiEvent::Avatar { id, path } => self.avatars.answer(id, path),
+            UiEvent::EmoteImage { id, path } => self.emotes.answer(id, path),
             UiEvent::Started { key, started } => self.started.set(Some((key, started))),
             UiEvent::Media(view) => {
                 if self.media.get_untracked() != Some(view) {
@@ -1674,6 +1763,14 @@ mod tests {
 
     use super::*;
 
+    /// Runs one test inside a reactive scope, as the window does.
+    fn mounted(test: impl FnOnce()) {
+        install().ok();
+        let scope = Mounted::new();
+        scope.with(test);
+        scope.unmount();
+    }
+
     /// A window state over a fresh, unsaved settings document.
     fn state() -> UiState {
         let (intents, _intent_rx, _wake) = intent_channel();
@@ -1722,9 +1819,7 @@ mod tests {
     /// leave the row drawing the value it was built with, forever.
     #[test]
     fn an_upsert_reaches_the_row_without_rebuilding_the_list() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = state();
             state.reset(Snapshot {
                 channels: vec![view(1, 10)],
@@ -1741,16 +1836,13 @@ mod tests {
             );
             assert_eq!(row.get_untracked().viewers, Some(99));
         });
-        scope.unmount();
     }
 
     /// A reconnect ends with a whole snapshot; the rows it names already exist,
     /// and a fresh signal behind the same key would keep drawing the old value.
     #[test]
     fn a_snapshot_reuses_the_rows_it_already_has() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = state();
             state.reset(Snapshot {
                 channels: vec![view(1, 10)],
@@ -1768,14 +1860,11 @@ mod tests {
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].get_untracked().id, 1);
         });
-        scope.unmount();
     }
 
     #[test]
     fn removing_a_channel_drops_its_row() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = state();
             state.reset(Snapshot {
                 channels: vec![view(1, 10), view(2, 20)],
@@ -1786,16 +1875,13 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_untracked().id, 2);
         });
-        scope.unmount();
     }
 
     /// A pin outranks liveness, liveness outranks recency, and within the
     /// offline group the most recently live comes first.
     #[test]
     fn the_list_orders_pinned_then_live_then_most_recent() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let row = |id: u64, live: bool, last: Option<i64>| {
                 let mut channel = view(id, 1);
                 channel.live = live;
@@ -1813,16 +1899,13 @@ mod tests {
             let ids: Vec<u64> = ordered.iter().map(|row| row.get_untracked().id).collect();
             assert_eq!(ids, vec![5, 2, 4, 3, 1]);
         });
-        scope.unmount();
     }
 
     /// A lane arrives whole and is keyed by its `StreamKey`: an update reaches
     /// the row, and a removal drops it.
     #[test]
     fn lane_updates_reach_the_row_and_a_removal_drops_it() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = state();
             state.reset(Snapshot {
                 lanes: vec![lane(1, 1_000)],
@@ -1840,75 +1923,13 @@ mod tests {
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_untracked().key.channel, 2);
         });
-        scope.unmount();
-    }
-
-    /// A lane's configuration is stored under its key with the lane number
-    /// its objects carry, a re-send replaces it, and removing the lane
-    /// drops it — the feed's flush cue is the same update, handled there.
-    #[test]
-    fn a_lane_config_is_stored_by_key_and_dropped_with_the_lane() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
-            let state = state();
-            let key = StreamKey::new(7, None);
-            let config = |width: u32| StreamConfig {
-                video: Some(siphon_shared::riffle::VideoConfig {
-                    codec: siphon_shared::riffle::VideoCodec::H264,
-                    extradata: Vec::new(),
-                    timescale: 90_000,
-                    width,
-                    height: 1080,
-                    origin_ms: 0,
-                }),
-                audio: None,
-            };
-            state.apply(Update::StreamConfig {
-                key: key.clone(),
-                lane: 2,
-                config: config(1920),
-            });
-            {
-                let configs = state.configs.get_untracked();
-                let (lane, stored) = configs.get(&key).expect("stored by key");
-                assert_eq!(*lane, 2);
-                assert_eq!(stored.video.as_ref().expect("video").width, 1920);
-            }
-            state.apply(Update::StreamConfig {
-                key: key.clone(),
-                lane: 2,
-                config: config(1280),
-            });
-            let configs = state.configs.get_untracked();
-            assert_eq!(
-                configs
-                    .get(&key)
-                    .expect("still stored")
-                    .1
-                    .video
-                    .as_ref()
-                    .expect("video")
-                    .width,
-                1280
-            );
-
-            state.apply(Update::LaneRemove(key.clone()));
-            assert!(
-                state.configs.get_untracked().get(&key).is_none(),
-                "the lane's config leaves with the lane"
-            );
-        });
-        scope.unmount();
     }
 
     /// One id is asked for once. A viewer count that ticks must not ask again,
     /// and the answer is what a row draws, so it needs no republish.
     #[test]
     fn an_avatar_is_asked_for_once_and_then_drawn_from_the_event() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let (intents, intent_rx, _wake) = intent_channel();
             let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
             let id = 7u128;
@@ -1936,11 +1957,15 @@ mod tests {
                 path: Some("/tmp/avatar.png".to_owned()),
             });
             assert_eq!(
-                state.avatars.get_untracked().get(&id).map(String::as_str),
+                state
+                    .avatars
+                    .paths
+                    .get_untracked()
+                    .get(&id)
+                    .map(String::as_str),
                 Some("/tmp/avatar.png")
             );
         });
-        scope.unmount();
     }
 
     fn chat_msg(id: &str, text: &str, channel: u64) -> ChatMessageView {
@@ -1982,9 +2007,7 @@ mod tests {
     /// place), never duplicating the row.
     #[test]
     fn chat_messages_upsert_dedupe_and_tombstone() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = state();
             state.apply(Update::ChatMessage(Box::new(chat_msg("m1", "hello", 7))));
             state.apply(Update::ChatMessage(Box::new(chat_msg("m2", "world", 7))));
@@ -2002,16 +2025,13 @@ mod tests {
             assert_eq!(room.recent.len(), 2);
             assert!(room.recent[1].deleted);
         });
-        scope.unmount();
     }
 
     /// The pin card replaces and clears whole, and a snapshot's ring
     /// replaces whatever the live row had accumulated.
     #[test]
     fn chat_pin_replaces_and_snapshot_resets_the_ring() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = state();
             let pinned = siphon_shared::riffle::PinnedChatView {
                 pin_id: "pin1".to_owned(),
@@ -2053,15 +2073,12 @@ mod tests {
             assert_eq!(room.recent.len(), 1);
             assert_eq!(room.recent[0].id, "snap");
         });
-        scope.unmount();
     }
 
     /// An emote image is asked for once per id, like an avatar.
     #[test]
     fn an_emote_is_asked_for_once_and_then_drawn_from_the_event() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let (intents, intent_rx, _wake) = intent_channel();
             let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
             let mut msg = chat_msg("m1", "hi", 7);
@@ -2092,14 +2109,14 @@ mod tests {
             });
             assert_eq!(
                 state
-                    .emote_images
+                    .emotes
+                    .paths
                     .get_untracked()
                     .get(&9)
                     .map(String::as_str),
                 Some("/tmp/emote.png")
             );
         });
-        scope.unmount();
     }
 
     /// A state that would write the settings document, with the write taken
@@ -2147,9 +2164,7 @@ mod tests {
     /// becomes the connection the next start connects to.
     #[test]
     fn a_paired_daemon_is_remembered_and_active() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = unpersisted();
             assert!(state.settings.get_untracked().active().is_local());
 
@@ -2175,16 +2190,13 @@ mod tests {
                 PairPhase::Paired("attic".to_owned())
             );
         });
-        scope.unmount();
     }
 
     /// The two events the panel turns on are the worker's, and a failure has to
     /// leave the button usable again.
     #[test]
     fn the_pairing_events_drive_the_panel() {
-        install().ok();
-        let scope = Mounted::new();
-        scope.with(|| {
+        mounted(|| {
             let state = unpersisted();
             state.apply_event(UiEvent::PairCode {
                 sas: siphon_shared::riffle::quic::Sas::parse("7K4Q-2M").expect("code"),
@@ -2201,20 +2213,90 @@ mod tests {
                 PairPhase::Failed("wrong code".to_owned())
             );
         });
-        scope.unmount();
     }
 
-    /// The typed code is the daemon's, as a person reads it: case, the hyphen
-    /// and stray spaces are not part of the comparison.
+    /// A picture whose request never left, or came back without one, is asked
+    /// for again by the next row that carries it.
     #[test]
-    fn a_typed_code_is_compared_without_its_formatting() {
-        use siphon_shared::riffle::quic::Sas;
+    fn a_picture_that_did_not_arrive_is_asked_for_again() {
+        mounted(|| {
+            let (intents, intent_rx, _wake) = intent_channel();
+            while intents.fetch_avatar(0) {}
+            let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
+            let asked = || {
+                let mut row = view(1, 10);
+                row.avatar = Some(8);
+                state.apply(Update::ChannelUpsert(Box::new(row)));
+                std::iter::from_fn(|| intent_rx.try_recv().ok().flatten())
+                    .filter(|intent| matches!(intent, Intent::Rpc(Request::GetAvatar { id: 8 })))
+                    .count()
+            };
+            assert_eq!(asked(), 0, "the queue was full");
+            assert_eq!(asked(), 1);
+            assert_eq!(asked(), 0, "it is on its way");
+            state.apply_event(UiEvent::Avatar { id: 8, path: None });
+            assert_eq!(asked(), 1);
+        });
+    }
 
-        let derived = Sas::parse("7K4Q-2M").expect("code");
-        assert_eq!(Sas::parse("7K4Q-2M"), Some(derived));
-        assert_eq!(Sas::parse("7k4q-2m"), Some(derived));
-        assert_eq!(Sas::parse(" 7K4Q2M "), Some(derived));
-        assert_ne!(Sas::parse("7K4Q-2N"), Some(derived));
-        assert_eq!(Sas::parse(""), None);
+    /// Players keep their feeds through a resync and lose them with the
+    /// connection.
+    #[test]
+    fn only_a_new_connection_drops_the_feeds() {
+        mounted(|| {
+            let state = state();
+            state.apply_event(UiEvent::FeedSinks(Arc::default()));
+            let feed = state
+                .register_feed(&StreamKey::new(1, None))
+                .expect("a feed");
+            state.apply_event(UiEvent::Snapshot(Box::default()));
+            assert!(!feed.is_disconnected());
+            state.apply_event(UiEvent::Connected(Box::default()));
+            assert!(feed.is_disconnected());
+        });
+    }
+
+    /// A worker with no window behind it, and both ends of its queues.
+    fn worker() -> (Worker, IntentSender, kanal::Receiver<UiEvent>) {
+        let (sender, intents, wake) = intent_channel();
+        let (events, event_rx) = kanal::bounded(EVENT_QUEUE_CAP);
+        let worker = Worker {
+            intents,
+            wake,
+            events,
+            notify: None,
+            feed_sinks: Arc::default(),
+            provisional: Rc::default(),
+        };
+        (worker, sender, event_rx)
+    }
+
+    /// With no connection, a pairing step is answered and a message is refused,
+    /// not kept for whichever daemon comes next.
+    #[test]
+    fn nothing_waits_for_a_connection_that_is_gone() {
+        let (worker, intents, events) = worker();
+        intents.send(Request::ChatSend {
+            channel: 7,
+            text: "hello".to_owned(),
+            reply_to: None,
+        });
+        intents.pair_confirm(siphon_shared::riffle::quic::Sas::parse("7K4Q-2M").expect("code"));
+        compio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let offline = worker.while_offline(compio::time::sleep(Duration::from_millis(50)));
+                assert!(offline.await.is_ok(), "still the same daemon");
+            });
+        assert!(worker.intents.is_empty());
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Some(UiEvent::Update(update)))
+                if matches!(*update, Update::ChatNotice { channel: 7, .. })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Some(UiEvent::PairFailed(_)))
+        ));
     }
 }

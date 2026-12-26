@@ -11,6 +11,8 @@
 //! decide whether a transition becomes a toast are the client's.
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU16;
+use std::path::Path;
 use std::path::PathBuf;
 
 use sonic_rs::Deserialize;
@@ -43,7 +45,7 @@ pub enum HdrMode {
 
 impl HdrMode {
     /// Every mode with the label the settings select shows, in display
-    /// order: the one table `label` and `from_label` both read.
+    /// order.
     pub const OPTIONS: [(Self, &'static str); 3] =
         [(Self::Off, "Off"), (Self::Auto, "Auto"), (Self::On, "On")];
 
@@ -89,7 +91,7 @@ pub enum PreferredQuality {
 
 impl PreferredQuality {
     /// Every quality with the label the settings select shows, in display
-    /// order: the one table `label` and `from_label` both read.
+    /// order.
     pub const OPTIONS: [(Self, &'static str); 5] = [
         (Self::Source, "Source"),
         (Self::P1440, "1440p"),
@@ -122,13 +124,13 @@ impl PreferredQuality {
 
     /// The height cap in pixels, or `None` for source.
     #[must_use]
-    pub const fn height(self) -> Option<u16> {
+    pub const fn height(self) -> Option<NonZeroU16> {
         match self {
             Self::Source => None,
-            Self::P1440 => Some(1440),
-            Self::P1080 => Some(1080),
-            Self::P720 => Some(720),
-            Self::P480 => Some(480),
+            Self::P1440 => NonZeroU16::new(1440),
+            Self::P1080 => NonZeroU16::new(1080),
+            Self::P720 => NonZeroU16::new(720),
+            Self::P480 => NonZeroU16::new(480),
         }
     }
 
@@ -136,11 +138,7 @@ impl PreferredQuality {
     /// `None` for source (the daemon's own default).
     #[must_use]
     pub fn quality_ref(self) -> Option<QualityRef> {
-        self.height().map(|height| {
-            QualityRef::Height(
-                std::num::NonZeroU16::new(height).unwrap_or(std::num::NonZeroU16::MIN),
-            )
-        })
+        self.height().map(QualityRef::Height)
     }
 }
 
@@ -208,7 +206,8 @@ impl Default for ChannelPrefs {
 /// The id of one [`Connection`]: built in, or derived from a remote
 /// endpoint's text so it survives restarts and re-pairs. Serializes to
 /// the exact strings older files carry (`local`, `remote-<8 hex>`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum ConnectionId {
     Local,
     /// FNV-1a (truncated to 32 bits) over the endpoint text.
@@ -233,45 +232,25 @@ impl std::fmt::Display for ConnectionId {
     }
 }
 
-impl Serialize for ConnectionId {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.to_string())
+impl From<ConnectionId> for String {
+    fn from(id: ConnectionId) -> Self {
+        id.to_string()
     }
 }
 
-impl<'de> Deserialize<'de> for ConnectionId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct IdVisitor;
-        impl serde::de::Visitor<'_> for IdVisitor {
-            type Value = ConnectionId;
+impl TryFrom<String> for ConnectionId {
+    type Error = &'static str;
 
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a connection id: `local` or `remote-<8 hex>`")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                if value == "local" {
-                    return Ok(ConnectionId::Local);
-                }
-                let hex = value
-                    .strip_prefix("remote-")
-                    .ok_or_else(|| E::custom("connection id is neither local nor remote-"))?;
-                u32::from_str_radix(hex, 16)
-                    .map(ConnectionId::Remote)
-                    .map_err(|_| E::custom("connection id hash is not 8 hex characters"))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                self.visit_str(&value)
-            }
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if text == "local" {
+            return Ok(Self::Local);
         }
-        deserializer.deserialize_str(IdVisitor)
+        let hash = text
+            .strip_prefix("remote-")
+            .ok_or("a connection id is `local` or `remote-<8 hex>`")?;
+        u32::from_str_radix(hash, 16)
+            .map(Self::Remote)
+            .map_err(|_| "a connection id's hash is 8 hex characters")
     }
 }
 
@@ -431,12 +410,17 @@ impl ClientSettings {
             .iter()
             .find(|connection| *connection.id() == self.active_connection)
             .or_else(|| self.connections.first())
-            .map_or_else(
-                // `connections` is never empty in a default document, but a
-                // hand-edited file can be: the local daemon is always there.
-                || unreachable_local(),
-                |connection| connection,
-            )
+            // `connections` is never empty in a default document, but a
+            // hand-edited file can be: the local daemon is always there.
+            .unwrap_or_else(unreachable_local)
+    }
+
+    /// Makes this machine's own daemon the active connection.
+    pub fn use_local(&mut self) {
+        if !self.connections.iter().any(Connection::is_local) {
+            self.connections.insert(0, Connection::default());
+        }
+        self.active_connection = ConnectionId::Local;
     }
 
     /// Records a daemon this client has paired with, and makes it the active
@@ -471,7 +455,7 @@ impl ClientSettings {
 
 /// A `Connection::Local` for the one case a document cannot supply: an empty
 /// `connections` array. Returned by reference, so it has to outlive the call.
-fn unreachable_local() -> &'static Connection {
+fn unreachable_local<'a>() -> &'a Connection {
     static LOCAL: std::sync::OnceLock<Connection> = std::sync::OnceLock::new();
     LOCAL.get_or_init(Connection::default)
 }
@@ -503,25 +487,27 @@ pub fn path(app_id: &str) -> PathBuf {
 ///
 /// A file that cannot be read, or one written by a newer build, is a fresh
 /// default: display settings must never be the reason a window does not open.
+/// Such a file is moved aside first. The next change writes the whole document,
+/// and the pairings and switches in the old one are worth a manual repair.
 #[must_use]
 pub fn load(app_id: &str) -> ClientSettings {
-    let path = path(app_id);
-    match store::read::<ClientSettings>(&path) {
-        Ok(Some(settings)) if settings.version <= ClientSettings::VERSION => settings,
-        Ok(Some(settings)) => {
-            tracing::info!(
-                target: "settings",
-                "ignoring settings version {} at {path:?}",
-                settings.version
-            );
-            ClientSettings::default()
-        }
-        Ok(None) => ClientSettings::default(),
-        Err(error) => {
-            tracing::info!(target: "settings", "starting with default settings: {error}");
-            ClientSettings::default()
-        }
-    }
+    load_from(&path(app_id))
+}
+
+fn load_from(path: &Path) -> ClientSettings {
+    let problem = match store::read::<ClientSettings>(path) {
+        Ok(Some(settings)) if settings.version <= ClientSettings::VERSION => return settings,
+        Ok(None) => return ClientSettings::default(),
+        Ok(Some(settings)) => format!("version {} is newer than this build", settings.version),
+        Err(error) => error.to_string(),
+    };
+    let aside = path.with_extension("json.bad");
+    let moved = std::fs::rename(path, &aside);
+    tracing::warn!(
+        target: "settings",
+        "starting with default settings, {path:?} was not used: {problem}; moved to {aside:?}: {moved:?}"
+    );
+    ClientSettings::default()
 }
 
 /// Writes a client's settings, replacing the file.
@@ -617,17 +603,20 @@ mod tests {
         assert!(!settings.pinned(43));
     }
 
+    /// The next change writes the defaults, so the rejected document has to be
+    /// somewhere else by then.
     #[test]
-    fn the_render_projection_is_copy() {
-        let settings = ClientSettings {
-            hdr: HdrMode::On,
-            tearing: true,
-            ..ClientSettings::default()
-        };
-        let render = settings.render();
-        let copy = render;
-        assert_eq!(copy, render);
-        assert_eq!(render.hdr, HdrMode::On);
+    fn a_rejected_file_is_kept_aside() {
+        let path =
+            std::env::temp_dir().join(format!("siphon-settings-{}.json", std::process::id()));
+        let aside = path.with_extension("json.bad");
+        for rejected in ["{ not json", r#"{"version":999}"#] {
+            std::fs::write(&path, rejected).expect("write");
+            assert_eq!(load_from(&path), ClientSettings::default());
+            assert!(!path.exists());
+            assert_eq!(std::fs::read_to_string(&aside).expect("kept"), rejected);
+        }
+        let _ = std::fs::remove_file(aside);
     }
 
     #[test]

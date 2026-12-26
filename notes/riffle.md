@@ -562,10 +562,16 @@ The pipe stays bound regardless. `ui.json`'s `Connection::Remote { endpoint,
 fingerprint, label }` and `active_connection` are what the UI worker resolves its
 target from: `Target::of(settings.active(), APP_ID)` is the pipe for `Local` and
 `Client::connect_quic(endpoint, fingerprint, identity)` for `Remote`, read once
-at startup and replaced when a pairing succeeds — the settings file is not
-polled, the pairing event is the only thing that moves it. The window remains
-local-start-only: `service::ensure_running` still spawns a local daemon, and
-there is no switch back to `Local` from the interface yet.
+at startup and replaced when the person picks another daemon — the settings file
+is not polled. Pairing and "Use the local daemon" are what they can pick, and both
+work while the current daemon is unreachable: they never leave the worker, which
+answers them between connection attempts too. The window remains local-start-only:
+`service::ensure_running` still spawns a local daemon.
+
+A request made while there is no connection is refused with a notice, never kept:
+by the time a daemon is back the person has moved on, and it may be another
+daemon. Leaving a connection closes it (`Client::close`), so its lanes cannot feed
+players of the next one.
 
 ## Telemetry
 
