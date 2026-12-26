@@ -46,8 +46,6 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
 use compio::buf::BufResult;
 use compio::buf::IoBuf;
@@ -408,11 +406,7 @@ fn create_private(path: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
 /// Unix milliseconds, for the timestamps these files record.
 #[must_use]
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
+    u64::try_from(crate::time::now_ms()).unwrap_or_default()
 }
 
 /// One client the daemon accepts: an entry in `peers.json`.

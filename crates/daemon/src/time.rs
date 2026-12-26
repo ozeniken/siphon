@@ -1,15 +1,7 @@
 //! Calendar math for GQL timestamps and log/update times, without a date crate.
 
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
-
-/// Milliseconds since the unix epoch.
-pub fn now_ms() -> i64 {
-    let elapsed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)
-}
+use siphon_shared::time::civil_from_days;
+pub use siphon_shared::time::now_ms;
 
 /// RFC 3339 UTC timestamp with millisecond precision.
 pub fn now_iso() -> String {
@@ -28,24 +20,6 @@ pub fn format_iso_ms(millis: i64) -> String {
         time % 60,
         millis.rem_euclid(1000),
     )
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "the civil-date algorithm keeps month, day and year in range"
-)]
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 #[allow(
