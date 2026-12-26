@@ -24,7 +24,7 @@ timestamp jumps when the DVR is available.
   client starts.  It is the safety net: if no DVR URL ever appears, the live
   recording *is* the archive.  It is split into **runs** (`live.NNN`) at every
   gap in the live playlist (ads, reconnects).
-- **DVR** — the archive playlist (`rtsp/dvr.rs`),
+- **DVR** — the archive playlist (`media/dvr.rs`),
   which chunks the *source* stream: it has content for ad spans the live
   playlist replaced with ads.  A chunk is whole live segments grouped until it
   reaches `#EXT-X-TARGETDURATION`, so it is a multiple of the live segment's
@@ -54,19 +54,22 @@ pairs instead of deleting them.
 1. **Live first.** The disk consumer registers immediately with `backlog: true`
    (the last 18 segments, ~36 s) and records **run 0** from `live_start`.  There
    is no discovery wait, no in-memory hold and no arena reservation.
-2. **Discovery in parallel.** A DVR URL is probed once immediately, then 30 s
-   and 45 s after the recorder starts, and not after that (`dvr.rs`): the object
-   is not ephemeral, so there is nothing to poll for.  The first chunk cannot
-   exist before ~10 s and the measured publication on a fresh broadcast was
-   26.7 s; the disk gives the DVR until 50 s before it promotes the live
-   recording.
+2. **Discovery in parallel.** A DVR URL is probed at 0, 30, 45 and 120 s after the
+   recorder starts, and not after that (`media/dvr.rs`): the object is not
+   ephemeral, so there is nothing to poll for.  The first chunk cannot exist
+   before ~10 s and the measured publication on a fresh broadcast was 26.7 s.  The
+   disk waits for the answer rather than for a clock of its own: `Dvr` is *found*,
+   or *absent* once the last probe came back empty.  The private DVR is probed in
+   the live rendition's own directory (`chunked` for the landscape source), never
+   in another one's.
    - No URL: close the current run, **promote** every run into a fresh
      canonical (init, media, then its records rebased) and write the live stream
      directly into the canonical from then on.  A rename only works for a single
      run; a promotion after an ad has several to concatenate, so the general path
      is a copy.  No assembly happens in this mode, so a gap (an ad, a long
-     reconnect) cannot be filled: the index simply has no records for it.  A DVR
-     URL appearing after the promotion is an anomaly: notify.
+     reconnect) cannot be filled: the index simply has no records for it.
+     Segments that start before the newest recorded one ends are skipped, because
+     a restart replays the live window.
    - URL found: the canonical is the DVR file from now on.
 3. **Pre-fill.** The DVR downloader writes `[0, chunk boundary covering
    live_start)` into the canonical, keeping the chunk that crosses `live_start`
@@ -75,7 +78,8 @@ pairs instead of deleting them.
    the whole chunks for the spans not covered by a run (the pre-fill and each ad
    gap), skips the run, and continues at the chunk boundary at the run's end.
    The canonical gets a byte hole of the run's *uncovered middle* in both `segs`
-   and `index`; the DVR writes everything after it at the reserved offset.
+   and `index`; the DVR writes everything after it at the reserved offset.  A run
+   that outlasts an ended DVR supplies the end of the broadcast the same way.
 5. **Ads.** An ad during the pre-fill ends the current run, the DVR downloads the
    whole chunks covering the ad (content the live playlist never had), the next
    run starts, and the same hole/copy happens for it.  An ad is just a gap: no
@@ -105,9 +109,13 @@ written in full.  Therefore:
 - the copy is exactly the run's uncovered middle, `run_len - leading - trailing`,
   i.e. up to two chunks shorter than the run — which is also why it is fast;
 - nothing is duplicated and nothing is lost: the DVR supplies the edges, the live
-  run supplies the middle.
+  run supplies the middle;
+- times from the two playlists are compared with 100 ms of tolerance (`SEAM_MS`),
+  because each rounds the same instant to a millisecond in its own way;
+- when the chunk that crosses a run's start is lost, the hole starts at that
+  chunk's own start, so the run supplies what it has of it.
 
-The hole's size is computed from the run's index (kept record byte lengths) when
+The hole's size is computed from the run's index (first to last kept record) when
 the run closes, i.e. when the trailing chunk is chosen, and it is reserved in
 both the `segs` file (bytes) and the `index` (records) before the DVR writes
 anything past it.
@@ -115,8 +123,8 @@ anything past it.
 ## Index v4
 
 `index.hexpat` mirrors this.  Backward compatibility is deliberately dropped: a
-v3 index (or any header mismatch) on the target stream is a **fatal** error and
-the program exits.
+v3 index (or any header mismatch) on the target stream is renamed to
+`segs.bad-<time>` / `index.bad-<time>`, reported, and the recording starts over.
 
 ```
 Header { magic: "OZENIKEN", version: u32 = 4, broadcast_id: u64 }
@@ -159,10 +167,10 @@ after the tag, so the rest of the layout is unchanged.
 - `Discontinuity` is written when the archive reaches the time of a live
   `#EXT-X-DISCONTINUITY` — before the promoted segment itself, or before the first
   DVR chunk at or past it.  The tag carries no payload, so the time comes from the
-  segment that follows it.  Its geometry fields are reserved (zero): the record's
+  segment that follows it.  It also closes the current run, so a mark always falls
+  between two runs and is written before the later one's `Run` marker.  Its geometry fields are reserved (zero): the record's
   position says "the timestamp domain restarts here", and a reader rebuilds codec
-  config from the media.  Promotion drops marks it cannot place, because
-  concatenating runs has no position to put them at.
+  config from the media.
 - No live↔DVR sequence field: nothing can populate it and nothing consumes it.
 
 DVR records are ~10 s chunks, live records ~2 s segments; mixed granularity is
@@ -231,49 +239,55 @@ hash-verified (there are few), so a torn map is detected rather than played.
 
 ## Resume
 
-1. Parse the header.  Magic/version/broadcast_id mismatch → fatal, exit.
-2. Repair a torn tail: truncate the index to the last complete record, truncate
-   `segs` to `max(byte_offset + byte_length)` over the surviving records *and*
-   `max(dst_segs_offset + segs_len)` over surviving `Run` markers (not to the file
-   length, which also holds bytes no record points at yet), then read the last
-   record's bytes back and verify its xxh3; walk back while it fails.
+1. Parse the header.  A mismatch, or an init that fails its hash, sets the pair
+   aside (see *Index v4*).
+2. Repair a torn tail: verify the xxh3 of the newest `Segment` or `Init`, walking
+   back while it fails, then truncate the index after the last record kept and
+   `segs` to the end of what the kept records and `Run` markers account for.
+   Markers and discontinuities after the newest hashed record stay: a marker is
+   only written once what it needs is durable.  Only a mismatch or the end of the
+   file counts as torn; any other read error ends the recording without touching
+   the files.
 3. Pending `Run` → redo it in place: write the rebased records into the index
    hole and the middle bytes into the segs hole, fsync, flip `complete`, delete
    the pair (unless `--keep-runs`).  Later DVR records are left untouched (the
    hole is below them), so a crash during a background copy costs only that
    copy.  A complete `Run` (even an abandoned, zero-filled one) is final; a
    missing source pair turns a pending marker into exactly that abandoned hole.
-4. Complete `Run` → delete any leftover run pair unless `--keep-runs`.
+4. Complete `Run` → delete any leftover run pair unless `--keep-runs`.  The
+   records inside it count for the resume time and the active init.  Then collect
+   the `live.NNN` pairs that no marker names: runs the DVR had not reached yet.
+   They are queued like runs of this session.
 5. Decide the mode from the index:
-   - DVR records and a DVR URL now → continue the DVR from the last record
-     (re-chunked or not, matching by `pdt_ms`); recover any pending runs.
-   - Only live records (a promoted live recording) and a DVR URL now → **rename
-     the canonical pair to a run** (`live.NNN`), start a fresh canonical, prefill
-     `[0, live_start)`, and treat the renamed pair as that run: this is the
-     live → DVR switch.
-   - DVR records and no DVR URL → keep the canonical and wait for the discovery
-     deadline.  In a real run the URL is found by a separate task, so it is
-     *never* present when the recorder starts; stopping on load would kill every
-     honest resume.  If the deadline passes, notify and stop.  DVR → live is still
-     not automatic: that would mean a wrong assumption about Twitch, and the
-     files are merged by hand.
-   - Only live records and no DVR URL → continue recording live (new run, or the
-     canonical directly if this run was already promoted).
+   - DVR records or `Run` markers → continue the DVR from the last record
+     (re-chunked or not, matching by `pdt_ms`).  In a real run the URL is found by
+     a separate task, so it is *never* present when the recorder starts.  If the
+     DVR turns out absent, notify and stop.  DVR → live is deliberately not
+     automatic: that would mean a wrong assumption about Twitch.  The live run of
+     this session stays on disk for the next resume.
+   - Only live records (a promoted live recording) → wait for discovery.  A DVR:
+     **rename the canonical pair to a run** (`live.NNN`), start a fresh canonical,
+     prefill `[0, live_start)`, and treat the renamed pair as that run.  No DVR:
+     append this session's runs to it and go on live-only.
+   - No records → as on a first start.
 
 ## Errors and notifications
 
-- **Fatal** (exit): index magic/version/stream id mismatch, or an index that
-  truncation cannot repair.  `spawn_disk_output` returns a handle that `main`
-  selects against `scheduler.main()`; a fatal disk error returns from `main`.
-- **Non-fatal** (log, stop the disk subsystem, keep RTSP): any write error
-  including a full disk, the DVR fetch, a copy.  No retries for `ENOSPC`.
-- Early DVR chunks can 403 when dropout protection fires often.  Skip them,
-  notify, leave the prefill hole at the start; recent chunks still work, which
-  is what makes the run/hole model viable.  A missing gap chunk at the end is
-  the same: leave the hole, notify.
+- An error never ends the daemon: the recording stops, syncs what it has, says so,
+  and every other pipeline goes on.  Any write error to the canonical or a run ends
+  it, a full disk included.
+- **A DVR chunk** that fails is fetched up to four times, five seconds apart.
+  Early chunks can 403 for good when dropout protection fires often: then skip it,
+  notify, leave the gap; recent chunks still work, which is what makes the
+  run/hole model viable.
+- **A map** that cannot be fetched is retried every five seconds; the DVR waits.
+- **No DVR progress** for a minute is reported.  It ends the recording only after
+  fifteen minutes, and only when the live side is not recording either, so an
+  outage costs what the outage costs.
+- **A hole's copy** that fails is retried every 30 s, up to ten times: its source
+  and its marker are intact.
 - `notify()` is for anything that contradicts the assumptions about Twitch:
-  skipped 403s, a PDT/elapsed mismatch, a DVR URL after promotion, a DVR failure
-  mid-pre-fill, a DVR gone on resume, and the disk subsystem stopping.  It must
+  skipped 403s, a PDT/elapsed mismatch, a DVR that stops making progress, a DVR gone on resume, and the disk subsystem stopping.  It must
   not block the reactor: hand it to a channel/task.  `--notify <url>` is a flag
   on both `play` and `daemon`, not a config field, and the recorder notifies
   whenever it stops for any reason other than being finished.
@@ -337,7 +351,8 @@ variant rather than grow a second path.
 
 ## Testing
 
-- Unit: v4 round-trip; the hole arithmetic (`run_len - leading - trailing`), the
+- Unit: the v4 bytes; whole recordings against a scripted live side and DVR
+  (holes, lost chunks, restarts, a tail past the DVR); the hole arithmetic (`run_len - leading - trailing`), the
   trim by `pdt_ms`, the copy transform (rebase `byte_offset`, renumber `Init`
   counters), `Run` recovery, discontinuity placement (a mark is written only once
   the archive's time reaches it).

@@ -263,8 +263,9 @@ mod tests {
     /// instead of being recorded as good.
     #[test]
     fn a_truncated_picture_is_replaced() {
-        let subdir: &'static str =
-            Box::leak(format!("test-pictures-{}", std::process::id()).into_boxed_str());
+        // An absolute path, so nothing lands in the user's own cache.
+        let subdir = std::env::temp_dir().join(format!("siphon-pictures-{}", std::process::id()));
+        let subdir: &'static str = Box::leak(subdir.to_str().expect("UTF-8").into());
         let cache = PictureCache::new(subdir);
         let bytes = b"a whole picture".to_vec();
         let path = cache.path_for(id(&bytes)).expect("cache directory");

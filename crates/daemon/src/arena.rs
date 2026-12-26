@@ -81,6 +81,7 @@ impl SlotId {
     }
 
     #[must_use]
+    #[cfg(test)]
     fn refs(self) -> usize {
         self.owner().slot(self.index).refs.get()
     }
@@ -290,10 +291,6 @@ pub struct ArenaSet {
     count: Cell<usize>,
     /// Slots with a live reference.
     live: Cell<usize>,
-    high_water: Cell<usize>,
-    alloc_failures: Cell<u64>,
-    spool_cap_failures: Cell<u64>,
-    backoffs: Cell<u64>,
 }
 
 impl ArenaSet {
@@ -305,26 +302,18 @@ impl ArenaSet {
             spare: Cell::new(None),
             count: Cell::new(0),
             live: Cell::new(0),
-            high_water: Cell::new(0),
-            alloc_failures: Cell::new(0),
-            spool_cap_failures: Cell::new(0),
-            backoffs: Cell::new(0),
         }
     }
 
     /// Allocate a zeroed slot with a refcount of one.
     ///
-    /// Returns `None` when the system cannot give us another arena; callers are
-    /// expected to back off.
+    /// Returns `None` when the system cannot give us another arena.
     #[must_use]
     pub fn alloc(&self) -> Option<SlotId> {
         let arena = if let Some(arena) = self.pop_free() {
             arena
-        } else if let Some(arena) = self.grow() {
-            arena
         } else {
-            self.alloc_failures.set(self.alloc_failures.get() + 1);
-            return None;
+            self.grow()?
         };
 
         // SAFETY: `arena` is a live node of the list.
@@ -333,8 +322,6 @@ impl ArenaSet {
             .take_free()
             .expect("an arena on the free list has a free slot");
         self.live.set(self.live.get() + 1);
-        self.high_water
-            .set(self.high_water.get().max(self.live.get()));
         if node.free.get() != 0 {
             self.push_free(arena);
         }
@@ -487,54 +474,23 @@ impl ArenaSet {
         unreachable!("arena is not in the free list");
     }
 
+    #[cfg(test)]
     #[must_use]
     pub const fn live_slots(&self) -> usize {
         self.live.get()
     }
 
     /// Number of allocated arenas, spare included.
+    #[cfg(test)]
     #[must_use]
     pub const fn arena_count(&self) -> usize {
         self.count.get()
     }
 
-    /// Largest `live_slots` ever observed.
-    #[must_use]
-    pub const fn high_water(&self) -> usize {
-        self.high_water.get()
-    }
-
-    /// Slot allocations that failed because the system refused an arena.
-    #[must_use]
-    pub const fn alloc_failures(&self) -> u64 {
-        self.alloc_failures.get()
-    }
-
-    /// Spool writes refused by the per-segment slot cap.
-    #[must_use]
-    pub const fn spool_cap_failures(&self) -> u64 {
-        self.spool_cap_failures.get()
-    }
-
-    /// Downloader waits for a slot held by a lagging consumer.
-    #[must_use]
-    pub const fn backoffs(&self) -> u64 {
-        self.backoffs.get()
-    }
-
-    pub fn note_spool_cap(&self) {
-        self.spool_cap_failures
-            .set(self.spool_cap_failures.get() + 1);
-    }
-
-    pub fn note_backoff(&self) {
-        self.backoffs.set(self.backoffs.get() + 1);
-    }
-
-    /// Debug-only consistency check: the two lists, the free bitmaps, the per-arena
+    /// Consistency check: the two lists, the free bitmaps, the per-arena
     /// `used` counters and the global counters must all agree with the per-slot
     /// refcounts.
-    #[cfg(debug_assertions)]
+    #[cfg(test)]
     pub fn assert_invariants(&self) {
         let mut live = 0;
         let mut arenas = 0;
@@ -778,21 +734,6 @@ impl SlotView {
             range,
         }
     }
-
-    #[must_use]
-    pub const fn id(&self) -> SlotId {
-        self.id
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.range.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.range.is_empty()
-    }
 }
 
 impl compio::buf::IoBuf for SlotView {
@@ -816,15 +757,6 @@ mod tests {
 
     fn set() -> Rc<ArenaSet> {
         Rc::new(ArenaSet::new())
-    }
-
-    /// `assert_invariants` only exists with debug assertions; release builds
-    /// (the fixture-backed tests included) skip the check.
-    fn check(set: &ArenaSet) {
-        #[cfg(debug_assertions)]
-        set.assert_invariants();
-        #[cfg(not(debug_assertions))]
-        let _ = set;
     }
 
     /// Allocate exactly `arenas` full arenas worth of slots, in allocation order.
@@ -879,7 +811,7 @@ mod tests {
 
         // The bitmap hands the same slot back.
         assert_eq!(set.alloc(), Some(id));
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -899,7 +831,7 @@ mod tests {
 
         set.release(b);
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -928,7 +860,7 @@ mod tests {
         drop(reader);
         drop(writer_b);
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -959,7 +891,7 @@ mod tests {
         set.release(b);
 
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -971,7 +903,7 @@ mod tests {
         assert_eq!(set.arena_count(), 2);
         assert_eq!(set.live_slots(), 2 * SLOTS_PER_ARENA);
         assert_ne!(ids[0].arena, ids[SLOTS_PER_ARENA].arena);
-        check(&set);
+        set.assert_invariants();
 
         for id in ids {
             set.release(id);
@@ -979,7 +911,7 @@ mod tests {
         // One empty arena survives as the spare.
         assert_eq!(set.arena_count(), 1);
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -999,11 +931,11 @@ mod tests {
             assert_eq!(id.arena, arena);
             assert_eq!(id.index(), 0);
             assert_eq!(set.arena_count(), 1);
-            check(&set);
+            set.assert_invariants();
 
             set.release(id);
             assert_eq!(set.arena_count(), 1);
-            check(&set);
+            set.assert_invariants();
         }
     }
 
@@ -1032,13 +964,13 @@ mod tests {
         }
         assert_eq!(set.arena_count(), 3);
         assert_eq!(set.live_slots(), 2);
-        check(&set);
+        set.assert_invariants();
 
         // Emptying the last arena retires the spare, which frees the middle node.
         set.release(ids[2 * SLOTS_PER_ARENA]);
         assert_eq!(set.arena_count(), 2);
         assert_eq!(set.live_slots(), 1);
-        check(&set);
+        set.assert_invariants();
 
         // The surviving arenas still allocate and release: the first arena is
         // free slots, so it is preferred over the spare.
@@ -1050,7 +982,7 @@ mod tests {
 
         assert_eq!(set.live_slots(), 0);
         assert_eq!(set.arena_count(), 1);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -1072,7 +1004,7 @@ mod tests {
             "no growth while an arena has free slots"
         );
         assert!(more.iter().all(|id| id.arena == ids[0].arena));
-        check(&set);
+        set.assert_invariants();
 
         for id in more {
             set.release(id);
@@ -1083,7 +1015,7 @@ mod tests {
         }
         assert_eq!(set.live_slots(), 0);
         assert_eq!(set.arena_count(), 1);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]

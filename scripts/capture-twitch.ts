@@ -25,7 +25,10 @@
 // dvr-master.m3u8), the first variant playlist (live-first-media.m3u8) with the
 // first segment and its init in first/, and every distinct revision of that
 // variant playlist in live-media/ (hashed, so only changes are written): the
-// end-of-stream shape is only visible in the live playlist.
+// end-of-stream shape is only visible in the live playlist. The DVR media
+// playlists are saved when their recorders start and again at the end
+// (dvr-<kind>-media.m3u8). `servermock/build-fmp4-fixtures.ts` turns a finished
+// capture into fixtures for the mock.
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -103,6 +106,7 @@ interface Observation {
 interface HermesMessage {
   type?: string;
   welcome?: { keepaliveSec?: number };
+  reconnect?: { url?: string };
   subscribeResponse?: { result?: string; subscription?: { id?: string } };
   notification?: {
     subscription?: { id?: string };
@@ -111,7 +115,9 @@ interface HermesMessage {
 }
 
 interface StreamMetadataResponse {
+  errors?: unknown[];
   data?: {
+    /// `null` when the channel does not exist.
     user?: {
       id?: string;
       stream?: {
@@ -121,7 +127,7 @@ interface StreamMetadataResponse {
         title?: string;
         game?: { name?: string };
       } | null;
-    };
+    } | null;
   };
 }
 
@@ -323,10 +329,15 @@ async function post<T>(body: unknown): Promise<T> {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(15000),
   });
+  if (!response.ok) throw new Error(`GQL HTTP ${response.status}`);
   return (await response.json()) as T;
 }
 
-/** The daemon posts these as a one-element array, so the reply is an array too. */
+/**
+ * The daemon posts these as a one-element array, so the reply is an array too.
+ * Throws when Twitch answers with an error, because a missing `stream` means the
+ * broadcast is over.
+ */
 async function streamMetadata(): Promise<StreamMetadataResponse> {
   const raw = await post<StreamMetadataResponse | StreamMetadataResponse[]>([
     {
@@ -335,7 +346,11 @@ async function streamMetadata(): Promise<StreamMetadataResponse> {
       extensions: { persistedQuery: { version: 1, sha256Hash: STREAM_METADATA } },
     },
   ]);
-  return Array.isArray(raw) ? (raw[0] ?? {}) : raw;
+  const meta = (Array.isArray(raw) ? raw[0] : raw) ?? {};
+  if (meta.data?.user === undefined || (meta.errors?.length && !meta.data.user?.stream)) {
+    throw new Error(`GQL answered without a user: ${JSON.stringify(meta.errors ?? null)}`);
+  }
+  return meta;
 }
 
 /** The broadcast record, which can lag the master by seconds when it starts. */
@@ -576,6 +591,36 @@ async function logRevisions(playlistUrl: string): Promise<void> {
 let masterUrl: string | null = null;
 let channelId: string | null = null;
 
+/** The query usher expects with a playback token, for a live or an archive master. */
+function usherQuery(signature: string, token: string, extra: Record<string, string>): string {
+  const params: Record<string, string> = {
+    allow_audio_only: "true",
+    allow_source: "true",
+    browser_family: "chrome",
+    browser_version: "157.0",
+    cdm: "wv",
+    enable_score: "true",
+    include_unavailable: "true",
+    lang: "en",
+    multigroup_video: "true",
+    os_name: "Windows",
+    os_version: "NT 10.0",
+    p: "1234567",
+    platform: "web",
+    player_backend: "mediaplayer",
+    playlist_include_framerate: "true",
+    reassignments_supported: "true",
+    sig: signature,
+    supported_codecs: "av1,h265,h264",
+    token: token.trim(),
+    transcode_mode: "cbr_v1",
+    ...extra,
+  };
+  return Object.entries(params)
+    .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
+    .join("&");
+}
+
 async function resolveChannel(): Promise<void> {
   const meta = await streamMetadata();
   channelId = meta.data?.user?.id ?? null;
@@ -595,33 +640,10 @@ async function resolveChannel(): Promise<void> {
   });
   const issued = token.data?.streamPlaybackAccessToken;
   if (!issued?.signature || !issued.value) throw new Error("no playback token");
-  const params: Record<string, string> = {
-    allow_source: "true",
-    allow_audio_only: "true",
-    browser_family: "chrome",
-    browser_version: "151.0",
-    cdm: "wv",
-    enable_score: "true",
+  const query = usherQuery(issued.signature, issued.value, {
     fast_bread: "false",
-    include_unavailable: "true",
-    lang: "en",
-    multigroup_video: "true",
-    os_name: "Windows",
-    os_version: "NT 10.0",
-    p: "1234567",
-    platform: "web",
     play_session_id: "abcdef0123456789abcdef0123456789",
-    player_backend: "mediaplayer",
-    playlist_include_framerate: "true",
-    reassignments_supported: "true",
-    sig: issued.signature,
-    supported_codecs: "av1,h265,h264",
-    token: issued.value.trim(),
-    transcode_mode: "cbr_v1",
-  };
-  const query = Object.entries(params)
-    .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
-    .join("&");
+  });
   masterUrl = `${USHER}/${options.channel}.m3u8?${query}`;
   record({ src: "watch", event: "resolved", channel_id: channelId });
 }
@@ -684,43 +706,21 @@ async function archiveMaster(userId: string, startSeconds: number): Promise<stri
   const issued = token.data?.videoPlaybackAccessToken;
   if (!issued?.signature || !issued.value) return null;
 
-  const params: Record<string, string> = {
-    allow_audio_only: "true",
-    allow_source: "true",
-    browser_family: "chrome",
-    browser_version: "157.0",
-    cdm: "wv",
-    enable_score: "true",
-    include_unavailable: "true",
-    lang: "en",
-    multigroup_video: "true",
-    os_name: "Windows",
-    os_version: "NT 10.0",
-    p: "3642389",
-    platform: "web",
-    player_backend: "mediaplayer",
-    player_version: "1.59.0-rc.1",
-    playlist_include_framerate: "true",
-    reassignments_supported: "true",
-    sig: issued.signature,
-    supported_codecs: "av1,h265,h264",
-    token: issued.value.trim(),
-    transcode_mode: "cbr_v1",
-  };
-  const query = Object.entries(params)
-    .map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
-    .join("&");
+  const query = usherQuery(issued.signature, issued.value, { player_version: "1.59.0-rc.1" });
   return get(`${VOD_USHER}/${vod.id}.m3u8?${query}`);
 }
 
 // -------------------------------------------------------------------- hermes
 
 async function hermes(): Promise<void> {
+  let url = HERMES;
   for (;;) {
+    // Where Twitch asked us to reconnect, if it did.
+    let moved: string | null = null;
     await new Promise<void>((resolve) => {
       let socket: WebSocket;
       try {
-        socket = new WebSocket(HERMES);
+        socket = new WebSocket(url);
       } catch (error) {
         record({ src: "hermes", event: "connect_failed", error: String(error) });
         setTimeout(resolve, 2000);
@@ -769,6 +769,17 @@ async function hermes(): Promise<void> {
           });
           return;
         }
+        if (message.type === "PING") {
+          // An unanswered one gets the socket closed.
+          socket.send('{"type":"PONG"}');
+          return;
+        }
+        if (message.type === "reconnect") {
+          moved = message.reconnect?.url ?? HERMES;
+          record({ src: "hermes", event: "reconnect" });
+          socket.close();
+          return;
+        }
         if (message.type !== "notification") return;
         // The payload is a JSON *string*, not an object: hermes.rs parses
         // message["notification"]["pubsub"].as_str() the same way.
@@ -799,7 +810,8 @@ async function hermes(): Promise<void> {
         resolve();
       });
     });
-    await sleep(2000);
+    url = moved ?? HERMES;
+    if (!moved) await sleep(2000);
   }
 }
 
@@ -892,6 +904,15 @@ function spawnRecorder(label: string, url: string, extra: string[]): void {
   children.push({ label, process: child });
   console.log(`capture: ${label} -> ${dir} (pid ${child.pid})`);
   record({ src: "spawn", event: label, pid: child.pid ?? null });
+}
+
+/** Saves one DVR media playlist, replacing an earlier and shorter copy. */
+async function saveDvrPlaylist(kind: DvrChoice["kind"], url: string): Promise<void> {
+  try {
+    writeFileSync(path.join(options.out, `dvr-${kind}-media.m3u8`), await get(url));
+  } catch (error) {
+    record({ src: "watch", event: "dvr_playlist_failed", kind, error: String(error) });
+  }
 }
 
 // ----------------------------------------------------------------------- main
@@ -1068,7 +1089,7 @@ async function main(): Promise<void> {
   const wanted: Array<"landscape" | "portrait"> = [];
   if (liveLandscape) wanted.push("landscape");
   if (livePortrait) wanted.push("portrait");
-  const spawned = new Set<string>();
+  const spawned = new Map<DvrChoice["kind"], string>();
   const dvrDeadline = Date.now() + options.dvrWatch * 1000;
   // StreamMetadata starts returning null the moment the broadcast ends, but the
   // DVR object is usually published after that, so the id and start time are
@@ -1146,7 +1167,7 @@ async function main(): Promise<void> {
 
       for (const choice of choices) {
         if (spawned.has(choice.kind)) continue;
-        spawned.add(choice.kind);
+        spawned.set(choice.kind, choice.url);
         console.log(`capture: DVR ${choice.kind} via ${choice.via}: ${choice.url}`);
         record({
           src: "watch",
@@ -1161,13 +1182,15 @@ async function main(): Promise<void> {
           "--live-take-count",
           "1000000",
         ]);
+        await saveDvrPlaylist(choice.kind, choice.url);
       }
     }
 
     if (spawned.size >= wanted.length || Date.now() >= dvrDeadline) break;
     // One probe after the stream ends (the object is often published only then),
-    // then stop rather than waiting out --dvr-watch.
-    if (ended) break;
+    // then stop rather than waiting out --dvr-watch. A dry run only reports what
+    // one probe finds.
+    if (ended || options.dryRun) break;
     console.log(
       `capture: waiting for the DVR playlist(s) (${spawned.size}/${wanted.length}); retrying in ${options.dvrRetry}s`,
     );
@@ -1223,6 +1246,9 @@ async function main(): Promise<void> {
       });
     }
   });
+
+  // Now complete: the playlist's total is the broadcast's real length.
+  for (const [kind, url] of spawned) await saveDvrPlaylist(kind, url);
 
   const running = runningChildren();
   if (running.length > 0) {

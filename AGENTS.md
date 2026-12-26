@@ -2,10 +2,10 @@
 
 Twitch HLS live-stream client (Rust, single-threaded `compio` reactor) plus
 `servermock/`, a Node mock of Twitch's edge used to test it offline. RTSP has
-been removed; Riffle (`notes/riffle.md`) replaces it — the carrier, pairing,
-lanes and the media path are implemented and tested, and the client reassembles
-whole access units, but there is no decoder or player yet, so nothing displays a
-stream. Disk recording is implemented (`crates/daemon/src/disk/`) and opt-in
+been removed; Riffle (`notes/riffle.md`) replaces it, from the carrier and pairing
+to the media lanes. The UI decodes and plays streams with FFmpeg behind the
+`siphon-ui/video` cargo feature, which is off by default: without it nothing
+displays a stream. Disk recording is implemented (`crates/daemon/src/disk/`) and opt-in
 through `recordDir`; nothing records until a directory is configured.
 
 ## Who writes what
@@ -31,7 +31,7 @@ through `recordDir`; nothing records until a directory is configured.
   HDR across monitors, and the private interfaces it depends on.
 - `windows-installer.md` — the per-user NSIS installer, the update hand-off and
   the FFmpeg/libplacebo payload the installer has to ship.
-- `video-decode.md` — the planned UI video path: VA-API / D3D12 Video, libav.
+- `video-decode.md` — the UI video path: VA-API / D3D12 Video, libav.
 - `riffle.md` — the whole daemon↔UI protocol, in three parts: the media
   transport (lane, object framing and the datagram path built; the zero-copy
   pipe path not), the control plane, and the UI presentation path.
@@ -41,7 +41,8 @@ through `recordDir`; nothing records until a directory is configured.
   the pins behind them.
 - `points-and-drops.md` — channel points, watch streaks, and the Drops
   collector: what Twitch actually credits (measured), the slot gate, the
-  streak lane, and the HLS HEAD watcher. Design only, not implemented.
+  streak lane, and the HLS HEAD watcher. Points and streaks are implemented
+  (`watchpoints.rs`); Drops are design only.
 - `chat.md` — Twitch chat: IRC-over-WebSocket messages/replies, Hermes-backed
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ
   emotes, 7TV personal emotes and 7TV/BTTV live emote updates. Implemented;
@@ -50,7 +51,7 @@ through `recordDir`; nothing records until a directory is configured.
   modifiers, badges and cheermotes; what is left to check on screen.
 - `audio-sync.md` — findings of the removed `syncprobe` crate: cross-correlating co-located
   broadcasts (PDT acquisition + continuous GCC-PHAT/Kalman offset/skew
-  tracking + warp), the capture layout, and the live-ring constraints.
+  tracking + warp) and the live-ring constraints.
 
 ## Commands
 
@@ -63,8 +64,8 @@ through `recordDir`; nothing records until a directory is configured.
   The flake is the only build system for Windows: the release
   workflow installs Nix and calls it, so there are no xwin/shaderc/libplacebo
   shell scripts to keep in sync. `notes/nix-build.md` has the pieces and pins.
-- Build/check: `cargo clippy --workspace --all-targets`, `cargo build --workspace`
-- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy` and `.#windows-clippy`, which reuse the dependency layer.
+- Build: `cargo build --workspace`
+- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy`, `.#linux-clippy-no-video` and `.#windows-clippy`, which reuse the dependency layer.
 - **Always invoke cargo workspace-wide** (`--workspace --all-targets` for
   check/clippy — `--all-targets` is what keeps `#[cfg(test)]` code linted;
   plain `--workspace` for test/build; `--workspace --bin <name>` to build
@@ -75,7 +76,7 @@ through `recordDir`; nothing records until a directory is configured.
   misses on all of them. This is the same reason the Nix derivations build
   `--workspace --bin …` rather than `-p …` (`nix/linux.nix`). Repeat
   invocations must keep the identical shape to hit the cache.
-- Format: `cargo +nightly fmt` — `crates/daemon/rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
+- Format: `cargo +nightly fmt` — `rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
 - One-channel recorder: `siphon-daemon record <login> [variant] [--mode live|dvr|both]
   [--list] --output <dir>` — one variant, no config, no control plane. Without
   `[variant]` it takes the highest-scoring one; `--list` prints the live master's
@@ -86,13 +87,14 @@ through `recordDir`; nothing records until a directory is configured.
   The shipped binaries come from `nix build .#windows`, whose derivation sets
   `CARGO_PROFILE_RELEASE_LTO=fat` and `..._CODEGEN_UNITS=1`, so a Nix build is
   much slower than the local one and is worth backgrounding.
-- Tests: `cargo test --workspace` (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
+- Tests: `cargo test --workspace`; CI runs `nix build .#linux-tests`, the same with `siphon-ui/video` on (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace
   --all-targets --features siphon-ui/video` (or `nix build .#windows` for the payload). The shell exports
   the pinned MSVC CRT/SDK, `clang-cl`/`llvm-lib`/`lld-link`, libplacebo's prefix
   and `CARGO_BUILD_TARGET`, so no `--target` or hand-set environment is needed.
-  A plain `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`
+  The libplacebo prefix is the one `nix/msvc.nix` builds; to move libplacebo or the
+  Vulkan headers, bump the pin in `nix/sources.nix`. A plain `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`
   still works against the global `~/.cargo/config.toml` + `~/.cache/xwin`
   setup. No Windows machine is involved.
 - UI: `cargo run --workspace --bin siphon` (binary `siphon`, ZGUI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
@@ -110,12 +112,7 @@ through `recordDir`; nothing records until a directory is configured.
   `makensis` inside the derivation, producing the setup, the portable zip and
   the symbols zip in `result/`. `notes/windows-installer.md` has the NSIS
   contract; there is no packaging script any more.
-- UI check (native): `cargo clippy --workspace --all-targets` — the Linux present path builds against the system libplacebo through pkg-config (`LIBPLACEBO_SOURCE=system` is the default there). Run it for any UI change; it does not need Windows.
-- UI check (Windows target): `nix develop .#windows -c cargo clippy --workspace
-  --all-targets --features siphon-ui/video`. The shell's libplacebo prefix is the one `nix/msvc.nix`
-  builds, so there is no `win-prefix` under `~/Projects/Code/Libs` to rebuild
-  when libplacebo or the Vulkan headers move: bump the pin in
-  `nix/sources.nix` and Nix rebuilds it.
+- UI check (native): `cargo clippy --workspace --all-targets --features siphon-ui/video` — the Linux present path builds against the system libplacebo through pkg-config (`LIBPLACEBO_SOURCE=system` is the default there). Run it for any UI change; without the feature the decoder and player are not compiled. It needs the FFmpeg headers, not Windows.
 
 ## Terminology
 
@@ -134,8 +131,9 @@ playlists. The mock's Hermes socket is on its own port, so point the daemon at i
 with `SIPHON_HERMES_URL=ws://127.0.0.1:8001/v1`.
 
 1. In `servermock/`: `pnpm install`, then `pnpm dev` (`node --watch main.ts`). It needs the built fixtures in `captures/servermock/` (`pnpm run build:fixtures`; ~2.8 GB, gitignored — `SEGMENTS_DIR` points it elsewhere). `SPEED=8` by default (`SPEED=1` replays at real time); it ends with `#EXT-X-ENDLIST`, and `touch servermock/main.ts` restarts it from the top.
-2. `cargo run --workspace --bin siphon-daemon -- daemon -d http://127.0.0.2:8000`; the pipeline starts on the mock's `stream-up`. A viewer still has nothing to draw with: the media lane pushes objects (`media/lane.rs`) — datagrams over QUIC, class-1 frames on the pipe — and the UI's `MediaReceiver` (`crates/ui/src/media.rs`) reassembles them into whole access units, but there is no decoder or player, so the end-to-end checks are the pipeline rows, the logs, the receiver's counters, the objects a test collects and whatever recording is enabled. The mock also serves a scripted IRC-over-WebSocket on `:8002` (`SIPHON_CHAT_URL=ws://127.0.0.1:8002/`) and replays pin/prediction/poll Hermes topics, so the Watch dock's chat path is exercisable against it.
-3. `cargo run --workspace --bin siphon` opens the Siphon window against the running daemon; it starts one when the admin port is idle.
+   For fMP4 and both orientations, `node scripts/capture-twitch.ts -c <login> -o captures/<name>` records a live broadcast (it needs `N_m3u8DL-RE` on `PATH`), and `CAPTURE_DIR=<that directory> pnpm run build:fmp4-fixtures` turns it into `captures/servermock-fmp4/`; run the mock on it with `SEGMENTS_DIR`.
+2. `cargo run --workspace --bin siphon-daemon -- daemon -d http://127.0.0.2:8000`; the pipeline starts on the mock's `stream-up`. The media lane pushes objects (`media/lane.rs`) — datagrams over QUIC, class-1 frames on the pipe — the UI's `MediaReceiver` (`crates/ui/src/media.rs`) reassembles them into whole access units, and `decode/player.rs` plays them in a build with `siphon-ui/video`. Without a window, the end-to-end checks are the pipeline rows, the logs, the receiver's counters, the objects a test collects and whatever recording is enabled. The mock also serves a scripted IRC-over-WebSocket on `:8002` (`SIPHON_CHAT_URL=ws://127.0.0.1:8002/`) and replays pin/prediction/poll Hermes topics, so the Watch dock's chat path is exercisable against it.
+3. `cargo run --workspace --bin siphon` opens the Siphon window against the running daemon (add `--features siphon-ui/video` to see the stream); it starts one when nothing has the admin endpoint.
 
 ## Worktrees
 
@@ -163,9 +161,10 @@ detail: `notes/architecture.md`.
 - `http/` — hand-rolled HTTP/1.1 over `rustls::unbuffered` (`notes/tls-client-api.md`); `http/ws.rs` is the RFC 6455 client Hermes uses.
 - `scheduler.rs` — manifest poll, Twitch tags, fetch dispatch, consumer fan-out; the `#EXT-X-TWITCH-*` quirks are in `notes.txt`.
 - `variant.rs` — master-playlist resolution through Twitch GQL + usher.
-- `config.rs`, `gql.rs`, `hermes.rs`, `matcher.rs`, `notifier.rs`, `update.rs` — the Siphon backend: persisted config, GQL, Hermes pubsub, word filter, toasts/webhook, update check (`notes/riffle.md`).
-- `logging.rs` — the daemon's stdout/stderr, appended to `daemon.log` in the
-  per-user state dir (`%LOCALAPPDATA%`, `~/.local/state`) and rotated at 4 MiB.
+- `config.rs`, `gql.rs`, `hermes.rs`, `notify.rs`, `update.rs` — the Siphon backend: persisted config, GQL, Hermes pubsub, the Discord webhook, update check (`notes/riffle.md`). Toasts and the word filter are the UI's (`crates/ui/src/notify.rs`).
+- Both programs log through `crates/shared/src/logging.rs`, to `daemon.log` and
+  `ui.log` in the per-user state dir (`%LOCALAPPDATA%`, `~/.local/state`), rotated
+  at 4 MiB.
 - `app.rs`, `bus.rs`, `riffle.rs`, `metrics.rs` — the backend app loop, entity update bus, Riffle control-plane server and telemetry.
 - `registry.rs` — the stream registry and monitors behind `daemon` mode (`notes/daemon-mode.md`).
 - `downloader.rs` — bounded fetch workers streaming into spools.
@@ -186,7 +185,7 @@ detail: `notes/architecture.md`.
 3. One `ConsumerWake` per consumer, woken on **publish**, never only on close.
 4. `.instrument(span)`, never `enter()` held across an `.await`.
 5. `Reader: Clone` duplicates the cursor and never rewinds; never clone an advancing consumer's reader to replay.
-6. Loopback only: `socket2`, v4+v6 on the same port, never `[::]`; `AddrInUse` moves the pair to ephemeral ports.
+6. No network listener unless the user configured one: the admin endpoint is a named pipe or a Unix socket, and QUIC binds only the addresses in `network.listen`.
 7. A compio `read` learns its length from the **capacity** of the buffer it is handed, not from a count: a `Vec::new()` has none, so the read returns 0 and looks like EOF. `reserve` capacity before handing it over — on the buffer you already own (`mem::take`, `clear`, `reserve`), never by allocating one per read; `reserve` is a no-op when it is already big enough.
 8. Every panic is fatal (`abort_on_panic`); `main` returns a `Result`.
 9. The manifest poll is the only polling; everything else is event-driven.

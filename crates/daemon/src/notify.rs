@@ -27,10 +27,6 @@ impl Notifier {
     /// most compatible endpoints accept.
     #[must_use]
     pub fn new(client: Rc<Client>, url: String) -> Self {
-        // Bounded: the webhook is a network write and can be slow, while
-        // `notify` is called from the reactor and cannot wait. The existing
-        // `try_send` drops a notification when the queue is full, which is the
-        // right policy for a best-effort toast.
         let (tx, rx) = kanal::bounded(NOTIFY_QUEUE);
         compio::runtime::spawn(async move {
             let rx = rx.to_async();
