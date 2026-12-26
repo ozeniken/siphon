@@ -18,7 +18,6 @@ use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
 
-use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatMessageView;
@@ -30,7 +29,6 @@ use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
-use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::Pairing;
@@ -101,7 +99,7 @@ pub enum UiEvent {
     /// derived. The provisional connection is already gone.
     PairFailed(String),
     /// The receive side's counters and the last access unit it reassembled.
-    /// Client-side numbers: the daemon's `ConnStats` is the send side.
+    /// Counted on this side of the connection.
     Media(MediaView),
     /// The per-stream feed senders registry, shared with the media task:
     /// the app registers a sender per player as it starts and removes it
@@ -941,14 +939,12 @@ pub struct UiState {
     /// start is the daemon's to decide, not the target the client asked for.
     pub started: RwSignal<Option<(StreamKey, StreamStarted)>, LocalStorage>,
     /// What the receive half has assembled so far: its counters and the last
-    /// unit's lane and `pts`. Client-side numbers, not the daemon's `ConnStats`.
+    /// unit's lane and `pts`. Counted on this side of the connection.
     pub media: RwSignal<Option<MediaView>, LocalStorage>,
     /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
     /// shared with the media task. Not a signal: handles, not state the
     /// view renders.
     feed_sinks: Rc<RefCell<Option<crate::media::FeedSinks>>>,
-    pub arena: RwSignal<ArenaSummary, LocalStorage>,
-    pub downloader: RwSignal<DownloaderSummary, LocalStorage>,
     /// The notification center. Client state: it does not survive a window
     /// restart, and nothing in the daemon knows it exists.
     pub notices: RwSignal<Rc<Vec<Notice>>, LocalStorage>,
@@ -1213,8 +1209,6 @@ impl UiState {
             started: RwSignal::new_local(None),
             media: RwSignal::new_local(None),
             feed_sinks: Rc::new(RefCell::new(None)),
-            arena: RwSignal::new_local(state.arena),
-            downloader: RwSignal::new_local(state.downloader),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
             logs: RwSignal::new_local(Rc::new(state.logs)),
             avatars: Pictures::new(crate::avatar::cached, IntentSender::fetch_avatar),
@@ -1293,8 +1287,6 @@ impl UiState {
             }
         }
         sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
-        self.arena.set(state.arena);
-        self.downloader.set(state.downloader);
         self.logs.set(Rc::new(state.logs));
     }
 
@@ -1588,18 +1580,6 @@ impl UiState {
             Update::LaneRemove(key) => {
                 retain_rows(self.lanes, |lane| lane.key != key);
             }
-            Update::Arena(arena) => {
-                if self.arena.get_untracked() != arena {
-                    self.arena.set(arena);
-                }
-            }
-            Update::Downloader(downloader) => {
-                if self.downloader.get_untracked() != downloader {
-                    self.downloader.set(downloader);
-                }
-            }
-            // An edge, not state: the daemon publishes it uncoalesced precisely
-            // so this decision can see every transition.
             Update::StreamEvent(event) => self.on_stream_event(&event),
             Update::Log(entry) => {
                 let mut logs = (*self.logs.get_untracked()).clone();
@@ -1624,7 +1604,7 @@ impl UiState {
             }
             // The configuration is the media task's, which got it from the
             // worker. The segment ring is queried on demand by the detail view.
-            Update::StreamConfig { .. } | Update::Segment { .. } => {}
+            Update::StreamConfig { .. } => {}
             Update::ChatMessage(message) => self.apply_chat_message(*message),
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
@@ -1784,11 +1764,8 @@ mod tests {
             position_ms: playhead_ms,
             playhead_ms,
             buffered_ahead_ms: 0,
-            rate: 1.0,
             dropped_video: 0,
-            dropped_audio: 0,
             recovering: false,
-            started_ms: 0,
         }
     }
 
@@ -1802,7 +1779,6 @@ mod tests {
             live: true,
             title: Some("a title".to_owned()),
             game: None,
-            game_id: None,
             viewers: Some(viewers),
             collaboration_viewers: None,
             stream_start_ms: None,
@@ -1988,7 +1964,6 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
-            own: false,
             source: None,
         }
     }
@@ -2036,11 +2011,8 @@ mod tests {
             let pinned = siphon_shared::riffle::PinnedChatView {
                 pin_id: "pin1".to_owned(),
                 message: chat_msg("m1", "pinned", 7),
-                pinned_by_login: "mod".to_owned(),
                 pinned_by_display_name: "Mod".to_owned(),
-                starts_at_ms: 0,
                 ends_at_ms: None,
-                updated_at_ms: 0,
             };
             state.apply(Update::ChatPin {
                 channel: 7,
@@ -2088,7 +2060,6 @@ mod tests {
                     code: "Kappa".to_owned(),
                     width: 56,
                     height: 56,
-                    animated: false,
                 },
                 zero_width: false,
             }];

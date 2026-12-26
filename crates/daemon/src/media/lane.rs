@@ -102,7 +102,7 @@ impl Priority {
         match class {
             Class::Audio => Self::High,
             _ if at_edge => Self::High,
-            _ => Self::Low,
+            Class::Video => Self::Low,
         }
     }
 }
@@ -272,7 +272,7 @@ impl Carrier {
     /// whose frames are the carrier's own queue.
     fn notify(&self) {
         if let Self::Pipe { wake, .. } = self {
-            wake.signal();
+            wake.wake();
         }
     }
 
@@ -707,7 +707,7 @@ impl ConfigSink {
             config: config.clone(),
         });
         if codec::encode(&message, &mut self.out.borrow_mut()).is_ok() {
-            self.wake.signal();
+            self.wake.wake();
         }
     }
 }
@@ -1225,7 +1225,6 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 writer,
                 span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
                 done: None,
-                stats: None,
             };
             if vod.downloaders.send(fetch).await.is_err() {
                 break;
@@ -1856,7 +1855,6 @@ mod tests {
                 position_ms,
                 None,
                 Instant::now(),
-                0,
             );
             let handle = lanes.handle(&key).expect("the lane opened");
             let (slot, registrations) = kanal::unbounded();
