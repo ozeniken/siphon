@@ -371,6 +371,7 @@ mod tests {
                 id: 7,
                 display_name: Some("Alice".to_owned()),
                 record: true,
+                ..Channel::default()
             }],
             account: Some(Account {
                 login: "alice".to_owned(),

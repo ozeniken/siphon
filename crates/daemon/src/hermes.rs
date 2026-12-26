@@ -14,6 +14,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonValueTrait as _;
@@ -512,6 +513,10 @@ impl App {
                 } = fetched;
                 self.report_impossibles(impossibles);
                 if channels.is_empty() {
+                    // No channel at all is an outage, unless there is only one.
+                    if let [id] = ids[..] {
+                        self.note_missing(&[id]);
+                    }
                     self.impossible("GQL returned no channels for the baseline", None, None);
                     self.schedule_baseline_retry();
                     return;
@@ -529,6 +534,8 @@ impl App {
                 let seen: HashSet<u64> = fresh.iter().map(|channel| channel.id).collect();
                 for mut channel in fresh {
                     let id = channel.id;
+                    self.channels_state.unseen.remove(&id);
+                    self.set_presence(id, Presence::Found);
                     if !self.reconcile_baseline(&mut channel, started) {
                         continue;
                     }
@@ -548,7 +555,9 @@ impl App {
                     .into_iter()
                     .filter(|id| wanted.contains(id) && !seen.contains(id))
                     .collect();
-                self.report_missing(&missing);
+                if self.note_missing(&missing) {
+                    self.schedule_baseline_retry();
+                }
                 self.monitor_live_channels();
                 // The first connect waits for channels to subscribe to.
                 if let Hermes::Down { retry_at, .. } = &mut self.hermes_state.socket {
@@ -594,22 +603,30 @@ impl App {
         true
     }
 
-    /// Says which followed channels GQL left out. They stay followed: a
-    /// suspension, a rename or one bad answer looks the same as a deletion.
-    fn report_missing(&mut self, ids: &[u64]) {
+    /// Asks the user about followed channels two baselines in a row did not
+    /// return. True when one was missed for the first time, so another baseline
+    /// has to confirm it.
+    fn note_missing(&mut self, ids: &[u64]) -> bool {
+        let mut unconfirmed = false;
         for &id in ids {
             let Some(channel) = self.channel_config(id) else {
                 continue;
             };
-            let message = "Twitch did not return this channel";
-            if let Some(detail) = self.channels_state.by_id.get_mut(&id) {
-                detail.error = Some(message.to_owned());
-                let view = detail.view(Some(&channel));
-                self.bus.publish(Update::ChannelUpsert(Box::new(view)));
-            } else {
-                self.set_error(format!("{}: {message}", channel.login));
+            if channel.presence != Presence::Found {
+                continue;
             }
+            if self.channels_state.unseen.insert(id) {
+                unconfirmed = true;
+                continue;
+            }
+            self.bus.log(
+                LogLevel::Error,
+                "channel",
+                format!("Twitch no longer returns {} ({id})", channel.login),
+            );
+            self.set_presence(id, Presence::Missing);
         }
+        unconfirmed
     }
 
     /// Hermes will not replay `stream-up` for a channel that was already live

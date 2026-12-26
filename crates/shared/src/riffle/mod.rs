@@ -83,6 +83,7 @@ pub use protocol::PollView;
 pub use protocol::PredictionOutcomeView;
 pub use protocol::PredictionStatus;
 pub use protocol::PredictionView;
+pub use protocol::Presence;
 pub use protocol::QualityRef;
 pub use protocol::ReplyRef;
 pub use protocol::Request;

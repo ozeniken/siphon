@@ -27,6 +27,7 @@ use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
@@ -454,6 +455,7 @@ impl App {
                 by_id: HashMap::new(),
                 avatars_pending: HashSet::new(),
                 pending: Vec::new(),
+                unseen: HashSet::new(),
                 baseline: Baseline::Due { at: Instant::now() },
             },
             conn,
@@ -1408,6 +1410,7 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::RemoveChannel(channel) => self.apply_remove_channel(channel),
+            Request::KeepChannel(channel) => self.apply_keep_channel(channel),
             Request::SetRecordDir(dir) => {
                 // An empty path is how a settings field clears itself.
                 let dir = dir.filter(|dir| !dir.trim().is_empty());
@@ -1982,34 +1985,39 @@ impl App {
     /// `lanes` is the asking connection's own set: lanes are per connection, so
     /// there is no global list to read here.
     #[must_use]
+    /// The row of a followed channel, also before Twitch has described it.
+    pub(crate) fn channel_view(&self, channel: &siphon_shared::riffle::Channel) -> ChannelView {
+        if let Some(detail) = self.channels_state.by_id.get(&channel.id) {
+            return detail.view(Some(channel));
+        }
+        ChannelView {
+            id: channel.id,
+            login: channel.login.clone(),
+            display_name: channel
+                .display_name
+                .clone()
+                .unwrap_or_else(|| channel.login.clone()),
+            chat_color: gql::fallback_color(channel.id),
+            avatar: None,
+            live: false,
+            title: None,
+            game: None,
+            viewers: None,
+            collaboration_viewers: None,
+            stream_start_ms: None,
+            last_live_ms: None,
+            stream_id: None,
+            error: None,
+            missing: channel.presence == Presence::Missing,
+            record: channel.record,
+            points: None,
+        }
+    }
+
     pub fn snapshot(&self, lanes: &Lanes) -> Snapshot {
         let mut channels = Vec::with_capacity(self.config.channels.len());
         for channel in &self.config.channels {
-            let view = self.channels_state.by_id.get(&channel.id).map_or_else(
-                || ChannelView {
-                    id: channel.id,
-                    login: channel.login.clone(),
-                    display_name: channel
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| channel.login.clone()),
-                    chat_color: gql::fallback_color(channel.id),
-                    avatar: None,
-                    live: false,
-                    title: None,
-                    game: None,
-                    viewers: None,
-                    collaboration_viewers: None,
-                    stream_start_ms: None,
-                    last_live_ms: None,
-                    stream_id: None,
-                    error: None,
-                    record: channel.record,
-                    points: None,
-                },
-                |detail| detail.view(Some(channel)),
-            );
-            channels.push(view);
+            channels.push(self.channel_view(channel));
         }
         Snapshot {
             config: self.config.clone(),
@@ -2270,6 +2278,7 @@ impl App {
                         id,
                         display_name: Some(user.display_name.clone()),
                         record: false,
+                        presence: Presence::Found,
                     });
                     self.publish_config();
                     self.track_channel(user);
@@ -2311,12 +2320,39 @@ impl App {
             "channel",
             format!("removed {} ({})", removed.login, removed.id),
         );
+        self.channels_state.unseen.remove(&channel);
         let removed = self.drop_channel(channel);
         self.hermes_state.pending_unsubscribes.extend(removed);
         self.publish_config();
         self.bus.publish(Update::ChannelRemove(channel));
         self.queue_save();
         Ok(Response::Ack)
+    }
+
+    /// The user keeps a channel Twitch no longer returns.
+    fn apply_keep_channel(&mut self, channel: u64) -> Result<Response, RpcError> {
+        if self.set_presence(channel, Presence::Kept) {
+            Ok(Response::Ack)
+        } else {
+            Err(RpcError::NotFound)
+        }
+    }
+
+    /// Stores whether Twitch knows a followed channel and publishes its row.
+    /// `false` when the channel is not followed.
+    pub(crate) fn set_presence(&mut self, id: u64, presence: Presence) -> bool {
+        let Some(channel) = self.config.channels.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if channel.presence != presence {
+            channel.presence = presence;
+            let channel = channel.clone();
+            let view = self.channel_view(&channel);
+            self.publish_config();
+            self.bus.publish(Update::ChannelUpsert(Box::new(view)));
+            self.queue_save();
+        }
+        true
     }
 
     fn apply_record_once(
@@ -2599,6 +2635,7 @@ mod tests {
             id: 1,
             display_name: None,
             record,
+            presence: Presence::Found,
         });
         app.sync_channels();
         app.channels_state.by_id.insert(1, channel(1, login));
@@ -2686,13 +2723,39 @@ mod tests {
 
     /// One answer that leaves a channel out used to delete it from the config.
     #[test]
-    fn a_channel_missing_from_the_baseline_stays_followed_with_an_error() {
+    fn the_user_is_asked_about_a_channel_two_baselines_miss() {
         run(async {
             let mut app = following("one", true);
-            baseline(&mut app, vec![channel(2, "other")], |_| {}).await;
-            assert_eq!(app.config.channels.len(), 1);
+            let presence = |app: &App| app.config.channels[0].presence;
+            let others = || vec![channel(2, "other")];
+            baseline(&mut app, others(), |_| {}).await;
+            assert_eq!(presence(&app), Presence::Found, "one odd answer");
+            assert!(matches!(app.channels_state.baseline, Baseline::Due { .. }));
+            baseline(&mut app, others(), |_| {}).await;
+            assert_eq!(presence(&app), Presence::Missing);
+            assert!(matches!(app.channels_state.baseline, Baseline::Idle));
+            assert!(app.snapshot(&Lanes::default()).channels[0].missing);
+
+            app.apply_keep_channel(1).unwrap();
+            for _ in 0..2 {
+                baseline(&mut app, others(), |_| {}).await;
+            }
+            assert_eq!(presence(&app), Presence::Kept, "not asked again");
             assert!(app.config.channels[0].record);
-            assert!(app.channels_state.by_id[&1].error.is_some());
+
+            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            assert_eq!(presence(&app), Presence::Found);
+        });
+    }
+
+    #[test]
+    fn the_only_channel_can_be_missing_too() {
+        run(async {
+            let mut app = following("one", false);
+            for _ in 0..2 {
+                baseline(&mut app, Vec::new(), |_| {}).await;
+            }
+            assert_eq!(app.config.channels[0].presence, Presence::Missing);
         });
     }
 

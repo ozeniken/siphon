@@ -875,8 +875,10 @@ listeners are tasks around it.
   across a healthy socket. Success parks the clock, so a stable connection is
   never polled — but a reconnect always owes a fresh successful baseline.
 - A baseline brings the rows up to date and nothing else. A followed channel that
-  is missing from it stays in the config and its row shows an error: one odd
-  answer must not empty the list. A channel that answers with another login was
+  is missing from two of them in a row (the second a minute later) stays in the
+  config, and its row offers Remove and Keep. Siphon never removes one by itself.
+  The answer is stored as the channel's `presence`; after Keep the user is asked
+  again only once the channel was back. A channel that answers with another login was
   renamed and is followed under the new one. A broadcast that ended while the
   socket was down goes through the same steps as `stream-down`. A notification
   that arrived after the request was sent wins over its answer.
