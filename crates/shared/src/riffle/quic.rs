@@ -1762,15 +1762,13 @@ mod tests {
         let pins = kinds.map(|(load, key_file)| {
             let first = *load(&dir).expect("first identity").pin();
             assert_eq!(first, *load(&dir).expect("second identity").pin());
+            let key = std::fs::metadata(dir.join(key_file)).expect("key metadata");
+            assert!(key.is_file());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
 
-                let mode = std::fs::metadata(dir.join(key_file))
-                    .expect("key metadata")
-                    .permissions()
-                    .mode()
-                    & 0o777;
+                let mode = key.permissions().mode() & 0o777;
                 assert_eq!(mode, 0o600, "the QUIC key must not be group/world readable");
             }
             first
