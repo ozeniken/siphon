@@ -24,6 +24,7 @@ pub use client::Client;
 pub use client::ClientEvent;
 pub use client::ConnectError;
 pub use client::Pairing;
+pub use client::PipeMedia;
 pub use codec::CodecError;
 pub use codec::FrameClass;
 pub use codec::FrameDecoder;
