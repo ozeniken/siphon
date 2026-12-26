@@ -1,187 +1,244 @@
 //! Per-player audio output tap and output delay.
 //!
 //! The tap records the mono downmix actually handed to the output device
-//! between a `begin_capture` and `take_capture` call (decimated to ~8 kHz
-//! for the sync-group correlator), and holds an optional output delay that
-//! a group sync uses to line delayed streams up without touching their
-//! decoders. The callback feeds samples in place with a short mutex hold
-//! per buffer; capture buffers are reserved at `begin_capture`, so the
-//! real-time callback never allocates.
+//! between a `begin_capture` and `take_capture` call, resampled to
+//! [`CAPTURE_RATE`] for the sync-group correlator, and holds an output delay
+//! that a group sync uses to line streams up without touching their
+//! decoders. The callback feeds it a buffer at a time under a short mutex
+//! hold; `begin_capture` reserves the samples, so the real-time callback
+//! never allocates.
 
 use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
-/// Target capture rate for sync correlation (8 kHz).
+/// Rate of captured samples in hertz.
 pub const CAPTURE_RATE: u32 = 8_000;
 
-pub struct TapState {
-    pub(crate) active: bool,
-    pub(crate) generation: u64,
-    pub(crate) target: usize,
-    pub(crate) samples: Vec<f32>,
-    pub(crate) acc_sum: f32,
-    pub(crate) acc_count: u32,
+#[derive(Default)]
+struct Capture {
+    generation: u64,
+    /// Samples to collect.
+    target: usize,
+    /// What the first sample's moment of playback should be. `None` once the
+    /// capture has started.
+    from: Option<Instant>,
+    /// Whether the output ran dry or was delayed since: what follows is then
+    /// later than its place in `samples` says.
+    broken: bool,
+    samples: Vec<f32>,
+    /// Device frames averaged into the next sample.
+    sum: f32,
+    count: u32,
+    /// Progress towards the next sample, in 1 / device rate of one.
+    phase: u32,
+}
+
+impl Capture {
+    /// See [`AudioTap::record`]. Returns whether the capture is over.
+    fn record(
+        &mut self,
+        data: &[f32],
+        channels: usize,
+        plays_at: Instant,
+        whole: bool,
+        device_rate: u32,
+    ) -> bool {
+        let mut frames = data.chunks_exact(channels);
+        if let Some(from) = self.from {
+            let early = from.saturating_duration_since(plays_at).as_secs_f64();
+            let skip = (early * f64::from(device_rate)).round() as usize;
+            if skip >= frames.len() && skip > 0 {
+                return false;
+            }
+            self.from = None;
+            // What played between `from` and this buffer was not seen.
+            let late = plays_at.saturating_duration_since(from).as_secs_f64();
+            let missed = (late * f64::from(CAPTURE_RATE)).round() as usize;
+            self.samples.resize(missed.min(self.target), 0.0);
+            if skip > 0 {
+                frames.nth(skip - 1);
+            }
+        }
+        for frame in frames {
+            if self.samples.len() >= self.target {
+                break;
+            }
+            self.sum += frame.iter().sum::<f32>() / channels as f32;
+            self.count += 1;
+            self.phase += CAPTURE_RATE;
+            if self.phase >= device_rate {
+                self.phase -= device_rate;
+                self.samples.push(self.sum / self.count as f32);
+                self.sum = 0.0;
+                self.count = 0;
+            }
+        }
+        let full = self.samples.len() >= self.target;
+        self.broken = !whole && !full;
+        full || self.broken
+    }
 }
 
 /// Shared between one player's UI handle and its output callback.
 pub struct AudioTap {
-    state: Mutex<TapState>,
+    capture: Mutex<Capture>,
     capturing: AtomicBool,
-    delay: Mutex<Option<Instant>>,
-    decimate: u32,
-    capture_rate: u32,
+    /// Frames of silence still to play.
+    delay: AtomicUsize,
+    device_rate: u32,
 }
 
 impl AudioTap {
     #[must_use]
     pub fn new(device_rate: u32) -> Self {
-        let decimate = (device_rate / CAPTURE_RATE).max(1);
-        let capture_rate = (device_rate / decimate).max(1);
         Self {
-            state: Mutex::new(TapState {
-                active: false,
-                generation: 0,
-                target: 0,
-                samples: Vec::new(),
-                acc_sum: 0.0,
-                acc_count: 0,
-            }),
+            capture: Mutex::default(),
             capturing: AtomicBool::new(false),
-            delay: Mutex::new(None),
-            decimate,
-            capture_rate,
+            delay: AtomicUsize::new(0),
+            device_rate: device_rate.max(1),
         }
     }
 
-    /// Rate of captured samples in hertz (8 kHz for a 48 kHz device).
-    #[must_use]
-    pub const fn capture_rate(&self) -> u32 {
-        self.capture_rate
+    fn lock(&self) -> MutexGuard<'_, Capture> {
+        self.capture.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    #[must_use]
-    pub(crate) const fn decimate(&self) -> u32 {
-        self.decimate
-    }
-
-    #[must_use]
-    pub(crate) fn is_capturing(&self) -> bool {
-        self.capturing.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn lock_state(&self) -> std::sync::MutexGuard<'_, TapState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub(crate) fn mark_capture_done(&self) {
-        self.capturing.store(false, Ordering::Relaxed);
-    }
-
-    /// Starts a capture for one sync pass; `target` is the number of
-    /// downsampled mono samples to collect.
-    pub fn begin_capture(&self, generation: u64, target: usize) {
-        let mut state = self.lock_state();
-        state.generation = generation;
-        state.active = true;
-        state.target = target;
-        state.samples.clear();
-        let spare = target.saturating_sub(state.samples.capacity());
-        state.samples.reserve(spare);
-        state.acc_sum = 0.0;
-        state.acc_count = 0;
-        drop(state);
+    /// Starts a capture of `target` samples for one sync pass. Its first
+    /// sample is what plays at `from`, which the pass shares between its
+    /// members: their output callbacks run at different moments.
+    pub fn begin_capture(&self, generation: u64, target: usize, from: Instant) {
+        let mut capture = self.lock();
+        *capture = Capture {
+            generation,
+            target,
+            from: Some(from),
+            samples: Vec::with_capacity(target),
+            ..Capture::default()
+        };
+        drop(capture);
         self.capturing.store(true, Ordering::Relaxed);
     }
 
-    /// Takes the capture for `generation`. `None` when another pass
-    /// replaced it; otherwise the samples collected (possibly empty for a
-    /// silent/muted stream).
+    /// Takes the capture for `generation`: the samples collected, possibly
+    /// none. `None` when another pass replaced it or the output was
+    /// interrupted.
     #[must_use]
     pub fn take_capture(&self, generation: u64) -> Option<Vec<f32>> {
-        let mut state = self.lock_state();
-        if state.generation != generation {
+        let mut capture = self.lock();
+        if capture.generation != generation {
             return None;
         }
-        state.active = false;
-        let samples = std::mem::take(&mut state.samples);
-        drop(state);
         self.capturing.store(false, Ordering::Relaxed);
-        Some(samples)
+        let samples = std::mem::take(&mut capture.samples);
+        (!capture.broken).then_some(samples)
     }
 
-    /// Pauses output for `delay` seconds from now: the callback emits
-    /// silence without consuming the ring, which freezes the audio clock
-    /// and therefore the video pacer too. Used by group sync to delay an
-    /// early stream onto the group's latest stream.
-    pub fn delay_by(&self, delay: Duration) {
-        self.delay_until(Instant::now() + delay);
-    }
-
-    /// Pauses output until `at`; a shared deadline lets a group align
-    /// several early streams against the same instant.
-    pub fn delay_until(&self, at: Instant) {
-        if Instant::now() >= at {
-            self.clear_delay();
+    /// Records one output buffer of interleaved samples, its first frame heard
+    /// at `plays_at`. `whole` is false when silence fills part of the buffer.
+    pub(crate) fn record(&self, data: &[f32], channels: usize, plays_at: Instant, whole: bool) {
+        if !self.capturing.load(Ordering::Relaxed) {
             return;
         }
-        let mut until = self
-            .delay
+        if self
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *until = Some(at);
+            .record(data, channels, plays_at, whole, self.device_rate)
+        {
+            self.capturing.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Plays `delay` of silence before the rest of the stream. Used by group
+    /// sync to delay an early stream onto the group's latest one.
+    pub fn delay_by(&self, delay: Duration) {
+        let frames = delay.as_secs_f64() * f64::from(self.device_rate);
+        self.delay.store(frames.round() as usize, Ordering::Relaxed);
     }
 
     pub fn clear_delay(&self) {
-        *self
-            .delay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.delay.store(0, Ordering::Relaxed);
     }
 
-    /// True while the callback should emit silence for an active delay.
-    /// Clears an expired delay as a side effect.
-    pub(crate) fn delay_active(&self) -> bool {
-        let mut until = self
-            .delay
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(at) = *until else {
-            return false;
-        };
-        if Instant::now() < at {
-            true
-        } else {
-            *until = None;
-            false
-        }
+    /// Takes up to `frames` of the silence still to play.
+    pub(crate) fn take_delay(&self, frames: usize) -> usize {
+        self.delay
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                Some(left.saturating_sub(frames))
+            })
+            .map_or(0, |left| left.min(frames))
     }
 }
 
-impl Default for AudioTap {
-    fn default() -> Self {
-        Self::new(48_000)
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-/// Pushes one output frame's mono sample into a capture state.
-#[inline]
-pub fn push_capture(state: &mut TapState, mono: f32, decimate: u32) {
-    if !state.active {
-        return;
-    }
-    state.acc_sum += mono;
-    state.acc_count += 1;
-    if state.acc_count >= decimate {
-        state.samples.push(state.acc_sum / state.acc_count as f32);
-        state.acc_sum = 0.0;
-        state.acc_count = 0;
-        if state.samples.len() >= state.target {
-            state.active = false;
+    /// Plays `source` (44.1 kHz stereo) in 10 ms callbacks, the first heard
+    /// `offset` after `from`.
+    fn play(tap: &AudioTap, from: Instant, offset: Duration, source: impl Fn(f64) -> f32) {
+        let frames = 441;
+        for callback in 0..60u32 {
+            let at = offset + Duration::from_millis(10) * callback;
+            let data: Vec<f32> = (0..frames)
+                .flat_map(|frame| [source(at.as_secs_f64() + f64::from(frame) / 44_100.0); 2])
+                .collect();
+            tap.record(&data, 2, from + at, true);
         }
+    }
+
+    #[test]
+    fn captures_line_up_whatever_the_callback_phase() {
+        let from = Instant::now();
+        // A ramp: a sample's value is its moment, in seconds after `from`.
+        let source = |seconds: f64| seconds as f32;
+        for offset in [0, 3, 7] {
+            let tap = AudioTap::new(44_100);
+            tap.begin_capture(1, 4_000, from);
+            play(&tap, from, Duration::from_millis(offset), source);
+            let samples = tap.take_capture(1).expect("uninterrupted");
+            assert_eq!(samples.len(), 4_000);
+            for at in [100, 2_000, 3_999] {
+                let expected = at as f32 / CAPTURE_RATE as f32;
+                let got = samples[at];
+                assert!((got - expected).abs() < 0.000_3, "{at}: {got} {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_capture_starts_inside_a_buffer() {
+        let tap = AudioTap::new(8_000);
+        let now = Instant::now();
+        tap.begin_capture(1, 4, now + Duration::from_millis(1));
+        let data: Vec<f32> = (0..16i16).map(f32::from).collect();
+        tap.record(&data, 1, now, true);
+        assert_eq!(tap.take_capture(1), Some(vec![8.0, 9.0, 10.0, 11.0]));
+    }
+
+    #[test]
+    fn an_interrupted_capture_is_void() {
+        let tap = AudioTap::new(8_000);
+        let now = Instant::now();
+        tap.begin_capture(1, 8, now);
+        tap.record(&[0.5; 4], 1, now, false);
+        tap.record(&[0.5; 8], 1, now, true);
+        assert_eq!(tap.take_capture(1), None);
+        // Running dry after the last sample does not matter.
+        tap.begin_capture(2, 4, now);
+        tap.record(&[0.5; 4], 1, now, false);
+        assert_eq!(tap.take_capture(1), None, "another pass's");
+        assert_eq!(tap.take_capture(2), Some(vec![0.5; 4]));
+    }
+
+    #[test]
+    fn a_delay_ends_inside_a_buffer() {
+        let tap = AudioTap::new(8_000);
+        tap.delay_by(Duration::from_millis(3));
+        assert_eq!([(); 3].map(|()| tap.take_delay(16)), [16, 8, 0]);
     }
 }

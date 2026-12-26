@@ -68,6 +68,7 @@ use zgui_ui_tokens::prelude::*;
 use crate::css::SHEET;
 use crate::css::THEME_CSS;
 use crate::decode::AudioTap;
+use crate::decode::CAPTURE_RATE;
 use crate::decode::align;
 use crate::emote::Piece;
 use crate::emote::compose;
@@ -2134,7 +2135,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let status_connected =
         Signal::derive_local(move || !matches!(conn.get(), ConnHealth::Connecting));
     let auth = state.auth;
-    let avatars = state.avatars;
+    let avatars = state.avatars.paths;
     // The auth view is authoritative (it follows the credential); the
     // cached config account is the fallback name when a snapshot has not
     // overtaken it yet, e.g. the identity behind "log in again".
@@ -2638,7 +2639,7 @@ fn ChannelRow(
     let initials = Signal::derive_local(move || initials(&display_name.get()));
     let avatar_path = Signal::derive_local(move || {
         let id = channel.with(|c| c.avatar)?;
-        state.avatars.with(|paths| paths.get(&id).cloned())
+        state.avatars.paths.with(|paths| paths.get(&id).cloned())
     });
     let hue = Signal::derive_local(move || channel.with(|c| chat_hue(c.chat_color)));
     let edge_color = Signal::derive_local(move || chat_css_color(channel.with(|c| c.chat_color)));
@@ -2768,6 +2769,19 @@ fn ChannelRow(
         move |()| remove_channel(Rc::clone(&intents), &channel.get_untracked(), toasts)
     });
     let start_watch = view.start_watch;
+    let missing = Signal::derive_local(move || channel.with(|c| c.missing));
+    let missing_remove = {
+        let intents = Rc::clone(&view.intents);
+        move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::RemoveChannel(id));
+        }
+    };
+    let missing_keep = {
+        let intents = Rc::clone(&view.intents);
+        move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::KeepChannel(id));
+        }
+    };
 
     view! {
         ContextMenu {
@@ -2866,6 +2880,27 @@ fn ChannelRow(
                         on:click = remove_click
                     ) {
                         text {"×"}
+                    }
+                }
+                if move || missing.get() {
+                    row(class = "ch-missing") {
+                        text(class = "ch-missing__text") {
+                            "Twitch no longer finds this channel. It may be banned or deleted."
+                        }
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = move || format!("Remove {}", display_name.get()),
+                            on:click = missing_remove.clone()
+                        ) {"Remove"}
+                        control(
+                            class = "btn btn-dark",
+                            tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = move || format!("Keep {}", display_name.get()),
+                            on:click = missing_keep.clone()
+                        ) {"Keep"}
                     }
                 }
             }
@@ -3044,7 +3079,10 @@ fn RecordingRow(
             .iter()
             .find(|row| row.with_untracked(|channel| channel.id == channel_id))
             .and_then(|row| row.with(|channel| channel.avatar))?;
-        state.avatars.with(|paths| paths.get(&avatar).cloned())
+        state
+            .avatars
+            .paths
+            .with(|paths| paths.get(&avatar).cloned())
     });
     let edge_color = Signal::derive_local(move || {
         let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
@@ -3472,7 +3510,7 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
         },
     );
     let auth = state.auth;
-    let avatars = state.avatars;
+    let avatars = state.avatars.paths;
     let account = Signal::derive_local(move || {
         auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
             .or_else(|| {
@@ -3948,6 +3986,22 @@ fn RemoteDaemon(
             text(class = "remote-status", class:bad = bad, class:good = good) {
                 {move || status.get()}
             }
+            Show(when = move || settings.with(|settings| !settings.active().is_local())) {
+                control(
+                    class = "btn",
+                    tabindex = Focus::Sequential,
+                    on:click = {
+                        let intents = Rc::clone(&intents);
+                        move |_| {
+                            crate::settings::update(settings, ClientSettings::use_local);
+                            phase.set(PairPhase::Idle);
+                            intents.use_local_daemon();
+                        }
+                    }
+                ) {
+                    text {"Use the local daemon"}
+                }
+            }
         }
     }
 }
@@ -3999,7 +4053,7 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let balance =
         Signal::derive_local(move || active_points.get().and_then(|points| points.balance));
     let balance_label = Signal::derive_local(move || balance.get().map(format_balance));
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let room = active_room_signal(state.chat_rooms, active_chat);
     let points_icon = Signal::derive_local(move || {
         let id = room.get()?.points_icon?;
@@ -5288,7 +5342,7 @@ fn ChatDockBody(
         let settings = state.settings;
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let send_chat: Rc<dyn Fn()> = {
         let wall = wall.clone();
         let intents = Rc::clone(&intents);
@@ -5531,7 +5585,7 @@ fn ChatPinCardBody(
                 .map_or_else(Vec::new, |pinned| pinned.message.segments)
         }
     });
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let unpin: Rc<dyn Fn()> = {
         let intents = Rc::clone(&view.intents);
         Rc::new(move || {
@@ -6006,7 +6060,7 @@ fn ChatThreadPanelBody(
         let settings = state.settings;
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let items = Signal::derive_local({
         let wall = wall.clone();
         move || {
@@ -6603,14 +6657,15 @@ fn begin_listening(
     let list = channels.get_untracked();
     let mut missing = Vec::new();
     {
+        let target = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS).ceil() as usize;
+        let from = std::time::Instant::now();
         let taps = wall.taps.borrow();
         for member in &members {
             let Some(tap) = taps.get(member) else {
                 missing.push(display_name_for(&list, *member));
                 continue;
             };
-            let target = (f64::from(tap.capture_rate()) * align::CAPTURE_SECS).ceil() as usize;
-            tap.begin_capture(seq, target);
+            tap.begin_capture(seq, target, from);
         }
     }
     if !missing.is_empty() {
@@ -6655,7 +6710,7 @@ fn begin_listening(
                 return;
             }
             let list = channels.get_untracked();
-            let mut captures: Vec<(u64, Vec<f32>, u32)> = Vec::new();
+            let mut captures: Vec<(u64, Vec<f32>)> = Vec::new();
             let mut failures = Vec::new();
             {
                 let taps = wall.taps.borrow();
@@ -6665,27 +6720,25 @@ fn begin_listening(
                         failures.push(format!("{name} is not playing"));
                         continue;
                     };
-                    let rate = tap.capture_rate();
                     let audio = tap.take_capture(seq).unwrap_or_default();
-                    let needed = (f64::from(rate) * align::CAPTURE_SECS * 0.7) as usize;
+                    let needed = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS * 0.7) as usize;
                     if audio.len() < needed {
                         failures.push(format!("{name} had no audio"));
                         continue;
                     }
-                    captures.push((*member, audio, rate));
+                    captures.push((*member, audio));
                 }
             }
             let mut delays: Vec<(u64, u64)> = Vec::new();
             if failures.is_empty() && captures.len() >= 2 {
                 let reference_name = display_name_for(&list, captures[0].0);
-                let rate = captures[0].2;
                 let others: Vec<&[f32]> = captures[1..]
                     .iter()
-                    .map(|(_, samples, _)| samples.as_slice())
+                    .map(|(_, samples)| samples.as_slice())
                     .collect();
-                let found = align::find_lags(&captures[0].1, &others, rate);
+                let found = align::find_lags(&captures[0].1, &others, CAPTURE_RATE);
                 let mut lags: Vec<(u64, i64)> = vec![(captures[0].0, 0)];
-                for ((member, ..), found) in captures[1..].iter().zip(found) {
+                for ((member, _), found) in captures[1..].iter().zip(found) {
                     let name = display_name_for(&list, *member);
                     let Some((lag, _corr)) = found else {
                         failures.push(format!(
@@ -6693,7 +6746,7 @@ fn begin_listening(
                         ));
                         continue;
                     };
-                    let lag_ms = lag.saturating_mul(1000) / i64::from(rate);
+                    let lag_ms = lag.saturating_mul(1000) / i64::from(CAPTURE_RATE);
                     lags.push((*member, lag_ms));
                 }
                 if failures.is_empty() {
@@ -6715,16 +6768,11 @@ fn begin_listening(
                     if failures.is_empty() {
                         group.synced = true;
                         group.shifts_ms.clone_from(&delays);
-                        let base = std::time::Instant::now();
                         let mut parts = Vec::new();
                         let taps = wall.taps.borrow();
                         for (member, delay_ms) in &delays {
                             if let Some(tap) = taps.get(member) {
-                                if *delay_ms == 0 {
-                                    tap.clear_delay();
-                                } else {
-                                    tap.delay_until(base + Duration::from_millis(*delay_ms));
-                                }
+                                tap.delay_by(Duration::from_millis(*delay_ms));
                             }
                             tracing::debug!(
                                 target: "media",

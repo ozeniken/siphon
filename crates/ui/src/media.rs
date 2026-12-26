@@ -22,10 +22,8 @@
 //!
 //! # Client-side counters
 //!
-//! Delivered and dropped counts live here, in the UI. The daemon's `ConnStats`
-//! is the send side (`lost` is a datagram the carrier refused); a receive-side
-//! loss is a different number on a different machine, so folding it into the
-//! daemon's counters would make one number mean two things.
+//! Delivered and dropped counts live here, in the UI: they are what this machine
+//! received. The daemon counts what it did not send per lane.
 //!
 //! [`run`] is the network task, and its sink is [`FeedSink`]: it copies each
 //! unit into an owned [`Packet`] and hands it to the decoder on a channel, but
@@ -47,9 +45,9 @@ use std::time::Instant;
 
 use siphon_shared::riffle::Class;
 use siphon_shared::riffle::Flags;
+use siphon_shared::riffle::PipeMedia;
 use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::StreamKey;
-use siphon_shared::riffle::codec::RiffleFrame;
 use siphon_shared::riffle::object::Object;
 use siphon_shared::riffle::object::TIMESTAMP_PREFIX;
 use siphon_shared::riffle::quic::Datagrams;
@@ -411,7 +409,7 @@ pub struct MediaView {
 #[derive(Debug, Default)]
 pub struct MediaStats {
     /// Objects dropped incomplete, by class.
-    dropped: [u64; 4],
+    dropped: [u64; 3],
 }
 
 impl MediaStats {
@@ -577,10 +575,6 @@ impl<S: Sink> MediaReceiver<S> {
         let Ok(object) = Object::decode_datagram(datagram) else {
             return;
         };
-        // Nothing else on this carrier has the timestamp prefix.
-        if object.class != Class::Video && object.class != Class::Audio {
-            return;
-        }
         let Ok(start) = usize::try_from(object.frag_offset) else {
             return;
         };
@@ -704,28 +698,21 @@ fn timestamps(payload: &[u8]) -> Option<(i64, i64)> {
 
 /// Where media objects arrive from.
 ///
-/// The two carriers hand over the same bytes — one object in the datagram form
-/// — so this is the whole of the difference between them.
+/// The two carriers hand over the same bytes, one object in the datagram form.
+/// The pipe also carries the lanes' configs in line; on QUIC those come over the
+/// control stream, through [`run`]'s `configs`.
 pub enum Source {
     /// The datagram channel of a QUIC connection.
     Datagrams(Datagrams),
     /// Class-1 frames on the local pipe, taken off the control stream.
-    Frames(kanal::AsyncReceiver<RiffleFrame>),
+    Frames(kanal::AsyncReceiver<PipeMedia>),
 }
 
-/// One object in its datagram form, as its carrier hands it over.
+/// What a carrier hands over: an object in its datagram form, or on the pipe
+/// also a lane's config, in order with its objects.
 enum Arrival {
-    Datagram(Vec<u8>),
-    Frame(RiffleFrame),
-}
-
-impl Arrival {
-    fn object(&self) -> &[u8] {
-        match self {
-            Self::Datagram(datagram) => datagram,
-            Self::Frame(frame) => frame.payload(),
-        }
-    }
+    Datagram(compio::buf::bytes::Bytes),
+    Pipe(PipeMedia),
 }
 
 /// The next object, or `None` once the connection has closed.
@@ -735,7 +722,7 @@ impl Arrival {
 async fn arrive(source: &Source) -> Option<Arrival> {
     match source {
         Source::Datagrams(datagrams) => datagrams.recv().await.map(Arrival::Datagram),
-        Source::Frames(frames) => frames.recv().await.ok().map(Arrival::Frame),
+        Source::Frames(frames) => frames.recv().await.ok().map(Arrival::Pipe),
     }
 }
 
@@ -743,8 +730,8 @@ async fn arrive(source: &Source) -> Option<Arrival> {
 /// the final counters. Runs on the RPC worker's compio thread, never the frame
 /// loop.
 ///
-/// `config`s is where the connection loop posts each lane's `StreamConfig`
-/// as the control stream delivers it: on QUIC it can arrive after the first
+/// `configs` is where the connection loop posts each QUIC lane's `StreamConfig`
+/// as the control stream delivers it: it can arrive after the first
 /// datagrams of the lane it configures, and the sink holds those packets
 /// until it lands. `feed` is where completed, configured packets go to the
 /// decoder.
@@ -771,7 +758,15 @@ pub async fn run(
         match arrival {
             Ok(Some(arrival)) => {
                 next.set(arrive(&source));
-                receiver.push(arrival.object(), Instant::now());
+                match arrival {
+                    Arrival::Datagram(datagram) => receiver.push(&datagram, Instant::now()),
+                    Arrival::Pipe(PipeMedia::Object(frame)) => {
+                        receiver.push(frame.payload(), Instant::now());
+                    }
+                    Arrival::Pipe(PipeMedia::Config { lane, key, config }) => {
+                        receiver.sink_mut().set_config(lane, &key, config);
+                    }
+                }
             }
             Ok(None) => break,
             Err(_) => receiver.expire(Instant::now()),

@@ -3,7 +3,6 @@
 
 use std::rc::Rc;
 
-use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionView;
 use sonic_rs::JsonContainerTrait as _;
@@ -11,7 +10,9 @@ use sonic_rs::JsonValueTrait as _;
 
 use super::ChatGqlAuth;
 use super::ChatMsg;
+use super::Moved;
 use super::PREDICTION_FIELDS;
+use super::Pin;
 use super::twitch_art;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
@@ -19,19 +20,27 @@ use crate::app::JobDone;
 
 /// `{PREDICTION}` stands for [`PREDICTION_FIELDS`]. History has its own alias
 /// so that a refusal nulls it alone.
-const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
+const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
 
-/// What the join query answered.
+/// What the join query answered. Twitch can fail one half and answer the
+/// other.
 pub struct Joined {
-    art: Option<TwitchArt>,
-    poll: Option<Box<PollView>>,
-    pinned: Option<Box<PinnedChatView>>,
-    prediction: Option<Box<PredictionView>>,
+    user: Option<UserPart>,
+    channel: Option<ChannelPart>,
     /// Absent signed out: Twitch refuses anonymous callers.
     history: Option<Result<Vec<ChatMsg>, String>>,
 }
 
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+struct UserPart {
+    art: TwitchArt,
+    poll: Option<PollView>,
+}
+
+struct ChannelPart {
+    pin: Option<Pin>,
+    prediction: Option<PredictionView>,
+}
+
 async fn post(
     client: &crate::http::Client,
     auth: Option<&ChatGqlAuth>,
@@ -49,7 +58,6 @@ async fn post(
     Ok(value)
 }
 
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
 async fn fetch(
     client: &crate::http::Client,
     auth: Option<&ChatGqlAuth>,
@@ -67,10 +75,14 @@ async fn fetch(
     let data = &value["data"];
     let history = signed_in.then(|| history(&value));
     Ok(Joined {
-        art: (!data["user"].is_null()).then(|| twitch_art::parse(data)),
-        poll: super::poll_from_value(&data["user"]["viewablePoll"]).map(Box::new),
-        pinned: super::pin_from_gql(channel, &data["channel"]),
-        prediction: super::prediction_from_channel(&data["channel"]),
+        user: (!data["user"].is_null()).then(|| UserPart {
+            art: twitch_art::parse(data),
+            poll: super::poll_from_value(&data["user"]["viewablePoll"]),
+        }),
+        channel: (!data["channel"].is_null()).then(|| ChannelPart {
+            pin: super::pin_from_gql(&data["channel"]),
+            prediction: super::prediction_from_channel(&data["channel"]),
+        }),
         history,
     })
 }
@@ -83,7 +95,12 @@ fn history(value: &sonic_rs::Value) -> Result<Vec<ChatMsg>, String> {
             .unwrap_or("no messages in the reply")
             .to_owned());
     };
-    let mut history: Vec<ChatMsg> = messages.iter().filter_map(super::history_msg).collect();
+    let mut history: Vec<ChatMsg> = messages
+        .iter()
+        .filter_map(super::message_from_gql)
+        // Without its time there is no place for it.
+        .filter(|msg| msg.sent_at_ms > 0)
+        .collect();
     history.sort_by_key(|msg| msg.sent_at_ms);
     Ok(history)
 }
@@ -91,6 +108,9 @@ fn history(value: &sonic_rs::Value) -> Result<Vec<ChatMsg>, String> {
 impl App {
     /// Asks for everything a newly joined room starts with.
     pub(super) fn start_join_query(&mut self, channel: u64) {
+        if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            room.moved = Moved::default();
+        }
         let auth = self.chat_gql_auth();
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
@@ -109,14 +129,19 @@ impl App {
                 return;
             }
         };
-        if let Some(art) = joined.art {
+        let (art, poll) = joined.user.map(|user| (user.art, user.poll)).unzip();
+        if let Some(art) = art {
             self.on_chat_art_loaded(Some(channel), art);
         }
         if let Some(history) = joined.history {
             self.on_chat_history(channel, history);
         }
-        self.on_chat_pin_snapshot(channel, joined.pinned);
-        self.on_chat_prediction_snapshot(channel, joined.prediction);
-        self.on_chat_poll_snapshot(channel, joined.poll);
+        if let Some(part) = joined.channel {
+            self.on_chat_pin_snapshot(channel, part.pin);
+            self.on_chat_prediction_found(channel, part.prediction);
+        }
+        if let Some(poll) = poll {
+            self.on_chat_poll_snapshot(channel, poll);
+        }
     }
 }

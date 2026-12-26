@@ -10,12 +10,12 @@ use std::ptr;
 
 use libplacebo_sys as pl;
 
-use super::Capabilities;
+use super::ffmpeg::Decoder;
 pub use super::ffmpeg::Frame;
-use super::ffmpeg::VideoContext;
 use super::ffmpeg::av_error;
-use super::ffmpeg::codec_has_hw;
 use super::ffmpeg::pick_format;
+use super::player::DEFER_BOUND;
+use super::slot::SLOT_BOUND;
 use super::sys;
 use crate::placebo::Placebo;
 
@@ -35,7 +35,7 @@ pub struct HwDevice {
 // SAFETY: `AVBufferRef` is a reference-counted handle whose ref/unref are
 // atomic (`av_buffer_ref`/`av_buffer_unref`). After creation this wrapper
 // only clones and drops references, never mutates the device, so sharing
-// it between the probe and decoder threads cannot race.
+// it between decoder threads cannot race.
 unsafe impl Send for HwDevice {}
 // SAFETY: the same atomic-refcount reasoning as `Send` above — sharing
 // `&HwDevice` across threads only ever clones references.
@@ -110,48 +110,13 @@ fn render_node() -> eros::Result<String> {
     eros::bail!("no /dev/dri/renderD* render node found — {VAAPI_HINT}")
 }
 
-/// Probes VA-API decode: the device opens, and each codec Twitch sends
-/// (H.264 today, H.265 on fMP4 dual-format broadcasts) has a hardware
-/// config for it. Software decode is refused by design, so a `false` from
-/// here means no video, with `reason` saying why.
-pub fn probe() -> Capabilities {
-    let has = |codec| {
-        codec_has_hw(
-            codec,
-            sys::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
-            sys::AVPixelFormat::AV_PIX_FMT_VAAPI,
-        )
-    };
-    let device = match HwDevice::open() {
-        Ok(device) => device,
-        Err(error) => {
-            return Capabilities {
-                hardware: false,
-                h264: false,
-                hevc: false,
-                reason: Some(format!("{error}")),
-            };
-        }
-    };
-    let h264 = has(sys::AVCodecID::AV_CODEC_ID_H264);
-    let hevc = has(sys::AVCodecID::AV_CODEC_ID_HEVC);
-    // The device itself is the probe's byproduct; dropping it here is the
-    // point — a real decoder opens its own (shared) handle.
-    drop(device);
-    let hardware = h264 || hevc;
-    Capabilities {
-        hardware,
-        h264,
-        hevc,
-        reason: (!hardware).then(|| {
-            format!("the VA-API device opened but no hardware decoder accepted it — {VAAPI_HINT}")
-        }),
-    }
-}
+/// Decoded frames that can be held outside the decoder at once: in the slot,
+/// pending in the player, and mapped by the renderer.
+const HELD_FRAMES: i32 = (SLOT_BOUND + DEFER_BOUND + 1) as i32;
 
 /// Hardware video decoding (VA-API) for one lane's configuration.
 pub struct VideoDecoder {
-    context: VideoContext,
+    context: Decoder,
     /// Track timescale (ticks per second), for the packet timestamps.
     pub timescale: u32,
 }
@@ -167,7 +132,7 @@ impl VideoDecoder {
         config: &siphon_shared::riffle::VideoConfig,
         device: &HwDevice,
     ) -> eros::Result<Self> {
-        let context = VideoContext::open(config, |ctx| {
+        let context = Decoder::video(config, |ctx| {
             let device_ref = device.ctx_ref();
             if device_ref.is_null() {
                 eros::bail!("av_buffer_ref for the VA-API device: out of memory");
@@ -178,42 +143,10 @@ impl VideoDecoder {
             unsafe {
                 (*ctx).hw_device_ctx = device_ref;
                 (*ctx).get_format = Some(pick_vaapi_format);
-            }
-            // Pre-size the surface pool. FFmpeg's default VA-API pool is only
-            // a few surfaces past the decode picture buffer, and an exhausted
-            // pool stalls `avcodec_send_packet` until the renderer unmaps a
-            // frame — coupling the decode rate to the present rate (measured:
-            // ~4 fps of puts with the decode thread blocked in the driver,
-            // not computing). 128 surfaces of 1080p is ~400 MB of shared
-            // iGPU memory per decoder; sized so held frames (slot +
-            // pending + mapped) plus the DPB never fill it (see
-            // `SLOT_BOUND`).
-            if config.width > 0 && config.height > 0 {
-                // SAFETY: `device.ctx_ref()` is a live device reference for the call.
-                let mut frames_ref = unsafe { sys::av_hwframe_ctx_alloc(device.ctx_ref()) };
-                if frames_ref.is_null() {
-                    eros::bail!("av_hwframe_ctx_alloc: out of memory");
-                }
-                // SAFETY: `frames_ref` is a fresh frames context from alloc.
-                unsafe {
-                    let frames = &mut *(*frames_ref).data.cast::<sys::AVHWFramesContext>();
-                    frames.format = sys::AVPixelFormat::AV_PIX_FMT_VAAPI;
-                    // Required by the VA-API frames init on current FFmpeg
-                    // (without it: "Unsupported format: (null)", EINVAL).
-                    frames.sw_format = sys::AVPixelFormat::AV_PIX_FMT_NV12;
-                    frames.width = i32::try_from(config.width).unwrap_or(0);
-                    frames.height = i32::try_from(config.height).unwrap_or(0);
-                    frames.initial_pool_size = 128;
-                }
-                // SAFETY: `frames_ref` is fully configured above.
-                let ret = unsafe { sys::av_hwframe_ctx_init(frames_ref) };
-                if ret < 0 {
-                    // SAFETY: still ours; the codec context has not adopted it.
-                    unsafe { sys::av_buffer_unref(&mut frames_ref) };
-                    eros::bail!("av_hwframe_ctx_init: {}", av_error(ret));
-                }
-                // SAFETY: the codec context adopts this reference.
-                unsafe { (*ctx).hw_frames_ctx = frames_ref };
+                // FFmpeg sizes the surface pool for the decode picture buffer.
+                // The frames the player and renderer hold come on top: an
+                // exhausted pool stalls the decoder until one is unmapped.
+                (*ctx).extra_hw_frames = HELD_FRAMES;
             }
             Ok(())
         })?;
@@ -295,22 +228,4 @@ impl Mapper {
 
     /// Releases whatever the mapper holds, at renderer teardown.
     pub fn destroy(&mut self, _placebo: &Placebo) {}
-}
-
-#[cfg(test)]
-mod tests {
-    use super::probe;
-
-    /// The probe must answer (with a reason when it cannot), never panic,
-    /// on a machine with no GPU or driver at all — CI sandboxes included.
-    #[test]
-    fn probing_answers_without_panicking() {
-        let caps = probe();
-        if !caps.hardware {
-            assert!(
-                caps.reason.is_some(),
-                "a refusal names its remedy: {caps:?}"
-            );
-        }
-    }
 }

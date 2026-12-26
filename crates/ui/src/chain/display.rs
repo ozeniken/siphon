@@ -1,17 +1,16 @@
 //! The display's HDR state, as Windows reports it through WinRT.
 //!
 //! `AdvancedColorInfo` carries the SDR white level and the peak luminance in
-//! nits — the same quantities the old DisplayConfig/DXGI path read — and
-//! `AdvancedColorInfoChanged` fires when either moves, including for the SDR
-//! content brightness slider in Windows Settings. That event is the whole
-//! mechanism: no polling. The subscription lives on a dedicated
+//! nits, and `AdvancedColorInfoChanged` fires when either moves, including for
+//! the SDR content brightness slider in Windows Settings. That event is the
+//! whole mechanism: no polling. The subscription lives on a dedicated
 //! `DispatcherQueue` thread, because WinRT events are delivered there; the
 //! values are published through atomics and the surface is asked for a redraw,
 //! so the next presented frame grades against them.
 //!
-//! Until the first event lands (and everywhere WinRT has nothing to say) the
-//! defaults stand: 200 nits of SDR white, no known peak, HDR assumed — what
-//! the chain presented before this module existed.
+//! Until the first report lands the defaults stand: 200 nits of SDR white, no
+//! known peak, HDR assumed. A display WinRT will not report on is taken for an
+//! SDR one, and asked about again after the next move.
 
 #![allow(non_snake_case, reason = "WinRT method names")]
 
@@ -45,7 +44,8 @@ use windows::Win32::UI::Shell::DefSubclassProc;
 use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE;
-use windows::Win32::UI::WindowsAndMessaging::WM_MOVE;
+use windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
+use windows::Win32::UI::WindowsAndMessaging::WM_WINDOWPOSCHANGED;
 use windows::core::GUID;
 use windows::core::HSTRING;
 use windows::core::Interface as _;
@@ -75,6 +75,8 @@ static DISPLAY_HDR: AtomicBool = AtomicBool::new(true);
 /// The monitor the subscription is bound to, so events from a monitor the
 /// window has left can be dropped.
 static MONITOR: AtomicUsize = AtomicUsize::new(0);
+/// Whether the last subscription failed and should be tried again.
+static RETRY: AtomicBool = AtomicBool::new(false);
 /// The surface to wake when values change. One window, so one slot.
 static SURFACE: Mutex<Option<Arc<dyn Surface>>> = Mutex::new(None);
 static QUEUE: OnceLock<Option<DispatcherQueue>> = OnceLock::new();
@@ -86,9 +88,8 @@ const SUBCLASS_ID: usize = 0x5151;
 /// Starts following the display under `hwnd`, waking `surface` on changes.
 ///
 /// Called once when the chain is created. A failure anywhere along the way
-/// (no queue, no factory, no window subclass) leaves the standing defaults in
-/// place rather than failing the chain: the brightness is grading metadata,
-/// not a condition for presenting at all.
+/// (no queue, no factory, no window subclass) does not fail the chain: the
+/// brightness is grading metadata, not a condition for presenting at all.
 pub fn watch(hwnd: usize, surface: Arc<dyn Surface>) {
     if let Ok(mut slot) = SURFACE.lock() {
         *slot = Some(surface);
@@ -144,8 +145,9 @@ fn monitor_of(hwnd: usize) -> usize {
     unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST).0 as usize }
 }
 
-/// Re-reads the display state when the window moves to a different monitor, or
-/// when the monitors themselves change and the old handle may be stale.
+/// Re-reads the display state when the window moves or grows onto a different
+/// monitor, when the monitors themselves change and the old handle may be
+/// stale, and after a drag if the last attempt failed.
 unsafe extern "system" fn monitor_proc(
     hwnd: HWND,
     message: u32,
@@ -154,10 +156,19 @@ unsafe extern "system" fn monitor_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if message == WM_MOVE || message == WM_DISPLAYCHANGE {
+    // Not `WM_MOVE`: a resize by the right or bottom edge does not send it.
+    if matches!(
+        message,
+        WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE
+    ) {
         let monitor = monitor_of(hwnd.0 as usize);
+        let again = match message {
+            WM_DISPLAYCHANGE => true,
+            WM_EXITSIZEMOVE => RETRY.load(Ordering::Relaxed),
+            _ => false,
+        };
         if monitor != 0
-            && (MONITOR.swap(monitor, Ordering::AcqRel) != monitor || message == WM_DISPLAYCHANGE)
+            && (MONITOR.swap(monitor, Ordering::AcqRel) != monitor || again)
             && let Some(queue) = QUEUE.get().and_then(Option::as_ref)
         {
             subscribe(queue, monitor);
@@ -171,7 +182,13 @@ unsafe extern "system" fn monitor_proc(
 /// Enqueues a (re)subscription for `monitor` on the dispatcher thread.
 fn subscribe(queue: &DispatcherQueue, monitor: usize) {
     let handler = DispatcherQueueHandler::new(move || {
-        subscribe_inner(monitor);
+        let result = subscribe_inner(monitor);
+        RETRY.store(result.is_err(), Ordering::Relaxed);
+        if let Err(error) = result {
+            warn!(target: "ui", "display: cannot follow the monitor: {error}");
+            DISPLAY_HDR.store(false, Ordering::Relaxed);
+            redraw();
+        }
         Ok(())
     });
     if let Err(error) = queue.TryEnqueue(&handler) {
@@ -185,7 +202,7 @@ thread_local! {
     static SUB: RefCell<Option<(DisplayInformation, i64)>> = const { RefCell::new(None) };
 }
 
-fn subscribe_inner(monitor: usize) {
+fn subscribe_inner(monitor: usize) -> windows::core::Result<()> {
     SUB.with(|slot| {
         if let Some((old, token)) = slot.borrow_mut().take() {
             let _ = old.RemoveAdvancedColorInfoChanged(token);
@@ -193,21 +210,15 @@ fn subscribe_inner(monitor: usize) {
     });
     // SAFETY: the class name is a static literal; the returned factory is
     // owned and used only here, on the dispatcher thread.
-    let factory: IDisplayInformationStaticsInterop = match unsafe {
+    let factory: IDisplayInformationStaticsInterop = unsafe {
         RoGetActivationFactory(&HSTRING::from(
             "Windows.Graphics.Display.DisplayInformation",
         ))
-    } {
-        Ok(factory) => factory,
-        Err(error) => {
-            warn!(target: "ui", "display: no DisplayInformation factory: {error}");
-            return;
-        }
-    };
+    }?;
     let mut raw: *mut c_void = std::ptr::null_mut();
     // SAFETY: `raw` names a live out-pointer; the factory is the
     // DisplayInformation statics, whose interop slot 7 is GetForMonitor.
-    let result = unsafe {
+    unsafe {
         factory
             .GetForMonitor(
                 HMONITOR(monitor as *mut c_void),
@@ -215,16 +226,9 @@ fn subscribe_inner(monitor: usize) {
                 &mut raw,
             )
             .ok()
-    };
-    if let Err(error) = result {
-        warn!(target: "ui", "display: GetForMonitor failed: {error}");
-        return;
-    }
+    }?;
     // SAFETY: GetForMonitor handed back an owned DisplayInformation.
-    let info_source = unsafe { DisplayInformation::from_raw(raw) };
-    if let Ok(info) = info_source.GetAdvancedColorInfo() {
-        publish(&info);
-    }
+    let source = unsafe { DisplayInformation::from_raw(raw) };
     let handler = TypedEventHandler::<DisplayInformation, windows::core::IInspectable>::new(
         move |sender, _| {
             // A stale subscription from the monitor we just left can still
@@ -240,10 +244,12 @@ fn subscribe_inner(monitor: usize) {
             Ok(())
         },
     );
-    match info_source.AdvancedColorInfoChanged(&handler) {
-        Ok(token) => SUB.with(|slot| *slot.borrow_mut() = Some((info_source, token))),
-        Err(error) => warn!(target: "ui", "display: AdvancedColorInfoChanged failed: {error}"),
-    }
+    // Before the first read, so that no change falls between the two.
+    let token = source.AdvancedColorInfoChanged(&handler)?;
+    let info = source.GetAdvancedColorInfo();
+    SUB.with(|slot| *slot.borrow_mut() = Some((source, token)));
+    publish(&info?);
+    Ok(())
 }
 
 /// Stores one report from WinRT and asks the surface for a frame, so the new
@@ -268,6 +274,10 @@ fn publish(info: &AdvancedColorInfo) {
             "display: SDR white {white:.0} nits, peak {peak:.0} nits, HDR {hdr}"
         );
     }
+    redraw();
+}
+
+fn redraw() {
     let surface = SURFACE.lock().ok().and_then(|slot| slot.clone());
     if let Some(surface) = surface {
         surface.request_redraw();
