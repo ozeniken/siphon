@@ -11,7 +11,6 @@ use compio::io::AsyncReadAtExt;
 use compio::io::AsyncWriteAtExt;
 use compio::runtime::JoinHandle;
 use kanal::AsyncSender;
-use siphon_shared::riffle::FetchOutcome;
 use tracing::debug;
 use tracing::debug_span;
 use tracing::warn;
@@ -35,6 +34,7 @@ use super::plan::Clock;
 use super::plan::DiscontinuityMark;
 use super::plan::HolePlan;
 use crate::constants::DVR_SLOTS_MAX;
+use crate::downloader::FetchOutcome;
 use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::dvr::DvrChunk;
@@ -478,7 +478,6 @@ pub(super) fn spawn_fetch(
                 writer,
                 span,
                 done: Some(done_tx),
-                stats: None,
             })
             .await;
         if send.is_err() {

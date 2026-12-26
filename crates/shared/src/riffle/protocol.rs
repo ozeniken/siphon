@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 22; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 23; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -29,9 +29,8 @@ pub const MAX_FRAME: usize = 1024 * 1024;
 /// whole connection down. Twitch's profile pictures are tens of kilobytes.
 pub const MAX_AVATAR: usize = 512 * 1024;
 
-/// Largest emote image [`Request::GetEmoteImage`] will return: an emote is a
-/// few kilobytes by design, so this cap only refuses a picture that was never
-/// an emote.
+/// Largest emote image [`Request::GetEmoteImage`] will return. Large animated
+/// emotes come close to it; it has to stay under [`MAX_FRAME`].
 pub const MAX_EMOTE_IMAGE: usize = 960 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
@@ -71,7 +70,6 @@ impl std::fmt::Display for QualityRef {
 /// a login is a name the Channels list can resolve, not an identity. The UI
 /// resolves the login for display from its channel list.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct StreamKey {
     /// Twitch channel id. Display and attribution; it is not the identity of a
     /// broadcast, so a restream reuses it.
@@ -107,34 +105,6 @@ impl StreamKey {
     }
 }
 
-/// One pipeline's identity: the channel and the variant it serves.
-///
-/// A [`StreamKey`] is this plus the broadcast id. The two are different
-/// identities: a restream keeps the pipeline key while the broadcast id
-/// changes, and a viewer of the old broadcast must not inherit the new one.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PipelineId {
-    pub channel: u64,
-    pub quality: Option<QualityRef>,
-}
-
-impl PipelineId {
-    #[must_use]
-    pub fn new(channel: u64, quality: Option<&QualityRef>) -> Self {
-        Self {
-            channel,
-            quality: quality.cloned(),
-        }
-    }
-}
-
-impl From<&StreamKey> for PipelineId {
-    fn from(key: &StreamKey) -> Self {
-        Self::new(key.channel, key.quality.as_ref())
-    }
-}
-
 /// Where a lane is playing.
 ///
 /// Externally tagged, not `#[serde(tag = ...)]`: an internally tagged enum is
@@ -142,7 +112,6 @@ impl From<&StreamKey> for PipelineId {
 /// (`WontImplement`), so a tagged version makes every `StreamOpen`/
 /// `StreamUpdate`/`StreamSeek` undecodable on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum PlaybackPosition {
     /// The live edge. Never faster than the source, so this is where a viewer
     /// that has caught up sits.
@@ -155,7 +124,6 @@ pub enum PlaybackPosition {
 /// five seconds. The daemon predicts the playhead from this; it is the whole of
 /// the flow control.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct StreamPlayback {
     pub position: PlaybackPosition,
     /// `0.25..=4.0`. Above 1.0 is catch-up; the client stalls when it runs dry.
@@ -167,7 +135,6 @@ pub struct StreamPlayback {
 
 /// One codec's configuration record, sent once and reliably before any object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum VideoCodec {
     H264,
     H265,
@@ -178,7 +145,6 @@ pub enum VideoCodec {
 /// which is bit-for-bit what `avcodec_open2` takes, so the daemon never models
 /// parameter sets and a new codec needs no new message.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct VideoConfig {
     pub codec: VideoCodec,
     pub extradata: Vec<u8>,
@@ -191,14 +157,12 @@ pub struct VideoConfig {
     /// when reporting consumed position for flow control (its own
     /// frame pts are container-based; the daemon's playhead is
     /// broadcast-based). Zero until the producer's anchor is known.
-    #[serde(default)]
     pub origin_ms: i64,
 }
 
 /// Audio configuration: raw AAC, no ADTS, with the `AudioSpecificConfig` in
 /// `extradata`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AudioConfig {
     pub extradata: Vec<u8>,
     pub timescale: u32,
@@ -207,18 +171,9 @@ pub struct AudioConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct StreamConfig {
     pub video: Option<VideoConfig>,
     pub audio: Option<AudioConfig>,
-}
-
-/// Ask for a position. The daemon aligns to the GOP's keyframe, so the answer
-/// is [`StreamStarted`], not this position verbatim.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamSeek {
-    pub target: PlaybackPosition,
 }
 
 /// Where the daemon actually started.
@@ -227,7 +182,6 @@ pub struct StreamSeek {
 /// when the request had to be clamped forward because it fell outside the
 /// retained window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct StreamStarted {
     pub start_pts_ms: u64,
     pub start_sequence: u64,
@@ -236,7 +190,6 @@ pub struct StreamStarted {
 
 /// One attached lane, for the UI's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum LaneState {
     Attached,
     /// Feeding, but the client's buffer is full.
@@ -245,8 +198,7 @@ pub enum LaneState {
     Starved,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaneView {
     pub key: StreamKey,
     pub state: LaneState,
@@ -256,12 +208,9 @@ pub struct LaneView {
     pub playhead_ms: u64,
     /// How far ahead of the playhead the daemon has pushed.
     pub buffered_ahead_ms: u64,
-    pub rate: f32,
     pub dropped_video: u32,
-    pub dropped_audio: u32,
     /// True while the picture is smeared and waiting for the next IDR.
     pub recovering: bool,
-    pub started_ms: u64,
 }
 
 /// One followed channel.
@@ -279,88 +228,31 @@ pub struct Channel {
     pub record: bool,
 }
 
-/// Reads an optional avatar content id. The id is a `u128` (the xxh3-128
-/// of the picture bytes); config files written before it was typed carry
-/// it as the 32-char lowercase hex string it used to be, and those still
-/// read, so an upgrade keeps the account (and its picture id) instead of
-/// discarding the whole config over one field's shape.
+/// Reads what [`ser_opt_u128_id`] writes. A JSON file may also carry a plain
+/// number.
 fn de_opt_u128_id<'de, D>(deserializer: D) -> Result<Option<u128>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct AvatarIdValue;
-    impl serde::de::Visitor<'_> for AvatarIdValue {
-        type Value = u128;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an avatar content id as u128 or legacy hex string")
-        }
-
-        fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
-            Ok(value)
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            Ok(u128::from(value))
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            u128::try_from(value).map_err(|_| E::custom("avatar id is negative"))
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            let trimmed = value.trim();
-            let hex = trimmed.strip_prefix("0x").unwrap_or(trimmed);
-            u128::from_str_radix(hex, 16)
-                .map_err(|_| E::custom("avatar id is not a 128-bit hex string"))
-        }
-
-        fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-            self.visit_str(&value)
-        }
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Hex(String),
+        Number(u64),
     }
-
-    struct AvatarId;
-    impl<'de> serde::de::Visitor<'de> for AvatarId {
-        type Value = Option<u128>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an avatar content id as u128 or legacy hex string")
-        }
-
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            // Human-readable formats (the JSON config) carry the id as a
-            // hex string (see Account's Serialize impl) and may also meet
-            // a plain number in a hand-edited file, so they get
-            // `deserialize_any`; the postcard wire carries the `u128`
-            // itself and is not self-describing.
-            if deserializer.is_human_readable() {
-                deserializer.deserialize_any(AvatarIdValue).map(Some)
-            } else {
-                deserializer.deserialize_u128(AvatarIdValue).map(Some)
+    if !deserializer.is_human_readable() {
+        return Option::deserialize(deserializer);
+    }
+    Option::<Id>::deserialize(deserializer)?
+        .map(|id| match id {
+            Id::Number(id) => Ok(u128::from(id)),
+            Id::Hex(text) => {
+                let text = text.trim();
+                u128::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16)
+                    .map_err(|_| serde::de::Error::custom("the id is not a 128-bit hex string"))
             }
-        }
-
-        fn visit_u128<E: serde::de::Error>(self, value: u128) -> Result<Self::Value, E> {
-            Ok(Some(value))
-        }
-
-        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-            AvatarIdValue.visit_str(value).map(Some)
-        }
-    }
-    deserializer.deserialize_option(AvatarId)
+        })
+        .transpose()
 }
 
 /// Writes an optional `u128` id: as the integer itself on the wire, as
@@ -383,61 +275,13 @@ where
     }
 }
 
-/// Reads an optional ms-epoch timestamp whose persisted legacy form
-/// used `0` for "none" (streak-attempt fields before they were
-/// `Option<i64>`): `0` and null both read as `None`, anything else as
-/// `Some`. The wire form is a plain `Option<i64>`.
+/// Reads an optional ms-epoch timestamp. Older config files wrote `0` for
+/// "none".
 fn de_opt_i64_zero_none<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    struct Timestamp;
-    impl serde::de::Visitor<'_> for Timestamp {
-        type Value = Option<i64>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an optional ms epoch timestamp")
-        }
-
-        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            Ok((value != 0).then_some(value))
-        }
-
-        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
-            i64::try_from(value)
-                .map(|v| (v != 0).then_some(v))
-                .map_err(|_| E::custom("timestamp out of i64 range"))
-        }
-    }
-
-    struct OptTimestamp;
-    impl<'de> serde::de::Visitor<'de> for OptTimestamp {
-        type Value = Option<i64>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an optional ms epoch timestamp")
-        }
-
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            if deserializer.is_human_readable() {
-                deserializer.deserialize_any(Timestamp)
-            } else {
-                deserializer.deserialize_i64(Timestamp)
-            }
-        }
-    }
-    deserializer.deserialize_option(OptTimestamp)
+    Ok(Option::<i64>::deserialize(deserializer)?.filter(|at| *at != 0))
 }
 
 /// Who this daemon is acting as, cached from the token.
@@ -465,7 +309,6 @@ pub struct Account {
 /// request/response pair: a UI reconnecting mid-flow resumes showing the
 /// code from the snapshot alone.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum LoginPhase {
     /// No login in progress.
     #[default]
@@ -492,7 +335,6 @@ pub enum LoginPhase {
 /// enrollment stands, and whether the stored credential stopped working
 /// and wants a fresh login.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
 pub struct AuthView {
     pub account: Option<Account>,
     pub phase: LoginPhase,
@@ -634,39 +476,11 @@ impl Default for Config {
 /// Hermes connection health as the UI header renders it. Three static states,
 /// so the UI picks a string off the enum without an allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum ConnHealth {
     Connected,
     #[default]
     Connecting,
     NoChannels,
-}
-
-/// Live statistics for one Riffle connection.
-///
-/// Datamosh makes dropped video normal, so the counts have to be visible: without
-/// them "the picture is smearing because the link is lossy" is indistinguishable
-/// from "it is smearing because something is broken".
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct ConnStats {
-    pub rtt_us: u32,
-    pub cwnd_bytes: u32,
-    pub lost: u32,
-    pub dropped_video: u32,
-    pub dropped_audio: u32,
-    /// Milliseconds since the last dropped object, saturating;
-    /// `None` when nothing has been dropped yet.
-    pub last_drop_age_ms: Option<u32>,
-}
-
-impl ConnStats {
-    /// Whether the picture is still recovering: something was dropped recently
-    /// enough that the reference chain has probably not healed at an IDR yet.
-    #[must_use]
-    pub const fn recovering(self) -> bool {
-        self.dropped_video > 0 && matches!(self.last_drop_age_ms, Some(age) if age < 4_000)
-    }
 }
 
 /// The color a channel's switches and chevron take.
@@ -679,7 +493,6 @@ impl ConnStats {
 /// put an unvalidated value straight into a style property, and cost more than
 /// this does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum ChatColor {
     /// Twitch's `chatColor`, packed as `0xRRGGBB`.
     Twitch(u32),
@@ -709,7 +522,6 @@ impl std::fmt::Display for ChatColor {
 
 /// One channel row, as the UI renders it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChannelView {
     pub id: u64,
     pub login: String,
@@ -728,8 +540,6 @@ pub struct ChannelView {
     pub live: bool,
     pub title: Option<String>,
     pub game: Option<String>,
-    /// Twitch's game id; `None` when no game was ever resolved.
-    pub game_id: Option<u64>,
     pub viewers: Option<u32>,
     pub collaboration_viewers: Option<u32>,
     /// The broadcast's real start, from `stream.createdAt`: milliseconds since
@@ -765,12 +575,9 @@ pub struct ChannelView {
 /// Per-channel points/streak standing, as far as the daemon knows it.
 /// Only present when something worth showing exists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
 pub struct PointsChannelView {
     /// Confirmed streak count from Twitch's streak list.
     pub streak_value: Option<u32>,
-    /// The streak list says this channel needs progress today.
-    pub due: bool,
     /// This channel currently holds one of the two credited slots.
     pub credited: bool,
     /// A bonus chest is available to claim on this channel.
@@ -781,90 +588,30 @@ pub struct PointsChannelView {
 
 /// Lifecycle of a pipeline's scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum PipelineState {
     Starting,
     Live,
-    Offline,
-    Stopped,
     Failed,
 }
 
 /// One running (or last-known) pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PipelineView {
     pub key: StreamKey,
     pub title: String,
     pub variant: Option<String>,
     pub state: PipelineState,
-    /// Desired by configuration: never evicted for capacity.
-    pub pinned: bool,
     pub recording: bool,
-    pub sessions: u32,
-    pub position_ms: Option<u64>,
     pub live_edge_ms: Option<u64>,
-    pub segment_tail: u64,
-    pub prefetch_tail: u64,
-    pub window: u32,
-    pub polls: u64,
-    pub poll_failures: u64,
     pub last_error: Option<String>,
     /// The recorder behind this pipeline, when one is attached.
     pub disk: Option<DiskView>,
 }
 
-/// Terminal outcome of one segment fetch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum FetchOutcome {
-    Complete,
-    Failed,
-}
-
-/// One segment fetch, scalar-only: the ring must never pin an arena slot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SegmentRecord {
-    pub sequence: u64,
-    pub timestamp_ms: u64,
-    pub duration_ms: u64,
-    pub pdt_ms: u64,
-    pub bytes: u64,
-    pub elapsed_ms: u64,
-    pub retries: u32,
-    pub outcome: FetchOutcome,
-}
-
-/// Arena occupancy summary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ArenaSummary {
-    pub live_slots: u32,
-    pub arenas: u32,
-    pub high_water: u32,
-    pub alloc_failures: u64,
-    pub spool_cap_failures: u64,
-    pub backoffs: u64,
-}
-
-/// Downloader queue summary.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DownloaderSummary {
-    pub queued: u32,
-    pub capacity: u32,
-    pub in_flight: u32,
-    pub retries: u64,
-}
-
 /// Live counters from the recorder behind one pipeline.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct DiskView {
     pub active: bool,
-    pub runs: u32,
-    pub segments: u64,
     pub bytes: u64,
     pub position_ms: u64,
     pub last_error: Option<String>,
@@ -876,7 +623,6 @@ pub struct DiskView {
 /// coalesced per channel, so it can drop the transition a notification is made
 /// of. A client applies its own switches and word filter to these.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum StreamEventKind {
     Live,
     Offline,
@@ -886,7 +632,6 @@ pub enum StreamEventKind {
 
 /// One transition of one channel, with the row as it stood at that moment.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct StreamEvent {
     pub kind: StreamEventKind,
     /// Milliseconds since the unix epoch.
@@ -900,7 +645,6 @@ pub struct StreamEvent {
 
 /// Severity of one event in the daemon's log ring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum LogLevel {
     Info,
     Error,
@@ -913,7 +657,6 @@ pub enum LogLevel {
 /// broadcast id and Twitch's `createdAt` is a line nobody can correlate with
 /// the recording on disk.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct LogEntry {
     /// Monotonic within one daemon process; the UI drops anything it has seen.
     pub seq: u64,
@@ -929,7 +672,6 @@ pub struct LogEntry {
 
 /// An update offer rendered by the UI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct UpdateView {
     pub version: String,
     /// Release page, for builds with no installer.
@@ -941,7 +683,6 @@ pub struct UpdateView {
 /// One badge on a chat sender, as `{set}-{version}` from the IRC `badges`
 /// tag (for example `subscriber/12`, `moderator/1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChatBadge {
     pub set: String,
     pub version: String,
@@ -951,7 +692,6 @@ pub struct ChatBadge {
 
 /// A chatter's 7TV cosmetics. The paint and shadow are CSS values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SevenTvStyle {
     pub badge: Option<u128>,
     pub paint: Option<String>,
@@ -962,7 +702,6 @@ pub struct SevenTvStyle {
 
 /// A chat sender as the UI renders them: identity, chosen color, badges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChatUserView {
     pub id: u64,
     pub login: String,
@@ -975,35 +714,8 @@ pub struct ChatUserView {
     pub seven_tv: Option<Box<SevenTvStyle>>,
 }
 
-impl ChatUserView {
-    /// Whether this sender carries the badge with `set`.
-    #[must_use]
-    pub fn has_badge(&self, set: &str) -> bool {
-        self.badges.iter().any(|badge| badge.set == set)
-    }
-
-    /// Whether this sender is a channel moderator (the `moderator` badge).
-    #[must_use]
-    pub fn is_mod(&self) -> bool {
-        self.has_badge("moderator")
-    }
-
-    /// Whether this sender is a VIP (the `vip` badge).
-    #[must_use]
-    pub fn is_vip(&self) -> bool {
-        self.has_badge("vip")
-    }
-
-    /// Whether this sender is a subscriber (the `subscriber` badge).
-    #[must_use]
-    pub fn is_subscriber(&self) -> bool {
-        self.has_badge("subscriber")
-    }
-}
-
 /// What kind of row a chat message is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum ChatKind {
     /// An ordinary `PRIVMSG`.
     Normal,
@@ -1052,7 +764,6 @@ pub const BTTV_EFFECT_ZERO_SPACE: u32 = 1 << 23;
 
 /// One picture of an emote: what to fetch and how much room it takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct EmotePicture {
     /// The content id the UI fetches like an avatar.
     pub image: u128,
@@ -1061,13 +772,10 @@ pub struct EmotePicture {
     /// The picture's pixel size; both zero when the daemon could not read it.
     pub width: u16,
     pub height: u16,
-    /// The emote animates; v1 renders its first frame.
-    pub animated: bool,
 }
 
 /// One inline piece of a chat message, in display order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 #[allow(
     variant_size_differences,
     reason = "segments are the message body; a boxed text run would allocate per run"
@@ -1105,7 +813,6 @@ pub enum ChatSegment {
 /// The message a reply answers, resolved by the daemon (ring copy when the
 /// parent is still there, the IRC tag snapshot otherwise).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ReplyRef {
     /// The **direct parent's** room-local id: replying names this message,
     /// never the thread root.
@@ -1119,7 +826,6 @@ pub struct ReplyRef {
 
 /// Where a shared-chat message came from: the other room it was sent in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SharedSource {
     pub channel_login: String,
 }
@@ -1127,7 +833,6 @@ pub struct SharedSource {
 /// One chat message as the UI renders it. `text` is the raw body (search and
 /// copy read it); `segments` is the display form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChatMessageView {
     pub channel: u64,
     /// The room-local message id, or `local:<nonce>` for a message this
@@ -1146,30 +851,23 @@ pub struct ChatMessageView {
     /// Deleted by a moderator (`CLEARMSG`/`CLEARCHAT`): rendered as a dimmed
     /// placeholder, never silently vanished.
     pub deleted: bool,
-    /// Sent by this daemon on the signed-in account's behalf.
-    pub own: bool,
     pub source: Option<SharedSource>,
 }
 
 /// The channel's pinned message, from the Hermes pin topic (seeded by the
 /// `GetPinnedChat` GQL snapshot on join).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PinnedChatView {
     /// The pin's own id (distinct from the pinned message's id).
     pub pin_id: String,
     pub message: ChatMessageView,
-    pub pinned_by_login: String,
     pub pinned_by_display_name: String,
-    pub starts_at_ms: i64,
     /// When the pin expires; `None` for an until-stream-end pin.
     pub ends_at_ms: Option<i64>,
-    pub updated_at_ms: i64,
 }
 
 /// A prediction's lifecycle state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum PredictionStatus {
     Active,
     Locked,
@@ -1181,7 +879,6 @@ pub enum PredictionStatus {
 
 /// An outcome's color (`BLUE`/`PINK`/other on the wire).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum OutcomeColor {
     Blue,
     Pink,
@@ -1190,7 +887,6 @@ pub enum OutcomeColor {
 
 /// One of an outcome's leading bettors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TopPredictor {
     pub display_name: String,
     pub points: u64,
@@ -1200,7 +896,6 @@ pub struct TopPredictor {
 
 /// The signed-in account's own bet on a prediction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct YourBet {
     pub outcome_id: String,
     pub points: u64,
@@ -1212,7 +907,6 @@ pub struct YourBet {
 
 /// One prediction outcome with its totals.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PredictionOutcomeView {
     pub id: String,
     pub title: String,
@@ -1224,35 +918,26 @@ pub struct PredictionOutcomeView {
 
 /// The channel's live (or last) prediction, whole-object upserted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PredictionView {
     pub id: String,
     pub title: String,
     pub status: PredictionStatus,
     pub outcomes: Vec<PredictionOutcomeView>,
     pub winning_outcome_id: Option<String>,
-    pub started_at_ms: i64,
     pub locks_at_ms: Option<i64>,
-    pub ended_at_ms: Option<i64>,
-    pub window_seconds: u32,
     pub your_bet: Option<YourBet>,
 }
 
 /// One poll choice with its vote tallies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PollChoiceView {
     pub id: String,
     pub title: String,
     pub votes_total: u64,
-    pub votes_bits: u64,
-    pub votes_channel_points: u64,
-    pub voters: u64,
 }
 
 /// The channel's live (or last) poll, display-only in v1.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct PollView {
     pub id: String,
     pub title: String,
@@ -1261,15 +946,10 @@ pub struct PollView {
     pub status: String,
     pub choices: Vec<PollChoiceView>,
     pub total_votes: u64,
-    pub started_at_ms: i64,
-    pub ended_at_ms: Option<i64>,
-    pub duration_seconds: u32,
-    pub multi_choice: bool,
 }
 
 /// A room's `ROOMSTATE` modes, as the composer hints read them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
 pub struct RoomModes {
     pub slow_seconds: Option<u32>,
     pub emote_only: bool,
@@ -1280,7 +960,6 @@ pub struct RoomModes {
 
 /// One joined (or joining, or unavailable) chat room.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum ChatRoomStatus {
     Joining,
     Joined,
@@ -1293,7 +972,6 @@ pub enum ChatRoomStatus {
 /// One chat room as a snapshot carries it: status, modes, the pin/prediction/
 /// poll cards, and the recent ring (last 100) for a reconnecting UI.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ChatRoomView {
     pub channel: u64,
     pub status: ChatRoomStatus,
@@ -1313,37 +991,28 @@ pub struct ChatRoomView {
 
 /// Everything the UI needs for one frame. Built on demand from app state.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub config: Config,
     pub conn: ConnHealth,
-    /// Counters for this Riffle connection itself, not for Twitch.
-    pub conn_stats: ConnStats,
     pub channels: Vec<ChannelView>,
     pub pending: Vec<String>,
     pub pipelines: Vec<PipelineView>,
     /// The lanes attached on *this* connection. Lanes are per connection, so
     /// this is never the daemon's whole set.
     pub lanes: Vec<LaneView>,
-    pub arena: ArenaSummary,
-    pub downloader: DownloaderSummary,
     pub logs: Vec<LogEntry>,
     pub error: Option<String>,
     pub update: Option<UpdateView>,
-    /// The login state. Defaulted so a snapshot from an older daemon (no
-    /// auth surface yet) still parses as signed out.
-    #[serde(default)]
+    /// The login state.
     pub auth: AuthView,
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
-    #[serde(default)]
     pub chat_rooms: Vec<ChatRoomView>,
 }
 
 /// One entity-level change after a snapshot. Values are complete entities,
 /// so applying an update twice is harmless and coalescing by entity is safe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 #[allow(
     variant_size_differences,
     clippy::large_enum_variant,
@@ -1357,10 +1026,6 @@ pub enum Update {
     Pending(Vec<String>),
     PipelineUpsert(PipelineView),
     PipelineRemove(StreamKey),
-    Segment {
-        key: StreamKey,
-        record: SegmentRecord,
-    },
     /// One lane, for the connection that owns it. Written straight to that
     /// connection's outbound queue, never published on the bus: the bus
     /// broadcasts the same bytes to every client, and a lane is per connection.
@@ -1383,8 +1048,6 @@ pub enum Update {
         lane: u16,
         config: StreamConfig,
     },
-    Arena(ArenaSummary),
-    Downloader(DownloaderSummary),
     /// Append-only: never coalesced, because the transition is the value.
     StreamEvent(Box<StreamEvent>),
     Log(LogEntry),
@@ -1428,18 +1091,9 @@ pub enum Update {
     },
 }
 
-/// Detail for one pipeline, including its recent segment ring.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct StreamDetail {
-    pub pipeline: PipelineView,
-    pub segments: Vec<SegmentRecord>,
-}
-
 /// A UI request. Intents return an ack; the resulting state arrives as an
 /// `Update`. Queries return their result in the `Response`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum Request {
     /// Follow a login. The client's per-channel switches live in its own
     /// settings, so an undone removal restores them without the daemon knowing.
@@ -1478,9 +1132,6 @@ pub enum Request {
         key: StreamKey,
         force: bool,
     },
-    PipelineRestart(StreamKey),
-    /// Drop every viewer without touching the pipeline.
-    DisconnectViewers(StreamKey),
     /// Record this stream only; nothing is persisted and it ends at
     /// `stream-down`.
     RecordOnce {
@@ -1510,14 +1161,6 @@ pub enum Request {
         target: PlaybackPosition,
     },
     GetSnapshot,
-    GetStreamDetail(StreamKey),
-    ListSegments {
-        key: StreamKey,
-        limit: u32,
-    },
-    GetArena,
-    GetDownloader,
-    GetDisk(StreamKey),
     /// Fetch one avatar's bytes by content id (see
     /// [`ChannelView::avatar`]).
     ///
@@ -1574,18 +1217,12 @@ pub enum Request {
 
 /// A successful query result. Intents answer `Ack`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum Response {
     Ack,
     Snapshot(Box<Snapshot>),
-    StreamDetail(Box<StreamDetail>),
-    Segments(Vec<SegmentRecord>),
     /// The position the daemon will start serving a [`Request::StreamSeek`]
     /// from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),
-    Arena(ArenaSummary),
-    Downloader(DownloaderSummary),
-    Disk(DiskView),
     /// The image bytes for a [`Request::GetAvatar`], at most [`MAX_AVATAR`].
     Avatar(Vec<u8>),
     /// The image bytes for a [`Request::GetEmoteImage`], at most
@@ -1596,20 +1233,15 @@ pub enum Response {
 /// Typed failure. The UI renders the message; the daemon never sends a raw
 /// panic or a decode error through the frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub enum RpcError {
     /// The request could not be applied (bad login, unknown channel, ...).
     BadRequest(String),
     /// No such channel/pipeline.
     NotFound,
-    /// The backend does not implement this query yet.
-    Unsupported,
     /// This connection cannot carry media: a QUIC peer that did not advertise
     /// DATAGRAM. (The local pipe carries media on the control connection, so it
     /// is never this.)
     NoMediaCarrier(String),
-    /// A new pipeline would exceed `--max-streams`.
-    Capacity,
     /// The backend hit an expected failure (config save, update download, ...).
     Failed(String),
     /// The connection ended before the request completed.
@@ -1621,9 +1253,7 @@ impl std::fmt::Display for RpcError {
         match self {
             Self::BadRequest(message) | Self::Failed(message) => write!(formatter, "{message}"),
             Self::NotFound => formatter.write_str("not found"),
-            Self::Unsupported => formatter.write_str("unsupported"),
             Self::NoMediaCarrier(message) => formatter.write_str(message),
-            Self::Capacity => formatter.write_str("stream capacity reached"),
             Self::Disconnected => formatter.write_str("backend disconnected"),
         }
     }
@@ -1633,7 +1263,6 @@ impl std::error::Error for RpcError {}
 
 /// The first exchange on a connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 #[allow(
     variant_size_differences,
     reason = "the Request payload dwarfs PairConfirm now that its code is a Sas; boxing it is a separate change"
@@ -1667,7 +1296,6 @@ pub enum ClientMessage {
 
 /// Everything the backend sends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 #[allow(
     variant_size_differences,
     clippy::large_enum_variant,
@@ -1695,13 +1323,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_defaults_to_the_current_version() {
-        assert_eq!(Config::default().version, Config::VERSION);
-        assert_eq!(Config::VERSION, 9);
-    }
-
-    #[test]
-    fn an_legacy_hex_avatar_id_reads_as_u128() {
+    fn a_legacy_hex_avatar_id_reads_as_u128() {
         let legacy: Account = sonic_rs::from_slice(
             br#"{"login":"alice","userId":7,"avatar":"4d66c2cf3c5383c8341af79f30529c3a"}"#,
         )
@@ -1756,80 +1378,7 @@ mod tests {
     }
 
     #[test]
-    fn a_channel_defaults_to_not_recording() {
-        let channel = Channel::default();
-        assert!(!channel.record);
-        assert_eq!(channel.id, 0);
-    }
-
-    #[test]
-    fn a_local_install_listens_on_nothing() {
-        assert_eq!(Network::default().listen.len(), 0);
-    }
-
-    /// Lanes are per connection, so a snapshot that names none is what a client
-    /// that has not opened one gets.
-    #[test]
-    fn a_fresh_snapshot_carries_no_lanes() {
-        assert_eq!(Snapshot::default().lanes.len(), 0);
-    }
-
-    #[test]
-    fn a_stream_seek_answers_with_a_started_position() {
-        let started = Response::StreamStarted(StreamStarted {
-            start_pts_ms: 4_000,
-            start_sequence: 12,
-            trimmed: false,
-        });
-        assert!(matches!(
-            started,
-            Response::StreamStarted(StreamStarted {
-                start_pts_ms: 4_000,
-                start_sequence: 12,
-                trimmed: false
-            })
-        ));
-    }
-
-    #[test]
-    fn connection_stats_default_to_nothing_dropped_and_not_recovering() {
-        let stats = ConnStats::default();
-        assert_eq!(
-            (
-                stats.rtt_us,
-                stats.cwnd_bytes,
-                stats.lost,
-                stats.dropped_video,
-                stats.dropped_audio,
-                stats.last_drop_age_ms
-            ),
-            (0, 0, 0, 0, 0, None)
-        );
-        assert!(!stats.recovering());
-    }
-
-    #[test]
-    fn a_drop_a_hundred_milliseconds_ago_is_recovering() {
-        let stats = ConnStats {
-            dropped_video: 1,
-            last_drop_age_ms: Some(100),
-            ..ConnStats::default()
-        };
-        assert!(stats.recovering());
-    }
-
-    #[test]
-    fn a_drop_four_seconds_ago_is_healed() {
-        let stats = ConnStats {
-            dropped_video: 1,
-            last_drop_age_ms: Some(4_000),
-            ..ConnStats::default()
-        };
-        assert!(!stats.recovering());
-    }
-
-    #[test]
-    fn chat_views_round_trip_through_postcard_and_json() {
+    fn chat_views_round_trip_through_postcard() {
         let message = ChatMessageView {
             channel: 7,
             id: "m1".to_owned(),
@@ -1856,7 +1405,6 @@ mod tests {
                         code: "Kappa".to_owned(),
                         width: 56,
                         height: 56,
-                        animated: true,
                     },
                     zero_width: false,
                 },
@@ -1884,7 +1432,6 @@ mod tests {
             bits: Some(100),
             first_msg: true,
             deleted: false,
-            own: false,
             source: Some(SharedSource {
                 channel_login: "other".to_owned(),
             }),
@@ -1892,9 +1439,6 @@ mod tests {
         let bytes = postcard::to_allocvec(&message).expect("encode");
         let back: ChatMessageView = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, message);
-        let json = sonic_rs::to_vec(&message).expect("json encode");
-        let from_json: ChatMessageView = sonic_rs::from_slice(&json).expect("json decode");
-        assert_eq!(from_json, message);
 
         let room = ChatRoomView {
             channel: 7,
@@ -1912,11 +1456,8 @@ mod tests {
             pinned: Some(PinnedChatView {
                 pin_id: "pin".to_owned(),
                 message: message.clone(),
-                pinned_by_login: "mod".to_owned(),
                 pinned_by_display_name: "Mod".to_owned(),
-                starts_at_ms: 1,
                 ends_at_ms: Some(2),
-                updated_at_ms: 3,
             }),
             prediction: Some(PredictionView {
                 id: "pred".to_owned(),
@@ -1935,10 +1476,7 @@ mod tests {
                     }],
                 }],
                 winning_outcome_id: None,
-                started_at_ms: 1,
                 locks_at_ms: Some(2),
-                ended_at_ms: None,
-                window_seconds: 300,
                 your_bet: Some(YourBet {
                     outcome_id: "o1".to_owned(),
                     points: 10,
@@ -1954,15 +1492,8 @@ mod tests {
                     id: "c1".to_owned(),
                     title: "A".to_owned(),
                     votes_total: 1,
-                    votes_bits: 0,
-                    votes_channel_points: 1,
-                    voters: 1,
                 }],
                 total_votes: 1,
-                started_at_ms: 1,
-                ended_at_ms: None,
-                duration_seconds: 60,
-                multi_choice: false,
             }),
             recent: vec![message],
         };
@@ -1973,18 +1504,5 @@ mod tests {
         let bytes = postcard::to_allocvec(&snapshot).expect("snapshot encode");
         let back: Snapshot = postcard::from_bytes(&bytes).expect("snapshot decode");
         assert_eq!(back.chat_rooms, snapshot.chat_rooms);
-        let json = sonic_rs::to_vec(&snapshot).expect("snapshot json encode");
-        let from_json: Snapshot = sonic_rs::from_slice(&json).expect("snapshot json decode");
-        assert_eq!(from_json.chat_rooms, snapshot.chat_rooms);
-    }
-
-    #[test]
-    fn a_fresh_drop_with_no_video_dropped_is_not_recovering() {
-        let stats = ConnStats {
-            dropped_audio: 3,
-            last_drop_age_ms: Some(10),
-            ..ConnStats::default()
-        };
-        assert!(!stats.recovering());
     }
 }

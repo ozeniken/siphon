@@ -194,7 +194,6 @@ impl ChannelDetail {
             live: self.live,
             title: self.stream_title.clone(),
             game: self.game.as_ref().map(|game| game.display_name.clone()),
-            game_id: self.game.as_ref().map(|game| game.id),
             viewers: self.viewers,
             collaboration_viewers: self.collaboration_viewers,
             stream_start_ms: self.stream_start,
@@ -209,7 +208,6 @@ impl ChannelDetail {
                 || self.points_balance.is_some())
             .then_some(siphon_shared::riffle::PointsChannelView {
                 streak_value: self.points_streak,
-                due: self.points_due,
                 credited: self.points_credited,
                 claim_available: self.points_claim,
                 balance: self.points_balance,

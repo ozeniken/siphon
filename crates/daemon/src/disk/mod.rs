@@ -71,7 +71,6 @@ use kanal::AsyncReceiver;
 use kanal::AsyncSender;
 use kanal::Receiver;
 use kanal::Sender;
-use siphon_shared::riffle::FetchOutcome;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
@@ -121,6 +120,7 @@ use self::resume::rename_canonical_to_run;
 use self::resume::run_paths;
 use self::resume::scan_run_number;
 use self::resume::set_aside;
+use crate::downloader::FetchOutcome;
 use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::BroadcastMs;
@@ -1110,8 +1110,6 @@ impl Disk {
             self.next_run = number.saturating_add(1);
             let mut run = RunData::new(number, run_paths(&self.dir, number));
             run.open = Some(create_pair(&run.paths, self.options.broadcast_id).await?);
-            let runs = &self.options.metrics.runs;
-            runs.set(runs.get().saturating_add(1));
             debug!(run = number, "disk: opened live run");
             self.current_run = Some(run);
         }
