@@ -59,7 +59,14 @@
           };
           sources = import ./nix/sources.nix { inherit pkgs lib; };
 
-          rustToolchain = pkgs.rust-bin.stable.${rustVersion}.default.override {
+          # `minimal` plus the two components the tree uses, rather than `default`:
+          # the difference is `rust-docs`, tens of thousands of small HTML files
+          # that every CI run would unpack out of its cache and never open.
+          rustToolchain = pkgs.rust-bin.stable.${rustVersion}.minimal.override {
+            extensions = [
+              "clippy"
+              "rustfmt"
+            ];
             targets = [ windowsTarget ];
           };
           # The hooks come with it, so `bindgenHook`, the vendoring hook and the

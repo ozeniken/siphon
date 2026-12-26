@@ -33,7 +33,7 @@ Linux, so that is the one host that can produce both.
 | Chillax (the UI's brand face) | `nix/sources.nix`: `fetchzip` of Fontshare's endpoint, hashed over the unpacked tree because the zip is generated per request |
 | libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `LIBPLACEBO_REV` |
 | shaderc's third-party checkouts | `nix/sources.nix`: a fixed-output derivation that runs `utils/git-sync-deps` once and records the tree |
-| Visual Studio 18 channel manifest | `nix/sources.nix`: `fetchurl` of `aka.ms/vs/18/stable/channel` |
+| Visual Studio 18 channel manifest | `nix/sources.nix`: `nix/vs-channel.json`, a copy of `aka.ms/vs/18/stable/channel`, which moves with each release |
 | MSVC CRT + Windows SDK payloads | `nix/sources.nix`: a fixed-output derivation around `xwin download`, pinned to SDK `10.0.28000` and toolset `14.52` |
 | FFmpeg for Windows | `nix/sources.nix`: `fetchzip` of a month-end BtbN `lgpl-shared` release asset |
 | Vulkan headers | nixpkgs' `vulkan-headers`, staged into the SDK's `Include/` layout |
@@ -232,7 +232,11 @@ sidesteps the question entirely: each derivation starts from an empty target dir
 
 `checks.<system>.linux-clippy` and `checks.<system>.windows-clippy` are
 `craneLib.cargoClippy` on the dependency layer, so the lint runs in the same
-environment as the build and reuses its artifacts. CI builds exactly those two;
+environment as the build and reuses its artifacts. Cargo keeps a dependency's
+`check` artifacts apart from its `build` ones, so `mkDeps` makes both: without
+the `check` pass the lint checked every dependency again on every run. It is one
+layer rather than one each because GitHub's cache budget is per repository, and
+a third entry would push the other two out. CI builds exactly those two;
 locally the same command works:
 
 ```sh
@@ -255,54 +259,60 @@ compile per target.
 ## CI caching
 
 The dependency layers are packages of their own — `.#windows-deps`,
-`.#linux-deps` — so CI can cache exactly them and nothing that changes per
-commit. `build.yml` is two jobs:
+`.#linux-deps` — so CI can cache exactly them and nothing that changes per commit. Each job that needs one does the same five
+steps:
 
-1. `deps` builds `.#windows-deps` under `nix-deps-<CACHE_VERSION>-<the hash in
-   that derivation's store path>`. Keying on the derivation rather than on
-   `Cargo.lock` is what keeps a release bump out of the cache key; the entry
-   holds the layer plus everything it took to
-   build it: the MSVC CRT/SDK, the rust toolchain, the vendored crate sources
-   and every compiled dependency. It is rebuilt only when a dependency or a pin
-   moves.
-2. `windows` restores the same key with `save: false` and builds
-   `.#windows-installer`. The two binaries and the installer change on every
-   commit, so they are never cached; a run pays two crate compiles and a link.
+1. Evaluate the layer's derivation path and use its hash as the cache key.
+   Keying on the derivation rather than on `Cargo.lock` is what keeps a release
+   bump out of the key.
+2. Restore that key, or failing that the newest entry with the same prefix.
+3. On a miss, build the layer.
+4. On a miss, save it, **before** the workspace is compiled. A lint error or a
+   compile error then costs only that commit's own work: the next push still
+   finds the layer.
+5. Build the lint or the installer. Those change on every commit, so they are
+   never cached.
 
-Both jobs take the concurrency group `siphon-build-<commit>`. The group is the
-commit rather than the ref because a `vX.Y.Z` tag names a commit a main push
-has already built: the release run is a `workflow_call` of these same jobs, so
-without the group the two runs compile one tree twice, at the same time, on two
-runners against one cache entry. With it the later run waits its turn — same
-work, once. `queue: max` is what makes the wait a queue: the default would let
-a newly queued job replace the pending one, and with two jobs per run that is a
-race that can cancel a release. Cancellation stays off, so neither run kills the
-other. The group sits on the jobs rather than the workflow so the called run and
-the pushed run land in exactly the same group.
+| job | layer | key prefix |
+|---|---|---|
+| `build.yml` `windows` | `.#windows-deps` | `nix-deps-` |
+| `clippy.yml` `linux` | `.#linux-deps` | `nix-clippy-linux-` |
+| `clippy.yml` `windows` | `.#windows-deps` | `nix-deps-`, the same entry |
+
+What an entry holds is decided by GC roots, not by a size cap. Step 3 links the
+layer and its `inputDerivation` — the layer's build inputs as one store path:
+the rust toolchain, the vendored crates, the MSVC CRT/SDK, our own FFmpeg build
+— and the save collects everything else (`gc-max-store-size-linux: 0`). A size
+cap deletes garbage in no useful order, and since nothing at run time refers to
+FFmpeg it was as likely to go as anything else and was then rebuilt from source.
+GitHub's budget is 10 GB per repository with LRU eviction, and a branch cannot
+read another branch's entries, only its own and `main`'s.
+
+`build.yml` builds `main` on any push that touches `crates/`, the manifests,
+`nix/` or `installer/`, and uploads the three artifacts; a `vX.Y.Z` tag
+publishes a draft release instead, through `release.yml` (a tag has no changed
+files, so it could not satisfy a `paths` filter; the tag trigger lives in its
+own file that calls `build.yml`). There is no nightly — a successful `main` push
+is it. A newer push to `main` cancels the build it supersedes; a release or a
+manual build is never cancelled.
+
+The build job also takes the concurrency group `siphon-build-<commit>`. The
+group is the commit rather than the ref because a `vX.Y.Z` tag names a commit a
+main push has already built: the release run is a `workflow_call` of this same
+job, so without the group the two runs compile one tree twice, at the same time,
+on two runners against one cache entry. With it the later run waits its turn.
+`queue: max` is what makes the wait a queue: the default would let a newly
+queued job replace the pending one, which could cancel a release.
 
 Serially is not the same as once, so `gate` decides whether the branch run has
 anything to do: `git push origin main v1.2.3` is two push events for one commit,
 and the tag's run — the release — builds that tree under the release names. The
-gate asks the tags API whether the commit carries a `vX.Y.Z` tag and the two
-build jobs are skipped when it does, so pushing both refs at once costs one
-build. The tags endpoint resolves an annotated tag to its commit, so there is no
-peeling to do; an API failure builds, which is the old behaviour. A tag pushed
-later cannot skip a build that already ran, so promoting an old commit to a
-release still rebuilds it.
-
-`clippy.yml`'s Windows job builds the same `.#windows-deps` and *saves* it under
-that key, so a lint run warms the build cache: the build's `deps` job then
-restores instead of compiling. `build.yml` builds `main` on any push that
-touches `crates/`, the manifests, `nix/` or `installer/`, and uploads the three
-artifacts; a `vX.Y.Z` tag publishes a draft release instead, through
-`release.yml` (a tag has no changed files, so it could not satisfy a `paths`
-filter; the tag trigger lives in its own file that calls `build.yml`). There
-is no nightly — a successful `main` push is it.
-
-Both entries are capped at `gc-max-store-size-linux: 8G`: GitHub's cache budget
-is 10 GB per repository with LRU eviction, so one entry must not be able to take
-the lot. Nixpkgs paths are substitutable and are re-fetched rather than kept,
-which is why the entry stays under the cap.
+gate asks the tags API whether the commit carries a `vX.Y.Z` tag and the build
+job is skipped when it does, so pushing both refs at once costs one build. The
+tags endpoint resolves an annotated tag to its commit, so there is no peeling to
+do; an API failure builds, which is the old behaviour. A tag pushed later cannot
+skip a build that already ran, so promoting an old commit to a release still
+rebuilds it.
 
 There is deliberately no external binary cache. The trade-off: the cache lives
 inside Actions, so a worktree or a fresh checkout still compiles the dependency

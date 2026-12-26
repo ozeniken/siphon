@@ -41,14 +41,24 @@ let
   # fallback ever moves.
   sourceDateEpoch = "315532800";
 
-  # The Visual Studio 18 channel manifest, the same document `xwin
-  # --manifest-version 18` fetches from `https://aka.ms/vs/18/stable/channel`
-  # (`release` is renamed to `stable` from v18 on). Pinning the manifest pins the
-  # package manifest it points at: that URL carries the file's own SHA-256.
-  msvcChannel = pkgs.fetchurl {
-    url = "https://aka.ms/vs/18/stable/channel";
-    hash = "sha256-Q4u+AD6Nd4XpRKdkcO4XxZLqL2ySJbcNYJ5CKD8MFh0=";
-  };
+  # The Visual Studio 18 channel manifest, the document `xwin --manifest-version
+  # 18` fetches from `https://aka.ms/vs/18/stable/channel` (`release` is renamed
+  # to `stable` from v18 on). That URL always serves the newest release, so a
+  # hash over it broke as soon as Microsoft shipped one; the copy in the tree is
+  # 18.12.1. Everything it points at is a versioned URL with its own SHA-256. To
+  # bump, replace the file and update this hash and `msvcCache`'s.
+  #
+  # A fixed-output derivation rather than the bare path, so the SDK and all that
+  # is built on it are keyed on the content.
+  msvcChannel =
+    pkgs.runCommandLocal "channel"
+      {
+        outputHashMode = "flat";
+        outputHash = "sha256-Q4u+AD6Nd4XpRKdkcO4XxZLqL2ySJbcNYJ5CKD8MFh0=";
+      }
+      ''
+        cp ${./vs-channel.json} $out
+      '';
 
   xwinArgs = [
     "--accept-license"

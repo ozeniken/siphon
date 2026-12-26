@@ -2,8 +2,8 @@ name: clippy
 
 # Lint the whole workspace natively and for the Windows target on every branch
 # push. Both jobs build a check from the flake, so they use the same rust
-# toolchain, MSVC CRT/SDK and libplacebo prefix the packages build with, and
-# they reuse the dependency layer the binaries are built from (`cargoClippy`
+# toolchain, MSVC CRT/SDK and libplacebo prefix the packages build with,
+# and they reuse the dependency layer the binaries are built from (`cargoClippy`
 # on `cargoArtifacts`) instead of recompiling it.
 #
 # A docs-only push is skipped. A new push to the same ref cancels the previous
@@ -29,8 +29,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep in sync with build.yml: the Windows lint restores that job's entry.
-  CACHE_VERSION: v1
+  # Bump to invalidate both cache entries without touching the tree. Keep in
+  # sync with build.yml: the Windows jobs share one entry.
+  CACHE_VERSION: v2
 
 jobs:
   linux:
@@ -45,22 +46,48 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      # The entry holds `.#linux-deps` plus everything the lint needs. The key
-      # is that derivation's own hash, so it changes with the dependency set,
-      # the toolchain or the cross environment -- and not with a release bump.
+      # The layer's own derivation names exactly the inputs that matter: the
+      # dependency set, the toolchain and the build environment. Hashing the
+      # lockfile instead would also hash the workspace version, which
+      # `depsSrc` deliberately keeps out of the layer.
+      #
+      # The restore below checkpoints Nix's database, and fails the job with
+      # "database is locked" if the daemon is still closing it after this
+      # evaluation. Checkpointing it here, with a timeout, waits that out.
       - name: dependency layer key
         id: deps
-        # The layer's own derivation names exactly the inputs that matter: the
-        # dependency set, the toolchain and the cross environment. Hashing the
-        # lockfile instead would also hash the workspace version, which
-        # `depsSrc` deliberately keeps out of the layer.
-        run: echo "drv=$(nix eval --raw .#linux-deps.drvPath | sed 's|/nix/store/||; s|-.*||')" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          drv="$(nix eval --raw .#linux-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
+          echo "key=nix-clippy-linux-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
+          sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
+            'PRAGMA wal_checkpoint(TRUNCATE);'
 
-      - uses: nix-community/cache-nix-action@v7
+      - name: restore the dependency layer
+        id: cache
+        uses: nix-community/cache-nix-action/restore@v7
         with:
-          primary-key: nix-clippy-linux-${{ steps.deps.outputs.drv }}
-          restore-prefixes-first-match: nix-clippy-linux-
-          gc-max-store-size-linux: 8G
+          primary-key: ${{ steps.deps.outputs.key }}
+          restore-prefixes-first-match: nix-clippy-linux-${{ env.CACHE_VERSION }}-
+
+      # `inputDerivation` is the layer's build inputs as one store path: the
+      # toolchain, the vendored crates and the C libraries nothing at run time
+      # refers to. The two result links make both GC roots, so the save below
+      # keeps them and drops everything else.
+      - name: build the dependency layer
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        run: |
+          nix build .#linux-deps .#linux-deps.inputDerivation \
+            --out-link "$RUNNER_TEMP/layer"
+
+      # Saved before the workspace is compiled, so a commit that fails below
+      # does not throw the layer away.
+      - name: save the dependency layer
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: ${{ steps.deps.outputs.key }}
+          gc-max-store-size-linux: 0
 
       - name: clippy
         run: nix build .#linux-clippy
@@ -77,30 +104,48 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      # Restores the build's `deps` entry and saves nothing: the Windows
-      # dependency layer is the same derivation, so a second copy under a
-      # `nix-clippy-windows-` key would only spend the repository cache budget
-      # twice. The lint artifacts on top are a workspace compile, which is
-      # minutes, not the layer.
+      # The layer's own derivation names exactly the inputs that matter: the
+      # dependency set, the toolchain and the build environment. Hashing the
+      # lockfile instead would also hash the workspace version, which
+      # `depsSrc` deliberately keeps out of the layer.
+      #
+      # The restore below checkpoints Nix's database, and fails the job with
+      # "database is locked" if the daemon is still closing it after this
+      # evaluation. Checkpointing it here, with a timeout, waits that out.
       - name: dependency layer key
         id: deps
-        # The layer's own derivation names exactly the inputs that matter: the
-        # dependency set, the toolchain and the cross environment. Hashing the
-        # lockfile instead would also hash the workspace version, which
-        # `depsSrc` deliberately keeps out of the layer.
-        run: echo "drv=$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          drv="$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
+          echo "key=nix-deps-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
+          sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
+            'PRAGMA wal_checkpoint(TRUNCATE);'
 
-      # Saving this entry is the point of the shared key: the Windows job builds
-      # `.#windows-deps` anyway, so the build workflow's `deps` job restores
-      # what this already compiled instead of building it a second time. The
-      # Windows job of the build restores it read-only; the content is the
-      # same derivation, so whichever run writes first is the one that counts.
-      - uses: nix-community/cache-nix-action@v7
+      - name: restore the dependency layer
+        id: cache
+        uses: nix-community/cache-nix-action/restore@v7
         with:
-          primary-key: nix-deps-${{ env.CACHE_VERSION }}-${{ steps.deps.outputs.drv }}
-          restore-prefixes-first-match: |
-            nix-deps-${{ env.CACHE_VERSION }}-
-          gc-max-store-size-linux: 8G
+          primary-key: ${{ steps.deps.outputs.key }}
+          restore-prefixes-first-match: nix-deps-${{ env.CACHE_VERSION }}-
+
+      # `inputDerivation` is the layer's build inputs as one store path: the
+      # toolchain, the vendored crates and the C libraries nothing at run time
+      # refers to. The two result links make both GC roots, so the save below
+      # keeps them and drops everything else.
+      - name: build the dependency layer
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        run: |
+          nix build .#windows-deps .#windows-deps.inputDerivation \
+            --out-link "$RUNNER_TEMP/layer"
+
+      # Saved before the workspace is compiled, so a commit that fails below
+      # does not throw the layer away.
+      - name: save the dependency layer
+        if: steps.cache.outputs.hit-primary-key != 'true'
+        uses: nix-community/cache-nix-action/save@v7
+        with:
+          primary-key: ${{ steps.deps.outputs.key }}
+          gc-max-store-size-linux: 0
 
       # The cross build; `CARGO_BUILD_TARGET` comes from the check's env.
       - name: clippy
