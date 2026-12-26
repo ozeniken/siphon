@@ -21,7 +21,7 @@ pub struct LastPublished {
 pub struct StreamMetrics {
     pub segment_tail: Cell<u64>,
     pub last_error: RefCell<Option<String>>,
-    variant: RefCell<Option<String>>,
+    pub variant: Option<String>,
 }
 
 impl StreamMetrics {
@@ -30,17 +30,8 @@ impl StreamMetrics {
         Rc::new(Self {
             segment_tail: Cell::new(0),
             last_error: RefCell::new(None),
-            variant: RefCell::new(variant),
+            variant,
         })
-    }
-
-    #[must_use]
-    pub fn variant(&self) -> Option<String> {
-        self.variant.borrow().clone()
-    }
-
-    pub fn set_variant(&self, variant: Option<String>) {
-        *self.variant.borrow_mut() = variant;
     }
 
     pub fn set_error(&self, error: Option<String>) {
@@ -50,31 +41,13 @@ impl StreamMetrics {
 
 /// Live counters from one recording task. The disk owns the values; the
 /// registry only reads them.
+#[derive(Default)]
 pub struct DiskMetrics {
     pub active: Cell<bool>,
     pub segments: Cell<u64>,
     pub bytes: Cell<u64>,
     pub position_ms: Cell<u64>,
     pub last_error: RefCell<Option<String>>,
-}
-
-impl DiskMetrics {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            active: Cell::new(false),
-            segments: Cell::new(0),
-            bytes: Cell::new(0),
-            position_ms: Cell::new(0),
-            last_error: RefCell::new(None),
-        }
-    }
-}
-
-impl Default for DiskMetrics {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl From<&DiskMetrics> for DiskView {

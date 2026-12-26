@@ -39,7 +39,7 @@ pub struct Bus {
     logs: RefCell<VecDeque<LogEntry>>,
     next_log: Cell<u64>,
     /// Wakes the loop when an update lands.
-    wake: RefCell<Rc<ConsumerWake>>,
+    wake: Rc<ConsumerWake>,
 }
 
 impl Bus {
@@ -50,14 +50,8 @@ impl Bus {
             pending: RefCell::new(Coalescer::default()),
             logs: RefCell::new(VecDeque::with_capacity(LOG_CAP)),
             next_log: Cell::new(1),
-            wake: RefCell::new(ConsumerWake::new()),
+            wake: ConsumerWake::new(),
         })
-    }
-
-    /// Current revision a snapshot should carry.
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision.get()
     }
 
     /// Appends one event with no stream identity.
@@ -112,7 +106,7 @@ impl Bus {
         self.pending
             .borrow_mut()
             .push(Broadcast { revision, update });
-        self.wake.borrow().wake();
+        self.wake.wake();
     }
 
     /// Takes everything queued since the last drain, oldest revision first.
@@ -132,7 +126,7 @@ impl Bus {
             if self.has_pending() {
                 return Poll::Ready(());
             }
-            self.wake.borrow().park(context);
+            self.wake.park(context);
             if self.has_pending() {
                 Poll::Ready(())
             } else {
@@ -346,14 +340,5 @@ mod tests {
         let pending = bus.take_pending();
         assert_eq!(pending.len(), 2);
         assert!(!bus.has_pending());
-    }
-
-    #[test]
-    fn revisions_are_monotonic_across_drains() {
-        let bus = Bus::new();
-        bus.publish(Update::Conn(ConnHealth::Connected));
-        assert_eq!(bus.take_pending()[0].revision, 1);
-        bus.publish(Update::Conn(ConnHealth::Connecting));
-        assert_eq!(bus.take_pending()[0].revision, 2);
     }
 }

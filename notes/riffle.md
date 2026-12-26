@@ -874,6 +874,15 @@ listeners are tasks around it.
   `welcome`; a failed one retries every minute **until a fetch succeeds**, even
   across a healthy socket. Success parks the clock, so a stable connection is
   never polled — but a reconnect always owes a fresh successful baseline.
+- A baseline brings the rows up to date and nothing else. A followed channel that
+  is missing from it stays in the config and its row shows an error: one odd
+  answer must not empty the list. A channel that answers with another login was
+  renamed and is followed under the new one. A broadcast that ended while the
+  socket was down goes through the same steps as `stream-down`. A notification
+  that arrived after the request was sent wins over its answer.
+- A session that ends on purpose (a new login, a logout, an unconfirmed topic)
+  forgets its resume URL: resuming it would bring the old state back. A resumed
+  one keeps its subscriptions and only resends what was never confirmed.
 - `ChannelDetail` carries the last broadcast id we announced, not just the
   active one: `stream-down` clears `stream_id`, but the last-seen id survives
   on the same detail (no side map). A GQL fetch that names a different id

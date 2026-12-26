@@ -4,8 +4,6 @@
 //! the admin surface can never follow `--bind 0.0.0.0`, and the OS access
 //! check is the process user's.
 
-use std::fs::File;
-use std::path::Path;
 use std::path::PathBuf;
 
 /// Names this program's directories, endpoint and window. Debug builds use a
@@ -15,10 +13,6 @@ use std::path::PathBuf;
 pub const APP_ID: &str = "com.iken.siphon.debug";
 #[cfg(not(debug_assertions))]
 pub const APP_ID: &str = "com.iken.siphon";
-
-/// A log this large is moved to `.log.old` at the next start. One generation is
-/// enough to debug a crash that came with a restart.
-const MAX_LOG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The endpoint for one app id: a pipe name on Windows, a socket path on Unix.
 ///
@@ -81,20 +75,8 @@ pub fn log_path(app_id: &str) -> PathBuf {
     state_dir(app_id).join("daemon.log")
 }
 
-/// Opens a log for appending, moving a full one out of the way first.
-#[must_use]
-pub fn open_log(path: &Path) -> Option<File> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).ok()?;
-    }
-    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
-        let _ = std::fs::rename(path, path.with_extension("log.old"));
-    }
-    File::options().create(true).append(true).open(path).ok()
-}
-
-/// Where the daemon records its process id, so the UI can end one that no longer
-/// answers.
+/// Where the daemon records its process id: a frozen daemon answers no RPC, so
+/// the UI restarts it by terminating the process.
 #[must_use]
 pub fn pid_path(app_id: &str) -> PathBuf {
     data_dir(app_id).join("daemon.pid")

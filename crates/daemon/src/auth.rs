@@ -397,9 +397,9 @@ async fn post_form(
         if index > 0 {
             body.push('&');
         }
-        body.push_str(&crate::hermes::percent_encode(key));
+        body.push_str(&crate::utils::encode_component(key));
         body.push('=');
-        body.push_str(&crate::hermes::percent_encode(value));
+        body.push_str(&crate::utils::encode_component(value));
     }
     let device_header = format!("{device_id:032x}");
     let headers: [(&str, &str); 3] = [

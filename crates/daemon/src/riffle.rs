@@ -1119,7 +1119,6 @@ mod tests {
             RegistryOptions {
                 client_id: None,
                 device_id: None,
-                low_latency: true,
                 recording: crate::registry::Recording {
                     output,
                     dual_format: false,

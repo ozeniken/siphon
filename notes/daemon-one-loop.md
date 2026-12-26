@@ -81,8 +81,10 @@ open, so a later viewer resumes it without respawning.
 
 No 1-second tick. The loop computes the nearest deadline — Hermes welcome /
 keepalive, reconnect, update check, telemetry flush — and sleeps exactly that
-long. Telemetry is still needed only while a UI is connected, so it is a deadline
-armed at 1 Hz only then.
+long. Due deadlines are kept on every pass, whichever event won it: a loop that
+always has another event ready would otherwise never reach its timer. Telemetry
+is still needed only while a UI is connected, so it is a deadline armed at 1 Hz
+only then.
 
 The Hermes socket read is **cancel-safe**. The loop drops `next_text()` whenever
 another branch wins, so the in-flight transport read lives in the `WsStream` and
@@ -95,8 +97,9 @@ ERR002, SUB006) stay Pending so that deadline replays the socket, SUB004 adopts
 the surviving subscription id instead of dropping its notifications, and the
 rest are marked Rejected and surfaced. HTTP reads keep `IO_TIMEOUT`; the
 upgraded WebSocket clears it and
-relies on the two-keepalive deadline above. The one-shot `record` welcome wait
-arms its own 10 s timeout, since it has no loop ticking.
+relies on the two-keepalive deadline above. `record` waits for a channel with no
+loop ticking, so it arms the same limits itself, reconnects with the same backoff,
+and asks GQL once per subscription for a broadcast that started in between.
 
 ### Constants
 

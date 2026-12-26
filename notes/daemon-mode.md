@@ -7,7 +7,13 @@ Status: implemented (`registry.rs`, the Riffle control plane).
 One long-lived daemon; the stream is chosen by the control plane — a
 `StreamOpen` carrying a `StreamKey`. Nothing remote is fetched at startup: no
 GQL, no variant resolution, no DVR discovery, no scheduler. Startup is: tracing,
-`Client`, one `ArenaSet`, the downloader workers, the listeners.
+the claim on the admin endpoint, `Client`, one `ArenaSet`, the downloader workers,
+the remote listeners.
+
+A `config.json` that cannot be read, or that a newer Siphon wrote, is moved to
+`config.json.bad` and the UI shows where it went. The daemon then runs on a new
+one. `daemon.log` moves to `daemon.log.old` when it passes 4 MiB, at startup and
+while running.
 
 ## CLI
 

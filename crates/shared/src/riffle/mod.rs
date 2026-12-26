@@ -33,7 +33,6 @@ pub use endpoint::APP_ID;
 pub use endpoint::admin_endpoint;
 pub use endpoint::data_dir;
 pub use endpoint::log_path;
-pub use endpoint::open_log;
 pub use endpoint::pid_path;
 pub use endpoint::probe;
 pub use endpoint::state_dir;
