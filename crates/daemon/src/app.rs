@@ -2543,21 +2543,8 @@ mod tests {
 /// Nothing is re-encoded or resized: the daemon has no image encoder, so the
 /// bytes are the ones it downloaded and the client scales them where it draws.
 async fn get_avatar(id: u128) -> Result<Response, RpcError> {
-    let path = crate::avatar::CACHE
-        .path_for(id)
-        .ok_or(RpcError::NotFound)?;
-    let metadata = compio::fs::metadata(&path)
-        .await
-        .map_err(|_| RpcError::NotFound)?;
-    let cap = u64::try_from(MAX_AVATAR).unwrap_or(u64::MAX);
-    if metadata.len() > cap {
-        return Err(RpcError::Failed(format!(
-            "avatar is {} bytes, over the {MAX_AVATAR} byte cap",
-            metadata.len()
-        )));
-    }
-    compio::fs::read(&path)
+    crate::avatar::CACHE
+        .read(id, MAX_AVATAR)
         .await
         .map(Response::Avatar)
-        .map_err(|error| RpcError::Failed(format!("avatar read failed: {error}")))
 }

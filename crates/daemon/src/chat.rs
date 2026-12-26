@@ -3179,25 +3179,10 @@ fn notice_text(msg_id: &str) -> String {
 
 /// Serves one emote image by content id, from the emote cache.
 pub async fn get_emote_image(id: u128) -> Result<Response, RpcError> {
-    use siphon_shared::riffle::Response;
-    use siphon_shared::riffle::RpcError;
-
-    let path = EMOTE_CACHE.path_for(id).ok_or(RpcError::NotFound)?;
-    let metadata = compio::fs::metadata(&path)
-        .await
-        .map_err(|_| RpcError::NotFound)?;
-    let cap = u64::try_from(siphon_shared::riffle::MAX_EMOTE_IMAGE).unwrap_or(u64::MAX);
-    if metadata.len() > cap {
-        return Err(RpcError::Failed(format!(
-            "emote image is {} bytes, over the {} byte cap",
-            metadata.len(),
-            siphon_shared::riffle::MAX_EMOTE_IMAGE
-        )));
-    }
-    compio::fs::read(&path)
+    EMOTE_CACHE
+        .read(id, siphon_shared::riffle::MAX_EMOTE_IMAGE)
         .await
         .map(Response::EmoteImage)
-        .map_err(|error| RpcError::Failed(format!("emote image read failed: {error}")))
 }
 
 #[cfg(test)]
