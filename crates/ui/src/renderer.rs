@@ -1,9 +1,8 @@
 //! ZGUI's renderer, presenting through the platform's chain.
 //!
 //! ZGUI composes the interface into an ordinary `Bgra8Unorm` texture and
-//! libplacebo draws it into the frame the chain acquired. Both platforms
-//! present a `VkSwapchainKHR` image; which raw surface backs it is the chain's
-//! business, not this module's.
+//! libplacebo draws it into the frame the chain acquired. What that frame is,
+//! and how it reaches the screen, is the chain's business, not this module's.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -50,7 +49,6 @@ pub type VideoRect = (f32, f32, f32, f32);
 struct MappedVideo {
     frame: crate::decode::DecodedFrame,
     pl_frame: pl::pl_frame,
-    pts_ms: i64,
 }
 
 pub struct UiRenderer {
@@ -69,8 +67,6 @@ pub struct UiRenderer {
     /// The extent the UI texture and inner renderer are built for.
     width: u32,
     height: u32,
-    /// A white texel mask for the diagnostics square.
-    nits_mask: Option<pl::pl_tex>,
     /// Every watched lane's frame slot, by stream (set by the app when
     /// a lane's player starts, removed when it stops), when this
     /// platform has video at all.
@@ -82,20 +78,16 @@ pub struct UiRenderer {
     /// The frame currently mapped for presenting, per stream.
     #[cfg(video_backend)]
     mapped: HashMap<StreamKey, MappedVideo>,
-    /// The slot each mapped frame came from: a swap replaces the slot,
-    /// and the new stream's pts must not be filtered against the old
-    /// stream's last mapped pts (measured: switching channels left
-    /// the old frame frozen while the new player's every frame
-    /// discarded as stale, presented stuck at 0).
+    /// The slot each mapped frame came from: a new player brings a new slot,
+    /// and the old one's last picture must not stay up in its place.
     #[cfg(video_backend)]
     mapped_slots: HashMap<StreamKey, Arc<VideoSlot>>,
     /// The decoder backend's frame-to-libplacebo bridge.
     #[cfg(video_backend)]
     mapper: crate::decode::Mapper,
     /// Replaced mapped frames awaiting unmap: retired during
-    /// `update_mapped_all`, unmapped after one batched GPU finish
-    /// instead of a `pl_gpu_finish` (full pipeline drain) per tile
-    /// per frame.
+    /// `update_mapped_all`, unmapped at its end once the GPU is done with
+    /// each one's own textures, without draining the whole pipeline.
     #[cfg(video_backend)]
     retired: Vec<MappedVideo>,
     /// When the last frame-import refusal was logged. Refusals are
@@ -105,6 +97,43 @@ pub struct UiRenderer {
     /// for good while the decoder kept putting frames.
     #[cfg(video_backend)]
     last_import_warn: Option<Instant>,
+}
+
+/// The texture ZGUI composes a window of this size into.
+pub fn ui_texture(gpu: &Gpu, width: u32, height: u32) -> wgpu::Texture {
+    gpu.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("siphon.ui"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        // COPY_SRC/COPY_DST: a rebuilt texture is seeded with the one it
+        // replaces, because ZGUI only copies its damage into a supplied one.
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    })
+}
+
+/// ZGUI's renderer into `texture`.
+pub fn compose_renderer(
+    graphics: &SharedGraphics,
+    target: RenderTarget,
+    texture: &wgpu::Texture,
+) -> Result<WgpuRenderer, zgui::render::GpuUnavailable> {
+    let size = target.size;
+    let mut inner = graphics.renderer_supplied(target, vec![texture.clone()])?;
+    // Outlined text (a painted name) and complex icons are drawn by this, and
+    // are silently blank without it.
+    zgui_render_vector_vello::attach(&mut inner, size);
+    Ok(inner)
 }
 
 impl UiRenderer {
@@ -132,10 +161,6 @@ impl UiRenderer {
             "libplacebo refused to create the handover semaphore"
         );
 
-        // A white texel for monochrome overlay parts: the diagnostics square,
-        // and the fill that shows where the frame is not covered at all.
-        let nits_mask = Some(placebo.create_flat(1, 1, [255, 255, 255, 255])?);
-
         Ok(Self {
             inner,
             chain: Some(chain),
@@ -148,7 +173,6 @@ impl UiRenderer {
             gpu,
             width,
             height,
-            nits_mask,
             video,
             video_rect,
             #[cfg(video_backend)]
@@ -160,73 +184,19 @@ impl UiRenderer {
             #[cfg(video_backend)]
             retired: Vec::new(),
             #[cfg(video_backend)]
-            #[cfg(video_backend)]
             last_import_warn: None,
         })
     }
 
-    /// The peak an sRGB overlay's white (1.0) sits at, in nits, as
-    /// declared in its color space metadata.
-    ///
-    /// Only on an HDR target is that the display's SDR white level: the
-    /// absolute scaling Windows applies when it encodes SDR content
-    /// into PQ (`pq(lin * sdrWhite)` in the dx12-swapchain demo). On an
-    /// SDR target the peak must stay unspecified so libplacebo infers
-    /// nominal SDR white (1.0) — declaring 480 nits there makes the
-    /// overlay a 2.36x-over-range HDR signal and the default spline
-    /// tone mapping compresses it into the SDR range, shifting the
-    /// gamma of the whole interface vs. the same content presented
-    /// through an SDR container (measured on Windows: HDR-on matched
-    /// Chrome, HDR-off did not).
-    fn overlay_white(chain: &Chain) -> f32 {
-        if chain.hdr() { chain.sdr_white() } else { 0.0 }
-    }
-
-    /// The SDR color space, for parts that are plain interface colors.
-    fn srgb_space(chain: &Chain) -> pl::pl_color_space {
-        let white = Self::overlay_white(chain);
-        pl::pl_color_space {
-            primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
-            transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
-            hdr: pl::pl_hdr_metadata {
-                max_luma: white,
-                max_cll: white,
-                ..Default::default()
-            },
-        }
-    }
-
-    /// What the diagnostics square should be, in the presentation's own
-    /// encoding: the signal for the output's peak on HDR, plain white on SDR.
-    fn nits_square(chain: &Chain) -> (f32, pl::pl_color_space) {
-        let white = chain.sdr_white();
-        if chain.hdr() {
-            let peak = chain.peak().max(white);
-            return (
-                crate::hdr::pq_signal(peak),
-                pl::pl_color_space {
-                    primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_2020,
-                    transfer: pl::pl_color_transfer::PL_COLOR_TRC_PQ,
-                    hdr: pl::pl_hdr_metadata {
-                        max_luma: peak,
-                        max_cll: peak,
-                        ..Default::default()
-                    },
-                },
-            );
-        }
-        (
-            1.0,
-            pl::pl_color_space {
-                primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
-                transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
-                ..Default::default()
-            },
-        )
-    }
-
     /// The interface overlay, in ZGUI's sRGB space.
     fn ui_overlay(&self, parts: &[pl::pl_overlay_part]) -> pl::pl_overlay {
+        // The nits white (1.0) sits at. An SDR target leaves it unspecified,
+        // for libplacebo to infer nominal white: anything declared there makes
+        // the interface over-range, and tone mapping shifts its gamma.
+        let white = match &self.chain {
+            Some(chain) if chain.hdr() => crate::chain::sdr_white(),
+            _ => 0.0,
+        };
         pl::pl_overlay {
             tex: self.ui,
             mode: pl::pl_overlay_mode::PL_OVERLAY_NORMAL,
@@ -234,21 +204,15 @@ impl UiRenderer {
             repr: pl::pl_color_repr {
                 sys: pl::pl_color_system::PL_COLOR_SYSTEM_RGB,
                 levels: pl::pl_color_levels::PL_COLOR_LEVELS_FULL,
-                // SIPHON_UI_OPAQUE: ignore the interface's alpha, to tell a
-                // transparent region from one no part covers.
-                alpha: if std::env::var_os("SIPHON_UI_OPAQUE").is_some() {
-                    pl::pl_alpha_mode::PL_ALPHA_NONE
-                } else {
-                    pl::pl_alpha_mode::PL_ALPHA_PREMULTIPLIED
-                },
+                alpha: pl::pl_alpha_mode::PL_ALPHA_PREMULTIPLIED,
                 ..Default::default()
             },
             color: pl::pl_color_space {
                 primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
                 transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
                 hdr: pl::pl_hdr_metadata {
-                    max_luma: self.chain.as_ref().map_or(0.0, Self::overlay_white),
-                    max_cll: self.chain.as_ref().map_or(0.0, Self::overlay_white),
+                    max_luma: white,
+                    max_cll: white,
                     ..Default::default()
                 },
             },
@@ -297,69 +261,6 @@ impl UiRenderer {
         self.gpu.queue().submit(Some(encoder.finish()));
     }
 
-    /// Looks for the diagnostics fill in the frame and, if it is there,
-    /// writes the frame and the geometry that produced it.
-    ///
-    /// Magenta is a color the interface never contains, so a pixel of it can
-    /// only be the underlay showing through. That means the frame is on disk
-    /// the moment it happens, instead of being caught by inference.
-    fn catch_band(&self, target: &pl::pl_frame) {
-        let texture = target.planes[0].texture;
-        if texture.is_null() {
-            return;
-        }
-        // SAFETY: the frame names a live texture of this GPU.
-        let (width, height) = unsafe { ((*texture).params.w, (*texture).params.h) };
-        let (Ok(width), Ok(height)) = (usize::try_from(width), usize::try_from(height)) else {
-            return;
-        };
-        let Some(count) = width.checked_mul(height) else {
-            return;
-        };
-        let mut buffer = vec![0u32; count];
-        let params = pl::pl_tex_transfer_params {
-            tex: texture,
-            rc: pl::pl_rect3d {
-                x0: 0,
-                y0: 0,
-                z0: 0,
-                x1: width as std::os::raw::c_int,
-                y1: height as std::os::raw::c_int,
-                z1: 1,
-            },
-            ptr: buffer.as_mut_ptr().cast(),
-            ..Default::default()
-        };
-        // SAFETY: the buffer holds exactly width*height four-byte texels.
-        if !unsafe { pl::pl_tex_download(self.placebo.gpu(), &params) } {
-            return;
-        }
-        // 10-bit: magenta is (1023, 0, 1023).
-        let mut band = None;
-        for y in 0..height {
-            let row = &buffer[y * width..(y + 1) * width];
-            if row.iter().any(|texel| {
-                texel & 0x3ff > 1000 && (texel >> 10) & 0x3ff < 20 && (texel >> 20) & 0x3ff > 1000
-            }) {
-                band = Some(y);
-                break;
-            }
-        }
-        let Some(first) = band else {
-            return;
-        };
-        eprintln!(
-            "band: frame {width}x{height} ui {}x{} first row {first}",
-            self.width, self.height
-        );
-        let path = std::env::temp_dir().join("siphon-band.bmp");
-        if let Err(error) = write_bmp(&path, &buffer, width, height) {
-            eprintln!("band: could not write {}: {error}", path.display());
-        } else {
-            eprintln!("band: wrote {}", path.display());
-        }
-    }
-
     /// Copies the interface's previous pixels into a freshly created texture.
     ///
     /// The overlap is 1:1 from the top-left, which is where the interface is
@@ -406,23 +307,7 @@ impl UiRenderer {
         // fails returns with the interface this renderer already had, where
         // destroying it first would leave the frame that follows drawing
         // through a texture libplacebo has freed.
-        let ui_texture = self.gpu.device().create_texture(&wgpu::TextureDescriptor {
-            label: Some("siphon.ui"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Bgra8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC
-                | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
+        let ui_texture = ui_texture(&self.gpu, width, height);
         // A supplied texture is copied into by damage only and otherwise keeps
         // what it holds, so a fresh one has to start as the frame that was on
         // screen, not as a blank: the rows ZGUI is not owed this frame would
@@ -436,10 +321,7 @@ impl UiRenderer {
                 return;
             }
         };
-        let mut inner = match self
-            .graphics
-            .renderer_supplied(target, vec![ui_texture.clone()])
-        {
+        let mut inner = match compose_renderer(&self.graphics, target, &ui_texture) {
             Ok(inner) => inner,
             Err(error) => {
                 tracing::warn!(target: "ui", "ZGUI: resize renderer failed: {error}");
@@ -477,7 +359,7 @@ impl UiRenderer {
     }
 
     /// Prepares every visible tile's mapped video frame for this present:
-    /// maps each slot's newest frame when it changed, unmapping the
+    /// maps the next frame queued in each slot, unmapping the
     /// previous one only after the GPU has finished with it (the map's
     /// textures alias the frame's surfaces). A failed import retries on
     /// the next frame (refusals are transient at a low rate; the warning
@@ -540,25 +422,23 @@ impl UiRenderer {
             }
             // One queued frame per draw, oldest first: the queue absorbs
             // put bursts instead of the slot overwriting them unseen.
-            let after = self.mapped.get(key).map(|mapped| mapped.pts_ms);
-            let Some(current) = slot.pop_newer_than(after) else {
+            let Some(current) = slot.pop() else {
                 continue;
             };
-            self.retire_key(key);
-            let current_pts = current.pts_ms;
             match self.mapper.map(&self.placebo, &current.frame) {
                 Ok(pl_frame) => {
+                    self.retire_key(key);
                     self.mapped.insert(
                         key.clone(),
                         MappedVideo {
                             frame: current.frame,
                             pl_frame,
-                            pts_ms: current_pts,
                         },
                     );
                     slot.note_presented();
                 }
                 Err(failure) => {
+                    // The picture already mapped stays up until the retry.
                     slot.put_front(current);
                     let now = Instant::now();
                     let stale = self
@@ -610,14 +490,13 @@ impl UiRenderer {
     )]
     #[cfg_attr(not(video_backend), allow(clippy::needless_pass_by_ref_mut))]
     fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
-        // Before the chain borrow below: replacing the mapped frame
-        // finishes the GPU and unmaps, which needs `&mut self`.
+        // Before the chain borrow below: this needs `&mut self`.
         #[cfg(video_backend)]
         self.update_mapped_all();
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
-        let Some(acquired) = chain.begin((self.width, self.height)) else {
+        let Some(acquired) = chain.begin() else {
             return outcome;
         };
         let (width, height) = (acquired.width, acquired.height);
@@ -628,6 +507,12 @@ impl UiRenderer {
         )]
         let (ui_width_f, ui_height_f) = (self.width as f32, self.height as f32);
         let mut target = acquired.frame;
+        let full = pl::pl_rect2df {
+            x0: 0.0,
+            y0: 0.0,
+            x1: ui_width_f,
+            y1: ui_height_f,
+        };
 
         // Per-tile video passes: each mapped frame letterboxed into its
         // tile's rect. Collected here because both the hole-punch below
@@ -644,7 +529,7 @@ impl UiRenderer {
                 x1: 0.0,
                 y1: 0.0,
             };
-            let mut passes = [(zero, pl::pl_frame::default()); 9];
+            let mut passes = [(zero, pl::pl_frame::default()); MAX_PASSES];
             let mut n = 0;
             for (key, mapped) in &self.mapped {
                 if n >= passes.len() {
@@ -663,333 +548,15 @@ impl UiRenderer {
         #[cfg(not(video_backend))]
         let (passes, pass_count): ([(pl::pl_rect2df, pl::pl_frame); 0], usize) = ([], 0);
 
-        // The canvas is larger than the UI whenever a drag is growing the
-        // window. Extending the UI's own edge texels over the rest means the
-        // area a frame exposes is the page background already, not black.
-        let (width_f, height_f) = (width as f32, height as f32);
-        let full = pl::pl_overlay_part {
-            src: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: ui_width_f,
-                y1: ui_height_f,
-            },
-            dst: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: ui_width_f,
-                y1: ui_height_f,
-            },
-            color: [1.0, 1.0, 1.0, 1.0],
-        };
-        let mut parts = [full; 4];
-        let mut count = 1;
-        if width_f > ui_width_f {
-            parts[count] = pl::pl_overlay_part {
-                src: pl::pl_rect2df {
-                    x0: ui_width_f - 1.0,
-                    y0: 0.0,
-                    x1: ui_width_f,
-                    y1: ui_height_f,
-                },
-                dst: pl::pl_rect2df {
-                    x0: ui_width_f,
-                    y0: 0.0,
-                    x1: width_f,
-                    y1: ui_height_f,
-                },
-                color: [1.0, 1.0, 1.0, 1.0],
-            };
-            count += 1;
-        }
-        if height_f > ui_height_f {
-            parts[count] = pl::pl_overlay_part {
-                src: pl::pl_rect2df {
-                    x0: 0.0,
-                    y0: ui_height_f - 1.0,
-                    x1: ui_width_f,
-                    y1: ui_height_f,
-                },
-                dst: pl::pl_rect2df {
-                    x0: 0.0,
-                    y0: ui_height_f,
-                    x1: ui_width_f,
-                    y1: height_f,
-                },
-                color: [1.0, 1.0, 1.0, 1.0],
-            };
-            count += 1;
-        }
-        if width_f > ui_width_f && height_f > ui_height_f {
-            parts[count] = pl::pl_overlay_part {
-                src: pl::pl_rect2df {
-                    x0: ui_width_f - 1.0,
-                    y0: ui_height_f - 1.0,
-                    x1: ui_width_f,
-                    y1: ui_height_f,
-                },
-                dst: pl::pl_rect2df {
-                    x0: ui_width_f,
-                    y0: ui_height_f,
-                    x1: width_f,
-                    y1: height_f,
-                },
-                color: [1.0, 1.0, 1.0, 1.0],
-            };
-            count += 1;
-        }
-        // SIPHON_UI_CONST: draw the interface as one flat color instead of the
-        // texture. A band that survives this is not the texture's content.
-        let mut flat = [pl::pl_overlay_part {
-            src: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 1.0,
-                y1: 1.0,
-            },
-            dst: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: width_f,
-                y1: height_f,
-            },
-            color: [0.5, 0.5, 0.5, 1.0],
-        }];
-        // The flat color steps every frame, so a band of *stale* content shows
-        // as a different shade while a band of *missing* content stays magenta.
-        if std::env::var_os("SIPHON_UI_CONST").is_some() {
-            static STEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            let step = STEP.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 16;
-            #[allow(clippy::cast_precision_loss, reason = "sixteen steps")]
-            let level = (step as f32).mul_add(0.6 / 16.0, 0.2);
-            flat[0].color = [level, level, level, 1.0];
-        }
-        // Function-scoped like `parts`/`flat` above: the overlay struct
-        // only borrows these, and `placebo.render` reads them later in
-        // this same call — a block-scoped strips array would dangle.
-        #[cfg(video_backend)]
-        let mut hole_parts = [full; 40];
-        let overlay = if std::env::var_os("SIPHON_UI_CONST").is_some()
-            && let Some(mask) = self.nits_mask
-        {
-            pl::pl_overlay {
-                tex: mask,
-                mode: pl::pl_overlay_mode::PL_OVERLAY_MONOCHROME,
-                coords: pl::pl_overlay_coords::PL_OVERLAY_COORDS_DST_FRAME,
-                repr: pl::pl_color_repr {
-                    sys: pl::pl_color_system::PL_COLOR_SYSTEM_RGB,
-                    levels: pl::pl_color_levels::PL_COLOR_LEVELS_FULL,
-                    alpha: pl::pl_alpha_mode::PL_ALPHA_PREMULTIPLIED,
-                    ..Default::default()
-                },
-                color: Self::srgb_space(chain),
-                parts: flat.as_ptr(),
-                num_parts: 1,
-            }
-        } else {
-            // The decoded-video hole: the interface texture paints opaque
-            // backgrounds all the way up to `:root`, so no CSS transparency
-            // on the tile can reveal the underlay. When a frame is mapped,
-            // split the one full-window part into strips around the
-            // letterboxed crop instead (the drag-extension parts above
-            // keep the plain overlay — no hole while resizing).
-            #[cfg(video_backend)]
-            {
-                if count == 1 && pass_count > 0 {
-                    // Subtract every tile's crop from the full-window
-                    // part (rectangle subtraction, bands per part).
-                    let strip = |r: &pl::pl_rect2df| pl::pl_overlay_part {
-                        src: *r,
-                        dst: *r,
-                        color: [1.0, 1.0, 1.0, 1.0],
-                    };
-                    let full_rect = pl::pl_rect2df {
-                        x0: 0.0,
-                        y0: 0.0,
-                        x1: ui_width_f,
-                        y1: ui_height_f,
-                    };
-                    let mut acc = [strip(&full_rect); 40];
-                    let mut n_acc = 1;
-                    let mut tmp = [strip(&full_rect); 40];
-                    for (crop, _) in &passes[..pass_count] {
-                        let mut m = 0;
-                        for part in &acc[..n_acc] {
-                            let p = part.dst;
-                            let ix0 = p.x0.max(crop.x0);
-                            let iy0 = p.y0.max(crop.y0);
-                            let ix1 = p.x1.min(crop.x1);
-                            let iy1 = p.y1.min(crop.y1);
-                            if ix0 >= ix1 || iy0 >= iy1 {
-                                if m < tmp.len() {
-                                    tmp[m] = *part;
-                                    m += 1;
-                                }
-                                continue;
-                            }
-                            let bands = [
-                                pl::pl_rect2df {
-                                    x0: p.x0,
-                                    y0: p.y0,
-                                    x1: p.x1,
-                                    y1: iy0,
-                                },
-                                pl::pl_rect2df {
-                                    x0: p.x0,
-                                    y0: iy1,
-                                    x1: p.x1,
-                                    y1: p.y1,
-                                },
-                                pl::pl_rect2df {
-                                    x0: p.x0,
-                                    y0: iy0,
-                                    x1: ix0,
-                                    y1: iy1,
-                                },
-                                pl::pl_rect2df {
-                                    x0: ix1,
-                                    y0: iy0,
-                                    x1: p.x1,
-                                    y1: iy1,
-                                },
-                            ];
-                            for band in &bands {
-                                if band.x1 > band.x0 && band.y1 > band.y0 && m < tmp.len() {
-                                    tmp[m] = strip(band);
-                                    m += 1;
-                                }
-                            }
-                        }
-                        acc = tmp;
-                        n_acc = m;
-                        if n_acc == 0 {
-                            break;
-                        }
-                    }
-                    hole_parts[..n_acc].copy_from_slice(&acc[..n_acc]);
-                    self.ui_overlay(&hole_parts[..n_acc])
-                } else {
-                    self.ui_overlay(&parts[..count])
-                }
-            }
-            #[cfg(not(video_backend))]
-            {
-                self.ui_overlay(&parts[..count])
-            }
-        };
-        let mut overlays = [overlay; 4];
-        let mut overlay_count = 0;
-        let fill_part = [pl::pl_overlay_part {
-            src: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 1.0,
-                y1: 1.0,
-            },
-            dst: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: width_f,
-                y1: height_f,
-            },
-            color: [1.0, 0.0, 1.0, 1.0],
-        }];
-        // SIPHON_DEBUG_FILL: magenta under everything, so a region the overlay
-        // parts do not cover is magenta rather than the pass's black clear.
-        if std::env::var_os("SIPHON_DEBUG_FILL").is_some()
-            && let Some(mask) = self.nits_mask
-        {
-            {
-                overlays[0] = pl::pl_overlay {
-                    tex: mask,
-                    mode: pl::pl_overlay_mode::PL_OVERLAY_MONOCHROME,
-                    coords: pl::pl_overlay_coords::PL_OVERLAY_COORDS_DST_FRAME,
-                    repr: pl::pl_color_repr {
-                        sys: pl::pl_color_system::PL_COLOR_SYSTEM_RGB,
-                        levels: pl::pl_color_levels::PL_COLOR_LEVELS_FULL,
-                        alpha: pl::pl_alpha_mode::PL_ALPHA_PREMULTIPLIED,
-                        ..Default::default()
-                    },
-                    color: Self::srgb_space(chain),
-                    parts: fill_part.as_ptr(),
-                    num_parts: 1,
-                };
-                overlay_count = 1;
-            }
-        }
-        // SIPHON_UI_NONE: the underlay alone, a frame of one color.
-        if std::env::var_os("SIPHON_UI_NONE").is_none() {
-            overlays[overlay_count] = overlay;
-            overlay_count += 1;
-        }
-        // SIPHON_UI_TWICE: the same overlay a second time. A band that survives
-        // is not a single pass going missing.
-        if std::env::var_os("SIPHON_UI_TWICE").is_some() && overlay_count < overlays.len() {
-            overlays[overlay_count] = overlays[overlay_count - 1];
-            overlay_count += 1;
-        }
-        let mut nits_part = [pl::pl_overlay_part {
-            src: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 1.0,
-                y1: 1.0,
-            },
-            dst: pl::pl_rect2df {
-                x0: 0.0,
-                y0: 0.0,
-                x1: 0.0,
-                y1: 0.0,
-            },
-            color: [0.0; 4],
-        }];
-        // SIPHON_NITS_SQUARE: the 64 px diagnostic square in the top-right
-        // corner, drawn at the output's peak so a capture can be measured. It
-        // is a measurement overlay, not part of the interface, so it is only
-        // drawn when asked for.
-        if std::env::var_os("SIPHON_NITS_SQUARE").is_some()
-            && let Some(mask) = self.nits_mask
-        {
-            {
-                let (signal, space) = Self::nits_square(chain);
-                let side = 64.0_f32;
-                let inset = 24.0_f32;
-                let right = ui_width_f - inset;
-                let top = inset;
-                nits_part[0].dst = pl::pl_rect2df {
-                    x0: (right - side).max(0.0),
-                    y0: top,
-                    x1: right.max(side),
-                    y1: top + side,
-                };
-                // Premultiplied alpha: the part's color is its own mask value.
-                nits_part[0].color = [signal, signal, signal, 1.0];
-                overlays[overlay_count] = pl::pl_overlay {
-                    tex: mask,
-                    mode: pl::pl_overlay_mode::PL_OVERLAY_MONOCHROME,
-                    coords: pl::pl_overlay_coords::PL_OVERLAY_COORDS_DST_FRAME,
-                    repr: pl::pl_color_repr {
-                        sys: pl::pl_color_system::PL_COLOR_SYSTEM_RGB,
-                        levels: pl::pl_color_levels::PL_COLOR_LEVELS_FULL,
-                        alpha: pl::pl_alpha_mode::PL_ALPHA_PREMULTIPLIED,
-                        ..Default::default()
-                    },
-                    color: space,
-                    parts: nits_part.as_ptr(),
-                    num_parts: 1,
-                };
-                overlay_count += 1;
-            }
-        }
-        target.overlays = overlays.as_ptr();
-        target.num_overlays = i32::try_from(overlay_count).unwrap_or(0);
-
-        // The decoded frame underlay (mapped at the top of `present`):
-        // the Watch surface's rect letterboxes the target crop; the UI
-        // overlay above is window-sized either way, transparent over
-        // the surface.
-        // Per-tile video passes below set `target.crop` per pass; the
-        // final overlay pass restores the swapchain frame's own crop.
+        // The interface paints opaque backgrounds all the way up to `:root`,
+        // so no CSS transparency on a tile can reveal the video under it. Leave
+        // every letterboxed crop out of the overlay instead.
+        let mut parts = [overlay_part(full); MAX_PARTS];
+        let count = cut_holes(
+            &mut parts,
+            passes[..pass_count].iter().map(|(crop, _)| crop),
+        );
+        let overlay = self.ui_overlay(&parts[..count]);
 
         // ZGUI just finished a pass into the interface texture, so it is in
         // `COLOR_ATTACHMENT_OPTIMAL`; hand it to libplacebo and take it back.
@@ -997,41 +564,27 @@ impl UiRenderer {
             self.ui,
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         );
-        // SIPHON_BLIT: a plain copy of the interface texture instead of the
-        // overlay render — is any of this coming from libplacebo's overlay path?
-        if std::env::var_os("SIPHON_BLIT").is_some() {
-            self.placebo.blit(self.ui, target.planes[0].texture);
-            self.placebo.finish();
-        } else {
-            // Video passes first (no overlays), then the interface
-            // overlay pass over the hole-punched parts. Libplacebo clears
-            // a cropped target on every call and the null-image overlay
-            // pass clears unconditionally, so exactly one pass may clear:
-            // the first video pass when there is one, else the overlay
-            // pass (every later pass skips clearing — measured black
-            // tiles when they did not).
-            let saved_crop = target.crop;
-            let saved_overlays = target.overlays;
-            let saved_num = target.num_overlays;
-            target.overlays = std::ptr::null();
-            target.num_overlays = 0;
-            let mut rendered = true;
-            for (index, (crop, frame)) in passes[..pass_count].iter().enumerate() {
-                target.crop = *crop;
-                if !self.placebo.render(Some(frame), &target, index > 0) {
-                    rendered = false;
-                }
-            }
-            target.crop = saved_crop;
-            target.overlays = saved_overlays;
-            target.num_overlays = saved_num;
-            if !self.placebo.render(None, &target, pass_count > 0) {
-                rendered = false;
-            }
-            if !rendered {
-                tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
-                eprintln!("libplacebo: render failed for {width}x{height}");
-            }
+        // Video passes first (no overlays), then the interface overlay pass
+        // over the parts that leave them visible. Libplacebo clears
+        // a cropped target on every call and the null-image overlay
+        // pass clears unconditionally, so exactly one pass may clear:
+        // the first video pass when there is one, else the overlay
+        // pass (every later pass skips clearing — measured black
+        // tiles when they did not).
+        let window_crop = target.crop;
+        target.overlays = std::ptr::null();
+        target.num_overlays = 0;
+        let mut rendered = true;
+        for (index, (crop, frame)) in passes[..pass_count].iter().enumerate() {
+            target.crop = *crop;
+            rendered &= self.placebo.render(Some(frame), &target, index > 0);
+        }
+        target.crop = window_crop;
+        target.overlays = &raw const overlay;
+        target.num_overlays = 1;
+        rendered &= self.placebo.render(None, &target, pass_count > 0);
+        if !rendered {
+            tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
         }
 
         let value = self.handover_value.get() + 1;
@@ -1044,7 +597,9 @@ impl UiRenderer {
                 value,
             },
         );
-        if !held {
+        if held {
+            self.placebo.stage_wait(&self.gpu, self.handover, value);
+        } else {
             tracing::warn!(target: "ui", "libplacebo: failed to take the interface texture back");
         }
 
@@ -1053,11 +608,7 @@ impl UiRenderer {
             .inner
             .target()
             .map_or(1.0, |target| f64::from(target.scale.get()));
-        if std::env::var_os("SIPHON_CATCH_BANDS").is_some() {
-            self.catch_band(&target);
-        }
         if !chain.end(width, height, scale) {
-            chain.present_failed();
             return outcome;
         }
         // The frame reached the screen through this chain, whatever the
@@ -1081,41 +632,71 @@ impl UiRenderer {
     }
 }
 
-/// Writes a packed 10-bit frame as a 32-bit BMP, for the band trap.
-fn write_bmp(
-    path: &std::path::Path,
-    frame: &[u32],
-    width: usize,
-    height: usize,
-) -> std::io::Result<()> {
-    let row = width * 4;
-    let size = 54 + row * height;
-    let mut out = Vec::with_capacity(size);
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&u32::try_from(size).unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&i32::try_from(width).unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&i32::try_from(height).unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&1u16.to_le_bytes());
-    out.extend_from_slice(&32u16.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&u32::try_from(row * height).unwrap_or(0).to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&2835u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    for y in (0..height).rev() {
-        for x in 0..width {
-            let texel = frame[y * width + x];
-            let red = (texel & 0x3ff) >> 2;
-            let green = ((texel >> 10) & 0x3ff) >> 2;
-            let blue = ((texel >> 20) & 0x3ff) >> 2;
-            out.extend_from_slice(&[blue as u8, green as u8, red as u8, 255]);
-        }
+/// Most video passes one frame draws: every tile of a full wall.
+#[cfg(video_backend)]
+const MAX_PASSES: usize = 9;
+
+/// Most parts the interface can be cut into. A hole turns one part into at
+/// most four, and every other part it crosses into fewer: far below this for
+/// the nine disjoint tiles of a wall.
+const MAX_PARTS: usize = 40;
+
+/// One part of the interface, drawn where it was composed.
+const fn overlay_part(area: pl::pl_rect2df) -> pl::pl_overlay_part {
+    pl::pl_overlay_part {
+        src: area,
+        dst: area,
+        color: [1.0, 1.0, 1.0, 1.0],
     }
-    std::fs::write(path, out)
+}
+
+/// Splits the full-window part in `parts[0]` around `holes`, and returns how
+/// many parts that takes.
+fn cut_holes<'a>(
+    parts: &mut [pl::pl_overlay_part; MAX_PARTS],
+    holes: impl Iterator<Item = &'a pl::pl_rect2df>,
+) -> usize {
+    let mut count = 1;
+    for hole in holes {
+        let before = *parts;
+        let mut kept = 0;
+        for part in &before[..count] {
+            let area = part.dst;
+            let x0 = area.x0.max(hole.x0);
+            let y0 = area.y0.max(hole.y0);
+            let x1 = area.x1.min(hole.x1);
+            let y1 = area.y1.min(hole.y1);
+            let bands = if x0 >= x1 || y0 >= y1 {
+                [Some(area), None, None, None]
+            } else {
+                // Above, below, left and right of the hole.
+                [
+                    Some(pl::pl_rect2df { y1: y0, ..area }),
+                    Some(pl::pl_rect2df { y0: y1, ..area }),
+                    Some(pl::pl_rect2df {
+                        y0,
+                        x1: x0,
+                        y1,
+                        ..area
+                    }),
+                    Some(pl::pl_rect2df {
+                        x0: x1,
+                        y0,
+                        y1,
+                        ..area
+                    }),
+                ]
+            };
+            for band in bands.into_iter().flatten() {
+                if band.x1 > band.x0 && band.y1 > band.y0 && kept < parts.len() {
+                    parts[kept] = overlay_part(band);
+                    kept += 1;
+                }
+            }
+        }
+        count = kept;
+    }
+    count
 }
 
 /// Letterboxes a `video_width`×`video_height` image into `area`
@@ -1153,12 +734,9 @@ impl Drop for UiRenderer {
             }
             self.mapper.destroy(&self.placebo);
         }
-        if let Some(mask) = self.nits_mask.take() {
-            let mut mask = mask;
-            self.placebo.destroy_texture(&mut mask);
-        }
         self.placebo.destroy_texture(&mut self.ui);
-        self.placebo.destroy_semaphore(&mut self.handover);
+        self.placebo
+            .destroy_semaphore(&self.gpu, &mut self.handover);
     }
 }
 
@@ -1268,7 +846,7 @@ impl Renderer for UiRenderer {
 
 #[cfg(all(test, video_backend))]
 mod tests {
-    use super::fit_rect;
+    use super::*;
 
     #[test]
     fn letterboxing_centers_and_preserves_aspect() {
@@ -1290,5 +868,29 @@ mod tests {
             (rect.x0, rect.y0, rect.x1, rect.y1),
             (5.0, 5.0, 1285.0, 725.0)
         );
+    }
+
+    #[test]
+    fn holes_leave_the_rest_of_the_interface() {
+        let rect = |x0: u8, y0: u8, x1: u8, y1: u8| {
+            let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(f32::from);
+            pl::pl_rect2df { x0, y0, x1, y1 }
+        };
+        // A full wall of nine tiles, each a pixel short of its neighbours.
+        let tiles: Vec<_> = (0..9)
+            .map(|tile| (tile % 3 * 30, tile / 3 * 30))
+            .map(|(x, y)| rect(x + 1, y + 1, x + 29, y + 29))
+            .collect();
+        let mut parts = [overlay_part(rect(0, 0, 100, 90)); MAX_PARTS];
+        let count = cut_holes(&mut parts, tiles.iter());
+        let covers = |area: &pl::pl_rect2df, x: f32, y: f32| {
+            (area.x0..area.x1).contains(&x) && (area.y0..area.y1).contains(&y)
+        };
+        for (x, y) in (0..90u8).flat_map(|y| (0..100u8).map(move |x| (x, y))) {
+            let (x, y) = (f32::from(x) + 0.5, f32::from(y) + 0.5);
+            let drawn = parts[..count].iter().filter(|part| covers(&part.dst, x, y));
+            let hole = tiles.iter().any(|tile| covers(tile, x, y));
+            assert_eq!(drawn.count(), usize::from(!hole), "at {x}, {y}");
+        }
     }
 }

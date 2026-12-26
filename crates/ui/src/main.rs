@@ -30,7 +30,6 @@ mod decode;
 mod emote;
 mod format;
 mod gpu;
-mod hdr;
 #[cfg(windows)]
 mod interop;
 mod matcher;
