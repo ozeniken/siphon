@@ -276,6 +276,14 @@ pub const SCHEDULER_BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// counts as over. Long enough to ride out an edge that briefly lost it.
 pub const PLAYLIST_GONE_AFTER: Duration = Duration::from_secs(30);
 
+/// How long after its playlist ended a broadcast that the master still names is
+/// taken for the old one. Longer than a recording goes on asking.
+pub const BROADCAST_ENDED_FOR: Duration = Duration::from_secs(90);
+/// How often, and how many times, a recording asks again for a channel whose
+/// master is not ready: it names the broadcast that ended, or has no video yet.
+pub const RESOLVE_RETRY: Duration = Duration::from_secs(5);
+pub const RESOLVE_ATTEMPTS: u32 = 12;
+
 /// How long a Hermes connection may take to say `welcome`.
 pub const HERMES_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 /// Missed keepalives before the socket is considered dead.

@@ -35,6 +35,7 @@ pub use crate::arena::ArenaSet;
 use crate::arena::SlotMut;
 pub use crate::arena::SlotRef;
 pub use crate::arena::SlotView;
+use crate::constants::DVR_SLOTS_MAX;
 use crate::constants::SEGMENT_SLOTS_MAX;
 
 /// The consumers a publish must wake.
@@ -124,6 +125,25 @@ impl Spool {
         };
 
         Ok((writer, reader))
+    }
+
+    /// A complete spool that holds `bytes`, for data that is already here.
+    pub fn filled(
+        arena: &Rc<ArenaSet>,
+        wakes: &Rc<WakeSet>,
+        bytes: &[u8],
+    ) -> Result<Reader, ArenaFull> {
+        let (mut writer, reader) = Self::open_with_cap(arena, wakes, DVR_SLOTS_MAX)?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let tail = writer.tail()?;
+            let (head, after) = rest.split_at(tail.len().min(rest.len()));
+            tail[..head.len()].copy_from_slice(head);
+            writer.commit(head.len());
+            rest = after;
+        }
+        writer.finish();
+        Ok(reader)
     }
 }
 

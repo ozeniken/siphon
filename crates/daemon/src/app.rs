@@ -1272,7 +1272,7 @@ impl App {
                     self.bus.publish(Update::ChannelUpsert(Box::new(view)));
                 }
             }
-            JobDone::Registry(job) => self.registry.apply(job).await,
+            JobDone::Registry(job) => self.registry.apply(job),
             JobDone::ChatConnectFinished(generation, outcome) => {
                 self.complete_chat_connect(generation, *outcome);
             }
@@ -1547,7 +1547,7 @@ impl App {
         // A fresh lane needs a producer; so does one re-opened at an absolute
         // position, because where it starts moved.
         if opened || point.is_some() {
-            let Some(runtime) = runtime.or_else(|| self.registry.stream(&key)) else {
+            let Some(runtime) = runtime.or_else(|| self.registry.runtime(&key)) else {
                 conn.lanes.remove(&key);
                 self.registry.detach(&key);
                 return Err(RpcError::Failed(
@@ -1722,7 +1722,7 @@ impl App {
         if !conn.lanes.begin_at(key, start, live_edge_ms, now) {
             return Err(RpcError::NotFound);
         }
-        let Some(runtime) = self.registry.stream(key) else {
+        let Some(runtime) = self.registry.runtime(key) else {
             return Err(RpcError::Failed(
                 "the pipeline stopped before the seek could be served".to_owned(),
             ));
