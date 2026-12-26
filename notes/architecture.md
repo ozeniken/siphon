@@ -71,9 +71,8 @@ append a second copy onto the same segment.
 
 The stream registry behind `daemon` mode; `daemon-mode.md` has the lifecycle,
 URI and resolver, and `daemon-one-loop.md` the current design. In short: one
-global `Client`, `ArenaSet` and downloader queue; `(login, quality)` maps to a
-`Stream`; DESCRIBE resolves the channel, picks the variant and attaches the media
-engine. There is no stream cap and no eviction: the arena bounds memory, and a
+global `Client`, `ArenaSet` and downloader queue; a pipeline serves one quality of
+one broadcast, and lanes and the disk recorder are its consumers. There is no stream cap and no eviction: the arena bounds memory, and a
 missing slot fails one segment (`ArenaFull`) instead of aborting.
 
 A followed channel is one row with `record: bool`, `stopped: Option<broadcast

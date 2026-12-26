@@ -259,6 +259,15 @@ impl PlaylistWindow {
     }
 }
 
+/// Why a scheduler returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// The playlist ended: the broadcast is over.
+    Ended,
+    /// The pipeline was dropped.
+    Stopped,
+}
+
 pub struct StreamScheduler {
     client: Rc<Client>,
     arena: Rc<ArenaSet>,
@@ -350,7 +359,7 @@ impl StreamScheduler {
         self
     }
 
-    pub async fn main(mut self) {
+    pub async fn main(mut self) -> Exit {
         use crate::constants::PLAYLIST_GONE_AFTER;
         use crate::constants::SCHEDULER_BACKOFF_MAX as MAX_BACKOFF;
         use crate::constants::SCHEDULER_BACKOFF_MIN as MIN_BACKOFF;
@@ -375,11 +384,11 @@ impl StreamScheduler {
                     }
                     if error.is_inner::<Offline>() {
                         info!("stream ended");
-                        return;
+                        return Exit::Ended;
                     }
                     if error.is_inner::<Stopped>() {
                         info!("stream stopped: no consumers left");
-                        return;
+                        return Exit::Stopped;
                     }
 
                     if error
@@ -389,7 +398,7 @@ impl StreamScheduler {
                         let since = *gone_since.get_or_insert_with(Instant::now);
                         if since.elapsed() >= PLAYLIST_GONE_AFTER {
                             info!(%error, "stream ended without an end tag");
-                            return;
+                            return Exit::Ended;
                         }
                     } else {
                         gone_since = None;

@@ -961,15 +961,28 @@ mod tests {
             let response = client.request(Request::GetDisk(key.clone())).await.unwrap();
             assert!(matches!(response, Response::Disk(_)));
 
+            // Stopping the recording leaves the pipeline to the lane on it.
+            let response = client
+                .request(Request::StreamOpen {
+                    key: key.clone(),
+                    playback: StreamPlayback {
+                        position: PlaybackPosition::Live,
+                        rate: 1.0,
+                        buffer_ms: 30_000,
+                    },
+                })
+                .await
+                .expect("a lane opens over the pipe");
+            assert!(matches!(response, Response::Ack));
             let response = client
                 .request(Request::PipelineStop {
                     key: key.clone(),
-                    force: true,
+                    force: false,
                 })
                 .await
                 .unwrap();
             assert!(matches!(response, Response::Ack));
-            next_pipeline(events, 7, true).await;
+            next_pipeline(events, 7, false).await;
 
             // A one-shot recording is a pipeline, not a stored preference.
             let response = client
@@ -989,7 +1002,7 @@ mod tests {
             assert!(matches!(response, Response::Ack));
 
             let response = client
-                .request(Request::PipelineStop { key, force: false })
+                .request(Request::PipelineStop { key, force: true })
                 .await
                 .unwrap();
             assert!(matches!(response, Response::Ack));
