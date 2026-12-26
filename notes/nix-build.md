@@ -31,7 +31,7 @@ Linux, so that is the one host that can produce both.
 | Rust 1.100.0 and its Windows standard library | `rust-overlay` in `flake.lock`; the version is `rustVersion` in `flake.nix` |
 | Cargo dependencies, including the `zgui` git workspace | `Cargo.lock` + the `cargoHashes` table in `flake.nix` (crane's `outputHashes`) |
 | Chillax (the UI's brand face) | `nix/sources.nix`: `fetchzip` of Fontshare's endpoint, hashed over the unpacked tree because the zip is generated per request |
-| libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `LIBPLACEBO_REV` |
+| libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `libplaceboRev` |
 | shaderc's third-party checkouts | `nix/sources.nix`: a fixed-output derivation that runs `utils/git-sync-deps` once and records the tree |
 | Visual Studio 18 channel manifest | `nix/sources.nix`: `nix/vs-channel.json`, a copy of `aka.ms/vs/18/stable/channel`, which moves with each release |
 | MSVC CRT + Windows SDK payloads | `nix/sources.nix`: a fixed-output derivation around `xwin download`, pinned to SDK `10.0.28000` and toolset `14.52` |
@@ -216,8 +216,8 @@ uses the quick profile and cross artifacts land under
 `target/x86_64-pc-windows-msvc/`:
 
 ```sh
-nix develop .#windows -c cargo build --release -p siphon-ui
-nix develop            -c cargo run -p siphon-ui     # native UI
+nix develop .#windows -c cargo build --release --workspace --bin siphon
+nix develop            -c cargo run --workspace --bin siphon     # native UI
 ```
 
 A persistent `CARGO_TARGET_DIR` shared by builds would be the obvious
@@ -236,12 +236,20 @@ environment as the build and reuses its artifacts. Cargo keeps a dependency's
 `check` artifacts apart from its `build` ones, so `mkDeps` makes both: without
 the `check` pass the lint checked every dependency again on every run. It is one
 layer rather than one each because GitHub's cache budget is per repository, and
-a third entry would push the other two out. CI builds exactly those two;
-locally the same command works:
+a third entry would push the other two out.
+
+`linux-clippy-no-video` is the same lint without the `video` feature, which is
+what a plain `cargo build` compiles. `linux-tests` runs `cargo test --workspace`
+on the Linux layer. Cargo ignores `panic = "abort"` for a test harness, so the
+harness needs its dependencies compiled a third time, and the Linux layer holds
+those too (`tests = true`). Loopback sockets work in the sandbox; tests that need
+`captures/` print a skip line, so those still have to be run in a checkout that
+has the captures. CI builds all of these; locally the same command works:
 
 ```sh
 nix build .#windows-clippy
-nix build .#linux-clippy
+nix build .#linux-clippy .#linux-clippy-no-video
+nix build -L .#linux-tests
 ```
 
 They are packages as well as checks: `nix build` only inserts the system for
@@ -249,11 +257,11 @@ They are packages as well as checks: `nix build` only inserts the system for
 `.#checks.x86_64-linux.linux-clippy`, while `.#linux-clippy` resolves.
 
 `checks.<system>.format` is the cheap one: `nixfmt --check` over `flake.nix` and
-`nix/`, which is the formatter the flake already declares, so the tree CI lints
-is the tree `nix fmt` produces. `statix`/`deadnix` are still run by hand.
+`nix/`, which is the formatter the flake already declares; CI builds it in the
+Linux job. `statix`/`deadnix` are still run by hand.
 
 `nix flake check --no-build` evaluates every output; the real `nix flake check`
-builds the format check and both lints as well, which is a full workspace
+builds the format check, the lints and the tests as well, which is a full workspace
 compile per target.
 
 ## CI caching
@@ -270,7 +278,7 @@ steps:
 4. On a miss, save it, **before** the workspace is compiled. A lint error or a
    compile error then costs only that commit's own work: the next push still
    finds the layer.
-5. Build the lint or the installer. Those change on every commit, so they are
+5. Build the lints and tests, or the installer. Those change on every commit, so they are
    never cached.
 
 | job | layer | key prefix |
@@ -292,7 +300,11 @@ read another branch's entries, only its own and `main`'s.
 `nix/` or `installer/`, and uploads the three artifacts; a `vX.Y.Z` tag
 publishes a draft release instead, through `release.yml` (a tag has no changed
 files, so it could not satisfy a `paths` filter; the tag trigger lives in its
-own file that calls `build.yml`). There is no nightly — a successful `main` push
+own file that calls `clippy.yml` and, when that passes, `build.yml`). Only a
+pushed tag releases: a manual run whose ref is a tag still uploads artifacts.
+The release is written by a separate `publish` job, which only downloads the
+artifacts and calls `gh`, so the job that builds never holds a token that can
+write to the repository. Actions are pinned by commit for the same reason. There is no nightly — a successful `main` push
 is it. A newer push to `main` cancels the build it supersedes; a release or a
 manual build is never cancelled.
 

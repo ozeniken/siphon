@@ -33,24 +33,22 @@ fail() { echo "test-late-join-dvr: $*" >&2; exit 1; }
 command -v pnpm >/dev/null || fail "pnpm not found (servermock dev uses node --watch; pnpm expected on PATH)"
 curl -fsS -m 2 http://127.0.0.2:8000/master.m3u8 >/dev/null 2>&1 \
   && fail "something already serves http://127.0.0.2:8000 (mock or other server); free port 8000 first"
-(curl -fsS -m 2 http://127.0.0.1:8001/ >/dev/null 2>&1) \
-  && fail "something already answers on port 8001 (mock hermes?); free it first"
+# Hermes is a bare WebSocket server that never answers a plain GET, so only connect.
+(exec 3<>/dev/tcp/127.0.0.1/8001) 2>/dev/null \
+  && fail "something already listens on port 8001 (mock hermes?); free it first"
 
-TMP="$(mktemp -d /tmp/opencode/siphon-late-join.XXXXXX)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/siphon-late-join.XXXXXX")"
 RECORDINGS="$TMP/recordings"
 mkdir -p "$TMP/config/$APP_ID" "$RECORDINGS"
 
 cleanup() {
-  local pid
-  for pid in "${MOCK_PGID:-}" "${DAEMON_PID:-}"; do
-    [[ -n "$pid" ]] && kill -TERM -- "-$pid" 2>/dev/null || true
+  local signal pid
+  for signal in TERM KILL; do
+    for pid in "${MOCK_PID:-}" "${DAEMON_PID:-}"; do
+      [[ -n "$pid" ]] && kill "-$signal" -- "-$pid" 2>/dev/null || true
+    done
+    [[ "$signal" == TERM ]] && sleep 1
   done
-  [[ -n "${DAEMON_PID:-}" ]] && kill -TERM "$DAEMON_PID" 2>/dev/null || true
-  sleep 1
-  for pid in "${MOCK_PGID:-}" "${DAEMON_PID:-}"; do
-    [[ -n "$pid" ]] && kill -KILL -- "-$pid" 2>/dev/null || true
-  done
-  [[ -n "${DAEMON_PID:-}" ]] && kill -KILL "$DAEMON_PID" 2>/dev/null || true
   if [[ "${KEEP_TMP:-0}" != "1" ]]; then
     rm -rf "$TMP"
   else
@@ -64,13 +62,17 @@ cat >"$TMP/config/$APP_ID/config.json" <<EOF
 EOF
 
 echo "== building daemon (incremental) =="
-cargo build -p daemon 2>&1 | tail -2
+cargo build --workspace --bin siphon-daemon 2>&1 | tail -2
+
+# Job control gives each background job a process group of its own, named by its
+# pid, so cleanup reaches the node process below pnpm too.
+set -m
 
 DAEMON_LOG="$TMP/state/$APP_ID/daemon.log"
 echo "== starting waiting daemon (config in $TMP/config) =="
 XDG_CONFIG_HOME="$TMP/config" XDG_STATE_HOME="$TMP/state" XDG_DATA_HOME="$TMP/data" \
   SIPHON_HERMES_URL="ws://127.0.0.1:8001/v1" \
-  ./target/debug/siphon-daemon daemon -d http://127.0.0.2:8000 >"$TMP/daemon.stdout" 2>&1 &
+  ./target/debug/siphon-daemon daemon -d http://127.0.0.2:8000 --admin "$TMP/admin.sock" >"$TMP/daemon.stdout" 2>&1 &
 DAEMON_PID=$!
 for _ in $(seq 1 30); do
   grep -q "rpc: listening" "$DAEMON_LOG" 2>/dev/null && break
@@ -82,7 +84,7 @@ grep -q "rpc: listening" "$DAEMON_LOG" 2>/dev/null || fail "daemon never listene
 echo "== starting mock (SPEED=$SPEED START_MS=$START_MS DVR_LAG_MS=$DVR_LAG_MS) =="
 (cd servermock && exec env SPEED="$SPEED" START_MS="$START_MS" DVR_LAG_MS="$DVR_LAG_MS" pnpm dev) \
   >"$TMP/mock.log" 2>&1 &
-MOCK_PGID=$!
+MOCK_PID=$!
 for _ in $(seq 1 60); do
   curl -fsS -m 2 http://127.0.0.2:8000/master.m3u8 >/dev/null 2>&1 && break
   sleep 1
