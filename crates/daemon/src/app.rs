@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -62,7 +63,10 @@ use crate::lane::Start;
 use crate::registry::Job;
 use crate::registry::LanePlace;
 use crate::registry::Registry;
+use crate::registry::Resolved;
 use crate::riffle;
+use crate::riffle::LaneRequest;
+use crate::riffle::LaneWork;
 use crate::time::now_ms;
 use crate::update;
 use crate::utils::CheapRng;
@@ -214,6 +218,15 @@ pub enum JobDone {
     /// Work the registry queued for the loop: it owns no reactor handle, so an
     /// activation or a recorder that ended comes back here to be performed.
     Registry(Job),
+    /// What a lane request of one connection waited for.
+    Lane {
+        conn: usize,
+        /// The request's id, which tells this answer from one for work that was
+        /// cancelled.
+        request: u64,
+        key: StreamKey,
+        found: LaneFound,
+    },
     /// A chat socket connect attempt finished (or failed, `socket: None`).
     ChatConnectFinished(Generation, Box<crate::chat::ChatConnectOutcome>),
     /// One emote image download finished: its URL and picture, if any.
@@ -246,6 +259,27 @@ pub enum JobDone {
     /// One channel's BTTV set refetch finished.
     ChatBttvSetRefreshed(u64, Option<HashMap<String, crate::chat::emote::EmoteDef>>),
 }
+
+/// What a lane request waited for, with the rest of what it asked.
+pub enum LaneFound {
+    /// The channel to open a lane on was resolved.
+    Channel(StreamPlayback, Resolved),
+    /// Where a lane that opens at a position begins.
+    Open(StreamPlayback, Option<StreamStarted>),
+    /// Where a seek begins.
+    Seek(PlaybackPosition, Option<StreamStarted>),
+}
+
+/// The request a lane's work belongs to: the connection and the request's id.
+#[derive(Clone, Copy)]
+struct Asker {
+    conn: usize,
+    request: u64,
+}
+
+/// Requests one lane may have waiting behind another. The UI sends an update
+/// every few seconds, so this is minutes of them.
+const LANE_WAITING_MAX: usize = 64;
 
 /// One in-flight config save, or the want of one.
 ///
@@ -664,7 +698,7 @@ impl App {
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => {
                     ops.push(job_op(&self.jobs));
-                    self.handle_job(*done).await;
+                    self.handle_job(*done, &mut conns).await;
                 }
                 Event::Bus => ops.push(bus_op(Rc::clone(&self.bus))),
                 // The frames are already queued: `flush_bus` below arms the
@@ -950,6 +984,11 @@ impl App {
             conn.stop_lane(key);
             self.registry.detach(key);
         }
+        for (key, work) in conn.lane_work.drain() {
+            if work.claimed {
+                self.registry.detach(&key);
+            }
+        }
     }
 
     /// Decodes and answers every complete frame already buffered.
@@ -1041,7 +1080,15 @@ impl App {
                     // The request handler owns the connection it arrived on:
                     // lanes are per connection, and a lane update must be
                     // written to that connection's queue rather than broadcast.
-                    let result = self.handle_request(request, conn, id).await;
+                    let asker = Asker {
+                        conn: id,
+                        request: request_id,
+                    };
+                    let answer = self.handle_request(request, conn, asker).await;
+                    // Answered when the work it waits for is done.
+                    let Some(result) = answer.transpose() else {
+                        continue;
+                    };
                     if !conn.push(&ServerMessage::Response {
                         id: request_id,
                         result,
@@ -1221,8 +1268,14 @@ impl App {
         .detach();
     }
 
-    async fn handle_job(&mut self, done: JobDone) {
+    async fn handle_job(&mut self, done: JobDone, conns: &mut Conns) {
         match done {
+            JobDone::Lane {
+                conn,
+                request,
+                key,
+                found,
+            } => self.complete_lane_work(conns, Asker { conn, request }, &key, found),
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(login, *result).await;
             }
@@ -1388,12 +1441,14 @@ impl App {
         }
     }
 
+    /// Answers one request. `None` when the answer follows later, from
+    /// [`Self::complete_lane_work`].
     async fn handle_request(
         &mut self,
         request: Request,
         conn: &mut riffle::Conn,
-        conn_id: usize,
-    ) -> Result<Response, RpcError> {
+        asker: Asker,
+    ) -> Result<Option<Response>, RpcError> {
         match request {
             Request::AddLogin { login } => {
                 self.request_add_login(&login);
@@ -1448,15 +1503,21 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::RecordOnce { login, quality } => self.apply_record_once(&login, quality),
-            Request::StreamOpen { key, playback } => self.stream_open(conn, key, playback).await,
-            Request::StreamUpdate { key, playback } => self.stream_update(conn, &key, playback),
+            Request::StreamOpen { key, playback } => {
+                return self.lane_request(conn, asker, key, LaneRequest::Open(playback));
+            }
+            Request::StreamUpdate { key, playback } => {
+                return self.lane_request(conn, asker, key, LaneRequest::Update(playback));
+            }
             Request::StreamClose { key } => self.stream_close(conn, key),
-            Request::StreamSeek { key, target } => self.stream_seek(conn, &key, target).await,
+            Request::StreamSeek { key, target } => {
+                return self.lane_request(conn, asker, key, LaneRequest::Seek(target));
+            }
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetAvatar { id } => get_avatar(id).await,
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
             Request::ChatSetRooms(channels) => {
-                self.handle_chat_set_rooms(conn_id, &channels).await;
+                self.handle_chat_set_rooms(asker.conn, &channels).await;
                 Ok(Response::Ack)
             }
             Request::ChatSend {
@@ -1497,6 +1558,128 @@ impl App {
                 Ok(Response::Ack)
             }
         }
+        .map(Some)
+    }
+
+    /// Answers a request for one lane, or puts it behind the one that is still
+    /// being worked on.
+    fn lane_request(
+        &self,
+        conn: &mut riffle::Conn,
+        asker: Asker,
+        key: StreamKey,
+        request: LaneRequest,
+    ) -> Result<Option<Response>, RpcError> {
+        if let Some(work) = conn.lane_work.get_mut(&key) {
+            if work.waiting.len() == LANE_WAITING_MAX {
+                return Err(RpcError::Failed(
+                    "too many requests wait for this stream".to_owned(),
+                ));
+            }
+            work.waiting.push_back((asker.request, request));
+            return Ok(None);
+        }
+        match request {
+            LaneRequest::Open(playback) => self.stream_open(conn, asker, key, playback),
+            LaneRequest::Update(playback) => self.stream_update(conn, &key, playback).map(Some),
+            LaneRequest::Seek(target) => self.stream_seek(conn, asker, key, target),
+        }
+    }
+
+    /// Runs the network half of a lane request in its own task. The loop writes
+    /// the pipe and answers every other request, so it must not wait for it.
+    fn start_lane_work(
+        &self,
+        conn: &mut riffle::Conn,
+        asker: Asker,
+        key: StreamKey,
+        claimed: bool,
+        work: impl Future<Output = LaneFound> + 'static,
+    ) {
+        let jobs = self.jobs_tx.clone();
+        let lane = key.clone();
+        let task = compio::runtime::spawn(async move {
+            let found = work.await;
+            let _ = jobs.send(Box::new(JobDone::Lane {
+                conn: asker.conn,
+                request: asker.request,
+                key: lane,
+                found,
+            }));
+        });
+        conn.lane_work.insert(
+            key,
+            LaneWork {
+                request: asker.request,
+                claimed,
+                waiting: VecDeque::new(),
+                _task: task,
+            },
+        );
+    }
+
+    /// Goes on with a lane request whose network half is done, then with what
+    /// the client asked of the lane meanwhile. The lane may have been closed, or
+    /// the client may be gone: then nobody waits for this.
+    fn complete_lane_work(
+        &mut self,
+        conns: &mut Conns,
+        asker: Asker,
+        key: &StreamKey,
+        found: LaneFound,
+    ) {
+        let Some(conn) = conns.get_mut(&asker.conn) else {
+            return;
+        };
+        if conn
+            .lane_work
+            .get(key)
+            .is_none_or(|work| work.request != asker.request)
+        {
+            return;
+        }
+        let Some(LaneWork {
+            claimed,
+            mut waiting,
+            ..
+        }) = conn.lane_work.remove(key)
+        else {
+            return;
+        };
+        let mut request = asker.request;
+        let mut answer = match found {
+            LaneFound::Channel(playback, resolved) => self
+                .registry
+                .attach_resolved(key, resolved)
+                .and_then(|_| self.open_attached(conn, asker, key.clone(), playback, true)),
+            LaneFound::Open(playback, point) => self
+                .finish_open(conn, key, playback, claimed, point)
+                .map(Some),
+            LaneFound::Seek(target, point) => self.finish_seek(conn, key, target, point).map(Some),
+        };
+        loop {
+            if let Some(result) = answer.transpose() {
+                if !conn.push(&ServerMessage::Response {
+                    id: request,
+                    result,
+                }) {
+                    self.close_conn(conns, asker.conn);
+                    return;
+                }
+            } else {
+                // More work: the rest waits for that.
+                if let Some(work) = conn.lane_work.get_mut(key) {
+                    work.waiting = waiting;
+                }
+                return;
+            }
+            let Some((next, ask)) = waiting.pop_front() else {
+                return;
+            };
+            request = next;
+            let asker = Asker { request, ..asker };
+            answer = self.lane_request(conn, asker, key.clone(), ask);
+        }
     }
 
     /// Attaches a lane, or updates one already attached on this connection,
@@ -1518,37 +1701,74 @@ impl App {
     /// nothing would look like a live stream that produces no picture. Only a
     /// QUIC peer without DATAGRAM is that; the pipe carries class-1 frames on
     /// the connection the control plane is already using.
-    async fn stream_open(
+    ///
+    /// Asking Twitch about the channel and reading the archive for the keyframe
+    /// both take the network, so each is a [`LaneWork`] of its own.
+    fn stream_open(
         &self,
         conn: &mut riffle::Conn,
+        asker: Asker,
         key: StreamKey,
         playback: StreamPlayback,
-    ) -> Result<Response, RpcError> {
-        let Some(media) = conn.media(Rc::clone(&self.media_wake)) else {
+    ) -> Result<Option<Response>, RpcError> {
+        if conn.media(Rc::clone(&self.media_wake)).is_none() {
             return Err(quic_without_datagrams());
+        }
+        if conn.lanes.contains(&key) {
+            return self.open_attached(conn, asker, key, playback, false);
+        }
+        if self.registry.attach(&key)?.is_some() {
+            return self.open_attached(conn, asker, key, playback, true);
+        }
+        let Some(resolve) = self.registry.resolve_channel(key.channel) else {
+            return Err(RpcError::NotFound);
         };
+        self.start_lane_work(conn, asker, key, false, async move {
+            LaneFound::Channel(playback, resolve.await)
+        });
+        Ok(None)
+    }
+
+    /// Opens a lane whose pipeline is claimed. `opened` says that this request
+    /// claimed it, as opposed to one that opens the lane again.
+    fn open_attached(
+        &self,
+        conn: &mut riffle::Conn,
+        asker: Asker,
+        key: StreamKey,
+        playback: StreamPlayback,
+        opened: bool,
+    ) -> Result<Option<Response>, RpcError> {
+        if let PlaybackPosition::Absolute { pts_ms } = playback.position
+            && let Some(runtime) = self.registry.runtime(&key)
+        {
+            self.start_lane_work(conn, asker, key, opened, async move {
+                LaneFound::Open(playback, runtime.seek_point(pts_ms).await)
+            });
+            return Ok(None);
+        }
+        self.finish_open(conn, &key, playback, opened, None)
+            .map(Some)
+    }
+
+    /// Places the lane and starts its producer, at `point` if there is one.
+    fn finish_open(
+        &self,
+        conn: &mut riffle::Conn,
+        key: &StreamKey,
+        playback: StreamPlayback,
+        opened: bool,
+        point: Option<StreamStarted>,
+    ) -> Result<Response, RpcError> {
         let now = Instant::now();
-        let opened = !conn.lanes.contains(&key);
-        let (place, runtime) = if opened {
-            let runtime = self.registry.attach(&key).await?;
-            (Some(runtime.place()), Some(runtime))
-        } else {
-            (self.registry.place(&key), None)
-        };
-        let current_ms = conn
-            .lanes
-            .handle(&key)
-            .map(|handle| handle.playhead_ms(now));
+        let place = self.registry.place(key);
+        let current_ms = conn.lanes.handle(key).map(|handle| handle.playhead_ms(now));
         let buffer_ms = u64::from(
             playback
                 .buffer_ms
                 .clamp(crate::lane::MIN_BUFFER_MS, crate::lane::MAX_BUFFER_MS),
         );
         let target_ms = position_of(playback.position, place, current_ms, buffer_ms);
-        let point = match playback.position {
-            PlaybackPosition::Live => None,
-            PlaybackPosition::Absolute { .. } => self.registry.seek_point(&key, target_ms).await,
-        };
         let live_edge_ms = place.map(|place| place.position_ms);
         // The estimate starts where the daemon will actually serve, so a starved
         // check and the push rule agree with the first access unit.
@@ -1557,7 +1777,7 @@ impl App {
             .open(key.clone(), playback, position_ms, live_edge_ms, now);
         if let Some(point) = point {
             conn.lanes.begin_at(
-                &key,
+                key,
                 Start {
                     sequence: point.start_sequence,
                     pts_ms: point.start_pts_ms,
@@ -1568,42 +1788,48 @@ impl App {
         }
         // A fresh lane needs a producer; so does one re-opened at an absolute
         // position, because where it starts moved.
-        if opened || point.is_some() {
-            let Some(runtime) = runtime.or_else(|| self.registry.runtime(&key)) else {
-                conn.lanes.remove(&key);
-                self.registry.detach(&key);
-                return Err(RpcError::Failed(
-                    "the pipeline stopped before the lane could start".to_owned(),
-                ));
-            };
-            let Some(handle) = conn.lanes.handle(&key) else {
-                return Err(RpcError::NotFound);
-            };
-            let Some(consumer) = runtime.lane_consumer() else {
-                conn.lanes.remove(&key);
-                self.registry.detach(&key);
-                return Err(RpcError::Failed(
-                    "the pipeline has no scheduler left".to_owned(),
-                ));
-            };
-            if !conn.start_lane(
+        if (opened || point.is_some())
+            && let Err(error) = self.start_producer(conn, key)
+        {
+            conn.lanes.remove(key);
+            conn.stop_lane(key);
+            self.registry.detach(key);
+            return Err(error);
+        }
+        if !Self::push_lane(conn, key, now, place) {
+            return Err(RpcError::Disconnected);
+        }
+        Ok(Response::Ack)
+    }
+
+    /// Starts, or restarts, what reads `key`'s pipeline for the lane.
+    fn start_producer(&self, conn: &mut riffle::Conn, key: &StreamKey) -> Result<(), RpcError> {
+        let Some(media) = conn.media(Rc::clone(&self.media_wake)) else {
+            return Err(quic_without_datagrams());
+        };
+        let Some(handle) = conn.lanes.handle(key) else {
+            return Err(RpcError::NotFound);
+        };
+        let consumer = self
+            .registry
+            .runtime(key)
+            .and_then(|runtime| runtime.lane_consumer());
+        let started = consumer.is_some_and(|consumer| {
+            conn.start_lane(
                 key.clone(),
                 handle,
                 consumer,
                 Rc::new(media),
                 Rc::clone(&self.media_wake),
-            ) {
-                conn.lanes.remove(&key);
-                self.registry.detach(&key);
-                return Err(RpcError::Failed(
-                    "the pipeline stopped before the lane could register".to_owned(),
-                ));
-            }
+            )
+        });
+        if started {
+            Ok(())
+        } else {
+            Err(RpcError::Failed(
+                "the stream stopped before it could be played".to_owned(),
+            ))
         }
-        if !Self::push_lane(conn, &key, now, place) {
-            return Err(RpcError::Disconnected);
-        }
-        Ok(Response::Ack)
     }
 
     /// The periodic correction. A key this connection never opened is
@@ -1678,6 +1904,21 @@ impl App {
     /// Closes a lane, stops its producer and releases its claim. Closing twice
     /// is an ack, not an error: the lane is simply not there any more.
     fn stream_close(&self, conn: &mut riffle::Conn, key: StreamKey) -> Result<Response, RpcError> {
+        // What was asked before the close has nothing left to happen to.
+        if let Some(work) = conn.lane_work.remove(&key) {
+            if work.claimed {
+                self.registry.detach(&key);
+            }
+            let waiting = work.waiting.into_iter().map(|(request, _)| request);
+            for id in std::iter::once(work.request).chain(waiting) {
+                if !conn.push(&ServerMessage::Response {
+                    id,
+                    result: Ok(Response::Ack),
+                }) {
+                    return Err(RpcError::Disconnected);
+                }
+            }
+        }
         if conn.lanes.remove(&key) {
             conn.stop_lane(&key);
             self.registry.detach(&key);
@@ -1702,34 +1943,47 @@ impl App {
     /// client's to discard, exactly as on a forward seek.
     ///
     /// [`LaneState::Starved`]: siphon_shared::riffle::LaneState::Starved
-    async fn stream_seek(
+    fn stream_seek(
+        &self,
+        conn: &mut riffle::Conn,
+        asker: Asker,
+        key: StreamKey,
+        target: PlaybackPosition,
+    ) -> Result<Option<Response>, RpcError> {
+        if !conn.lanes.contains(&key) {
+            return Err(RpcError::NotFound);
+        }
+        let Some(runtime) = self.registry.runtime(&key) else {
+            return Err(RpcError::Failed(
+                "the stream stopped before the seek could be served".to_owned(),
+            ));
+        };
+        // A seek to live means the edge itself, not a buffer behind it.
+        let target_ms = position_of(target, Some(runtime.place()), None, 0);
+        self.start_lane_work(conn, asker, key, false, async move {
+            LaneFound::Seek(target, runtime.seek_point(target_ms).await)
+        });
+        Ok(None)
+    }
+
+    /// Moves the lane to where its seek begins.
+    fn finish_seek(
         &self,
         conn: &mut riffle::Conn,
         key: &StreamKey,
         target: PlaybackPosition,
+        point: Option<StreamStarted>,
     ) -> Result<Response, RpcError> {
-        if !conn.lanes.contains(key) {
-            return Err(RpcError::NotFound);
-        }
-        let Some(media) = conn.media(Rc::clone(&self.media_wake)) else {
-            return Err(quic_without_datagrams());
-        };
         let now = Instant::now();
         let place = self.registry.place(key);
-        // A seek to live means the edge itself, not a buffer behind it.
-        let target_ms = position_of(target, place, None, 0);
         // A pipeline that retains nothing yet has no keyframe to name. The
         // answer is where it will start, and it is a clamp: the target was not
         // honored as asked.
-        let started = self
-            .registry
-            .seek_point(key, target_ms)
-            .await
-            .unwrap_or_else(|| StreamStarted {
-                start_pts_ms: target_ms,
-                start_sequence: place.map_or(0, |place| place.sequence),
-                trimmed: true,
-            });
+        let started = point.unwrap_or_else(|| StreamStarted {
+            start_pts_ms: position_of(target, place, None, 0),
+            start_sequence: place.map_or(0, |place| place.sequence),
+            trimmed: true,
+        });
         let start = Start {
             sequence: started.start_sequence,
             pts_ms: started.start_pts_ms,
@@ -1738,30 +1992,7 @@ impl App {
         if !conn.lanes.begin_at(key, start, live_edge_ms, now) {
             return Err(RpcError::NotFound);
         }
-        let Some(runtime) = self.registry.runtime(key) else {
-            return Err(RpcError::Failed(
-                "the pipeline stopped before the seek could be served".to_owned(),
-            ));
-        };
-        let Some(handle) = conn.lanes.handle(key) else {
-            return Err(RpcError::NotFound);
-        };
-        let Some(consumer) = runtime.lane_consumer() else {
-            return Err(RpcError::Failed(
-                "the pipeline has no scheduler left".to_owned(),
-            ));
-        };
-        if !conn.start_lane(
-            key.clone(),
-            handle,
-            consumer,
-            Rc::new(media),
-            Rc::clone(&self.media_wake),
-        ) {
-            return Err(RpcError::Failed(
-                "the pipeline stopped before the lane could register".to_owned(),
-            ));
-        }
+        self.start_producer(conn, key)?;
         if !Self::push_lane(conn, key, now, place) {
             return Err(RpcError::Disconnected);
         }
@@ -2581,6 +2812,168 @@ mod tests {
         assert_eq!(theirs_view[0].key.channel, 2);
 
         assert_eq!(app.snapshot(&Lanes::default()).lanes.len(), 0);
+    }
+
+    /// A connection nobody reads, whose answers stay in its out buffer.
+    #[cfg(unix)]
+    fn conn() -> riffle::Conn {
+        let (server, _client) = std::os::unix::net::UnixStream::pair().expect("pair");
+        let server = compio::net::UnixStream::from_std(server).expect("socket");
+        riffle::Conn::new(riffle::AdminStream::pipe(server))
+    }
+
+    /// What was answered so far, and to which request.
+    #[cfg(unix)]
+    fn answers(conn: &riffle::Conn) -> Vec<(u64, Result<Response, RpcError>)> {
+        let mut decoder = siphon_shared::riffle::FrameDecoder::new();
+        decoder.push(&conn.out.borrow());
+        let mut answers = Vec::new();
+        while let Some(frame) = decoder.next_frame().expect("whole frames") {
+            if let Ok(ServerMessage::Response { id, result }) =
+                siphon_shared::riffle::codec::decode(frame.payload())
+            {
+                answers.push((id, result));
+            }
+        }
+        answers
+    }
+
+    #[cfg(unix)]
+    fn go_live(app: &App) {
+        app.registry.seed_channel(
+            "sunnys",
+            7,
+            false,
+            vec![crate::variant::debug_variant("mock")],
+            std::num::NonZeroU64::MIN,
+        );
+    }
+
+    #[cfg(unix)]
+    const LIVE: StreamPlayback = StreamPlayback {
+        position: PlaybackPosition::Live,
+        rate: 1.0,
+        buffer_ms: 1_000,
+    };
+
+    /// Asking Twitch about a channel does not hold the loop. What the client
+    /// asks of the lane meanwhile is answered after the lane is open, in order.
+    #[cfg(unix)]
+    #[test]
+    fn requests_for_a_lane_wait_until_its_channel_is_resolved() {
+        crate::testing::run(async {
+            let mut app = app();
+            let key = StreamKey::new(7, None);
+            let mut conns = Conns::new();
+            conns.insert(1, conn());
+            app.registry.seed_unresolved("sunnys", 7);
+
+            for (request, ask) in [
+                (10, LaneRequest::Open(LIVE)),
+                (11, LaneRequest::Update(LIVE)),
+            ] {
+                let conn = conns.get_mut(&1).expect("connected");
+                let asker = Asker { conn: 1, request };
+                let answer = app.lane_request(conn, asker, key.clone(), ask);
+                assert!(matches!(answer, Ok(None)), "answered later");
+            }
+
+            go_live(&app);
+            let found = || LaneFound::Channel(LIVE, app.registry.seeded("sunnys"));
+            let (stale, found) = (found(), found());
+            for (request, found) in [(9, stale), (10, found)] {
+                assert_eq!(answers(&conns[&1]).len(), 0, "another request's answer");
+                let done = JobDone::Lane {
+                    conn: 1,
+                    request,
+                    key: key.clone(),
+                    found,
+                };
+                app.handle_job(done, &mut conns).await;
+            }
+            assert!(conns[&1].lanes.contains(&key));
+            assert_eq!(
+                answers(&conns[&1])
+                    .iter()
+                    .map(|(id, result)| (*id, result.is_ok()))
+                    .collect::<Vec<_>>(),
+                [(10, true), (11, true)]
+            );
+
+            app.close_conn(&mut conns, 1);
+            assert_eq!(app.registry.views().len(), 0, "one claim, released");
+        });
+    }
+
+    /// A lane that is closed while it opens is never opened, and every request
+    /// gets its answer.
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_lane_ends_its_open() {
+        crate::testing::run(async {
+            let mut app = app();
+            let key = StreamKey::new(7, None);
+            let mut conns = Conns::new();
+            conns.insert(1, conn());
+            go_live(&app);
+
+            let conn = conns.get_mut(&1).expect("connected");
+            let playback = StreamPlayback {
+                position: PlaybackPosition::Absolute { pts_ms: 5_000 },
+                ..LIVE
+            };
+            let asker = |request| Asker { conn: 1, request };
+            let open = LaneRequest::Open(playback);
+            let answer = app.lane_request(conn, asker(10), key.clone(), open);
+            assert!(matches!(answer, Ok(None)), "the archive is read first");
+            let update = LaneRequest::Update(LIVE);
+            let answer = app.lane_request(conn, asker(11), key.clone(), update);
+            assert!(matches!(answer, Ok(None)));
+            assert_eq!(app.registry.views().len(), 1, "claimed meanwhile");
+
+            app.stream_close(conn, key.clone()).expect("closed");
+            let answered: Vec<u64> = answers(conn).iter().map(|(id, _)| *id).collect();
+            assert_eq!(answered, [10, 11]);
+            assert_eq!(app.registry.views().len(), 0, "the claim is released");
+
+            // The task's answer was already on its way.
+            let done = JobDone::Lane {
+                conn: 1,
+                request: 10,
+                key: key.clone(),
+                found: LaneFound::Open(playback, None),
+            };
+            app.handle_job(done, &mut conns).await;
+            assert!(!conns[&1].lanes.contains(&key));
+            assert_eq!(answers(&conns[&1]).len(), 2);
+        });
+    }
+
+    /// The claim of a lane that is still opening goes with its connection.
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_leaves_during_an_open_releases_the_stream() {
+        crate::testing::run(async {
+            let mut app = app();
+            let mut conns = Conns::new();
+            conns.insert(1, conn());
+            go_live(&app);
+            let conn = conns.get_mut(&1).expect("connected");
+            let playback = StreamPlayback {
+                position: PlaybackPosition::Absolute { pts_ms: 5_000 },
+                ..LIVE
+            };
+            let asker = Asker {
+                conn: 1,
+                request: 10,
+            };
+            let open = LaneRequest::Open(playback);
+            let answer = app.lane_request(conn, asker, StreamKey::new(7, None), open);
+            assert!(matches!(answer, Ok(None)));
+
+            app.close_conn(&mut conns, 1);
+            assert_eq!(app.registry.views().len(), 0);
+        });
     }
 }
 

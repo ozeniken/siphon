@@ -420,10 +420,10 @@ callback and participates in listening normally.
 
 As built:
 
-- The window a seek reads is the pipeline's live window (the scheduler's
-  `Segments` snapshot). The DVR archive's front is **not** in it — the media lane
-  has no DVR reader — so a target in the archived past is clamped to the live
-  window's oldest segment and reported `trimmed`, not served.
+- A seek reads the pipeline's live window (the scheduler's `Segments` snapshot).
+  A target before it is looked up in the DVR archive: that chunk is downloaded to
+  find the keyframe, in a task and not in the loop. Only a target neither holds is
+  clamped to the live window's oldest segment and reported `trimmed`.
 - `registry::seek_point` copies the window out (a `RefCell` borrow never crosses
   an await), reads one segment's spool and demuxes it with `SegmentSource`, then
   asks `SegmentSource::seek_keyframe` for the last video keyframe at or before
@@ -431,7 +431,7 @@ As built:
   fMP4 segments carry several IRAPs, so a segment boundary is not a GOP boundary
   and the answer must come from the access units.
 - Only a **closed** spool is demuxed. The newest window segment is usually still
-  arriving, and reading it would wait inside a request handler; the last keyframe
+  arriving, and reading it would wait for the download; the last keyframe
   before it is a GOP-aligned start the client's discard covers.
 - The reply's `start_pts_ms` is the keyframe on the broadcast timeline (the same
   anchor rule the producer uses, so the first unit it sends agrees exactly) and
@@ -831,8 +831,7 @@ backend remains authoritative.
   recomputed from the last `StreamOpen`/`StreamUpdate`; `buffered_ahead_ms` is 0
   until the media lane pushes, and `Paused` is never reported until then.
   `Starved` is decided against the DVR archive's front, else the live playlist's
-  oldest segment. `StreamSeek` cannot GOP-align yet, so it answers the position
-  the runtime holds (the live edge) and the newest sequence, with `trimmed` false.
+  oldest segment.
 - Background jobs (GQL refresh, saves, update checks, avatars) finish on their
   own task and post through one kanal queue the loop drains. The loop's biased
   select puts the Hermes socket read first, so a completed websocket read is

@@ -63,6 +63,11 @@ a separate snapshot-only structure.
   a task cannot hold it. What a task finds out (a resolved channel, a playlist or
   a recorder that ended) is a `registry::Job` queued on the loop's existing job
   channel; the loop applies it.
+- Opening a lane and seeking are split the same way. Resolving the channel and
+  reading the archive for a keyframe run in a task; `JobDone::Lane` brings the
+  answer back with the connection's id and the request's, and the loop finishes
+  the request then. What the client asks of the same lane meanwhile waits in
+  `Conn::lane_work`; a close, or a client that leaves, ends the work.
 
 ### Scheduler
 
