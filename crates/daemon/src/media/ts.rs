@@ -17,9 +17,9 @@ use crate::media::sample::TS_TIMESCALE;
 
 pub const TS_PACKET: usize = 188;
 pub const TS_SYNC: u8 = 0x47;
-const PID_PAT: u16 = 0x0000;
-const STREAM_TYPE_H264: u8 = 0x1B;
-const STREAM_TYPE_AAC: u8 = 0x0F;
+pub const PID_PAT: u16 = 0x0000;
+pub const STREAM_TYPE_H264: u8 = 0x1B;
+pub const STREAM_TYPE_AAC: u8 = 0x0F;
 /// PES timestamps are 33 bits: they start over every 26.5 hours.
 const PTS_WRAP: i64 = 1 << 33;
 
@@ -526,6 +526,10 @@ fn parse_timestamp(bytes: &[u8]) -> i64 {
 mod tests {
     use super::*;
     use crate::media::aac::adts_header;
+    use crate::testing::ts::packet;
+    use crate::testing::ts::pat_section;
+    use crate::testing::ts::pmt_section;
+    use crate::testing::ts::video_pes;
 
     fn nals_of(store: &SampleStore, sample: Sample) -> Vec<&[u8]> {
         let data = store.data(sample);
@@ -536,81 +540,11 @@ mod tests {
             .collect()
     }
 
-    fn packet(pid: u16, payload_unit_start: bool, payload: &[u8]) -> Vec<u8> {
-        let mut packet = vec![0xFFu8; TS_PACKET];
-        packet[0] = TS_SYNC;
-        packet[1] = (if payload_unit_start { 0x40 } else { 0 }) | ((pid >> 8) as u8 & 0x1F);
-        packet[2] = pid as u8;
-        packet[3] = 0x10; // payload only
-        packet[4..4 + payload.len()].copy_from_slice(payload);
-        packet
-    }
-
-    fn pat_section() -> Vec<u8> {
-        let mut section = vec![0u8; 17];
-        section[0] = 0; // pointer field
-        section[1] = 0x00; // table_id
-        section[2] = 0xB0; // section_syntax_indicator + length high
-        section[3] = 0x0D; // 13 bytes after the length field
-        section[9] = 0x00;
-        section[10] = 0x01; // program 1
-        section[11] = 0xF0;
-        section[12] = 0x00; // PMT PID 0x1000
-        section
-    }
-
-    fn pmt_section() -> Vec<u8> {
-        let mut section = vec![0u8; 27];
-        section[0] = 0; // pointer field
-        section[1] = 0x02; // table_id
-        section[2] = 0xB0;
-        section[3] = 0x17; // 23 bytes after the length field
-        section[4] = 0x00;
-        section[5] = 0x01; // program number
-        section[9] = 0xE0;
-        section[10] = 0x00; // PCR PID
-        section[11] = 0xF0;
-        section[12] = 0x00; // program info length
-        section[13] = STREAM_TYPE_H264;
-        section[14] = 0xE1;
-        section[15] = 0x01; // video PID 0x101
-        section[16] = 0xF0;
-        section[17] = 0x00;
-        section[18] = STREAM_TYPE_AAC;
-        section[19] = 0xE1;
-        section[20] = 0x00; // audio PID 0x100
-        section[21] = 0xF0;
-        section[22] = 0x00;
-        section
-    }
-
     #[test]
     fn parses_pat_and_pmt() {
         let mut demuxer = TsDemuxer::new();
         assert_eq!(video_pid(&mut demuxer), 0x101);
         assert_eq!(demuxer.audio_pid, Some(0x100));
-    }
-
-    fn encode_pts(pts: i64) -> [u8; 5] {
-        [
-            0x21 | ((pts >> 29) as u8 & 0x0E),
-            (pts >> 22) as u8,
-            ((pts >> 14) as u8 & 0xFE) | 0x01,
-            (pts >> 7) as u8,
-            ((pts << 1) as u8 & 0xFE) | 0x01,
-        ]
-    }
-
-    fn video_pes(pts: i64, payload: &[u8]) -> Vec<u8> {
-        let mut pes = vec![0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5];
-        // The declared length must cover the three flag/header bytes, the PTS
-        // and the payload, so the padded TS packet is trimmed back to the PES.
-        let declared = 3 + 5 + payload.len();
-        pes[4] = (declared >> 8) as u8;
-        pes[5] = declared as u8;
-        pes.extend_from_slice(&encode_pts(pts));
-        pes.extend_from_slice(payload);
-        pes
     }
 
     fn video_pid(demuxer: &mut TsDemuxer) -> u16 {

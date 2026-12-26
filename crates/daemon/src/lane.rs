@@ -149,7 +149,7 @@ struct Shared {
 }
 
 /// The index [`Shared::sent_ms`] keeps one track's position under.
-const fn slot(track: Track) -> usize {
+pub const fn slot(track: Track) -> usize {
     match track {
         Track::Video => 0,
         Track::Audio => 1,
@@ -186,12 +186,6 @@ impl LaneHandle {
             .map_or(MIN_BUFFER_MS, |playback| playback.buffer_ms())
     }
 
-    /// Where the pipeline is, in broadcast milliseconds; `None` when unknown.
-    #[must_use]
-    pub fn live_edge_ms(&self) -> Option<u64> {
-        self.0.live_edge_ms.get()
-    }
-
     /// Whether this lane is at the live edge, and so is queued ahead of a lane
     /// that is catching up.
     ///
@@ -212,13 +206,9 @@ impl LaneHandle {
     /// full. At the live edge this reduces to "forward on arrival": the rule
     /// compares against a playhead moving at real time and a send position that
     /// cannot pass the edge, because the data does not exist yet.
-    #[must_use]
-    pub fn may_send(&self, now: Instant) -> bool {
-        self.may_send_within(now, self.buffer_ms())
-    }
-
-    /// [`Self::may_send`] against a buffer other than the client's own: a
-    /// replay needs a cap even for a client that asks for none.
+    ///
+    /// `buffer_ms` is the client's own, except for a replay, which needs a cap
+    /// even for a client that asks for none.
     #[must_use]
     pub fn may_send_within(&self, now: Instant, buffer_ms: u32) -> bool {
         // Zero buffer is forward-on-arrival: the client drains at 1x via
@@ -557,7 +547,6 @@ mod tests {
     #[test]
     fn an_unknown_live_edge_is_not_a_position() {
         let handle = LaneHandle::default();
-        assert_eq!(handle.live_edge_ms(), None);
         // Nothing has been published, so there is no edge to be behind.
         assert!(handle.at_edge(Instant::now()));
     }
@@ -733,15 +722,18 @@ mod tests {
         );
         let handle = lanes.handle(&key(7)).unwrap();
 
-        assert!(handle.may_send(start), "an empty buffer is never full");
+        assert!(
+            handle.may_send_within(start, 1_000),
+            "an empty buffer is never full"
+        );
         handle.note_sent(Track::Video, 999);
-        assert!(handle.may_send(start), "inside the buffer");
+        assert!(handle.may_send_within(start, 1_000), "inside the buffer");
         handle.note_sent(Track::Video, 1_000);
-        assert!(!handle.may_send(start), "the buffer is full");
+        assert!(!handle.may_send_within(start, 1_000), "the buffer is full");
 
         // A second of playback opens a second of buffer.
         let later = start + Duration::from_secs(1);
-        assert!(handle.may_send(later));
+        assert!(handle.may_send_within(later, 1_000));
         assert_eq!(handle.buffered_ahead_ms(later), 0);
         handle.note_sent(Track::Video, 1_500);
         assert_eq!(handle.buffered_ahead_ms(later), 500);
