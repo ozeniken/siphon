@@ -52,7 +52,7 @@ fn main() {
     use crate::riffle::run;
     use crate::service::APP_ID;
 
-    siphon_shared::logging::init(&siphon_shared::riffle::state_dir(service::APP_ID).join("ui.log"));
+    siphon_shared::logging::init(&siphon_shared::riffle::state_dir(APP_ID).join("ui.log"));
 
     // A scriptable process-level restart, used by the tray action and tests.
     if std::env::args().any(|argument| argument == "--restart-service") {
