@@ -15,8 +15,7 @@ use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 use sonic_rs::json;
 
-use crate::http::ws::WsStream;
-use crate::utils::Generation;
+use super::link::Open;
 
 /// 7TV's public `EventAPI` WebSocket. `SIPHON_7TV_EVENT_URL` overrides it in
 /// dev, like the other endpoint overrides.
@@ -78,87 +77,38 @@ impl EventSub {
     }
 }
 
-/// The `EventAPI` socket's state, mirroring `hermes::Hermes` / `ChatSocket`.
-pub enum EventsSocket {
-    Down {
-        retry_at: Instant,
-        attempt: u32,
-    },
-    Connecting {
-        generation: Generation,
-        attempt: u32,
-    },
-    Open(Box<EventsOpen>),
-}
-
-impl EventsSocket {
-    pub const fn attempt(&self) -> u32 {
-        match self {
-            Self::Down { attempt, .. } | Self::Connecting { attempt, .. } => *attempt,
-            Self::Open(open) => open.attempt,
-        }
-    }
-
-    pub fn socket_mut(&mut self) -> Option<&mut WsStream> {
-        match self {
-            Self::Open(open) => Some(&mut open.socket),
-            Self::Down { .. } | Self::Connecting { .. } => None,
-        }
-    }
-
-    pub const fn welcomed(&self) -> bool {
-        matches!(self, Self::Open(open) if open.welcomed)
-    }
-}
-
-/// One live `EventAPI` socket.
-pub struct EventsOpen {
-    pub socket: WsStream,
+/// The protocol state of one live `EventAPI` socket.
+pub struct Session {
     pub welcomed: bool,
-    pub session_id: Option<String>,
     pub heartbeat: Duration,
-    pub last_message: Instant,
-    pub attempt: u32,
     pub subscribed: HashSet<EventSub>,
 }
 
-/// The 7TV `EventAPI` subsystem state on `ChatState`.
-pub struct ChatEvents {
-    pub socket: EventsSocket,
-    pub epoch: Generation,
-    /// Set fetches in flight (REST `/v3/emote-sets/{id}`), by set id.
-    pub set_loading: HashSet<String>,
-    /// A further update arrived while that set was fetching; fetch once more.
-    pub set_pending: HashSet<String>,
-}
-
-impl ChatEvents {
-    #[must_use]
+impl Session {
     pub fn new() -> Self {
         Self {
-            socket: EventsSocket::Down {
-                retry_at: Instant::now(),
-                attempt: 0,
-            },
-            epoch: Generation::default(),
-            set_loading: HashSet::new(),
-            set_pending: HashSet::new(),
+            welcomed: false,
+            heartbeat: EVENTS_DEFAULT_HEARTBEAT,
+            subscribed: HashSet::new(),
         }
     }
 }
 
-/// Outcome of one `EventAPI` connect attempt.
-pub struct EventsConnectOutcome {
-    pub socket: Option<WsStream>,
+impl Open<Session> {
+    /// When the socket counts as dead: no HELLO, or three heartbeats missed.
+    pub fn deadline(&self) -> Instant {
+        if self.state.welcomed {
+            self.socket.last_received() + self.state.heartbeat.saturating_mul(3)
+        } else {
+            self.since + EVENTS_WELCOME_TIMEOUT
+        }
+    }
 }
 
 /// One parsed server frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
-    Hello {
-        heartbeat: Duration,
-        session_id: String,
-    },
+    Hello { heartbeat: Duration },
     Heartbeat,
     Reconnect,
     Ack,
@@ -203,7 +153,6 @@ pub fn parse_frame(text: &str) -> Option<Frame> {
             let heartbeat_ms = data["heartbeat_interval"].as_u64().unwrap_or(15_000);
             Frame::Hello {
                 heartbeat: Duration::from_millis(heartbeat_ms.max(1_000)),
-                session_id: data["session_id"].as_str().unwrap_or_default().to_owned(),
             }
         }
         2 => Frame::Heartbeat,
@@ -288,7 +237,6 @@ mod tests {
             hello,
             Frame::Hello {
                 heartbeat: Duration::from_millis(48_275),
-                session_id: "01ABC".to_owned()
             }
         );
         assert_eq!(

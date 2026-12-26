@@ -30,11 +30,8 @@ mod decode;
 mod emote;
 mod format;
 mod gpu;
-mod hdr;
 #[cfg(windows)]
 mod interop;
-mod logging;
-mod matcher;
 mod media;
 mod notify;
 mod placebo;
@@ -46,47 +43,55 @@ mod settings;
 #[cfg(windows)]
 mod tray;
 
-#[cfg(windows)]
 fn main() {
     use crate::riffle::EVENT_QUEUE_CAP;
     use crate::riffle::intent_channel;
     use crate::riffle::run;
-    use crate::service::APP_ID;
 
-    logging::init();
+    siphon_shared::logging::init(&siphon_shared::riffle::state_dir(service::APP_ID).join("ui.log"));
 
-    // A scriptable process-level restart, used by the tray action and tests.
+    // A scriptable process-level restart, used by tests.
     if std::env::args().any(|argument| argument == "--restart-service") {
         service::restart();
         std::process::exit(0);
     }
-    // Toasts are the window's job now; the AUMID is registered per user once.
-    notify::register_aumid();
 
-    // A second launch wakes the first instance and exits immediately.
-    if app_single_instance::notify_if_running(APP_ID) {
-        return;
-    }
+    // Linux has no tray, no single-instance hand-over and no toasts.
+    #[cfg(windows)]
+    let (tray, primary) = {
+        use crate::service::APP_ID;
 
-    // The tray first, so a second launch arriving from here on has something to
-    // post its show request to.
-    let tray = match tray::build() {
-        Ok(tray) => Some(tray),
-        Err(error) => {
-            tracing::error!(target: "tray", "tray build failed: {error:?}");
-            None
+        notify::register_aumid();
+
+        // A second launch wakes the first instance and exits immediately.
+        if app_single_instance::notify_if_running(APP_ID) {
+            return;
         }
-    };
-    // The primary handle must outlive the app; a second launch asks the window
-    // to show itself, on the GUI thread that owns it.
-    let primary = app_single_instance::start_primary(APP_ID, tray::show);
 
-    // The tray app owns the service: if the daemon is not listening, start it.
+        // The tray first, so a second launch arriving from here on has something
+        // to post its show request to.
+        let tray = match tray::build() {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                tracing::error!(target: "tray", "tray build failed: {error:?}");
+                None
+            }
+        };
+        // The primary handle must outlive the app; a second launch asks the
+        // window to show itself, on the GUI thread that owns it.
+        (tray, app_single_instance::start_primary(APP_ID, tray::show))
+    };
+
+    // The UI owns the daemon: it starts one that is not listening, and stops it
+    // below.
     service::ensure_running();
 
     // Toasts are raised off the window thread, which a tray-hidden window
     // stops pumping: the RPC worker clones transitions to this thread instead.
+    #[cfg(windows)]
     let notify = notify::spawn_worker();
+    #[cfg(not(windows))]
+    let notify = None;
 
     let (intents, intent_rx, wake) = intent_channel();
     let (event_tx, event_rx) = kanal::bounded(EVENT_QUEUE_CAP);
@@ -99,48 +104,18 @@ fn main() {
         })
         .expect("rpc thread");
 
-    let result = app::run(event_rx, intents);
-    drop(tray);
-    drop(primary);
-    if let Err(error) = result {
-        tracing::error!(target: "app", "{error:?}");
+    match app::run(event_rx, intents) {
+        // The daemon goes down with the window. The close button and the tray's
+        // Quit stopped it already; the window manager's close did not.
+        Ok(()) => {
+            service::stop();
+        }
+        // A window that never opened leaves a daemon that may be recording.
+        Err(error) => tracing::error!(target: "app", "{error:?}"),
     }
-}
-
-/// The window is the whole program here: closing it ends the process, and there
-/// is no tray, no single-instance hand-over and no notification output.
-#[cfg(not(windows))]
-fn main() {
-    use crate::riffle::EVENT_QUEUE_CAP;
-    use crate::riffle::intent_channel;
-    use crate::riffle::run;
-
-    logging::init();
-
-    if std::env::args().any(|argument| argument == "--restart-service") {
-        service::restart();
-        std::process::exit(0);
-    }
-    // No toasts here, but the AUMID registration is a no-op rather than a
-    // per-platform call site. The notification thread is Windows-only for the
-    // same reason: there is no toast to raise on this platform yet.
-    notify::register_aumid();
-
-    // The UI owns the daemon it did not find listening.
-    service::ensure_running();
-
-    let (intents, intent_rx, wake) = intent_channel();
-    let (event_tx, event_rx) = kanal::bounded(EVENT_QUEUE_CAP);
-    std::thread::Builder::new()
-        .name("rpc worker".to_owned())
-        .spawn(move || {
-            compio::runtime::Runtime::new()
-                .expect("compio runtime")
-                .block_on(run(intent_rx, wake, event_tx, None));
-        })
-        .expect("rpc thread");
-
-    if let Err(error) = app::run(event_rx, intents) {
-        tracing::error!(target: "app", "{error:?}");
+    #[cfg(windows)]
+    {
+        drop(tray);
+        drop(primary);
     }
 }

@@ -21,6 +21,7 @@ use crate::constants::MAX_JSON;
 use crate::constants::MAX_UPDATE;
 use crate::constants::RELEASES_URL;
 pub use crate::constants::UPDATE_CHECK_INTERVAL as CHECK_INTERVAL;
+use crate::constants::UPDATE_DOWNLOAD_TIMEOUT as DOWNLOAD_TIMEOUT;
 use crate::constants::UPDATE_TIMEOUT;
 use crate::http::Client;
 
@@ -41,6 +42,9 @@ pub struct Updates {
     pub offer: Option<Release>,
     pub job: Option<UpdateJob>,
     pub check_at: Instant,
+    /// A downloaded installer waiting for the config save in flight: the
+    /// process ends when it launches.
+    pub ready: Option<PathBuf>,
 }
 
 impl Default for Updates {
@@ -49,6 +53,7 @@ impl Default for Updates {
             offer: None,
             job: None,
             check_at: Instant::now(),
+            ready: None,
         }
     }
 }
@@ -150,38 +155,24 @@ pub async fn fetch_latest(client: &Client) -> Result<Release, UpdateError> {
     parse_release(&body)
 }
 
-/// How this copy was installed: by the per-user installer or standalone.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum InstallMode {
-    /// Constructed only by the Windows registry check.
-    #[allow(dead_code)]
-    Installed,
-    Portable,
-}
-
-/// An installed copy lives under the `InstallDir` the installer recorded;
-/// anything else (portable exe, dev build) is standalone.
+/// Whether the installer put this copy here: it lives under the `InstallDir`
+/// the installer recorded. A portable exe or a dev build does not.
 #[cfg(windows)]
 #[must_use]
-pub fn install_mode() -> InstallMode {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
+pub fn is_installed() -> bool {
     let install_dir = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(INSTALL_KEY)
-        .and_then(|key| key.get_value::<String, _>("InstallDir"))
-        .ok()
-        .map(PathBuf::from);
-    match (exe_dir, install_dir) {
-        (Some(exe), Some(installed)) if exe.starts_with(&installed) => InstallMode::Installed,
-        _ => InstallMode::Portable,
-    }
+        .and_then(|key| key.get_value::<String, _>("InstallDir"));
+    matches!(
+        (std::env::current_exe(), install_dir),
+        (Ok(exe), Ok(installed)) if exe.starts_with(&installed)
+    )
 }
 
 #[cfg(not(windows))]
 #[must_use]
-pub const fn install_mode() -> InstallMode {
-    InstallMode::Portable
+pub const fn is_installed() -> bool {
+    false
 }
 
 /// Downloads the installer to the temp dir. The body is read before the file
@@ -197,7 +188,8 @@ pub async fn download_installer(
     if !response.status.is_success() {
         return Err(UpdateError::Status(response.status));
     }
-    let body = crate::http::timeout(UPDATE_TIMEOUT, response.body.read_to_end(MAX_UPDATE))
+    // Its own deadline: tens of megabytes on a slow line take minutes.
+    let body = crate::http::timeout(DOWNLOAD_TIMEOUT, response.body.read_to_end(MAX_UPDATE))
         .await
         .map_err(|_| UpdateError::Timeout)??;
     let path = std::env::temp_dir().join(format!("siphon-update-{version}.exe"));
@@ -226,8 +218,7 @@ pub fn update_view(release: &Release) -> UpdateView {
     UpdateView {
         version: release.version.to_string(),
         page_url: release.page_url.clone(),
-        installer: release.installer_url.is_some()
-            && matches!(install_mode(), InstallMode::Installed),
+        installer: release.installer_url.is_some() && is_installed(),
     }
 }
 
@@ -257,21 +248,27 @@ impl App {
 
     pub(crate) fn finish_update_download(&mut self, result: Result<PathBuf, UpdateError>) {
         match result {
-            Ok(path) => match install_and_relaunch(&path) {
-                Ok(()) => {
-                    tracing::info!(target: "update", "installer launched, stopping for upgrade");
-                    // The Riffle listener has no shutdown path; exiting
-                    // releases the binaries the installer replaces.
-                    std::process::exit(0);
-                }
-                Err(error) => {
-                    self.updates.job = None;
-                    self.set_error(format!("couldn't launch installer: {error}"));
-                }
-            },
+            // The save's completion launches it.
+            Ok(path) if self.saving() => self.updates.ready = Some(path),
+            Ok(path) => self.launch_installer(&path),
             Err(error) => {
                 self.updates.job = None;
                 self.set_error(format!("update download failed: {error}"));
+            }
+        }
+    }
+
+    pub(crate) fn launch_installer(&mut self, path: &Path) {
+        match install_and_relaunch(path) {
+            Ok(()) => {
+                tracing::info!(target: "update", "installer launched, stopping for upgrade");
+                // The Riffle listener has no shutdown path; exiting
+                // releases the binaries the installer replaces.
+                std::process::exit(0);
+            }
+            Err(error) => {
+                self.updates.job = None;
+                self.set_error(format!("couldn't launch installer: {error}"));
             }
         }
     }
@@ -336,18 +333,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_the_portable_exe() {
+    fn parse_without_installer_yields_none() {
         let body = br#"{"tag_name": "v0.2.0", "html_url": "https://example.com/r",
             "assets": [{"name": "siphon_0.2.0_x64-portable.exe",
                         "browser_download_url": "https://example.com/siphon-portable.exe"}]}"#;
-        let release = parse_release(body).unwrap();
-        assert!(release.installer_url.is_none());
-    }
-
-    #[test]
-    fn parse_without_installer_yields_none() {
-        let body = br#"{"tag_name": "v0.2.0", "html_url": "https://example.com/r",
-            "assets": [{"name": "notes.txt", "browser_download_url": "https://example.com/n"}]}"#;
         let release = parse_release(body).unwrap();
         assert!(release.installer_url.is_none());
     }

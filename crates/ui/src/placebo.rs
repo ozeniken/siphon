@@ -3,7 +3,6 @@
 //! The device is imported, not created: wgpu owns it and libplacebo shares the
 //! instance, physical device, device and graphics queue.
 
-#![allow(dead_code)]
 use std::ffi::c_char;
 use std::ptr;
 
@@ -46,7 +45,7 @@ impl Placebo {
         };
         // SAFETY: the parameters are a live local and libplacebo returns an
         // owned log or null.
-        let log = unsafe { pl::siphon_pl_log_create(&log_params) };
+        let mut log = unsafe { pl::siphon_pl_log_create(&log_params) };
         eros::ensure!(!log.is_null(), "libplacebo refused to create a log");
 
         let instance = hal_adapter.shared_instance().raw_instance();
@@ -108,10 +107,10 @@ impl Placebo {
 
         // SAFETY: every handle and extension pointer above belongs to the live
         // wgpu device, and the required-features structure is libplacebo's own.
-        let vulkan = unsafe { pl::pl_vulkan_import(log, &params) };
+        let mut vulkan = unsafe { pl::pl_vulkan_import(log, &params) };
         if vulkan.is_null() {
             // SAFETY: the log was created just above and is destroyed once.
-            unsafe { pl::pl_log_destroy(&raw const log as *mut _) };
+            unsafe { pl::pl_log_destroy(&raw mut log) };
             eros::bail!("libplacebo refused to import the Vulkan device");
         }
 
@@ -123,8 +122,8 @@ impl Placebo {
             // SAFETY: both were created above, are owned here, and are
             // destroyed once, in dependency order.
             unsafe {
-                pl::pl_vulkan_destroy(&raw const vulkan as *mut _);
-                pl::pl_log_destroy(&raw const log as *mut _);
+                pl::pl_vulkan_destroy(&raw mut vulkan);
+                pl::pl_log_destroy(&raw mut log);
             }
             eros::bail!("libplacebo refused to create a renderer");
         }
@@ -142,6 +141,7 @@ impl Placebo {
         })
     }
 
+    #[cfg(all(video_backend, any(test, target_os = "linux")))]
     pub const fn gpu(&self) -> pl::pl_gpu {
         self.gpu
     }
@@ -149,10 +149,6 @@ impl Placebo {
     /// The imported Vulkan context, used to create a swapchain on this device.
     pub const fn vulkan(&self) -> pl::pl_vulkan {
         self.vulkan
-    }
-
-    pub const fn renderer(&self) -> pl::pl_renderer {
-        self.renderer
     }
 
     #[cfg(windows)]
@@ -276,6 +272,21 @@ impl Placebo {
         held
     }
 
+    /// Makes the next work wgpu submits wait until `semaphore` reaches `value`,
+    /// which libplacebo signals once it is done with a held texture.
+    pub fn stage_wait(&self, gpu: &Gpu, semaphore: pl::VkSemaphore, value: u64) {
+        // Both share one queue, so the signal has to be submitted before the
+        // wait is.
+        // SAFETY: the GPU is live.
+        unsafe { pl::pl_gpu_flush(self.gpu) };
+        with_queue(gpu, |queue| {
+            let semaphore = vk_semaphore(semaphore);
+            // At most one: a frame can end without wgpu submitting anything.
+            queue.remove_wait_semaphore(semaphore);
+            queue.add_wait_semaphore(semaphore, Some(value), vk::PipelineStageFlags::ALL_COMMANDS);
+        });
+    }
+
     /// A timeline semaphore for the wrap/hold handovers.
     pub fn create_semaphore(&self) -> pl::VkSemaphore {
         let params = pl::pl_vulkan_sem_params {
@@ -288,8 +299,13 @@ impl Placebo {
         unsafe { pl::pl_vulkan_sem_create(self.gpu, &params) }
     }
 
-    /// Destroys a semaphore from [`Placebo::create_semaphore`].
-    pub fn destroy_semaphore(&self, semaphore: &mut pl::VkSemaphore) {
+    /// Destroys a semaphore from [`Placebo::create_semaphore`], taking back a
+    /// wait [`Placebo::stage_wait`] left behind.
+    pub fn destroy_semaphore(&self, gpu: &Gpu, semaphore: &mut pl::VkSemaphore) {
+        with_queue(gpu, |queue| {
+            queue.remove_wait_semaphore(vk_semaphore(*semaphore));
+        });
+        self.finish();
         // SAFETY: the semaphore came from this GPU and is destroyed once.
         unsafe { pl::pl_vulkan_sem_destroy(self.gpu, semaphore) };
     }
@@ -349,78 +365,6 @@ impl Placebo {
         }
     }
 
-    /// Creates a flat texture libplacebo can sample, e.g. a mask for a
-    /// monochrome overlay part.
-    pub fn create_flat(&self, width: u32, height: u32, texel: [u8; 4]) -> eros::Result<pl::pl_tex> {
-        // SAFETY: the GPU is live; a four-component 8-bit UNORM format either
-        // exists or the null return is handled below.
-        let format = unsafe {
-            pl::pl_find_fmt(
-                self.gpu,
-                pl::pl_fmt_type::PL_FMT_UNORM,
-                4,
-                8,
-                8,
-                pl::pl_fmt_caps::PL_FMT_CAP_SAMPLEABLE,
-            )
-        };
-        eros::ensure!(!format.is_null(), "no sampleable 8-bit RGBA format");
-        let params = pl::pl_tex_params {
-            w: std::os::raw::c_int::try_from(width)?,
-            h: std::os::raw::c_int::try_from(height)?,
-            format,
-            sampleable: true,
-            // Every texel is the same, so the format's component order does not
-            // matter: white in any order is white.
-            initial_data: texel.as_ptr().cast(),
-            ..Default::default()
-        };
-        // SAFETY: the parameters name a live format on this GPU and a texel
-        // buffer that outlives the call.
-        let texture = unsafe { pl::pl_tex_create(self.gpu, &params) };
-        eros::ensure!(!texture.is_null(), "libplacebo refused the texture");
-        Ok(texture)
-    }
-
-    /// Copies `src` onto `dst` with no overlay or color-management pass.
-    ///
-    /// A diagnostic path: it answers whether what reaches the screen is coming
-    /// from the overlay renderer at all.
-    pub fn blit(&self, src: pl::pl_tex, dst: pl::pl_tex) {
-        // SAFETY: both textures belong to this GPU and are live for the call.
-        let (src_w, src_h, dst_w, dst_h) = unsafe {
-            (
-                (*src).params.w,
-                (*src).params.h,
-                (*dst).params.w,
-                (*dst).params.h,
-            )
-        };
-        let params = pl::pl_tex_blit_params {
-            src,
-            dst,
-            src_rc: pl::pl_rect3d {
-                x0: 0,
-                y0: 0,
-                z0: 0,
-                x1: src_w,
-                y1: src_h,
-                z1: 1,
-            },
-            dst_rc: pl::pl_rect3d {
-                x0: 0,
-                y0: 0,
-                z0: 0,
-                x1: dst_w,
-                y1: dst_h,
-                z1: 1,
-            },
-            ..Default::default()
-        };
-        // SAFETY: the parameters name live textures of this GPU.
-        unsafe { pl::pl_tex_blit(self.gpu, &params) };
-    }
-
     /// Blocks until every submission on the GPU has completed.
     pub fn finish(&self) {
         // SAFETY: the GPU is live for the borrow.
@@ -432,6 +376,7 @@ impl Placebo {
     /// device drain), this waits only for this texture's last use,
     /// so VAAPI decode submissions queued meanwhile are not stalled
     /// behind every present.
+    #[cfg(video_backend)]
     pub fn poll_texture(&self, tex: pl::pl_tex) {
         if tex.is_null() {
             return;
@@ -439,6 +384,19 @@ impl Placebo {
         // SAFETY: `tex` is a live texture on this GPU.
         while unsafe { pl::pl_tex_poll(self.gpu, tex, u64::MAX) } {}
     }
+}
+
+/// Runs `use_queue` on the hal queue behind `gpu`.
+fn with_queue(gpu: &Gpu, use_queue: impl FnOnce(&wgpu::hal::vulkan::Queue)) {
+    // SAFETY: `as_hal` only asks that the queue is not destroyed while borrowed.
+    let queue = unsafe { gpu.queue().as_hal::<wgpu::hal::api::Vulkan>() };
+    if let Some(queue) = queue {
+        use_queue(&queue);
+    }
+}
+
+fn vk_semaphore(semaphore: pl::VkSemaphore) -> vk::Semaphore {
+    vk::Semaphore::from_raw(semaphore as usize as u64)
 }
 
 /// Converts an ash Vulkan format into libplacebo's spelling of the same enum.

@@ -26,13 +26,13 @@ implementation is narrower than `notes/chat.md`.
 | IRC over WebSocket endpoint | `wss://irc-ws.chat.twitch.tv:443` (non-SSL WS decommissioned 2025-08-15) [S1][S15] | Multiple CRLF-delimited lines per text frame; server may reorder and duplicate lines | `chat:read` | **I** | `CHAT_URL` in `constants.rs`; `SIPHON_CHAT_URL` dev override. `irc::split_frames` tolerates bare LF. |
 | IRC handshake | `PASS oauth:<token>` then `NICK <login>` (order matters); `001` welcome; numerics 002/003/004/375/372/376 [S1] | `GLOBALUSERSTATE` follows welcome; wrong order → `NOTICE * :Improperly formatted auth` | user token + login name | **I** (handshake), **M** (auth-failure notice) | `start_chat_connect` sends PASS/NICK blind; `NOTICE *` has no channel so `on_notice` only logs it — no "login failed" state. |
 | IRC capabilities (CAP REQ) | `twitch.tv/tags`, `twitch.tv/commands`, `twitch.tv/membership` [S1] | `CAP * ACK` / `CAP * NAK` reply | — | **P** | Requests commands+tags; deliberately skips membership (JOIN/PART floods, suppressed above 1000 users). ACK/NAK not parsed; CAP REQ and PASS/NICK are sent as three lines in one batch without waiting for negotiation. |
-| `PING` / `PONG` | IRC | `PING :tmi.twitch.tv` → identical `PONG` | — | **I** | `handle_irc_line("PING")`, immediate send. |
+| `PING` / `PONG` | IRC | `PING :tmi.twitch.tv` → identical `PONG` | — | **I** | `handle_irc_line("PING")`, immediate send; our own `PING` after 60 s of silence. |
 | `RECONNECT` | IRC | Server asks client to reconnect and rejoin rooms | — | **I** | `chat_disconnect("chat-reconnect")` + backoff; rooms fall back to `Joining`. |
 | `001` welcome / join completion | IRC | `001`, `353`, `366`, `JOIN`, `USERSTATE`, `ROOMSTATE`; order not guaranteed [S1] | — | **I** | `001` sets `welcomed`; `JOIN`/`366` mark room `Joined`; `USERSTATE`/`ROOMSTATE` also mark joined. |
 | Room join / part | `JOIN #login[,#login…]`, `PART #login` [S1] | 100 concurrent rooms per account; 20 join attempts / 10 s; 20 auth attempts / 10 s [S3] | above | **P** | `CHAT_ROOM_LIMIT = 100`; union of per-connection desired sets; 0→1 join, 1→0 part. **Join-rate limit not enforced** (all JOINs sent in one pass; the wall is ≤9 so safe in practice; auth backoff 0.5–15 s is not a 20/10 s token bucket). |
 | `PRIVMSG` inbound | IRC tags [S2] | `id`, `user-id`, `display-name`, `color`, `badges`, `badge-info`, `emotes`, `bits`, `first-msg`, `returning-chatter`, `flags`, `tmi-sent-ts`, `room-id`, `client-nonce`, reply tags, shared-chat tags | `chat:read` | **I** (core), **P** (tags) | Reads id/user/display/color/badges/emotes/bits/first-msg/ts/reply/source. **Ignores** `returning-chatter`, `flags` (AutoMod/mod flags), `badge-info`, `client-nonce` (no own-send correlation), and does not sanity-check `room-id` against the room. |
-| `/me` action | `PRIVMSG` body `\x01ACTION …\x01`; emote ranges relative to the wrapper [S1][S2] | `ChatKind::Action`, wrapper stripped, emote ranges shifted by 8 | `chat:edit` to send | **I** | Inbound `on_privmsg`; outbound `handle_chat_send` for `/me `. |
-| Twitch emote ranges | `emotes=25:0-4,12-16/1902:6-10` (id → inclusive ranges) [S2][S17] | Ranges index the message; astral emoji count 2 units — UTF-16 indexing is the practical answer [S16][COMMUNITY]; docs do not specify the unit | — | **I** | `irc::parse_emotes` + `utf16_range`, unit-tested with an astral character (`notes/chat.md` records the probe decision). End index is converted to exclusive byte range. |
+| `/me` action | `PRIVMSG` body `\x01ACTION …\x01`; emote ranges start after the wrapper [S1][S2] | `ChatKind::Action`, wrapper stripped | `chat:edit` to send | **I** | Inbound `on_privmsg`; outbound `handle_chat_send` for `/me `. |
+| Twitch emote ranges | `emotes=25:0-4,12-16/1902:6-10` (id → inclusive ranges) [S2][S17] | Ranges count code points, so an astral emoji counts 1 [S16][COMMUNITY]; docs do not specify the unit | — | **I** | `irc::parse_emotes` + `byte_range`, unit-tested with an astral character; not checked against a live line. End index is converted to exclusive byte range. |
 | Emote images | `https://static-cdn.jtvnw.net/emoticons/v2/{id}/{format}/{theme}/{scale}` [S9] | global / channel / subscriber / bits / prime / turbo / channel-points / hype-train emotes all arrive as ranges; `format` = static or animated; scales 1.0/2.0/3.0 | public image CDN | **P** | `twitch_image_url` hardcodes `static/light/2.0` — every Twitch emote (including animated and dark-theme variants) renders as its first light frame. Helix emote APIs are not called; no need for reading ranges, but no picker/composer emote list. |
 | Animated emotes | Helix `format: ["static","animated"]` [S9] / EventSub `emote.format` [S11] | Animated GIF/WebP rendition per emote | — | **P** | Protocol carries `animated: bool`; ZGUI renderer only draws first frame. |
 | Cheermotes / Bits | `bits` tag + `cheer100` tokens; Helix `GET /helix/bits/cheermotes` [S2][S10] | `prefix`, tier `min_bits/id/color`, animated+static images keyed by dark/light and size; `type` global/channel_custom/sponsored | public endpoint (app or user token) | **P** | `bits: Option<u32>` is parsed and shown as a `◆N` text chip; no cheermote images, no tier selection. |
@@ -67,7 +67,7 @@ implementation is narrower than `notes/chat.md`.
 | Send message (IRC) | `@client-nonce=<n> PRIVMSG #chan :body` [S1] | 500-char cap, no CR/LF; Twitch never echoes own PRIVMSG back (only USERSTATE) [S1]; id-less own messages are unavoidable | `chat:edit` | **I** | Synthetic `local:<nonce>` id, `own=true`, Reply disabled on it. |
 | Send message (Helix) | `POST /helix/chat/messages` with `broadcaster_id`, `sender_id`, `message`, `reply_parent_message_id`, `for_source_only`, `pin` [S9] | Returns `message_id`, `is_sent`, typed `drop_reason` (19 codes); app token needs `user:write:chat`+`user:bot`+`channel:bot` or mod status | `user:write:chat` | **M** | Siphon uses IRC (the web client's own path) instead. |
 | Send-and-pin | IRC has no `/pin`; GQL `sendPinnedChatMessage` (web client) or Helix send with `pin: true` (20-minute pins) [S9] | Moderator/broadcaster only; cannot combine with reply | `moderator:manage:chat_messages` on Helix | **I** (GQL), **M** (Helix) | Composer `/pin <text>` calls the GQL mutation. |
-| Outbound rate limits | 20 msg/30 s regular; 100/30 s for broadcaster/mod/VIP; 1 msg/s/channel; verified bots 7500/30 s; exceeding → ignored for 1 h [S3] | Per user, not per app instance | — | **I** | `SendGate`: conservative 1.5 s global + 1 s/channel spacing, bounded queue (10); stricter than Twitch's normal bucket, no 100/30 s fast path. |
+| Outbound rate limits | 20 msg/30 s regular; 100/30 s for broadcaster/mod/VIP; 1 msg/s/channel; verified bots 7500/30 s; exceeding → ignored for 1 h [S3] | Per user, not per app instance | — | **I** | `SendGate`: conservative 1.5 s spacing, bounded queue (10); stricter than Twitch's normal bucket, no 100/30 s fast path. |
 | Join/auth rate limits | 20 joins/10 s, 20 auth attempts/10 s; verified bots 2000/200 (200 auth) [S3] | — | — | **M** | Not enforced; safe at ≤9 rooms but worth a bucket if the wall grows. |
 | Scopes for IRC | `chat:read` (receive), `chat:edit` (send) [S8] | Older names (`channel_read`, `user_read`, …) still present in `TV_SCOPES` | — | **I** | `TV_SCOPES = "channel_read chat:edit chat:read …"`; `LoginState.scopes` gates the composer and explains "needs a fresh sign-in" for pre-`chat:edit` tokens. |
 | Opt-in scopes for Chat-on-EventSub | `user:read:chat`, `user:write:chat`, `user:bot`, `channel:bot` [S7][S8] | User token needs only `user:read:chat`/`user:write:chat`; app token additionally needs `user:bot` for the chatter and `channel:bot` from the broadcaster (not needed for broadcaster/mod) | — | **M** | No EventSub socket or bot scopes; no migration path yet. |
@@ -116,7 +116,7 @@ Rate limits [S3]: 20 messages/30 s (100 for broadcaster/mod/VIP, 7500 for verifi
 message/s/channel, 20 joins per 10 s, 20 authentication attempts per 10 s, 100 concurrent rooms
 (broadcaster/mod joins and extra shared-chat rooms do not count). Exceeding the message limit
 gets the account ignored for one hour except in channels where it is broadcaster/mod/VIP.
-Siphon's `SendGate` is intentionally stricter on spacing (1.5 s global, 1 s per channel) and
+Siphon's `SendGate` is intentionally stricter on spacing (1.5 s between sends) and
 caps the queue at 10, so it never approaches the 20/30 s bucket in normal use; the join and
 auth limits are not explicitly metered.
 
@@ -145,9 +145,8 @@ subs/raids/announcements are visually indistinguishable from a labelled system l
 
 The `emotes` tag uses inclusive ranges; [S17] records the docs correction from "comma-delimited
 list" to "slash-delimited list of emote ids with comma-delimited ranges". The unit (code points
-vs UTF-16 code units) is not specified by Twitch; the forum consensus and the web-client slicing
-behaviour are UTF-16/code-unit based [S16][COMMUNITY], and `irc::utf16_range` pins that choice
-with an astral-character unit test.
+vs UTF-16 code units) is not specified by Twitch; the forum consensus is code points
+[S16][COMMUNITY], and `irc::byte_range` pins that choice with an astral-character unit test.
 
 ## GQL and Hermes (the web client's own surfaces)
 
@@ -256,7 +255,7 @@ not.
 - [S13] [EventSub Prediction reference](https://dev.twitch.tv/docs/eventsub/reference/prediction/) — begin/progress/lock/end fields.
 - [S14] [EventSub Hype Train reference](https://dev.twitch.tv/docs/eventsub/reference/hype-train/) — v2 begin/progress/end, types regular/golden_kappa/mythic/treasure.
 - [S15] [Twitch documentation changelog](https://dev.twitch.tv/docs/change-log/) — PubSub guide removal (2026-06-12), pin API GA (2026-05-29), GIF tag (2026-07-17), `viewermilestone`/`modiversary` (2026-06-18), free-trial flag (2026-12-11), gifted-drops notices (2026-10-01), non-SSL WS decommission (2025-08-15).
-- [S16] [Twitch forum: emote offsets with emoji](https://discuss.dev.twitch.com/t/cant-calculate-offset-from-the-emotes-tag-if-the-message-contains-emojis/28414) — community UTF-16/code-unit indexing evidence [COMMUNITY].
+- [S16] [Twitch forum: emote offsets with emoji](https://discuss.dev.twitch.com/t/cant-calculate-offset-from-the-emotes-tag-if-the-message-contains-emojis/28414) — community evidence that offsets count code points [COMMUNITY].
 - [S17] [twitchdev/issues#1055 — IRC `emotes` tag description corrected](https://github.com/twitchdev/issues/issues/1055) — slash-delimited ids, comma-delimited ranges; `/me` range note.
 - [S18] Repo notes: `notes/chat.md`, `notes/points-and-drops.md`, plus the files listed in [Siphon implementation map](#siphon-implementation-map). Live probes recorded there are dated 2026-12-14/15.
 - [S19] [twitch-irc source (community client)](https://docs.rs/twitch-irc/latest/src/twitch_irc/message/twitch.rs.html) — emote `char_range` and channel-point-modified emote ids such as `301512758_TK` [COMMUNITY].

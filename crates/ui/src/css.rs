@@ -725,6 +725,18 @@ pub const SHEET: &str = css!(
 .channel-row.narrow .ch-toggles {
     margin-left: auto;
 }
+.ch-missing {
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px 8px 56px;
+    border-bottom: 1px solid var(--line-2);
+}
+.ch-missing__text {
+    flex: 1 1 200px;
+    font-size: 12px;
+    color: var(--ink-2);
+}
 .avatar {
     width: 32px;
     height: 32px;
@@ -2245,6 +2257,7 @@ pub const SHEET: &str = css!(
 .chat-notice {
     display: block;
     font-size: 11.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
 }
@@ -2617,8 +2630,9 @@ pub const SHEET: &str = css!(
     font-size: 11px;
     color: var(--ink-2);
 }
-.pin-btn {
+.card-btn {
     font-size: 11px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
     border: 1px solid var(--line);
@@ -2627,7 +2641,7 @@ pub const SHEET: &str = css!(
     display: inline-flex;
     align-items: center;
 }
-.pin-btn:hover {
+.card-btn:hover {
     color: var(--ink);
     background-color: var(--dark-3);
 }
@@ -2780,7 +2794,7 @@ pub const SHEET: &str = css!(
     display: inline-flex;
     align-items: center;
 }
-.chat-notice {
+.composer-notice {
     padding: 4px 12px;
     font-size: 11.5px;
     color: oklch(0.72 0.13 35);

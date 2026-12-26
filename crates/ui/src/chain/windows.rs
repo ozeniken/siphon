@@ -12,7 +12,6 @@ use zgui_render_wgpu::Gpu;
 
 use super::Acquired;
 use super::composition::Composition;
-use super::display;
 use super::wsi;
 use crate::placebo::Placebo;
 
@@ -80,22 +79,12 @@ impl Chain {
         )
     }
 
-    #[allow(clippy::unused_self, reason = "the seam's signature")]
-    pub fn sdr_white(&self) -> f32 {
-        display::sdr_white()
-    }
-
     pub fn hdr(&self) -> bool {
         match &self.backend {
             Backend::Composition(chain) => chain.hdr(),
             Backend::Vulkan(chain) => chain.hdr(),
             Backend::None => false,
         }
-    }
-
-    #[allow(clippy::unused_self, reason = "the seam's signature")]
-    pub fn peak(&self) -> f32 {
-        display::max_nits()
     }
 
     /// Follows the display before a frame is acquired, and replaces a
@@ -131,10 +120,10 @@ impl Chain {
         self.size
     }
 
-    pub fn begin(&self, ui: (u32, u32)) -> Option<Acquired> {
+    pub fn begin(&self) -> Option<Acquired> {
         match &self.backend {
             Backend::Composition(chain) => chain.begin(),
-            Backend::Vulkan(chain) => chain.begin(ui),
+            Backend::Vulkan(chain) => chain.begin(),
             Backend::None => None,
         }
     }
@@ -144,12 +133,6 @@ impl Chain {
             Backend::Composition(chain) => chain.end(width, height, scale),
             Backend::Vulkan(chain) => chain.end(width, height, scale),
             Backend::None => false,
-        }
-    }
-
-    pub fn present_failed(&self) {
-        if let Backend::Vulkan(chain) = &self.backend {
-            chain.present_failed();
         }
     }
 }

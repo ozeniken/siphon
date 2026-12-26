@@ -47,10 +47,13 @@ subset without extensions and without ICE validation.
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Siphon` as
   `"<installdir>\siphon.exe" --minimized`, and the uninstaller deletes it. So an
   installed copy comes up at sign-in, into the tray, and starts the daemon
-  itself; `--minimized` hides the window after its first frame and the tray's
-  Open shows it. A portable copy has no Run value and does not autostart.
+  itself. It is written on a first install or when the folder moves, so an
+  update does not restore a value the user deleted. `--minimized` hides the
+  window after its first frame and the tray's Open shows it. A portable copy has no Run value and does not autostart.
 - **Processes**: the installer closes `siphon.exe` and `siphon-daemon.exe`
-  (`taskkill /F`) before replacing files. The updater runs it as
+  (`taskkill /F`) before replacing files, waits up to ten seconds for both exes
+  to become writable, and stops without touching anything if they do not. The
+  updater runs it as
   `setup.exe /S /RESTART`; `/RESTART` makes the section start
   `$INSTDIR\siphon.exe` once the files are down, and that window starts a
   daemon of its own. A bare `/S` stays headless, so a manual silent install
@@ -78,14 +81,19 @@ subset without extensions and without ICE validation.
   LICENSE-FFmpeg.txt  LICENSE-GPL-3.0.txt
   THIRD-PARTY-NOTICES.txt
   README.md
+  siphon-files.txt
   uninstall.exe
 ```
 
 The UI starts the daemon from its own directory, so the two exes cannot be
-separated. Config, logs and recordings stay in
-`%LOCALAPPDATA%\com.iken.siphon`; uninstall removes the install tree, the
-shortcuts and the three registry keys (install marker, uninstall entry and the
-autostart value), and leaves that data alone.
+separated. The folder is the user's choice, so setup never deletes it whole:
+`siphon-files.txt` names the payload, an upgrade removes the files the old copy
+of it lists and the new one does not, and uninstall removes the listed files and
+then the folder if it is empty. A chosen folder that already holds other files
+gets a `Siphon` subfolder. Config, logs and recordings stay in
+`%LOCALAPPDATA%\com.iken.siphon`; uninstall removes those files, the
+shortcuts, the toast icon and the registry entries (install marker, uninstall
+entry, autostart value and toast registration), and leaves that data alone.
 
 ## Payload pieces
 
@@ -121,9 +129,10 @@ autostart value), and leaves that data alone.
 - **CRT.** The payload uses the dynamic CRT. The UCRT (`ucrtbase.dll` and the
   `api-ms-win-crt-*` forwarders) ships with Windows 10/11 and is never bundled;
   the VCRuntime and C++ runtime (`vcruntime140.dll`, `vcruntime140_1.dll`,
-  `msvcp140.dll`) come from the VC++ 2015-2022 x64 redistributable. The
+  `msvcp140.dll`) come from the VC++ v14 x64 redistributable. The
   installer reads the redistributable's own `Runtimes\x64` registry key and,
-  when it is absent, downloads `https://aka.ms/vs/17/release/vc_redist.x64.exe`,
+  when it is absent or older than the pinned toolset (`crtVersion` in
+  `nix/sources.nix`), downloads `https://aka.ms/vc14/vc_redist.x64.exe`,
   verifies its Authenticode signature and runs it elevated — one UAC prompt,
   while the install itself stays per-user. The portable zip has no installer,
   so the runtime is a plain prerequisite there. Nothing is bundled either way.
