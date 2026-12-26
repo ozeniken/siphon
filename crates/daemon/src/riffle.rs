@@ -594,7 +594,11 @@ pub struct AdminListener {
 #[cfg(windows)]
 impl AdminListener {
     /// Claims the endpoint, or fails when a daemon has it.
-    #[allow(clippy::unused_async)] // the same signature as on Unix
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the same signature as on Unix, where binding waits"
+    )]
     pub async fn bind(endpoint: String) -> io::Result<Self> {
         let server = compio::fs::named_pipe::ServerOptions::new()
             .first_pipe_instance(true)
