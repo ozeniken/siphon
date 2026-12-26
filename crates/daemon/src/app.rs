@@ -108,6 +108,14 @@ fn accept_op(queue: &kanal::AsyncReceiver<riffle::AdminStream>) -> Op {
     Box::pin(async move { Event::Conn(riffle::accept(&queue).await) })
 }
 
+/// The next finished job. It lives in the op set rather than in the loop's
+/// select: kanal hands a value straight to a waiting receive, so dropping that
+/// receive because another branch won the pass would drop the job with it.
+fn job_op(jobs: &kanal::AsyncReceiver<Box<JobDone>>) -> Op {
+    let jobs = jobs.clone();
+    Box::pin(async move { Event::Job(jobs.recv().await.ok()) })
+}
+
 fn read_op(conn: usize, reader: riffle::AdminReader) -> Op {
     Box::pin(async move { Event::Conn(riffle::read(conn, reader).await) })
 }
@@ -475,6 +483,7 @@ impl App {
         let mut ops: FuturesUnordered<Op> = FuturesUnordered::new();
         ops.push(accept_op(&self.accept));
         ops.push(bus_op(Rc::clone(&self.bus)));
+        ops.push(job_op(&self.jobs));
 
         loop {
             if self.login_state.refresh_due {
@@ -562,8 +571,6 @@ impl App {
                 }
                 .fuse();
                 let ops_fut = ops.next().fuse();
-                let jobs = self.jobs.clone();
-                let job_fut = jobs.recv().fuse();
                 let media_fut = media_wake.wait().fuse();
                 let timer = compio::time::sleep(deadline).fuse();
 
@@ -574,7 +581,6 @@ impl App {
                     chat_events_fut,
                     chat_bttv_fut,
                     ops_fut,
-                    job_fut,
                     media_fut,
                     timer
                 );
@@ -588,7 +594,6 @@ impl App {
                         Some(event) => event,
                         None => break,
                     },
-                    job = job_fut => Event::Job(job.ok()),
                     () = media_fut => Event::Media,
                     () = timer => Event::Deadline,
                 }
@@ -660,7 +665,10 @@ impl App {
                     self.chat_bttv_disconnect("bttv-read-error").await;
                 }
                 Event::Job(None) => break,
-                Event::Job(Some(done)) => self.handle_job(*done).await,
+                Event::Job(Some(done)) => {
+                    ops.push(job_op(&self.jobs));
+                    self.handle_job(*done).await;
+                }
                 Event::Bus => ops.push(bus_op(Rc::clone(&self.bus))),
                 // The frames are already queued: `flush_bus` below arms the
                 // write that carries them.
@@ -2346,21 +2354,43 @@ mod tests {
         }
     }
 
-    /// The main select rebuilds its receive branches every pass, so dropping a
-    /// pending receive must not drop a job queued afterwards.
+    /// A job that finishes in the same pass as another event must survive that
+    /// event winning: a startup baseline lost to a client connecting left the
+    /// daemon following no channels until it was restarted.
     #[test]
-    fn a_canceled_job_receive_keeps_the_job() {
+    fn a_job_finishing_beside_another_event_is_kept() {
         compio::runtime::Runtime::new().unwrap().block_on(async {
             let (tx, rx) = kanal::unbounded();
             let rx = rx.to_async();
+            let (wake, woken) = futures_util::future::abortable(std::future::pending::<()>());
+            let mut ops: FuturesUnordered<Op> = FuturesUnordered::new();
+            ops.push(Box::pin(async move {
+                let _ = wake.await;
+                Event::Bus
+            }));
+            ops.push(job_op(&rx));
             assert!(
-                futures_util::future::poll_immediate(rx.recv())
+                futures_util::future::poll_immediate(ops.next())
                     .await
                     .is_none(),
-                "nothing queued yet"
+                "nothing is ready, so both ops are armed"
             );
-            tx.send(7).expect("send");
-            assert_eq!(rx.recv().await.expect("job"), 7);
+
+            woken.abort();
+            tx.send(Box::new(JobDone::SaveFinished(Ok(()))))
+                .expect("send");
+
+            let mut jobs = 0;
+            let mut others = 0;
+            for _ in 0..2 {
+                // A fresh `next` each time, as every loop pass makes one.
+                match futures_util::future::poll_immediate(ops.next()).await {
+                    Some(Some(Event::Job(Some(_)))) => jobs += 1,
+                    Some(Some(Event::Bus)) => others += 1,
+                    _ => panic!("both events are ready"),
+                }
+            }
+            assert_eq!((jobs, others), (1, 1));
         });
     }
 

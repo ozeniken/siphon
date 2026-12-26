@@ -1,6 +1,6 @@
 /**
  * Build the fMP4 fixtures in `captures/servermock-fmp4/` (gitignored) from the
- * read-only ozeniken capture.
+ * read-only capture `scripts/capture-twitch.ts` made.
  *
  *   pnpm run build:fmp4-fixtures
  *
@@ -32,6 +32,14 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  type ChunkFixture,
+  type Fmp4Manifest,
+  type GroupFixture,
+  type LiveFixture,
+  pad,
+  sha256,
+} from "./fixtures.ts";
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const CAPTURE_DIR = path.resolve(
@@ -57,43 +65,6 @@ interface Fragment {
   pdt: number;
   name: string;
   size: number;
-}
-
-interface ChunkFixture {
-  index: number;
-  file: string;
-  start_ms: number;
-  duration_ms: number;
-  pdt_ms: number;
-}
-
-interface LiveFixture {
-  index: number;
-  file: string;
-  start_ms: number;
-  duration_ms: number;
-  sequence: number;
-  chunk: number;
-}
-
-interface GroupFixture {
-  init: string;
-  live: LiveFixture[];
-  chunks: ChunkFixture[];
-}
-
-interface Manifest {
-  source: string;
-  pdt_origin_ms: number;
-  groups: Record<GroupName, GroupFixture>;
-}
-
-function pad(n: number, width: number): string {
-  return String(n).padStart(width, "0");
-}
-
-function sha256(bytes: Uint8Array): string {
-  return createHash("sha256").update(bytes).digest("hex");
 }
 
 /** Hardlink keeps the ~150 MB capture cheap; the read-only source is untouched. */
@@ -128,9 +99,11 @@ function streamInfFor(group: GroupName): string | undefined {
   return undefined;
 }
 
-function fragmentDir(group: GroupName, kind: "live" | "dvr"): string {
-  const name = `ozeniken-${group}-${kind}`;
-  return path.join(CAPTURE_DIR, name, "tmp", name, "0____");
+/** The recorder's `<channel>-<group>-<kind>` directory, if it was captured. */
+function fragmentDir(group: GroupName, kind: "live" | "dvr"): string | undefined {
+  const name = readdirSync(CAPTURE_DIR).find((entry) => entry.endsWith(`-${group}-${kind}`));
+  const dir = name && path.join(CAPTURE_DIR, name, "tmp", name, "0____");
+  return dir && existsSync(dir) ? dir : undefined;
 }
 
 function discover(dir: string): Fragment[] {
@@ -162,9 +135,12 @@ function playlistTotalMs(group: GroupName): number {
   return Math.round(Number(match[1]) * 1000);
 }
 
-function buildGroup(name: GroupName): GroupFixture {
+function buildGroup(name: GroupName): GroupFixture & { init: string } {
   const liveDir = fragmentDir(name, "live");
   const dvrDir = fragmentDir(name, "dvr");
+  if (!liveDir || !dvrDir) {
+    throw new Error(`${name}: the capture needs both the live and the DVR recording`);
+  }
   const liveInit = readFileSync(path.join(liveDir, "_init.mp4"));
   const dvrInit = readFileSync(path.join(dvrDir, "_init.mp4"));
   if (sha256(liveInit) !== sha256(dvrInit)) {
@@ -305,19 +281,17 @@ function buildGroup(name: GroupName): GroupFixture {
 }
 
 function main(): void {
-  const groups = {} as Record<GroupName, GroupFixture>;
+  const groups: Partial<Record<GroupName, GroupFixture & { init: string }>> = {};
   // A capture only has the groups that were actually downloaded; a
   // single-orientation stream is a perfectly good fixture set.
-  const present = GROUPS.filter((name) =>
-    existsSync(fragmentDir(name, "live")),
-  );
-  if (present.length === 0) {
-    throw new Error(`no live fragments under ${CAPTURE_DIR}`);
-  }
-  for (const name of present) {
+  for (const name of GROUPS.filter((name) => fragmentDir(name, "live"))) {
     groups[name] = buildGroup(name);
   }
-  if (present.length === GROUPS.length) {
+  const first = groups.landscape ?? groups.portrait;
+  if (!first) {
+    throw new Error(`no live fragments under ${CAPTURE_DIR}`);
+  }
+  if (groups.landscape && groups.portrait) {
     // The two groups really are different media: H.264 vs HEVC init boxes.
     if (
       sha256(readFileSync(path.join(OUT, groups.landscape.init))) ===
@@ -327,9 +301,9 @@ function main(): void {
     }
   }
 
-  const manifest: Manifest = {
-    source: "ozeniken 2026-11-21T21:54:34.600Z (dual-format fMP4)",
-    pdt_origin_ms: groups.landscape.chunks[0].pdt_ms,
+  const manifest: Fmp4Manifest = {
+    source: `${path.basename(CAPTURE_DIR)} ${new Date(first.chunks[0].pdt_ms).toISOString()} (fMP4)`,
+    pdt_origin_ms: first.chunks[0].pdt_ms,
     groups,
   };
   mkdirSync(OUT, { recursive: true });
