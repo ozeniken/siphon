@@ -4,6 +4,8 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::rc::Rc;
+use std::time::Duration;
+use std::time::Instant;
 
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::SevenTvStyle;
@@ -18,6 +20,8 @@ use crate::app::JobDone;
 const BATCH: usize = 25;
 /// Chatters remembered before the cache starts over.
 const CAP: usize = 4096;
+/// The pause after a request failed.
+const COOLDOWN: Duration = Duration::from_secs(60);
 const SELECTION: &str = "style { activePaint { data { layers { ty { __typename ... on PaintLayerTypeLinearGradient { angle repeating stops { at color { hex } } } ... on PaintLayerTypeRadialGradient { repeating shape stops { at color { hex } } } ... on PaintLayerTypeImage { images { url mime scale frameCount } } } } shadows { color { hex } offsetX offsetY blur } } } activeBadge { images { url mime scale } } }";
 
 /// What one chatter wears.
@@ -41,10 +45,12 @@ impl Cosmetic {
 
 #[derive(Debug, Default)]
 pub struct Cosmetics {
-    /// `None` for a chatter who wears nothing, or could not be asked about.
+    /// `None` for a chatter who wears nothing.
     known: HashMap<u64, Option<Cosmetic>>,
     queue: BTreeSet<u64>,
     in_flight: bool,
+    /// No request goes out before this, after one failed.
+    resume_at: Option<Instant>,
 }
 
 impl Cosmetics {
@@ -155,8 +161,11 @@ fn parse(user: &Value) -> Option<Cosmetic> {
     })
 }
 
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch(client: &crate::http::Client, users: &[u64]) -> Vec<(u64, Option<Cosmetic>)> {
+/// `None` when the request failed.
+async fn fetch(
+    client: &crate::http::Client,
+    users: &[u64],
+) -> Option<Vec<(u64, Option<Cosmetic>)>> {
     let mut query = "{ users {".to_owned();
     for user in users {
         let _ = write!(
@@ -165,16 +174,13 @@ async fn fetch(client: &crate::http::Client, users: &[u64]) -> Vec<(u64, Option<
         );
     }
     query.push_str(" } }");
-    let data = super::emote::fetch_seven_tv_gql(client, &query, sonic_rs::json!({})).await;
-    users
-        .iter()
-        .map(|&user| {
-            let cosmetic = data
-                .as_ref()
-                .and_then(|data| parse(&data["users"][format!("u{user}").as_str()]));
-            (user, cosmetic)
-        })
-        .collect()
+    let data = super::emote::fetch_seven_tv_gql(client, &query, sonic_rs::json!({})).await?;
+    Some(
+        users
+            .iter()
+            .map(|&user| (user, parse(&data["users"][format!("u{user}").as_str()])))
+            .collect(),
+    )
 }
 
 impl App {
@@ -193,7 +199,10 @@ impl App {
     /// One request at a time, so chatters arriving meanwhile share the next.
     fn start_cosmetics(&mut self) {
         let cosmetics = &mut self.chat.cosmetics;
-        if cosmetics.in_flight || cosmetics.queue.is_empty() {
+        if cosmetics.in_flight
+            || cosmetics.queue.is_empty()
+            || cosmetics.resume_at.is_some_and(|at| Instant::now() < at)
+        {
             return;
         }
         cosmetics.in_flight = true;
@@ -205,9 +214,15 @@ impl App {
     }
 
     /// A batch landed: redraw what its chatters said.
-    pub(crate) fn on_chat_cosmetics(&mut self, landed: Vec<(u64, Option<Cosmetic>)>) {
+    pub(crate) fn on_chat_cosmetics(&mut self, landed: Option<Vec<(u64, Option<Cosmetic>)>>) {
         let cosmetics = &mut self.chat.cosmetics;
         cosmetics.in_flight = false;
+        let Some(landed) = landed else {
+            // Each chatter is asked about again when they next speak.
+            cosmetics.queue.clear();
+            cosmetics.resume_at = Some(Instant::now() + COOLDOWN);
+            return;
+        };
         if cosmetics.known.len() >= CAP {
             cosmetics.known.clear();
         }

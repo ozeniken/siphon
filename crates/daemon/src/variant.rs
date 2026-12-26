@@ -31,7 +31,7 @@ pub struct Unavailable {
     pub reasons: String,
 }
 
-fn parse_resolution(text: &str) -> Option<(NonZeroU16, NonZeroU16)> {
+pub fn parse_resolution(text: &str) -> Option<(NonZeroU16, NonZeroU16)> {
     let (width, height) = text.split_once('x')?;
     Some((
         NonZeroU16::new(width.parse().ok()?)?,
@@ -124,8 +124,7 @@ pub fn unavailable_media(master: &str) -> Vec<Unavailable> {
 
 /// Log what a master withheld. Only video variants are reported: a withheld
 /// audio rendition is normal and would otherwise repeat on every fetch.
-pub fn log_unavailable_media(master: &str, source: &str) {
-    let entries = unavailable_media(master);
+pub fn log_unavailable_media(entries: &[Unavailable], source: &str) {
     if entries.is_empty() {
         return;
     }
@@ -180,8 +179,43 @@ pub fn withheld_above<'a>(unavailable: &'a [Unavailable], best: &Variant) -> Vec
         .collect()
 }
 
+/// What to say when recording `recorded` settles for less than the master has:
+/// the cap is the account's, not a choice, and it can still change.
+#[must_use]
+pub fn withheld_message(
+    login: &str,
+    unavailable: &[Unavailable],
+    recorded: &Variant,
+    logged_in: bool,
+) -> Option<String> {
+    let withheld = withheld_above(unavailable, recorded);
+    if withheld.is_empty() {
+        return None;
+    }
+    let listed = withheld
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} ({} [{}])",
+                entry.id,
+                entry.resolution_label(),
+                entry.reasons
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let hint = if logged_in {
+        "this account is not offered it"
+    } else {
+        "anonymous playback is capped, log in with the TV credential for full quality"
+    };
+    Some(format!(
+        "{login}: recording {} but the master withheld {listed}; {hint}",
+        recorded.id
+    ))
+}
+
 #[derive(Debug, Error)]
-#[allow(dead_code)] // one variant is only reachable from the resolve path
 pub enum VariantPlaylistError {
     #[error("http: {0}")]
     Request(#[from] crate::http::Error),
@@ -195,6 +229,9 @@ pub enum VariantPlaylistError {
     #[error("token value is not valid JSON: {0}")]
     TokenJsonInvalid(#[from] sonic_rs::Error),
 
+    #[error("the token's client id is missing")]
+    ClientIdMissing,
+
     #[error("channel field is missing from token")]
     ChannelMissing,
 
@@ -206,9 +243,18 @@ pub enum VariantPlaylistError {
 
     #[error("no variants for {0}: is the channel live?")]
     NoVariants(String),
+}
 
-    #[error("no variant {quality} for {channel}")]
-    UnknownQuality { channel: String, quality: String },
+impl VariantPlaylistError {
+    /// Whether this is how the edge says "not live": an empty master, or no
+    /// master at all.
+    #[must_use]
+    pub fn is_offline(&self) -> bool {
+        matches!(
+            self,
+            Self::NoVariants(_) | Self::Status(crate::http::StatusCode::NOT_FOUND)
+        )
+    }
 }
 
 pub async fn fetch_variant_playlist(
@@ -217,7 +263,6 @@ pub async fn fetch_variant_playlist(
     client_id: &str,
     auth_token: Option<&str>,
     device_id: Option<u128>,
-    low_latency: bool,
 ) -> Result<String, VariantPlaylistError> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "extensions": {
@@ -286,7 +331,7 @@ pub async fn fetch_variant_playlist(
         ("browser_version", "151.0"),
         ("cdm", "wv"),
         ("enable_score", "true"), // enables SCORE attribute in EXT-X-STREAM-INF
-        ("fast_bread", if low_latency { "true" } else { "false" }),
+        ("fast_bread", "true"),   // low latency: prefetch segments
         ("include_unavailable", "true"),
         ("lang", "en"),
         ("os_name", "Windows"),
@@ -327,14 +372,6 @@ pub enum VariantKind {
     Audio,
     ERmtp, // ertmpaudio1, don't know how to access it as it's always unavailable
 }
-#[derive(Clone)]
-pub enum Codec {
-    H265,
-    H264,
-    Av1,
-    Aac,
-}
-
 fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> VariantKind {
     // `RESOLUTION` is the only stable signal: Twitch names a portrait source by
     // its long edge in the live master ("1920p" at 1080x1920) and by its short
@@ -358,8 +395,7 @@ fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> Varian
 fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
     let mut variant_id = None;
     let mut score = None;
-    let mut frame_rate = None;
-    let mut codec = None;
+    let mut source = false;
     let mut res = None;
 
     let attrs = line.split_once(':').map_or("", |(_, attrs)| attrs);
@@ -367,21 +403,8 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
         match key {
             "STABLE-VARIANT-ID" => variant_id = Some(value),
             "SCORE" => score = float_string_to_centis(value),
-            "FRAME-RATE" => frame_rate = float_string_to_centis(value),
-            "CODECS" => {
-                codec = match value.get(..4)? {
-                    "avc1" => Some(Codec::H264),
-                    "mp4a" => Some(Codec::Aac),
-                    "av01" => Some(Codec::Av1),
-                    "hvc1" | "hev1" => Some(Codec::H265),
-                    _ => None,
-                }
-            }
-            "RESOLUTION" => {
-                if let Some((w, h)) = value.split_once('x') {
-                    res = w.parse().ok().zip(h.parse().ok());
-                }
-            }
+            "RESOLUTION" => res = parse_resolution(value),
+            "IVS-VARIANT-SOURCE" => source = value == "source",
             _ => {}
         }
     }
@@ -392,31 +415,29 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
         url: url.into(),
         id: variant_id.into(),
         kind: parse_kind(variant_id, res),
-        codec,
         res,
-        frame_rate,
+        source,
     })
 }
-#[allow(dead_code)]
-#[derive(Clone)]
+
+#[derive(Clone, Debug)]
 pub struct Variant {
     pub score: Option<NonZeroU16>,
     pub url: Box<str>,
     pub id: Box<str>,
     pub kind: VariantKind,
-    pub codec: Option<Codec>,
     pub res: Option<(NonZeroU16, NonZeroU16)>,
-    pub frame_rate: Option<NonZeroU16>,
+    /// The broadcaster's own encode, not a transcode of it.
+    pub source: bool,
 }
 
-/// The highest-`SCORE` variant, which is what a recording takes when no id is
-/// named. `SCORE` is Twitch's own ranking; `choose_variant` prefers the first
-/// variant instead, which is what a stream key without a quality asks for.
+/// Whether a master lists any picture. The first master of a new broadcast often
+/// carries only the audio rendition, and the video ones follow seconds later.
 #[must_use]
-pub fn best_variant(variants: &[Variant]) -> Option<&Variant> {
+pub fn has_video(variants: &[Variant]) -> bool {
     variants
         .iter()
-        .max_by_key(|variant| variant.score.map_or(0, NonZeroU16::get))
+        .any(|variant| matches!(variant.kind, VariantKind::Landscape | VariantKind::Portrait))
 }
 
 /// The best variant at or below `height` pixels: the tallest such variant,
@@ -452,7 +473,8 @@ fn height_token(quality: &str) -> Option<u16> {
     digits.parse().ok()
 }
 
-/// The variant an explicit quality names, or the first one when `None`.
+/// The variant an explicit quality names, or the first one, which is the
+/// highest-`SCORE` one, when `None`.
 /// A height cap resolves through [`choose_variant_by_height`]; an exact
 /// id wins by name, and only an exact miss falls back to treating the
 /// text as a height token (`"1440p"`), preserving the old stringly
@@ -476,8 +498,7 @@ pub fn choose_variant<'a>(
 
 /// The landscape variant debug mode pretends the mock server offers, on `base`.
 ///
-/// The score is what `best_variant` ranks monitors by, and it must beat the
-/// portrait track: a channel's primary recording is the landscape source, the
+/// The score must beat the portrait track's: a channel's primary recording is the landscape source, the
 /// portrait one is the optional second recording.
 ///
 /// Dev builds only (`test` keeps it for the release-profile test binary).
@@ -489,9 +510,8 @@ pub fn debug_variant(base: &str) -> Variant {
         url: format!("{base}/index.m3u8").into(),
         id: crate::constants::DEBUG_VARIANT_ID.into(),
         kind: VariantKind::Landscape,
-        codec: None,
         res: NonZeroU16::new(1920).zip(NonZeroU16::new(1080)),
-        frame_rate: None,
+        source: true,
     }
 }
 
@@ -507,15 +527,36 @@ pub fn debug_portrait_variant(base: &str) -> Variant {
         url: format!("{base}/portrait.m3u8").into(),
         id: crate::constants::DEBUG_PORTRAIT_VARIANT_ID.into(),
         kind: VariantKind::Portrait,
-        codec: None,
         res: NonZeroU16::new(1080).zip(NonZeroU16::new(1920)),
-        frame_rate: None,
+        source: true,
     }
 }
 
-fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
-    log_unavailable_media(buffer, "live");
+/// The mock edge's DVR playlist for a variant it serves, whose archive route is
+/// not Twitch's. `NO_DVR` turns it off so the no-DVR path can be tested. Dev
+/// builds only.
+#[cfg(debug_assertions)]
+#[must_use]
+pub fn mock_dvr_url(variant: &Variant) -> Option<String> {
+    let base = crate::constants::mock_base()?;
+    if !variant.url.starts_with(base) || std::env::var_os("NO_DVR").is_some() {
+        return None;
+    }
+    let file = if variant.kind == VariantKind::Portrait {
+        "portrait-dvr.m3u8"
+    } else {
+        "index-dvr.m3u8"
+    };
+    Some(format!("{base}/{file}"))
+}
 
+#[cfg(not(debug_assertions))]
+#[must_use]
+pub const fn mock_dvr_url(_: &Variant) -> Option<String> {
+    None
+}
+
+fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
     let mut stream_inf: Option<&str> = None;
 
     let mut var_vec = Vec::with_capacity(2); // always at least 2 tracks (source and audio_only)
@@ -545,8 +586,6 @@ fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
             .cmp(&a.score.map_or(0, NonZeroU16::get))
     });
 
-    var_vec.shrink_to_fit();
-
     (var_vec, stream_id)
 }
 
@@ -566,10 +605,14 @@ async fn choose_client_id<'a>(
                     &[("Authorization", &authorization)],
                 )
                 .await?;
+            if !response.status.is_success() {
+                return Err(VariantPlaylistError::Status(response.status));
+            }
             let body = response.body.read_to_end(MAX_JSON).await?;
-            Ok(sonic_rs::get(body.as_slice(), pointer!["client_id"])?
-                .to_string()
-                .into())
+            sonic_rs::get(body.as_slice(), pointer!["client_id"])?
+                .as_str()
+                .map(|client_id| client_id.to_owned().into())
+                .ok_or(VariantPlaylistError::ClientIdMissing)
         }
     }
 }
@@ -585,20 +628,13 @@ pub async fn resolve_variants(
     auth_token: Option<&str>,
     device_id: Option<u128>,
     channel: &str,
-    low_latency: bool,
 ) -> Result<(Vec<Variant>, NonZeroU64, Vec<Unavailable>), VariantPlaylistError> {
     let client_id = choose_client_id(client, client_id, auth_token).await?;
 
-    let variant_playlist = fetch_variant_playlist(
-        client,
-        channel,
-        &client_id,
-        auth_token,
-        device_id,
-        low_latency,
-    )
-    .await?;
+    let variant_playlist =
+        fetch_variant_playlist(client, channel, &client_id, auth_token, device_id).await?;
     let withheld = unavailable_media(&variant_playlist);
+    log_unavailable_media(&withheld, "live");
 
     let (variants, stream_id) = parse_variant_playlist(&variant_playlist);
     if variants.is_empty() {
@@ -638,9 +674,8 @@ mod tests {
                 .map(|(width, height)| (width.get(), height.get())),
             Some((1920, 1080))
         );
-        assert_eq!(variant.frame_rate.map(NonZeroU16::get), Some(6000));
         assert_eq!(variant.score.map(NonZeroU16::get), Some(950));
-        assert!(matches!(variant.codec, Some(Codec::H264)));
+        assert!(!variant.source);
     }
 
     #[test]
@@ -841,5 +876,31 @@ https://example/720p60.m3u8
 
         assert_eq!(variants.len(), 1);
         assert_eq!(stream_id, NonZeroU64::new(123_456_789));
+    }
+
+    #[test]
+    fn a_quality_is_an_id_and_none_is_the_first_variant() {
+        let variants = [
+            debug_variant("mock"),
+            Variant {
+                id: "audio_only".into(),
+                ..debug_variant("mock")
+            },
+        ];
+        let chosen = |quality: Option<&str>| {
+            choose_variant(&variants, quality.map(QualityRef::exact).as_ref())
+                .map(|variant| variant.id.as_ref())
+        };
+        assert_eq!(chosen(None), Some("1080p"));
+        assert_eq!(chosen(Some("audio_only")), Some("audio_only"));
+        assert_eq!(chosen(Some("720p60")), None);
+    }
+
+    #[test]
+    fn an_empty_master_and_a_missing_one_both_mean_offline() {
+        assert!(VariantPlaylistError::NoVariants("x".to_owned()).is_offline());
+        let status = |code| VariantPlaylistError::Status(code).is_offline();
+        assert!(status(crate::http::StatusCode::NOT_FOUND));
+        assert!(!status(crate::http::StatusCode::FORBIDDEN));
     }
 }

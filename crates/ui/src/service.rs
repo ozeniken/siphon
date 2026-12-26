@@ -9,13 +9,8 @@ use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 
+pub use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::quic;
-
-#[cfg(debug_assertions)]
-pub const APP_ID: &str = "com.iken.siphon.debug";
-#[cfg(not(debug_assertions))]
-pub const APP_ID: &str = "com.iken.siphon";
-
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -287,15 +282,8 @@ fn terminate() {
     }
 }
 
-fn pid_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(APP_ID)
-        .join("daemon.pid")
-}
-
 fn read_pid() -> Option<u32> {
-    std::fs::read_to_string(pid_path())
+    std::fs::read_to_string(siphon_shared::riffle::pid_path(APP_ID))
         .ok()?
         .trim()
         .parse()

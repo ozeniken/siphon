@@ -3,12 +3,12 @@
 //! the 7TV `EventAPI` socket.
 //!
 //! BTTV only announces channel emote changes; the docs say the events miss
-//! some edits, so a channel event triggers a refetch of that channel's BTTV
-//! set through the same disk-cached loader a room join uses.
+//! some edits, so a channel event triggers a refetch of that channel's set.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::time::Duration;
 use std::time::Instant;
 
 use sonic_rs::JsonValueTrait as _;
@@ -17,8 +17,7 @@ use sonic_rs::json;
 
 use super::emote;
 use super::emote::EmoteDef;
-use crate::http::ws::WsStream;
-use crate::utils::Generation;
+use super::link::Link;
 
 pub const SOCKET_URL: &str = "wss://sockets.betterttv.net/ws";
 
@@ -32,12 +31,14 @@ pub enum Frame {
     /// An emote was added, updated or removed in this Twitch channel.
     ChannelChanged(u64),
     /// A user's BTTV features were announced: personal emotes keyed by code.
-    UserLookup {
-        channel: Option<u64>,
-        twitch_id: u64,
-        emotes: HashMap<String, EmoteDef>,
-    },
+    UserLookup(Box<UserLookup>),
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserLookup {
+    pub twitch_id: u64,
+    pub emotes: HashMap<String, EmoteDef>,
 }
 
 /// Parses one JSON text frame from the BTTV socket.
@@ -51,16 +52,10 @@ pub fn parse_frame(text: &str) -> Option<Frame> {
             .as_str()
             .and_then(|id| id.parse::<u64>().ok())
             .or_else(|| data["providerId"].as_u64())?;
-        let channel = data["channel"]
-            .as_str()
-            .and_then(|channel| channel.strip_prefix("twitch:"))
-            .and_then(|channel| channel.parse::<u64>().ok());
-        let emotes = emote::parse_bttv_list(&data["emotes"]);
-        return Some(Frame::UserLookup {
-            channel,
+        return Some(Frame::UserLookup(Box::new(UserLookup {
             twitch_id,
-            emotes,
-        });
+            emotes: emote::parse_bttv_list(&data["emotes"]),
+        })));
     }
     if !matches!(name, "emote_create" | "emote_update" | "emote_delete") {
         return Some(Frame::Other);
@@ -103,52 +98,14 @@ pub fn part_frame(channel: u64) -> String {
     .unwrap_or_default()
 }
 
-pub enum Socket {
-    Down {
-        retry_at: Instant,
-        attempt: u32,
-    },
-    Connecting {
-        generation: Generation,
-        attempt: u32,
-    },
-    Open(Box<Open>),
-}
-
-impl Socket {
-    pub const fn attempt(&self) -> u32 {
-        match self {
-            Self::Down { attempt, .. } | Self::Connecting { attempt, .. } => *attempt,
-            Self::Open(open) => open.attempt,
-        }
-    }
-
-    pub fn socket_mut(&mut self) -> Option<&mut WsStream> {
-        match self {
-            Self::Open(open) => Some(&mut open.socket),
-            Self::Down { .. } | Self::Connecting { .. } => None,
-        }
-    }
-}
-
-pub struct Open {
-    pub socket: WsStream,
-    pub attempt: u32,
-    pub joined: HashSet<u64>,
-}
-
 pub struct ChatBttv {
-    pub socket: Socket,
-    pub epoch: Generation,
-    /// Channel set refetches in flight.
-    pub loading: HashSet<u64>,
-    /// A further event arrived while that channel was fetching.
-    pub pending: HashSet<u64>,
+    /// The channels joined are the socket's own state.
+    pub socket: Link<HashSet<u64>>,
     /// Queued `(channel, twitch user)` announcements waiting for the
     /// server's one-per-five-seconds `broadcast_me` budget.
     pub lookup_queue: VecDeque<(u64, u64)>,
     /// Users already announced (or queued) recently, bounded FIFO.
-    pub lookup_known: HashSet<u64>,
+    lookup_known: HashSet<u64>,
     lookup_order: VecDeque<u64>,
     pub last_broadcast: Option<Instant>,
 }
@@ -156,7 +113,7 @@ pub struct ChatBttv {
 impl ChatBttv {
     /// The server accepts one `broadcast_me` per connection every 5 s and
     /// silently drops extras; keep a small margin.
-    pub const BROADCAST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5_100);
+    const BROADCAST_INTERVAL: Duration = Duration::from_millis(5_100);
     pub const MAX_KNOWN: usize = 2_048;
     /// Queue and known-user caps so a busy wall cannot grow them unbounded.
     pub const MAX_QUEUE: usize = 256;
@@ -164,18 +121,21 @@ impl ChatBttv {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            socket: Socket::Down {
-                retry_at: Instant::now(),
-                attempt: 0,
-            },
-            epoch: Generation::default(),
-            loading: HashSet::new(),
-            pending: HashSet::new(),
+            socket: Link::new(Duration::from_secs(60)),
             lookup_queue: VecDeque::new(),
             lookup_known: HashSet::new(),
             lookup_order: VecDeque::new(),
             last_broadcast: None,
         }
+    }
+
+    /// When the next queued announcement may go out.
+    pub fn next_broadcast(&self) -> Option<Instant> {
+        self.lookup_queue.front()?;
+        Some(
+            self.last_broadcast
+                .map_or_else(Instant::now, |last| last + Self::BROADCAST_INTERVAL),
+        )
     }
 
     /// Queues a user announcement if this user has not been looked up yet.
@@ -196,6 +156,13 @@ impl ChatBttv {
         self.lookup_queue.push_back((channel, twitch_id));
     }
 
+    /// Lets a user whose queued announcement was dropped be asked for again.
+    pub fn forget_lookup(&mut self, twitch_id: u64) {
+        if self.lookup_known.remove(&twitch_id) {
+            self.lookup_order.retain(|id| *id != twitch_id);
+        }
+    }
+
     /// Clears the announcement history (sign-out/sign-in): personal emotes
     /// are re-discovered for the new session.
     pub fn reset_lookups(&mut self) {
@@ -204,11 +171,6 @@ impl ChatBttv {
         self.lookup_order.clear();
         self.last_broadcast = None;
     }
-}
-
-/// Outcome of one BTTV socket connect attempt.
-pub struct ConnectOutcome {
-    pub socket: Option<WsStream>,
 }
 
 #[cfg(test)]
@@ -231,15 +193,10 @@ mod tests {
                 ]}}"#,
         )
         .expect("lookup frame");
-        let Frame::UserLookup {
-            channel,
-            twitch_id,
-            emotes,
-        } = lookup
-        else {
+        let Frame::UserLookup(lookup) = lookup else {
             panic!("expected lookup_user, got {lookup:?}");
         };
-        assert_eq!(channel, Some(91_067_577));
+        let UserLookup { twitch_id, emotes } = *lookup;
         assert_eq!(twitch_id, 38_974_721);
         assert_eq!(
             emotes["COPIUM"].url,
@@ -247,7 +204,7 @@ mod tests {
         );
         assert_eq!(
             parse_frame(r#"{"name":"lookup_user","data":{"providerId":"1","channel":"twitch:2"}}"#)
-                .map(|frame| matches!(frame, Frame::UserLookup { .. })),
+                .map(|frame| matches!(frame, Frame::UserLookup(_))),
             Some(true)
         );
         assert_eq!(
@@ -258,6 +215,18 @@ mod tests {
             parse_frame(r#"{"name":"emote_create","data":{"channel":"kick:1"}}"#),
             None
         );
+    }
+
+    #[test]
+    fn a_dropped_announcement_can_be_queued_again() {
+        let mut bttv = ChatBttv::new();
+        bttv.request_lookup(1, 7);
+        bttv.request_lookup(2, 7);
+        assert_eq!(bttv.lookup_queue.len(), 1, "asked for once");
+        bttv.lookup_queue.clear();
+        bttv.forget_lookup(7);
+        bttv.request_lookup(2, 7);
+        assert_eq!(bttv.lookup_queue, [(2, 7)]);
     }
 
     #[test]

@@ -6,9 +6,9 @@ The Watch dock renders live messages with badges/emotes, replies and
 thread view, the pin card, prediction/poll cards with betting, and the
 composer. Deviations from the plan as written:
 
-- Twitch emote ranges count UTF-16 code units (astral characters count
-  two), the indexing Twitch's web client slices with; `chat/irc.rs` pins
-  it with a unit test rather than a live astral probe.
+- Twitch emote ranges count Unicode code points (an emoji before an emote
+  counts one) and, for a `/me` message, start after the `ACTION` wrapper.
+  `chat/irc.rs` pins it with unit tests; no live line has been captured.
 - Live emote updates are wired: the 7TV `EventAPI`
   (`wss://events.7tv.io/v3`) subscribes to each room's channel set
   (`emote_set.update` by object id) and to `entitlement.*` for chatters'
@@ -16,7 +16,8 @@ composer. Deviations from the plan as written:
   (`wss://sockets.betterttv.net/ws`) joins every room and refetches its
   BTTV set on channel events. Both refetch whole on dispatch and
   republish the ring (incremental ChangeMap application is a later
-  optimization). Sets still load on join with the 1 h disk cache.
+  optimization). On join a set's disk copy is shown first and then fetched
+  again; a fetch that fails is retried with backoff (`chat/sets.rs`).
 - Polls are display-only.
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
   "needs a fresh sign-in" composer notice, never a silent no-op. The
@@ -104,18 +105,22 @@ crates/daemon/src/chat/hermes.rs   pin/prediction/poll payload decoding (or in c
 
 ```rust
 pub struct ChatState {
-    socket: ChatSocket,            // Down{retry_at,attempt} | Connecting{generation} | Open{...}
-    epoch: Generation,             // superseded connect/IRC jobs are ignored
+    socket: Link<Irc>,             // down | connecting | open, chat/link.rs
     rooms: HashMap<u64, Room>,     // by channel id; only desired rooms exist
     conn_rooms: HashMap<usize, HashSet<u64>>,  // per-connection desired sets (slot index)
-    send_gate: SendGate,           // 20/30 s global + 1 s/channel spacing (conservative)
+    send_gate: SendGate,           // one send per 1.5 s, inside Twitch's 20/30 s
     account_login: Option<String>, // NICK, from login_state/config.account
 }
 ```
 
-`ChatSocket::Open` mirrors `hermes::Open`: the `WsStream`, `welcomed` (001
-seen), `joined: HashSet<u64>`, last-message instant for liveness. The app
-loop arms one more read future beside the Hermes ones (`Event::ChatSocket`),
+`Link<T>` is the life of one socket, shared by IRC, the 7TV `EventAPI` and
+BTTV: attempts with exponential backoff, which starts over once a connection
+stayed up 30 s, and a check for peers that went away. After 60 s without a
+byte the peer is asked for an answer (an IRC `PING` on Twitch, a WebSocket ping
+on BTTV; 7TV has its own heartbeat) and has 30 s to give one. `T` is the
+protocol's own state, for IRC `welcomed` (001 seen) and the rooms joined, by
+the login the `JOIN` named. With no room open all three sockets close. The app
+loop arms one more read future beside the Hermes ones (`Event::Chat`),
 biased after Hermes; handlers run in the loop turn, so sends are awaited
 there like Hermes subscribes. `WsStream::send` cancels the armed read by
 design — the same contract Hermes already lives with.
@@ -181,16 +186,18 @@ messages (below).
 
 One text frame can carry many CRLF-delimited lines (and one line can only
 arrive whole — `WsStream` reassembles frames; split on `\r\n`, tolerate
-bare `\n`, cap line length). Parser: `@tags` (IRCv3 unescaping: `\:` `\;`
-`\s` `\\` `\r` `\n`), `:prefix`, command, params, trailing. Unknown tags and
+bare `\n`, cap line length). Parser: `@tags` (IRCv3 unescaping: `\:` is a
+`;`, then `\s` `\\` `\r` `\n`), `:prefix`, command, params, trailing. Unknown tags and
 commands are ignored, never errors.
 
 Commands handled:
 
-- `PING` → `PONG` with the same argument, immediately.
+- `PING` → `PONG` with the same argument, immediately. Twitch sends one only
+  every few minutes, so we ping it ourselves in a quiet room.
 - `PRIVMSG` → build `ChatMsg`; publish `Update::ChatMessage`. `/me` arrives
   as `\x01ACTION …\x01`: strip the wrapper, `kind = Action`, and emote
-  ranges are offset past the `\001ACTION ` prefix (per Twitch docs).
+  ranges are relative to the text after it ("emote positions should be
+  considered to begin after `\001ACTION `", Twitch's IRC guide).
 - `USERNOTICE` → system/notice rows: `msg-id` (`sub`, `resub`, `subgift`,
   `raid`, `announcement`, `viewermilestone`, `sharedchatnotice`, …) with
   `system-msg` and any trailing custom text; `msg-param-*` kept in a capped
@@ -220,10 +227,8 @@ and `reply-thread-parent-msg-id/-user-login` (thread root). Shared chat:
 room under its room-local `id` with a `source` attribution; replies use the
 room-local id of the copy being answered.
 
-Emote range indices index the message text; whether they count Unicode
-scalar values or UTF-16 units (astral emoji is the discriminating test) is a
-Phase 0 probe — the parser encodes the answer in one helper and the unit
-tests pin it.
+Emote range indices count the Unicode code points of the message text;
+`irc::byte_range` is the one helper that knows, and the unit tests pin it.
 
 ### Sending and replies
 
@@ -419,7 +424,7 @@ Providers (concrete structs, no trait — the established chat design):
   for personal entitlements (`entitlement.create/delete` with
   `object.kind == "EMOTE_SET"`, `ref_id` the set id, user connections the
   owners). Sets are merged per owning Twitch id (many-to-many, FIFO cap
-  256 sets) and only resolve codes in that owner's messages. On any
+  256 sets that never evicts our own) and only resolve codes in that owner's messages. On any
   dispatch refetch that set through v4 GQL and republish the affected
   ring messages.
 - **BTTV**: `GET api.betterttv.net/3/cached/emotes/global` and
@@ -429,7 +434,7 @@ Providers (concrete structs, no trait — the established chat design):
   `part_channel` per room (`twitch:<channel id>`); `emote_create` /
   `emote_update` / `emote_delete` for a room refetch that channel's BTTV
   set (the docs say events miss some edits) and republish; reconnect
-  refetches every joined room. WebSocket pings ride `WsStream`.
+  refetches every joined room.
   Personal emotes come from `lookup_user` events (the user's `emotes`
   array; verified live 2026-12-15 with a `broadcast_me` probe). The client
   queues `broadcast_me` for active chatters and our own account in joined
@@ -440,12 +445,18 @@ Providers (concrete structs, no trait — the established chat design):
   the room) and `/v1/set/global`. Images `cdn.frankerfacez.com/emote/{id}/2`.
   No live channel; refetch on join.
 
-Set loading is a background job per room (`JobDone::ChatEmotesLoaded`) with
-a generation token so a parted room's late completion is dropped. Sets are
-cached on disk (data dir `emotes/sets/*.json` with a fetched-at stamp;
-stale-while-revalidate: load disk → resolve → background refresh →
-republish changed messages). A provider failure never blocks chat: the room
-just renders fewer emotes, and one info log line says which provider failed.
+Each set is loaded by its own background job (`JobDone::ChatEmoteSet`), keyed
+by provider and scope: global, one room, or one personal 7TV set. Global and
+room sets are kept on disk (data dir `emotes/sets/*.json`): load disk → resolve
+→ fetch → republish the ring. A set that changes while it is fetched is fetched
+once more, and a failed fetch is retried after 15 s, doubling to 10 min. A
+channel the provider does not know (404) has no emotes, which is not a failure.
+A provider that is down never blocks chat or the other providers: its codes
+stay text until a retry succeeds.
+
+The pin, poll and prediction are read with the join query and then follow
+Hermes. A Hermes session that could not be resumed has lost events, so every
+room is queried again; what Hermes said since the query went out wins.
 
 Images go through a picture cache mirroring avatars: daemon downloads once
 into `emotes/img/` named by xxh3-128 of the bytes (URL marker beside it),
@@ -483,7 +494,8 @@ the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
 
 `chat/cosmetics.rs` asks v4 GQL what each chatter wears, 25 to a request, one
 request at a time, and remembers the answer until the cache passes 4096
-chatters. A change made while we run is therefore not seen; live updates need
+chatters. After a failed request it pauses for a minute, and those chatters
+are asked about when they next speak. A change made while we run is therefore not seen; live updates need
 the presence post below. Each is a UI setting (`sevenTvBadges`,
 `sevenTvPaints`), and neither is looked up with third-party emotes off.
 
@@ -559,20 +571,19 @@ pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,
 pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind
                              (Normal|Action|Announcement|Notice{..}), text: String (raw, for search/copy),
                              segments, reply: Option<ReplyRef>, bits: Option<u32>,
-                             first_msg: bool, deleted: bool, own: bool,
+                             first_msg: bool, deleted: bool,
                              source: Option<SharedSource{channel_login}> }
-pub struct PinnedChatView { message: ChatMessageView, pinned_by: ChatUserView-ish,
-                            starts_at_ms, ends_at_ms: Option<i64>, updated_at_ms }
+pub struct PinnedChatView { message: ChatMessageView, pin_id,
+                            pinned_by_display_name, ends_at_ms: Option<i64> }
 pub enum PredictionStatus { Active, Locked, ResolvePending, Resolved, CancelPending, Canceled }
 pub struct PredictionOutcomeView { id, title, color: OutcomeColor, points: u64, users: u64,
                                    top_predictors: Vec<TopPredictor{display_name, points, won: Option<u64>}> }
 pub struct PredictionView { id, title, status, outcomes, winning_outcome_id: Option<String>,
-                            started_at_ms, locks_at_ms: Option<i64>, ended_at_ms: Option<i64>,
-                            window_seconds, your_bet: Option<YourBet{outcome_id, points, won}> }
+                            locks_at_ms: Option<i64>,
+                            your_bet: Option<YourBet{outcome_id, points, won}> }
 pub struct PollView { id, title, status, choices: Vec<PollChoiceView{id,title,
-                             votes_total, votes_bits, votes_channel_points, voters}>,
-                      total_votes, started_at_ms, ended_at_ms: Option<i64>,
-                      duration_seconds, multi_choice: bool }
+                             votes_total}>,
+                      total_votes }
 pub enum ChatRoomStatus { Joining, Joined, Failed(String), SignedOut }
 pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll,
                           recent: Vec<ChatMessageView> }   // snapshot only
@@ -595,8 +606,7 @@ duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 (ships once the TOS-confirmation probe passes), `GetEmoteImage { id: u128 }` →
 `Response::EmoteImage(Vec<u8>)`.
 
-Snapshot gains `chat_rooms: Vec<ChatRoomView>` with `#[serde(default)]`
-(like `auth`): recent = last 100 ring messages, so a reconnected UI resyncs
+Snapshot gains `chat_rooms: Vec<ChatRoomView>`: recent = last 100 ring messages, so a reconnected UI resyncs
 without replays. Append-only messages that raced the snapshot dedupe by id
 in the UI.
 
