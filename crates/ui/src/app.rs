@@ -68,6 +68,7 @@ use zgui_ui_tokens::prelude::*;
 use crate::css::SHEET;
 use crate::css::THEME_CSS;
 use crate::decode::AudioTap;
+use crate::decode::CAPTURE_RATE;
 use crate::decode::align;
 use crate::emote::Piece;
 use crate::emote::compose;
@@ -6603,14 +6604,15 @@ fn begin_listening(
     let list = channels.get_untracked();
     let mut missing = Vec::new();
     {
+        let target = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS).ceil() as usize;
+        let from = std::time::Instant::now();
         let taps = wall.taps.borrow();
         for member in &members {
             let Some(tap) = taps.get(member) else {
                 missing.push(display_name_for(&list, *member));
                 continue;
             };
-            let target = (f64::from(tap.capture_rate()) * align::CAPTURE_SECS).ceil() as usize;
-            tap.begin_capture(seq, target);
+            tap.begin_capture(seq, target, from);
         }
     }
     if !missing.is_empty() {
@@ -6655,7 +6657,7 @@ fn begin_listening(
                 return;
             }
             let list = channels.get_untracked();
-            let mut captures: Vec<(u64, Vec<f32>, u32)> = Vec::new();
+            let mut captures: Vec<(u64, Vec<f32>)> = Vec::new();
             let mut failures = Vec::new();
             {
                 let taps = wall.taps.borrow();
@@ -6665,27 +6667,25 @@ fn begin_listening(
                         failures.push(format!("{name} is not playing"));
                         continue;
                     };
-                    let rate = tap.capture_rate();
                     let audio = tap.take_capture(seq).unwrap_or_default();
-                    let needed = (f64::from(rate) * align::CAPTURE_SECS * 0.7) as usize;
+                    let needed = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS * 0.7) as usize;
                     if audio.len() < needed {
                         failures.push(format!("{name} had no audio"));
                         continue;
                     }
-                    captures.push((*member, audio, rate));
+                    captures.push((*member, audio));
                 }
             }
             let mut delays: Vec<(u64, u64)> = Vec::new();
             if failures.is_empty() && captures.len() >= 2 {
                 let reference_name = display_name_for(&list, captures[0].0);
-                let rate = captures[0].2;
                 let others: Vec<&[f32]> = captures[1..]
                     .iter()
-                    .map(|(_, samples, _)| samples.as_slice())
+                    .map(|(_, samples)| samples.as_slice())
                     .collect();
-                let found = align::find_lags(&captures[0].1, &others, rate);
+                let found = align::find_lags(&captures[0].1, &others, CAPTURE_RATE);
                 let mut lags: Vec<(u64, i64)> = vec![(captures[0].0, 0)];
-                for ((member, ..), found) in captures[1..].iter().zip(found) {
+                for ((member, _), found) in captures[1..].iter().zip(found) {
                     let name = display_name_for(&list, *member);
                     let Some((lag, _corr)) = found else {
                         failures.push(format!(
@@ -6693,7 +6693,7 @@ fn begin_listening(
                         ));
                         continue;
                     };
-                    let lag_ms = lag.saturating_mul(1000) / i64::from(rate);
+                    let lag_ms = lag.saturating_mul(1000) / i64::from(CAPTURE_RATE);
                     lags.push((*member, lag_ms));
                 }
                 if failures.is_empty() {
@@ -6715,16 +6715,11 @@ fn begin_listening(
                     if failures.is_empty() {
                         group.synced = true;
                         group.shifts_ms.clone_from(&delays);
-                        let base = std::time::Instant::now();
                         let mut parts = Vec::new();
                         let taps = wall.taps.borrow();
                         for (member, delay_ms) in &delays {
                             if let Some(tap) = taps.get(member) {
-                                if *delay_ms == 0 {
-                                    tap.clear_delay();
-                                } else {
-                                    tap.delay_until(base + Duration::from_millis(*delay_ms));
-                                }
+                                tap.delay_by(Duration::from_millis(*delay_ms));
                             }
                             tracing::debug!(
                                 target: "media",
