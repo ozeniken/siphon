@@ -6,6 +6,7 @@
 //! downloaders) publish through the [`Bus`], which the loop drains into every
 //! connection. A snapshot is therefore a plain `&self` function, not a request.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::future::Future;
@@ -116,8 +117,8 @@ fn job_op(jobs: &kanal::AsyncReceiver<Box<JobDone>>) -> Op {
     Box::pin(async move { Event::Job(jobs.recv().await.ok()) })
 }
 
-fn read_op(conn: usize, reader: riffle::AdminReader) -> Op {
-    Box::pin(async move { Event::Conn(riffle::read(conn, reader).await) })
+fn read_op(conn: usize, (reader, buf): (riffle::AdminReader, Vec<u8>)) -> Op {
+    Box::pin(async move { Event::Conn(riffle::read(conn, reader, buf).await) })
 }
 
 fn write_op(conn: usize, writer: riffle::AdminWriter, buf: Vec<u8>) -> Op {
@@ -131,16 +132,10 @@ fn bus_op(bus: Rc<Bus>) -> Op {
     })
 }
 
-/// The smallest free slot, so a closed connection's index is reused.
-fn insert_conn(conns: &mut Vec<Option<riffle::Conn>>, conn: riffle::Conn) -> usize {
-    if let Some(index) = conns.iter().position(Option::is_none) {
-        conns[index] = Some(conn);
-        index
-    } else {
-        conns.push(Some(conn));
-        conns.len() - 1
-    }
-}
+/// The open admin connections, by an id that is never used twice: an operation
+/// of a closed connection can still be in flight, and its result must not land
+/// on a connection that came later.
+type Conns = BTreeMap<usize, riffle::Conn>;
 
 /// Everything the app needs at startup.
 pub struct AppInit {
@@ -303,6 +298,8 @@ pub struct App {
     frame: Vec<u8>,
     /// When the next counter flush is due, while a UI is connected.
     telemetry_at: Instant,
+    /// The id the next admin connection gets. See [`Conns`].
+    next_conn: usize,
     pub(crate) client_id: Option<String>,
 
     /// The channel-tracking state (resolved details, pending logins and
@@ -410,6 +407,7 @@ impl App {
             jobs_tx,
             frame: Vec::new(),
             telemetry_at: Instant::now() + crate::constants::TELEMETRY_INTERVAL,
+            next_conn: 0,
             client_id,
             // Due at startup: the first tick fetches the baseline before the
             // socket has anything to subscribe to.
@@ -479,7 +477,7 @@ impl App {
     }
 
     pub async fn run(mut self) {
-        let mut conns: Vec<Option<riffle::Conn>> = Vec::new();
+        let mut conns = Conns::new();
         let mut ops: FuturesUnordered<Op> = FuturesUnordered::new();
         ops.push(accept_op(&self.accept));
         ops.push(bus_op(Rc::clone(&self.bus)));
@@ -675,10 +673,10 @@ impl App {
                 Event::Media => {}
                 Event::Deadline => {
                     self.on_tick().await;
-                    // A provisional connection that has not confirmed by the
-                    // window's end is dropped; the tick is what wakes the loop
-                    // for it.
-                    self.expire_provisional(&mut conns);
+                    // The tick is what wakes the loop for both: a handshake that
+                    // ran out of time, and a trust file that changed.
+                    self.expire_conns(&mut conns);
+                    self.drop_revoked(&mut conns);
                 }
             }
 
@@ -705,7 +703,7 @@ impl App {
         }
     }
 
-    fn next_deadline(&self, conns: &[Option<riffle::Conn>]) -> Duration {
+    fn next_deadline(&self, conns: &Conns) -> Duration {
         let now = Instant::now();
         let mut at = now + Duration::from_mins(1);
         if let Baseline::Due { at: due } = self.channels_state.baseline
@@ -807,7 +805,7 @@ impl App {
             at = at.min(pending.last_message + crate::constants::HERMES_WELCOME_TIMEOUT);
         }
         at = at.min(self.updates.check_at);
-        if conns.iter().flatten().any(riffle::Conn::is_ready) {
+        if conns.values().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry_at);
         }
         // The verifier reads a snapshot, so somebody has to keep it in step
@@ -817,15 +815,8 @@ impl App {
         }
         // A pairing attempt has a real deadline of its own, shorter than the
         // minute the loop would otherwise sleep for.
-        for provisional in conns.iter().flatten().filter_map(|conn| conn.provisional()) {
-            at = at.min(
-                now + Duration::from_millis(
-                    provisional
-                        .expires_ms
-                        .saturating_sub(quic::now_ms())
-                        .saturating_add(1),
-                ),
-            );
+        for left in conns.values().filter_map(|conn| conn.expires_in(now)) {
+            at = at.min(now + left);
         }
         at.saturating_duration_since(now)
             .max(Duration::from_millis(10))
@@ -834,23 +825,30 @@ impl App {
     async fn handle_conn(
         &mut self,
         event: riffle::ConnEvent,
-        conns: &mut Vec<Option<riffle::Conn>>,
+        conns: &mut Conns,
         ops: &FuturesUnordered<Op>,
     ) {
         match event {
             riffle::ConnEvent::Accepted(Ok(stream)) => {
-                let id = insert_conn(conns, riffle::Conn::new(stream));
-                if let Some(reader) = conns[id].as_mut().and_then(riffle::Conn::take_reader) {
-                    ops.push(read_op(id, reader));
-                }
                 ops.push(accept_op(&self.accept));
+                let mut conn = riffle::Conn::new(stream);
+                if !self.still_trusted(&conn).await {
+                    conn.hang_up();
+                    return;
+                }
+                let id = self.next_conn;
+                self.next_conn += 1;
+                if let Some(read) = conn.take_reader() {
+                    ops.push(read_op(id, read));
+                }
+                conns.insert(id, conn);
             }
             // The listener is gone; do not re-arm into a spin.
             riffle::ConnEvent::Accepted(Err(_)) => {}
             riffle::ConnEvent::Read {
                 conn: id,
                 result,
-                buf,
+                mut buf,
                 reader,
             } => {
                 match result {
@@ -859,18 +857,20 @@ impl App {
                         return;
                     }
                     Ok(read) => {
-                        let Some(conn) = conns[id].as_mut() else {
+                        let Some(conn) = conns.get_mut(&id) else {
                             return;
                         };
-                        // The read half is back for the next read.
+                        if !conn.is_rejected() {
+                            conn.decoder.push(&buf[..read]);
+                        }
+                        // The read half and its buffer are back for the next
+                        // read.
+                        buf.clear();
+                        conn.read_buf = buf;
                         conn.reader = Some(reader);
-                        conn.decoder.push(&buf[..read]);
                     }
                 }
-                self.handle_frames(id, conns).await;
-                if let Some(reader) = conns[id].as_mut().and_then(riffle::Conn::take_reader) {
-                    ops.push(read_op(id, reader));
-                }
+                self.serve_conn(id, conns, ops).await;
             }
             riffle::ConnEvent::Write {
                 conn: id,
@@ -878,7 +878,7 @@ impl App {
                 mut buf,
                 writer,
             } => {
-                let Some(conn) = conns[id].as_mut() else {
+                let Some(conn) = conns.get_mut(&id) else {
                     return;
                 };
                 conn.writer = riffle::Writer::Idle(writer);
@@ -891,7 +891,42 @@ impl App {
                 // flight are still there and must not be replaced.
                 buf.clear();
                 conn.spare = buf;
+                // Requests may have waited for this write to make room.
+                self.serve_conn(id, conns, ops).await;
             }
+        }
+    }
+
+    /// Whether an accepted connection may still be served, and the record of
+    /// when its key was last seen.
+    ///
+    /// The listener checked the key at the handshake, but the client decides how
+    /// long after that it opens its stream, and the key may be revoked by then.
+    async fn still_trusted(&self, conn: &riffle::Conn) -> bool {
+        let (Some(peer), Some(trust)) = (&conn.peer, &self.trust_state.trust) else {
+            return true;
+        };
+        let mut peers = match Peers::load_async(trust.peers()).await {
+            Ok(peers) => peers,
+            Err(error) => {
+                warn!(target: "rpc", %error, "quic: refusing a client, peers.json is unreadable");
+                return false;
+            }
+        };
+        if !peers.allows(peer) {
+            return false;
+        }
+        if let Err(error) = peers.touch_async(peer).await {
+            warn!(target: "rpc", %error, "quic: could not record when a peer last connected");
+        }
+        true
+    }
+
+    /// Answers what one connection has sent, then arms its next read.
+    async fn serve_conn(&mut self, id: usize, conns: &mut Conns, ops: &FuturesUnordered<Op>) {
+        self.handle_frames(id, conns).await;
+        if let Some(read) = conns.get_mut(&id).and_then(riffle::Conn::take_reader) {
+            ops.push(read_op(id, read));
         }
     }
 
@@ -899,10 +934,11 @@ impl App {
     ///
     /// Lanes are per connection, so a UI that goes away must not leave a
     /// watch-only runtime running: the claim is the only thing keeping it up.
-    fn close_conn(&mut self, conns: &mut [Option<riffle::Conn>], id: usize) {
-        let Some(mut conn) = conns[id].take() else {
+    fn close_conn(&mut self, conns: &mut Conns, id: usize) {
+        let Some(mut conn) = conns.remove(&id) else {
             return;
         };
+        conn.hang_up();
         // The connection's desired chat rooms go with it.
         self.chat_conn_closed(id);
         // The pair of `rpc: client connected`: without it a log cannot say
@@ -918,12 +954,18 @@ impl App {
     }
 
     /// Decodes and answers every complete frame already buffered.
-    async fn handle_frames(&mut self, id: usize, conns: &mut [Option<riffle::Conn>]) {
+    ///
+    /// Stops early when the client has too many answers waiting; the write that
+    /// makes room picks it up again.
+    async fn handle_frames(&mut self, id: usize, conns: &mut Conns) {
         let mut close = false;
         loop {
-            let Some(conn) = conns[id].as_mut() else {
+            let Some(conn) = conns.get_mut(&id) else {
                 return;
             };
+            if conn.is_rejected() || !conn.has_room() {
+                break;
+            }
             let frame = match conn.decoder.next_frame() {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
@@ -970,7 +1012,8 @@ impl App {
                             "protocol {protocol} (backend speaks {})",
                             siphon_shared::riffle::PROTOCOL_VERSION
                         );
-                        close = !conn.push(&ServerMessage::Rejected(reason));
+                        warn!(%app_version, %reason, "rpc: turned a client away");
+                        close = !conn.reject(reason);
                         break;
                     }
                     info!(%app_version, "rpc: client connected");
@@ -986,6 +1029,11 @@ impl App {
                         break;
                     }
                     conn.mark_ready();
+                }
+                Ok(siphon_shared::riffle::ClientMessage::Request { .. }) if !conn.is_ready() => {
+                    warn!(target: "rpc", "rpc: a client sent a request before its hello");
+                    close = true;
+                    break;
                 }
                 Ok(siphon_shared::riffle::ClientMessage::Request {
                     id: request_id,
@@ -1047,7 +1095,7 @@ impl App {
             warn!(target: "rpc", "quic: the pairing window has expired");
             return false;
         }
-        if !pairing.approved(&provisional.sas) {
+        if !pairing.approved(&provisional.sas, &provisional.spki) {
             warn!(target: "rpc", "quic: the pairing code was not approved by an operator");
             return false;
         }
@@ -1066,6 +1114,7 @@ impl App {
         info!(target: "rpc", %name, %spki, "quic: paired a new client");
 
         conn.clear_provisional();
+        conn.peer = Some(spki);
         let snapshot = self.snapshot(&conn.lanes, conn.stats(Instant::now()));
         let queued = conn.push(&ServerMessage::Welcome {
             protocol: siphon_shared::riffle::PROTOCOL_VERSION,
@@ -1088,27 +1137,39 @@ impl App {
         queued
     }
 
-    /// Drops provisional connections whose window has ended.
-    fn expire_provisional(&mut self, conns: &mut [Option<riffle::Conn>]) {
-        let now_ms = quic::now_ms();
+    /// Drops connections whose time ran out: a pairing attempt whose window has
+    /// ended, or a rejected client that did not hang up.
+    fn expire_conns(&mut self, conns: &mut Conns) {
+        let now = Instant::now();
         let expired: Vec<usize> = conns
             .iter()
-            .enumerate()
-            .filter(|(_, slot)| {
-                slot.as_ref()
-                    .and_then(|conn| conn.provisional())
-                    .is_some_and(|provisional| provisional.expires_ms <= now_ms)
-            })
-            .map(|(id, _)| id)
+            .filter(|(_, conn)| conn.expires_in(now).is_some_and(|left| left.is_zero()))
+            .map(|(id, _)| *id)
             .collect();
         for id in expired {
-            info!(target: "rpc", "quic: a pairing attempt timed out");
+            info!(target: "rpc", "rpc: a connection never finished its handshake");
+            self.close_conn(conns, id);
+        }
+    }
+
+    /// Drops the connections of clients that are no longer in `peers.json`.
+    fn drop_revoked(&mut self, conns: &mut Conns) {
+        let revoked: Vec<usize> = conns
+            .iter()
+            .filter(|(_, conn)| {
+                conn.peer
+                    .is_some_and(|peer| !self.trust_state.shared.allows(&peer))
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in revoked {
+            info!(target: "rpc", "quic: a connected client was revoked");
             self.close_conn(conns, id);
         }
     }
 
     /// Encodes each queued update once and hands the bytes to every connection.
-    fn flush_bus(&mut self, conns: &mut [Option<riffle::Conn>], ops: &FuturesUnordered<Op>) {
+    fn flush_bus(&mut self, conns: &mut Conns, ops: &FuturesUnordered<Op>) {
         let mut overflowed: Vec<usize> = Vec::new();
         for broadcast in self.bus.take_pending() {
             self.frame.clear();
@@ -1120,16 +1181,13 @@ impl App {
             {
                 continue;
             }
-            for conn in conns.iter_mut().flatten() {
+            for conn in conns.values_mut() {
                 if conn.is_ready() {
                     conn.out.borrow_mut().extend_from_slice(&self.frame);
                 }
             }
         }
-        for (id, slot) in conns.iter_mut().enumerate() {
-            let Some(conn) = slot.as_mut() else {
-                continue;
-            };
+        for (&id, conn) in conns.iter_mut() {
             let out_len = conn.out.borrow().len();
             if out_len > riffle::MAX_OUT {
                 // Closed after this loop: `close_conn` needs all of `conns`, and
@@ -1137,8 +1195,7 @@ impl App {
                 overflowed.push(id);
                 continue;
             }
-            if conn.is_ready()
-                && out_len > 0
+            if out_len > 0
                 && let Some(writer) = conn.take_writer()
             {
                 std::mem::swap(&mut *conn.out.borrow_mut(), &mut conn.spare);

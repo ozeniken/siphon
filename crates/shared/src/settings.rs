@@ -220,12 +220,7 @@ impl ConnectionId {
     /// so the id in `activeConnection` survives a restart and a re-pair.
     #[must_use]
     pub fn remote_for(endpoint: &str) -> Self {
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for byte in endpoint.as_bytes() {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Self::Remote((hash & 0xffff_ffff) as u32)
+        Self::Remote((crate::fnv1a(endpoint.as_bytes()) & 0xffff_ffff) as u32)
     }
 }
 

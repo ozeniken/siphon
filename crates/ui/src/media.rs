@@ -833,7 +833,7 @@ pub enum Source {
 
 /// What one wait produced.
 enum Arrival {
-    Datagram(Vec<u8>),
+    Datagram(compio::buf::bytes::Bytes),
     Frame(RiffleFrame),
     /// The carrier is gone: the connection closed.
     Closed,

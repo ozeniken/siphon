@@ -14,3 +14,11 @@ pub mod riffle;
 pub mod settings;
 pub mod store;
 pub mod wake;
+
+/// FNV-1a: a short hash whose value is the same in every build, for names that
+/// two binaries have to agree on. Not for anything an attacker can choose.
+pub(crate) fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}

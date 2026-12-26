@@ -14,16 +14,9 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::future::poll_fn;
 use std::rc::Rc;
-use std::task::Poll;
 use std::time::Duration;
 
-use compio::buf::BufResult;
-use compio::buf::IoBuf;
-use compio::buf::IoBufMut;
-use compio::io::AsyncRead;
-use compio::io::AsyncWrite;
 use futures_util::FutureExt as _;
 use kanal::AsyncReceiver;
 use kanal::AsyncSender;
@@ -37,6 +30,8 @@ use crate::riffle::codec::RiffleFrame;
 use crate::riffle::codec::decode;
 use crate::riffle::codec::write;
 use crate::riffle::endpoint;
+use crate::riffle::halves::ReadHalf;
+use crate::riffle::halves::WriteHalf;
 use crate::riffle::protocol::ClientMessage;
 use crate::riffle::protocol::MAGIC;
 use crate::riffle::protocol::PROTOCOL_VERSION;
@@ -58,65 +53,8 @@ type PlatformStream = compio::net::UnixStream;
 #[cfg(windows)]
 type PlatformStream = compio::fs::named_pipe::NamedPipeClient;
 
-/// The read half of a client connection. Mirrors the daemon's split: the
-/// halves are separate owned values so a read can be armed (and pinned)
-/// while a write is in flight.
-enum ClientReader {
-    /// A pipe or domain socket. The two halves share one `Rc`.
-    Pipe(Rc<PlatformStream>),
-    /// One direction of a QUIC bidirectional stream.
-    Quic(quic::Reader),
-}
-
-impl AsyncRead for ClientReader {
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.read(buf).await
-            }
-            Self::Quic(stream) => stream.read(buf).await,
-        }
-    }
-}
-
-/// The write half of a client connection.
-enum ClientWriter {
-    Pipe(Rc<PlatformStream>),
-    Quic(quic::Writer),
-}
-
-impl AsyncWrite for ClientWriter {
-    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.write(buf).await
-            }
-            Self::Quic(stream) => stream.write(buf).await,
-        }
-    }
-
-    async fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.flush().await
-            }
-            Self::Quic(stream) => stream.flush().await,
-        }
-    }
-
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.shutdown().await
-            }
-            Self::Quic(stream) => stream.shutdown().await,
-        }
-    }
-}
+type ClientReader = ReadHalf<PlatformStream>;
+type ClientWriter = WriteHalf<PlatformStream>;
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -213,8 +151,7 @@ impl Client {
         app_version: &str,
     ) -> Result<(Self, Snapshot), ConnectError> {
         let session = quic::connect(endpoint, pin, identity).await?;
-        let datagrams = session.datagrams();
-        let (reader, writer) = session.into_stream().split();
+        let (reader, writer, datagrams) = session.into_parts();
         Self::connect_over(
             ClientReader::Quic(reader),
             ClientWriter::Quic(writer),
@@ -352,33 +289,37 @@ impl Client {
     ///
     /// `Disconnected` when the socket has already closed.
     pub fn send(&self, request: Request) -> Result<(), RpcError> {
+        self.enqueue(request, None)?;
+        Ok(())
+    }
+
+    /// Queues one request under a fresh id, with the waiter for its response
+    /// when somebody is waiting.
+    fn enqueue(
+        &self,
+        request: Request,
+        waiter: Option<Sender<Result<Response, RpcError>>>,
+    ) -> Result<u64, RpcError> {
         if self.out.closed.get() {
             return Err(RpcError::Disconnected);
         }
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
+        if let Some(waiter) = waiter {
+            self.pending.borrow_mut().insert(id, waiter);
+        }
         self.out
             .queue
             .borrow_mut()
             .push_back(ClientMessage::Request { id, request });
         self.out.wake.wake();
-        Ok(())
+        Ok(id)
     }
 
     /// Sends one request and waits for its typed result.
     pub async fn request(&self, request: Request) -> Result<Response, RpcError> {
-        if self.out.closed.get() {
-            return Err(RpcError::Disconnected);
-        }
-        let id = self.next_id.get();
-        self.next_id.set(id.wrapping_add(1));
         let (waiter, receiver) = kanal::bounded(1);
-        self.pending.borrow_mut().insert(id, waiter);
-        self.out
-            .queue
-            .borrow_mut()
-            .push_back(ClientMessage::Request { id, request });
-        self.out.wake.wake();
+        let id = self.enqueue(request, Some(waiter))?;
         match compio::time::timeout(REQUEST_TIMEOUT, receiver.to_async().recv()).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RpcError::Disconnected),
@@ -398,7 +339,7 @@ impl Client {
 /// does [`Self::confirm`] send it back. Dropping this closes the provisional
 /// connection, and the daemon forgets it.
 pub struct Pairing {
-    stream: quic::Session,
+    session: quic::Session,
 }
 
 impl Pairing {
@@ -412,29 +353,28 @@ impl Pairing {
         identity: &quic::Identity,
     ) -> Result<Self, ConnectError> {
         Ok(Self {
-            stream: quic::connect(endpoint, pin, identity).await?,
+            session: quic::connect(endpoint, pin, identity).await?,
         })
     }
 
     /// The six characters to compare with the daemon's.
     #[must_use]
     pub const fn sas(&self) -> &quic::Sas {
-        self.stream.sas()
+        self.session.sas()
     }
 
     /// The daemon's key: what `ui.json`'s `Connection::Remote::fingerprint`
     /// keeps once this succeeds.
     #[must_use]
     pub const fn pin(&self) -> &quic::Pin {
-        self.stream.pin()
+        self.session.pin()
     }
 
     /// Sends the code. The daemon answers `Welcome` and the snapshot when it
     /// matches, and drops the connection when it does not.
     pub async fn confirm(self, name: &str) -> Result<(Client, Snapshot), ConnectError> {
-        let sas = *self.stream.sas();
-        let datagrams = self.stream.datagrams();
-        let (reader, writer) = self.stream.into_stream().split();
+        let sas = *self.session.sas();
+        let (reader, writer, datagrams) = self.session.into_parts();
         Client::connect_over(
             ClientReader::Quic(reader),
             ClientWriter::Quic(writer),
@@ -479,7 +419,7 @@ async fn drive(
                 break 'read;
             }
 
-            let woken = wait_wake(&out.wake).fuse();
+            let woken = out.wake.wait().fuse();
             futures_util::pin_mut!(woken);
             // The read is polled first: a completed frame is never dropped
             // for a queued request. The wake waiter is non-consuming, and
@@ -549,19 +489,4 @@ fn fail(out: &Outbox, pending: &Pending) {
     for (_, waiter) in pending.borrow_mut().drain() {
         let _ = waiter.try_send(Err(RpcError::Disconnected));
     }
-}
-
-async fn wait_wake(wake: &Wake) {
-    poll_fn(|context| {
-        if wake.take_signal() {
-            return Poll::Ready(());
-        }
-        wake.park(context);
-        if wake.take_signal() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
 }
