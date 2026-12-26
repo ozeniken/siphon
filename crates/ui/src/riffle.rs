@@ -1692,13 +1692,12 @@ impl UiState {
         sinks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone(), tx.to_async());
+            .insert(key.clone(), tx);
         Some(rx)
     }
 
     /// Unregisters a stopped player's stream (`register_feed`'s pair):
-    /// the media task stops routing to it and its queued items hold for
-    /// a future registration under the same key.
+    /// the media task stops routing to it and drops what it had queued.
     pub fn unregister_feed(&self, key: &StreamKey) {
         if let Some(sinks) = self.feed_sinks.borrow().as_ref() {
             sinks
