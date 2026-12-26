@@ -5311,15 +5311,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "syncprobe"
-version = "0.5.1"
-dependencies = [
- "clap",
- "serde",
- "sonic-rs",
-]
-
-[[package]]
 name = "synstructure"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
