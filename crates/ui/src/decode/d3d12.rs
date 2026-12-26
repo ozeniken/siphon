@@ -24,13 +24,8 @@ use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
 use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
 use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_DESC;
 use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_SHARED;
-use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_SHARED;
-use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES;
-use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_DEFAULT;
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_NONE;
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
 use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION;
 use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION_0;
 use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -46,7 +41,6 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_UNORM;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::Interface;
 
 use super::Capabilities;
@@ -323,40 +317,16 @@ impl Copier {
     }
 
     fn plane(&self, format: DXGI_FORMAT, width: u32, height: u32) -> eros::Result<Plane> {
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: u64::from(width),
-            Height: height,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: format,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            // Lets the copy queue write and Vulkan read without barriers.
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-            ..Default::default()
-        };
-        let mut texture: Option<ID3D12Resource> = None;
-        // SAFETY: valid descriptions and out-pointer.
-        unsafe {
-            self.device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_SHARED,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut texture,
-                )
-                .context("create a plane texture")?;
-        }
-        let texture = texture.context("D3D12 returned no texture")?;
+        // Simultaneous access lets the copy queue write and Vulkan read without
+        // barriers.
+        let texture = interop::shared_texture(
+            &self.device,
+            format,
+            (width, height),
+            D3D12_HEAP_FLAG_NONE,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        )
+        .context("create a plane texture")?;
         let handle = Shared::new(&self.device, &texture)?;
         Ok(Plane {
             texture,
@@ -394,20 +364,8 @@ impl Copier {
             chroma: self.plane(chroma_format, size.0.div_ceil(2), size.1.div_ceil(2))?,
             fence: Arc::clone(&self.fence),
         });
-        // SAFETY: plain creation calls; a new list is closed at once so that
-        // every use starts with `Reset`.
-        let (allocator, list) = unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)
-                .context("create a command allocator")?;
-            let list: ID3D12GraphicsCommandList = self
-                .device
-                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None)
-                .context("create a command list")?;
-            list.Close().context("close a command list")?;
-            (allocator, list)
-        };
+        let (allocator, list) =
+            interop::command_list(&self.device, D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
         self.pool.push(PoolSlot {
             planes,
             allocator,
@@ -448,8 +406,7 @@ impl Copier {
         };
         eros::ensure!(ret >= 0, "av_frame_copy_props: {}", av_error(ret));
 
-        self.value += 1;
-        let value = self.value;
+        let value = self.value + 1;
         let slot = &mut self.pool[index];
         // SAFETY: the pointers are FFmpeg's live COM objects, borrowed for
         // the call. The slot is idle, so resetting its list is allowed. The
@@ -507,6 +464,8 @@ impl Copier {
                 .Signal(&self.fence.raw, value)
                 .context("signal the copy fence")?;
         }
+        // Only a value that will be signalled: `wait_idle` blocks on it.
+        self.value = value;
         slot.value = value;
         let planes = Arc::clone(&slot.planes);
         self.sources.push(frame.clone_ref()?);
