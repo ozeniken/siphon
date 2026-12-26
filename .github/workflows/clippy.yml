@@ -150,12 +150,3 @@ jobs:
       # The cross build; `CARGO_BUILD_TARGET` comes from the check's env.
       - name: clippy
         run: nix build .#windows-clippy
-
-  temp-sdk:
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: cachix/install-nix-action@v32
-      - run: |
-          drv=$(nix eval --raw .#windows-deps.drvPath)
-          nix-store -r $(nix-store -qR "$drv" | grep -E 'win-sdk-10.*\.drv$')
