@@ -630,8 +630,9 @@ impl State {
         target.image.destroy(&self.placebo);
     }
 
-    /// Waits until neither API has work left on the buffers.
-    fn drain(&mut self) {
+    /// Waits until neither API has work left on the buffers. When this returns
+    /// false the GPU may still use them, so they have to be leaked, not freed.
+    fn drain(&mut self) -> bool {
         self.placebo.finish();
         self.idle_value += 1;
         // SAFETY: live queue and fences. On a removed device the signal fails
@@ -647,7 +648,9 @@ impl State {
         if queued && let Err(error) = interop::wait_fence(&self.idle, self.idle_value, GPU_WAIT_MS)
         {
             warn!(target: "ui", "composition swapchain: {error}");
+            return false;
         }
+        true
     }
 
     /// Lets go of the manager's buffers. The system keeps one that is still on
@@ -657,8 +660,12 @@ impl State {
         if self.rest.is_empty() {
             return;
         }
-        self.drain();
+        let idle = self.drain();
         for entry in std::mem::take(&mut self.rest) {
+            if !idle {
+                std::mem::forget(entry);
+                continue;
+            }
             // SAFETY: our handle to the buffer's event, not used again.
             let _ = unsafe { CloseHandle(entry.available) };
             self.free_target(entry.target);
@@ -671,8 +678,12 @@ impl State {
         if self.drag.is_empty() {
             return;
         }
-        self.drain();
+        let idle = self.drain();
         for entry in std::mem::take(&mut self.drag) {
+            if !idle {
+                std::mem::forget(entry);
+                continue;
+            }
             self.free_target(entry.target);
         }
     }
@@ -1002,12 +1013,13 @@ impl Drop for State {
         }
         self.drop_rest();
         self.drop_drag();
-        self.drain();
-        // SAFETY: the GPU is idle, so nothing waits on the semaphore.
-        unsafe {
-            self.placebo
-                .device()
-                .destroy_semaphore(self.semaphore, None);
+        if self.drain() {
+            // SAFETY: the GPU is idle, so nothing waits on the semaphore.
+            unsafe {
+                self.placebo
+                    .device()
+                    .destroy_semaphore(self.semaphore, None);
+            }
         }
     }
 }
