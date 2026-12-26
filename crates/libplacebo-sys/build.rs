@@ -6,28 +6,19 @@
 //!
 //! * `system` — pkg-config. The default on both platforms.
 //! * `prefix` — a `meson install` prefix named explicitly by
-//!   `LIBPLACEBO_PREFIX`.
-//! * `build` — meson builds the checkout at `LIBPLACEBO_SRC` into the Cargo
-//!   output directory, so a machine with no libplacebo can still link one.
-//! * `auto` — `system`, falling back to `build` when pkg-config has no
-//!   libplacebo.
+//!   `LIBPLACEBO_PREFIX`. The flake's Windows build uses it.
 //!
-//! `LIBPLACEBO_LINK` picks `dynamic` (the default) or `static` for a source
-//! build. `LIBPLACEBO_BUILD_DIR` moves the meson build and install trees out of
-//! `OUT_DIR` when a checkout is built repeatedly.
+//! `LIBPLACEBO_LINK` picks `dynamic` (the default) or `static`.
 //!
 //! Discovery is declarative (`[package.metadata.system-deps]` in `Cargo.toml`)
 //! and belongs to `system-deps`: pkg-config, with `LIBPLACEBO_PREFIX` as an
-//! explicit override, and the build-internal hook when the library has to be
-//! compiled. The meson invocation lives in `build_with_meson` below, so a
-//! source build needs no separate shell step and works on both platforms.
+//! explicit override. Nothing here compiles libplacebo; `nix/msvc.nix` does.
 
-use std::collections::HashMap;
 use std::env;
-use std::ffi::{OsStr, OsString};
-use std::fmt::Write as _;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::Command;
 
 /// The user's home directory, as the scoop/splat/vulkan defaults are relative to
@@ -74,8 +65,6 @@ fn main() {
     for knob in [
         "LIBPLACEBO_SOURCE",
         "LIBPLACEBO_LINK",
-        "LIBPLACEBO_SRC",
-        "LIBPLACEBO_BUILD_DIR",
         "LIBPLACEBO_PREFIX",
         "FFMPEG_DIR",
         "VULKAN_SDK",
@@ -105,24 +94,18 @@ fn main() {
 enum Source {
     System,
     Prefix,
-    Build,
-    Auto,
 }
 
 impl Source {
-    fn from_env(default: Self) -> Self {
+    fn from_env() -> Self {
         match env::var("LIBPLACEBO_SOURCE") {
             Ok(value) => match value.as_str() {
                 "system" => Self::System,
                 "prefix" => Self::Prefix,
-                "build" => Self::Build,
-                "auto" => Self::Auto,
-                other => {
-                    panic!("LIBPLACEBO_SOURCE={other:?}; expected system, prefix, build or auto")
-                }
+                other => panic!("LIBPLACEBO_SOURCE={other:?}; expected system or prefix"),
             },
             Err(_) if env::var_os("LIBPLACEBO_PREFIX").is_some() => Self::Prefix,
-            Err(_) => default,
+            Err(_) => Self::System,
         }
     }
 }
@@ -142,41 +125,6 @@ impl Link {
             Ok(other) => panic!("LIBPLACEBO_LINK={other:?}; expected dynamic or static"),
         }
     }
-
-    const fn meson_default_library(self) -> &'static str {
-        match self {
-            Self::Dynamic => "shared",
-            Self::Static => "static",
-        }
-    }
-
-    /// The marker written next to the meson build tree.
-    const fn key(self) -> &'static str {
-        match self {
-            Self::Dynamic => "dynamic",
-            Self::Static => "static",
-        }
-    }
-}
-
-/// Tell system-deps whether it may build libplacebo, and report whether a
-/// build-internal hook is needed. An explicit
-/// `SYSTEM_DEPS_LIBPLACEBO_BUILD_INTERNAL` from the caller wins over
-/// `LIBPLACEBO_SOURCE`.
-fn configure_system_deps(source: Source, link: Link) -> bool {
-    let default = match source {
-        Source::System | Source::Prefix => "never",
-        Source::Build => "always",
-        Source::Auto => "auto",
-    };
-    let requested = env::var("SYSTEM_DEPS_LIBPLACEBO_BUILD_INTERNAL").ok();
-    let mode = requested.as_deref().unwrap_or(default);
-
-    set_env_default("SYSTEM_DEPS_LIBPLACEBO_BUILD_INTERNAL", default);
-    if link == Link::Static {
-        set_env_default("SYSTEM_DEPS_LIBPLACEBO_LINK", "static");
-    }
-    matches!(mode, "always" | "auto")
 }
 
 /// Names a prefix through system-deps' environment-variable override, which is
@@ -215,22 +163,16 @@ fn explicit_prefix() -> PathBuf {
     prefix
 }
 
-/// Resolves libplacebo through system-deps, with the meson build registered as
-/// the internal fallback.
-fn probe(source: Source, link: Link, lib: &'static str) -> system_deps::Dependencies {
-    let may_build = configure_system_deps(source, link);
-
-    let mut config = system_deps::Config::new();
-    if may_build {
-        config = config.add_build_internal("libplacebo", move |name, version| {
-            build_internal(name, version, link, lib)
-        });
+/// Resolves libplacebo through system-deps.
+fn probe(link: Link) -> system_deps::Dependencies {
+    if link == Link::Static && env::var_os("SYSTEM_DEPS_LIBPLACEBO_LINK").is_none() {
+        set_env("SYSTEM_DEPS_LIBPLACEBO_LINK", "static");
     }
-    config.probe().unwrap_or_else(|error| {
+    system_deps::Config::new().probe().unwrap_or_else(|error| {
         panic!(
             "system-deps could not resolve libplacebo: {error}\n\
-             install the platform's libplacebo development package, or set \
-             LIBPLACEBO_SOURCE=build with LIBPLACEBO_SRC pointing at a checkout"
+             install the platform's libplacebo development package, or point \
+             LIBPLACEBO_PREFIX at an install prefix"
         )
     })
 }
@@ -238,14 +180,14 @@ fn probe(source: Source, link: Link, lib: &'static str) -> system_deps::Dependen
 // ------------------------------------------------------------------ Linux
 
 fn linux() {
-    let source = Source::from_env(Source::System);
+    let source = Source::from_env();
     let link = Link::from_env();
 
     if source == Source::Prefix {
         use_prefix(&explicit_prefix(), "placebo");
     }
 
-    let deps = probe(source, link, "placebo");
+    let deps = probe(link);
 
     let includes: Vec<PathBuf> = deps.all_include_paths().into_iter().cloned().collect();
     // The public headers include `vulkan/vulkan.h`; pkg-config knows where the
@@ -272,40 +214,12 @@ fn linux() {
         // instead of 200 lines of clang diagnostics.
         glue(&includes, &defines, "clang");
     }
-
-    forward_libdir(&deps, link, source);
-}
-
-/// Tells the dependent where a source-built libplacebo landed.
-///
-/// The link-time directory matters even for a static build: another dependency
-/// can put a system `-L` directory ahead of the source prefix, and then
-/// `-lplacebo`/`-l static=placebo` would pick the distro's copy. A shared build
-/// also needs an rpath so a directly started binary finds it.
-fn forward_libdir(deps: &system_deps::Dependencies, link: Link, source: Source) {
-    let Some(dir) = deps
-        .get_by_name("libplacebo")
-        .and_then(|lib| lib.link_paths.first())
-    else {
-        return;
-    };
-    // `auto` may have settled on the system library, in which case there is
-    // nothing to forward.
-    if source != Source::Build && !dir.starts_with(build_root()) {
-        return;
-    }
-    // Unknown `cargo:key=value` lines are `links` metadata; the UI's build
-    // script reads them as `DEP_PLACEBO_LIBDIR` and `DEP_PLACEBO_RPATH`.
-    println!("cargo:libdir={}", dir.display());
-    if link == Link::Dynamic {
-        println!("cargo:rpath={}", dir.display());
-    }
 }
 
 // ---------------------------------------------------------------- Windows
 
 fn windows() {
-    let source = Source::from_env(Source::System);
+    let source = Source::from_env();
     let link = Link::from_env();
 
     if source == Source::Prefix {
@@ -323,7 +237,7 @@ fn windows() {
         use_prefix(&explicit_prefix(), lib);
     }
 
-    let deps = probe(source, link, "libplacebo");
+    let deps = probe(link);
 
     let placebo = deps
         .get_by_name("libplacebo")
@@ -472,358 +386,6 @@ fn copy_dll(placebo: &Path) {
             placebo.join("bin").display()
         );
     }
-}
-
-// -------------------------------------------------------------- meson build
-
-/// A `meson install` tree built by this script.
-struct Installed {
-    prefix: PathBuf,
-}
-
-impl Installed {
-    fn include(&self) -> PathBuf {
-        self.prefix.join("include")
-    }
-
-    fn lib(&self) -> PathBuf {
-        self.prefix.join("lib")
-    }
-
-    fn pc_dir(&self) -> PathBuf {
-        self.lib().join("pkgconfig")
-    }
-
-    /// A dynamic library described by hand: `Library::from_internal_pkg_config`
-    /// probes with `--static`, which would pull libplacebo's private
-    /// dependencies into a shared link that does not need them.
-    fn dynamic_library(&self, name: &str, link_name: &str, version: &str) -> system_deps::Library {
-        system_deps::Library {
-            name: name.to_owned(),
-            source: system_deps::Source::PkgConfig,
-            libs: vec![system_deps::InternalLib {
-                name: link_name.to_owned(),
-                is_static_available: false,
-            }],
-            link_paths: vec![self.lib()],
-            link_files: Vec::new(),
-            frameworks: Vec::new(),
-            framework_paths: Vec::new(),
-            include_paths: vec![self.include()],
-            ld_args: Vec::new(),
-            defines: HashMap::new(),
-            version: version.to_owned(),
-            statik: false,
-        }
-    }
-}
-
-/// The build-internal hook system-deps calls when pkg-config has no libplacebo
-/// (or `LIBPLACEBO_SOURCE=build` says to ignore it).
-fn build_internal(
-    name: &str,
-    version: &str,
-    link: Link,
-    link_name: &'static str,
-) -> Result<system_deps::Library, system_deps::BuildInternalClosureError> {
-    let installed =
-        build_with_meson(link).map_err(system_deps::BuildInternalClosureError::Failed)?;
-
-    if link == Link::Dynamic {
-        return Ok(installed.dynamic_library(name, link_name, version));
-    }
-
-    let mut library =
-        system_deps::Library::from_internal_pkg_config(installed.pc_dir(), name, version).map_err(
-            |error| {
-                system_deps::BuildInternalClosureError::Failed(format!(
-                    "could not read the pkg-config file meson installed: {error}"
-                ))
-            },
-        )?;
-    // MSVC names its libraries `libplacebo.lib`, while meson's `.pc` says
-    // `-lplacebo`.
-    if link_name != "placebo" {
-        for lib in &mut library.libs {
-            if lib.name == "placebo" {
-                link_name.clone_into(&mut lib.name);
-            }
-        }
-    } else if !library.libs.iter().any(|lib| lib.name == "stdc++") {
-        // libplacebo's C++ objects (`convert.cc`) use `std::to_chars` and
-        // friends. A shared build pulls the runtime in through the library's
-        // `DT_NEEDED`; meson's `.pc` has no reason to name it, so a static
-        // build has to.
-        library.libs.push(system_deps::InternalLib {
-            name: "stdc++".to_owned(),
-            is_static_available: false,
-        });
-    }
-    Ok(library)
-}
-
-/// The meson build and install tree, reused across build-script runs.
-fn build_root() -> PathBuf {
-    env::var_os("LIBPLACEBO_BUILD_DIR").map_or_else(|| out_dir().join("libplacebo"), PathBuf::from)
-}
-
-/// Runs meson over `LIBPLACEBO_SRC` and installs into
-/// `LIBPLACEBO_BUILD_DIR/prefix`.
-fn build_with_meson(link: Link) -> Result<Installed, String> {
-    let source = env::var_os("LIBPLACEBO_SRC")
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            "LIBPLACEBO_SOURCE builds libplacebo from source, but LIBPLACEBO_SRC is not set.\n\
-             Point it at a libplacebo checkout, or set LIBPLACEBO_SOURCE=system."
-                .to_owned()
-        })?;
-    let root = build_root();
-    let build = root.join("build");
-    let prefix = root.join("prefix");
-    let scratch = root.join("meson");
-    fs::create_dir_all(&scratch)
-        .map_err(|error| format!("cannot create {}: {error}", scratch.display()))?;
-
-    // Build-script stderr, not `cargo:warning`: Cargo replays cached warnings
-    // for a fresh unit, which would claim a rebuild on every later build.
-    eprintln!(
-        "building libplacebo from {} (this takes a few minutes)",
-        source.display()
-    );
-    for watched in [source.join("meson.build"), source.join("src")] {
-        if watched.exists() {
-            println!("cargo:rerun-if-changed={}", watched.display());
-        }
-    }
-
-    let configured = build.join("meson-private/coredata.dat").is_file();
-    let previous = fs::read_to_string(root.join("link")).ok();
-    let wipe =
-        build.exists() && (!configured || previous.as_deref().map(str::trim) != Some(link.key()));
-
-    let mut args: Vec<OsString> = vec!["setup".into()];
-    if wipe {
-        args.push("--wipe".into());
-    } else if configured {
-        args.push("--reconfigure".into());
-    }
-    args.push(build.as_os_str().to_owned());
-    args.push(source.as_os_str().to_owned());
-    for option in [
-        "--buildtype=release".to_owned(),
-        format!("--default-library={}", link.meson_default_library()),
-        format!("--prefix={}", meson_path(&prefix)),
-        "--libdir=lib".to_owned(),
-        "-Dvulkan=enabled".to_owned(),
-        "-Dopengl=disabled".to_owned(),
-        "-Dd3d11=disabled".to_owned(),
-        "-Dshaderc=enabled".to_owned(),
-        "-Dglslang=disabled".to_owned(),
-        "-Ddovi=disabled".to_owned(),
-        "-Dlibdovi=disabled".to_owned(),
-        "-Dlcms=disabled".to_owned(),
-        "-Dxxhash=disabled".to_owned(),
-        "-Ddemos=false".to_owned(),
-        "-Dtests=false".to_owned(),
-        "-Dbench=false".to_owned(),
-        "-Dfuzz=false".to_owned(),
-    ] {
-        args.push(option.into());
-    }
-
-    let mut environment = Vec::new();
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        windows_meson(&source, &scratch, &mut args, &mut environment)?;
-    }
-
-    run("meson setup", &args, &environment)?;
-    run(
-        "meson compile",
-        &["compile".into(), "-C".into(), build.as_os_str().to_owned()],
-        &environment,
-    )?;
-    run(
-        "meson install",
-        &[
-            "install".into(),
-            "--only-changed".into(),
-            "-C".into(),
-            build.as_os_str().to_owned(),
-        ],
-        &environment,
-    )?;
-    // `llvm-lib` (meson's `ar` under clang-cl) writes `libplacebo.a`, while the
-    // MSVC linker rustc drives looks for `libplacebo.lib`. The archive is COFF
-    // either way, so a copy under the name lld-link wants is enough.
-    if link == Link::Static && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let archive = prefix.join("lib").join("libplacebo.a");
-        let library = prefix.join("lib").join("libplacebo.lib");
-        if archive.is_file() {
-            fs::copy(&archive, &library)
-                .map_err(|error| format!("cannot name {} as a .lib: {error}", archive.display()))?;
-        }
-    }
-    // Meson's `.pc` says `-lplacebo`, but the MSVC install names the import
-    // library `libplacebo.lib`; provide the alias the `.pc` names.
-    if link == Link::Dynamic && env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        let library = prefix.join("lib").join("libplacebo.lib");
-        let alias = prefix.join("lib").join("placebo.lib");
-        if library.is_file() {
-            fs::copy(&library, &alias)
-                .map_err(|error| format!("cannot alias {}: {error}", library.display()))?;
-        }
-    }
-    fs::write(root.join("link"), link.key())
-        .map_err(|error| format!("cannot record the link mode: {error}"))?;
-
-    Ok(Installed { prefix })
-}
-
-/// Writes the two files and the environment meson needs on Windows.
-///
-/// The Vulkan SDK ships shaderc as a static library with no pkg-config file, so
-/// one is written for it; Windows pkgconf rewrites a `.pc`'s `prefix` from the
-/// file's own location, so `PKG_CONFIG_DONT_DEFINE_PREFIX=1` is required.
-/// `INCLUDE` there must not contain the Vulkan SDK: meson drops a pkg-config
-/// include directory that is already in the environment, which silently loses
-/// `shaderc/shaderc.h`.
-fn windows_meson(
-    source: &Path,
-    scratch: &Path,
-    args: &mut Vec<OsString>,
-    environment: &mut Vec<(String, OsString)>,
-) -> Result<(), String> {
-    let vulkan = prefix("VULKAN_SDK", default_vulkan());
-    let splat = prefix("LIBPLACEBO_SPLAT", default_splat());
-    let msvc = splat.join("VC/Tools/MSVC");
-    let sdk = splat.join("Windows Kits/10");
-
-    let shaderc = format!(
-        "prefix={}\n\
-         includedir=${{prefix}}/Include\n\
-         libdir=${{prefix}}/Lib\n\
-         \n\
-         Name: shaderc\n\
-         Description: The shaderc library\n\
-         Version: 2025.1\n\
-         Cflags: -I${{includedir}}\n\
-         Libs: -L${{libdir}} -lshaderc_combined\n",
-        meson_path(&vulkan)
-    );
-    let shaderc_pc = scratch.join("shaderc.pc");
-    fs::write(&shaderc_pc, shaderc)
-        .map_err(|error| format!("cannot write {}: {error}", shaderc_pc.display()))?;
-
-    let native = format!(
-        "[binaries]\n\
-         c = 'clang-cl'\n\
-         cpp = 'clang-cl'\n\
-         ar = 'llvm-lib'\n\
-         strip = 'llvm-strip'\n\
-         pkg-config = '{}'\n",
-        env::var("PKG_CONFIG").unwrap_or_else(|_| "pkg-config".to_owned())
-    );
-    let native_file = scratch.join("native.ini");
-    fs::write(&native_file, native)
-        .map_err(|error| format!("cannot write {}: {error}", native_file.display()))?;
-
-    let version = latest(&msvc);
-    let sdk_version = latest(&sdk.join("Include"));
-    let include = join_windows_paths([
-        msvc.join(&version).join("include"),
-        sdk.join("Include").join(&sdk_version).join("ucrt"),
-        sdk.join("Include").join(&sdk_version).join("um"),
-        sdk.join("Include").join(&sdk_version).join("shared"),
-    ]);
-    let library = join_windows_paths([
-        msvc.join(&version).join("lib/x86_64"),
-        sdk.join("Lib").join(&sdk_version).join("ucrt/x86_64"),
-        sdk.join("Lib").join(&sdk_version).join("um/x86_64"),
-    ]);
-    // A venv inside the checkout (see the notes) is the supported home for the
-    // meson toolchain: the uv-managed system Python has no jinja2, which
-    // libplacebo's code generators need. Prepending it here means a source
-    // build works without the caller juggling PATH.
-    let mut path = Vec::new();
-    let venv = source.join(".venv").join("Scripts");
-    if venv.is_dir() {
-        path.push(venv);
-    }
-    path.push(vulkan.join("Bin"));
-    if let Some(existing) = env::var_os("PATH") {
-        path.extend(env::split_paths(&existing));
-    }
-    let mut pkg_config_path = vec![scratch.to_path_buf()];
-    if let Some(existing) = env::var_os("PKG_CONFIG_PATH") {
-        pkg_config_path.extend(env::split_paths(&existing));
-    }
-
-    environment.push((
-        "PKG_CONFIG_PATH".into(),
-        join_windows_paths(pkg_config_path),
-    ));
-    environment.push(("PKG_CONFIG_DONT_DEFINE_PREFIX".into(), "1".into()));
-    environment.push(("INCLUDE".into(), include));
-    environment.push(("LIB".into(), library));
-    environment.push(("PATH".into(), join_windows_paths(path)));
-
-    args.push(format!("--native-file={}", meson_path(&native_file)).into());
-    args.push(
-        format!(
-            "-Dvulkan-registry={}",
-            meson_path(&source.join("3rdparty/Vulkan-Headers/registry/vk.xml"))
-        )
-        .into(),
-    );
-    args.push(format!("-Dvulkan-sdk={}", meson_path(&vulkan)).into());
-    Ok(())
-}
-
-fn run(what: &str, args: &[OsString], environment: &[(String, OsString)]) -> Result<(), String> {
-    let mut command = Command::new("meson");
-    command.args(args);
-    for (key, value) in environment {
-        command.env(key, value);
-    }
-    let output = command.output().map_err(|error| {
-        format!(
-            "could not run meson: {error}\n\
-             Install meson and ninja, or set LIBPLACEBO_SOURCE=system."
-        )
-    })?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let mut message = format!("{what} failed with {}", output.status);
-    append_output(&mut message, "stdout", &output.stdout);
-    append_output(&mut message, "stderr", &output.stderr);
-    Err(message)
-}
-
-fn append_output(message: &mut String, name: &str, bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.trim();
-    if !text.is_empty() {
-        let _ = write!(message, "\n{name}:\n{text}");
-    }
-}
-
-/// Meson and pkg-config files want forward slashes even on Windows.
-fn meson_path(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
-}
-
-/// `;` is the separator Windows uses for `INCLUDE`, `LIB` and `PATH`, whatever
-/// the host this build script is running on.
-fn join_windows_paths(paths: impl IntoIterator<Item = PathBuf>) -> OsString {
-    let mut joined = OsString::new();
-    for (index, path) in paths.into_iter().enumerate() {
-        if index > 0 {
-            joined.push(";");
-        }
-        joined.push(path);
-    }
-    joined
 }
 
 // ------------------------------------------------------------------ shared
@@ -978,7 +540,8 @@ fn version_key(version: &str) -> Vec<u64> {
         .collect()
 }
 
-/// Rebuilds the bindings when a header changes.
+/// Rebuilds when a header changes. Bindgen reports the ones it reads, but
+/// `libav.c` also pulls in libplacebo's and `FFmpeg`'s, which `cc` does not.
 fn rerun_on_dir(dir: &Path) {
     println!("cargo:rerun-if-changed={}", dir.display());
 }
@@ -989,10 +552,4 @@ fn set_env(key: &str, value: impl AsRef<OsStr>) {
     // child process, so no other thread can observe the environment
     // concurrently.
     unsafe { env::set_var(key, value) };
-}
-
-fn set_env_default(key: &str, value: &str) {
-    if env::var_os(key).is_none() {
-        set_env(key, value);
-    }
 }

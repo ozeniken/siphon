@@ -41,6 +41,14 @@ fn is_muted(muted_at: i64, now_ms: i64, secs: u64) -> bool {
     now_ms.saturating_sub(muted_at) < window
 }
 
+/// Whether `title` contains one of `words`, whatever the case of either.
+fn is_filtered(title: &str, words: &[String]) -> bool {
+    let title = title.to_lowercase();
+    words
+        .iter()
+        .any(|word| !word.is_empty() && title.contains(&word.to_lowercase()))
+}
+
 /// The toast one transition becomes, or `None` when this client does not want
 /// one for it: the per-channel switches, the global title switch, the word
 /// filter and the mute window after a stream-down all live here, so the
@@ -87,10 +95,7 @@ pub fn decide(
             } else {
                 ("game", event.view.game.clone().unwrap_or_default())
             };
-            if is_title
-                && !policy.filtered_words.is_empty()
-                && crate::matcher::Matcher::new(&policy.filtered_words).is_match(&value)
-            {
+            if is_title && is_filtered(&value, &policy.filtered_words) {
                 return None;
             }
             let body = event
@@ -124,21 +129,18 @@ pub fn is_impossible(entry: &LogEntry) -> bool {
     entry.level == LogLevel::Error && entry.message.starts_with("impossible:")
 }
 
-/// The toast one impossible becomes, or `None` for any other log entry.
+/// The toast an [`is_impossible`] entry becomes.
 /// No settings gate: these are diagnostics about Twitch states nobody
 /// opted into, and muting them per-channel would need an identity the
 /// entry does not carry beyond its login.
 // Only the Windows toast thread (and tests) consume this: see `NotifyEvent`.
 #[allow(dead_code)]
-pub fn decide_impossible(entry: &LogEntry) -> Option<(String, String)> {
-    if !is_impossible(entry) {
-        return None;
-    }
+pub fn decide_impossible(entry: &LogEntry) -> (String, String) {
     let summary = entry.login.as_ref().map_or_else(
         || "Siphon: impossible state".to_owned(),
         |login| format!("[{login}] impossible state"),
     );
-    Some((summary, entry.message.clone()))
+    (summary, entry.message.clone())
 }
 
 /// Starts the toast thread and returns the sender the RPC worker clones
@@ -156,7 +158,6 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
     let started = std::thread::Builder::new()
         .name("notify".to_owned())
         .spawn(move || {
-            #[cfg(windows)]
             let apartment = init_apartment();
             let mut muted: HashMap<u64, i64> = HashMap::new();
             while let Ok(event) = rx.recv() {
@@ -183,9 +184,7 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                     }
                     NotifyEvent::Impossible(entry) => {
                         let settings = siphon_shared::settings::load(crate::service::APP_ID);
-                        let Some((summary, body)) = decide_impossible(&entry) else {
-                            continue;
-                        };
+                        let (summary, body) = decide_impossible(&entry);
                         show(
                             &summary,
                             &body,
@@ -196,7 +195,6 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                     }
                 }
             }
-            #[cfg(windows)]
             if apartment {
                 // SAFETY: paired with the successful `CoInitializeEx` above on
                 // this thread; COM is uninitialized exactly once, here.
@@ -253,91 +251,77 @@ const DISPLAY_NAME: &str = "Siphon";
 static ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 /// Registers the per-user AUMID so Windows attributes the toast to us.
-#[cfg_attr(
-    not(windows),
-    expect(
-        clippy::missing_const_for_fn,
-        reason = "the Windows body writes a file, so both definitions share one signature"
-    )
-)]
+#[cfg(windows)]
 pub fn register_aumid() {
-    #[cfg(windows)]
-    {
-        let icon_path = std::env::temp_dir().join("twitch-siphon-icon.png");
-        if let Err(error) = std::fs::write(&icon_path, ICON_PNG) {
-            tracing::info!(target: "notify", "failed to write notification icon: {error}");
-            return;
-        }
-        let result = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-            .create_subkey(format!("Software\\Classes\\AppUserModelId\\{AUMID}"))
-            .and_then(|(key, _)| {
-                key.set_value("DisplayName", &DISPLAY_NAME)?;
-                key.set_value("IconUri", &icon_path.as_os_str())
-            });
-        if let Err(error) = result {
-            tracing::info!(target: "notify", "failed to register aumid: {error}");
-        }
+    let icon_path = std::env::temp_dir().join("twitch-siphon-icon.png");
+    if let Err(error) = std::fs::write(&icon_path, ICON_PNG) {
+        tracing::info!(target: "notify", "failed to write notification icon: {error}");
+        return;
+    }
+    let result = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .create_subkey(format!("Software\\Classes\\AppUserModelId\\{AUMID}"))
+        .and_then(|(key, _)| {
+            key.set_value("DisplayName", &DISPLAY_NAME)?;
+            key.set_value("IconUri", &icon_path.as_os_str())
+        });
+    if let Err(error) = result {
+        tracing::info!(target: "notify", "failed to register aumid: {error}");
     }
 }
 
 /// Shows one toast. `image` is a local path, `login` opens the channel.
 #[cfg(windows)]
-pub fn show(summary: &str, body: &str, sound: bool, image: Option<&str>, login: Option<&str>) {
+fn show(summary: &str, body: &str, sound: bool, image: Option<&str>, login: Option<&str>) {
+    use tauri_winrt_notification::Duration;
+    use tauri_winrt_notification::Sound;
+    use tauri_winrt_notification::Toast;
+
     tracing::info!(target: "notify", "showing notification: {summary} | {body}");
-    show_toast(summary, body, sound, image, login.map(str::to_owned));
-}
-
-#[cfg(windows)]
-fn show_toast(summary: &str, body: &str, sound: bool, image: Option<&str>, login: Option<String>) {
-    #[cfg(windows)]
-    {
-        use tauri_winrt_notification::Duration;
-        use tauri_winrt_notification::Sound;
-        use tauri_winrt_notification::Toast;
-
-        let mut toast = Toast::new(AUMID)
-            .title(summary)
-            .text2(body)
-            .duration(Duration::Long)
-            .sound(if sound { Some(Sound::Default) } else { None });
-        if login.is_some() {
-            toast = toast.add_button("Watch", "open");
-        }
-        if let Some(image) = image {
-            toast = toast.image(std::path::Path::new(image), "");
-        }
-        if let Some(login) = login {
-            toast = toast.on_activated(move |_| {
-                open_url(&format!("https://www.twitch.tv/{login}"));
-                Ok(())
-            });
-        }
-        if let Err(error) = toast.show() {
-            tracing::warn!(target: "notify", "failed to show notification: {error}");
-        }
+    let mut toast = Toast::new(AUMID)
+        .title(summary)
+        .text2(body)
+        .duration(Duration::Long)
+        .sound(if sound { Some(Sound::Default) } else { None });
+    if let Some(image) = image {
+        toast = toast.image(std::path::Path::new(image), "");
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (summary, body, sound, image, login);
+    if let Some(login) = login.map(str::to_owned) {
+        toast = toast.add_button("Watch", "open").on_activated(move |_| {
+            open_url(&format!("https://www.twitch.tv/{login}"));
+            Ok(())
+        });
+    }
+    if let Err(error) = toast.show() {
+        tracing::warn!(target: "notify", "failed to show notification: {error}");
     }
 }
 
 #[cfg(windows)]
 fn open_url(url: &str) {
-    // ShellExecute, not `cmd /C start`: spawning cmd allocates a console
-    // that flashes on screen for a beat (conhost), and cmd would also
-    // split a URL containing `&`. The shell resolves the http(s)
-    // association itself, with no process of ours in between.
+    if !shell_open(url) {
+        tracing::warn!(target: "notify", "the shell could not open the browser");
+    }
+}
+
+/// Text as the NUL-terminated UTF-16 the Windows API takes.
+#[cfg(windows)]
+pub fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Opens a file or an address with whatever the shell associates with it, and
+/// returns whether it could.
+///
+/// `ShellExecute`, not `cmd /C start`: spawning cmd allocates a console that
+/// flashes on screen for a beat (conhost), and cmd would also split a URL
+/// containing `&`.
+#[cfg(windows)]
+pub fn shell_open(target: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let wide = |text: &str| {
-        text.encode_utf16()
-            .chain(std::iter::once(0))
-            .collect::<Vec<u16>>()
-    };
     let operation = wide("open");
-    let file = wide(url);
+    let file = wide(target);
     // SAFETY: both strings are nul-terminated and outlive the call; the
     // shell resolves `open` itself and needs no owning window.
     let result = unsafe {
@@ -351,9 +335,7 @@ fn open_url(url: &str) {
         )
     };
     // ShellExecute returns a value <= 32 when it fails.
-    if result as isize <= 32 {
-        tracing::warn!(target: "notify", "the shell could not open the browser");
-    }
+    result as isize > 32
 }
 
 /// Opens a page in the default browser: the login verification URI, shown
@@ -392,13 +374,13 @@ mod tests {
             live,
             title: Some("new title".to_owned()),
             game: Some("Some Game".to_owned()),
-            game_id: None,
             viewers: None,
             collaboration_viewers: None,
             stream_start_ms: None,
             last_live_ms: None,
             stream_id: None,
             error: None,
+            missing: false,
             record: false,
             points: None,
         })
@@ -470,6 +452,15 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_word_matches_in_any_case_and_script() {
+        let words = ["розыгрыш".to_owned(), "über".to_owned()];
+        assert!(is_filtered("Большой РОЗЫГРЫШ сегодня", &words));
+        assert!(is_filtered("ÜBER drops", &words));
+        assert!(!is_filtered("just chatting", &words));
+        assert!(!is_filtered("anything", &[String::new()]));
+    }
+
+    #[test]
     fn offline_is_never_a_toast() {
         let settings = ClientSettings::default();
         assert!(decide(&settings, &event(StreamEventKind::Offline, false), None).is_none());
@@ -497,10 +488,10 @@ mod tests {
         assert!(is_impossible(&with_login));
         assert_eq!(
             decide_impossible(&with_login),
-            Some((
+            (
                 "[someone] impossible state".to_owned(),
                 "impossible: GQL user without id (someone)".to_owned(),
-            ))
+            )
         );
 
         let anonymous = log_entry(
@@ -510,19 +501,17 @@ mod tests {
         );
         assert_eq!(
             decide_impossible(&anonymous),
-            Some((
+            (
                 "Siphon: impossible state".to_owned(),
                 "impossible: reconnect message without a url".to_owned(),
-            ))
+            )
         );
 
         // The prefix alone is not enough, nor is the level alone: both
         // daemon impossible helpers stamp error + prefix together.
         let info = log_entry(LogLevel::Info, "impossible: not an error", None);
         assert!(!is_impossible(&info));
-        assert!(decide_impossible(&info).is_none());
         let other_error = log_entry(LogLevel::Error, "disconnected from Twitch", None);
         assert!(!is_impossible(&other_error));
-        assert!(decide_impossible(&other_error).is_none());
     }
 }

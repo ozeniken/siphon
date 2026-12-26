@@ -1,12 +1,11 @@
 //! Real-time WSOLA tempo stretching for the player's audio ring.
 //!
-//! Adapted from the WSOLA renderer in the removed `syncprobe` crate (itself
-//! the scirc/mpv `scaletempo2` family): 8 ms synthesis hop, 16 ms Hann
+//! In the scirc/mpv `scaletempo2` family: 8 ms synthesis hop, 16 ms Hann
 //! window (50% overlap), similarity search of the new frame's overlap
 //! against the previous frame's continuation, overlap-add normalised by
-//! the window weight. Here it runs online over decoded PCM chunks instead
-//! of an offline `&[f64]` buffer, and at the device's channel count and
-//! rate, so a catch-up can stretch audio without changing pitch.
+//! the window weight. It runs over decoded PCM chunks as they arrive, at the
+//! device's channel count and rate, so a catch-up can stretch audio without
+//! changing pitch.
 //!
 //! The search radius is bounded by the tempo deviation itself: if it were
 //! allowed to reach the previous frame's exact continuation the search
@@ -23,7 +22,6 @@ pub struct TempoStretcher {
     /// (2 * hop, so consecutive frames overlap by one hop).
     hop: usize,
     window: usize,
-    corr_len: usize,
     search_max: i64,
     hann: Vec<f32>,
     /// Interleaved source samples from `head_frame` onward.
@@ -60,7 +58,6 @@ impl TempoStretcher {
             timescale,
             hop,
             window,
-            corr_len: hop,
             search_max: ((f64::from(sample_rate) * 0.005).round() as i64).max(8),
             hann,
             source,
@@ -120,15 +117,10 @@ impl TempoStretcher {
     }
 
     /// Emits the next overlap-add hop at `speed` (media seconds per output
-    /// second) into `out`, returning the track-tick time of the chunk's
+    /// second, finite and positive) into `out`, returning the track-tick time of the chunk's
     /// first output sample. `None` means more source is needed.
     pub fn next_chunk(&mut self, speed: f32, out: &mut Vec<f32>) -> Option<i64> {
         let base_pts = self.base_pts?;
-        let speed = if speed.is_finite() {
-            speed.clamp(0.25, 4.0)
-        } else {
-            1.0
-        };
         let window = self.window as i64;
         let nominal = self.frame_pos.round() as i64;
         let end = self.end_frame();
@@ -220,7 +212,7 @@ impl TempoStretcher {
                 return f32::NEG_INFINITY;
             }
             let (mut dot, mut e_prev, mut e_cand) = (0.0f32, 0.0f32, 0.0f32);
-            for offset in 0..self.corr_len as i64 {
+            for offset in 0..hop {
                 for channel in 0..self.channels {
                     let pv = self.sample(target + offset, channel);
                     let cv = self.sample(cand + offset, channel);
@@ -248,14 +240,16 @@ impl TempoStretcher {
             }
             delta += 4;
         }
+        let coarse = best;
         for delta in -3..=3 {
-            if delta == 0 {
+            let candidate = coarse + delta;
+            if delta == 0 || (candidate - nominal).abs() > radius {
                 continue;
             }
-            let value = score(best + delta);
+            let value = score(candidate);
             if value > best_score {
                 best_score = value;
-                best += delta;
+                best = candidate;
             }
         }
         best
@@ -305,13 +299,14 @@ mod tests {
         let pcm = sine(input_frames, channels, rate);
         tempo.push(90_000, &pcm);
         let mut out = Vec::with_capacity(tempo.hop * channels);
-        let mut out_frames = 0usize;
+        let mut played = Vec::new();
         let mut last_pts = 0i64;
         while let Some(pts) = tempo.next_chunk(1.5, &mut out) {
             assert!(pts >= last_pts, "anchor timestamps stay monotonic");
             last_pts = pts;
-            out_frames += out.len() / channels;
+            played.extend(out.iter().step_by(channels).copied());
         }
+        let out_frames = played.len();
         // What was emitted at 1.5x takes 1.5 * output time of source, and
         // the lookahead window is the only input left unrendered.
         let consumed = out_frames as f64 * 1.5;
@@ -320,9 +315,16 @@ mod tests {
             (consumed - expected).abs() <= 2.0 * tempo.hop as f64,
             "emitted {out_frames} frames = {consumed} source, expected ~{expected}"
         );
+        // Still 440 Hz: resampling to the same length would play 660.
+        let crossings = played
+            .windows(2)
+            .filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0)
+            .count();
+        let pitch = crossings as f64 * f64::from(rate) / out_frames as f64;
+        assert!((pitch - 440.0).abs() < 10.0, "pitch {pitch}");
         // Peak amplitude of the stretched sine stays intact (no gain blowup
         // from the window normalisation).
-        let peak = out.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let peak = played.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
         assert!(peak <= 0.75, "peak {peak} stayed bounded");
     }
 

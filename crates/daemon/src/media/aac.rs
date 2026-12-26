@@ -1,9 +1,9 @@
-//! ADTS parsing and RFC 3640 (`MPEG4-GENERIC`, AAC-hbr) packetization.
+//! AAC configuration parsing: ADTS frame headers and `AudioSpecificConfig`.
 //!
-//! Ported from `mediacommon/pkg/codecs/mpeg4audio` and
-//! `gortsplib/pkg/format/rtpmpeg4audio` (both MIT). The TS source carries AAC as
-//! ADTS frames; the header is stripped and the implied `AudioSpecificConfig`
-//! becomes the shared [`AudioConfig`](siphon_shared::riffle::AudioConfig).
+//! Ported from `mediacommon/pkg/codecs/mpeg4audio` (MIT). The TS source carries
+//! AAC as ADTS frames; the header is stripped and the implied
+//! `AudioSpecificConfig` becomes the shared
+//! [`AudioConfig`](siphon_shared::riffle::AudioConfig).
 
 use siphon_shared::riffle::AudioConfig;
 
@@ -123,7 +123,7 @@ pub fn parse_asc(asc: &[u8]) -> Option<AudioConfig> {
     // An explicit SBR/PS extension leads with its own rate, which is what a
     // decoder outputs; otherwise the base frequency index is the rate.
     let frequency_index = if object_type == 5 || object_type == 29 {
-        (u16::from(*asc.get(2)?) >> 4) & 0x0F
+        ((second & 0x07) << 1) | (u16::from(*asc.get(2)?) >> 7)
     } else {
         ((first & 0x07) << 1) | (second >> 7)
     };
@@ -148,20 +148,24 @@ pub fn parse_asc(asc: &[u8]) -> Option<AudioConfig> {
     })
 }
 
-/// Packetize one raw AAC access unit with the AAC-hbr AU header.
-///
-/// This is `writeAggregated` for a single access unit: a 16-bit
-/// AU-headers-length (one 16-bit AU header) followed by the 13-bit size and a
-/// 3-bit index of zero.
-#[must_use]
-pub fn packetize(raw: &[u8]) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(raw.len() + 4);
-    // AU-headers-length: the AU header itself, in bits.
-    packet.extend_from_slice(&[0x00, 0x10]);
-    let size = u16::try_from(raw.len() & 0x1FFF).unwrap_or(0x1FFF);
-    packet.extend_from_slice(&(size << 3).to_be_bytes());
-    packet.extend_from_slice(raw);
-    packet
+/// A 7-byte ADTS header without CRC, for a frame of `total_len` bytes.
+#[cfg(test)]
+#[allow(clippy::cast_possible_truncation)] // each field keeps its low bits
+pub(super) const fn adts_header(
+    profile: u8,
+    frequency_index: u8,
+    channels: u8,
+    total_len: usize,
+) -> [u8; 7] {
+    [
+        0xFF,
+        0xF1,
+        (profile << 6) | (frequency_index << 2) | (channels >> 2),
+        ((channels & 0x03) << 6) | ((total_len >> 11) as u8 & 0x03),
+        (total_len >> 3) as u8,
+        ((total_len as u8 & 0x07) << 5) | 0x1F,
+        0xFC,
+    ]
 }
 
 #[cfg(test)]
@@ -179,7 +183,9 @@ mod tests {
     /// Object type 5 is explicit SBR: the extension rate is the output rate.
     #[test]
     fn reads_the_extension_rate_of_an_sbr_record() {
-        let config = parse_asc(&[0x2B, 0x90, 0x30]).expect("asc");
+        // SBR, 24 kHz core, stereo, 48 kHz extension, AAC-LC.
+        let config = parse_asc(&[0x2B, 0x11, 0x88]).expect("asc");
+        assert_eq!(config.channels, 2);
         assert_eq!(config.sample_rate, 48_000);
     }
 
@@ -188,24 +194,6 @@ mod tests {
         assert!(parse_asc(&[]).is_none());
         // Frequency index 15 means the rate follows explicitly, which this does not read.
         assert!(parse_asc(&[0x17, 0x90]).is_none());
-    }
-
-    #[allow(clippy::cast_possible_truncation)] // the test header is 7 bits wide
-    fn adts_header(
-        profile: u8,
-        frequency_index: u8,
-        channel_configuration: u8,
-        total_len: usize,
-    ) -> [u8; 7] {
-        let mut header = [0u8; 7];
-        header[0] = 0xFF;
-        header[1] = 0xF1;
-        header[2] = (profile << 6) | (frequency_index << 2) | (channel_configuration >> 2);
-        header[3] = ((channel_configuration & 0x03) << 6) | ((total_len >> 11) as u8 & 0x03);
-        header[4] = (total_len >> 3) as u8;
-        header[5] = ((total_len as u8 & 0x07) << 5) | 0x1F;
-        header[6] = 0xFC;
-        header
     }
 
     #[test]
@@ -240,14 +228,5 @@ mod tests {
         let header = adts_header(1, 3, 2, 7 + 100);
         // Header says 100 payload bytes, only one is present.
         assert!(parse_adts(&header).is_none());
-    }
-
-    #[test]
-    fn packetizes_with_an_au_header() {
-        let packet = packetize(&[1, 2, 3, 4, 5]);
-        assert_eq!(&packet[..2], &[0x00, 0x10]);
-        // 13-bit size 5 in the first 13 bits of the AU header.
-        assert_eq!(&packet[2..4], &[0x00, 0x28]);
-        assert_eq!(&packet[4..], &[1, 2, 3, 4, 5]);
     }
 }

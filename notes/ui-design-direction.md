@@ -124,7 +124,8 @@ plain tool labels, no explanatory narration.
   with initials — the honest stand-in until the decoder exists), 1px
   channel-hue underline, or a 14px group-color segment plus channel hue when
   the stream belongs to a sync group. Clicking a tile promotes it to anchor.
-  The first live channel is the fallback anchor.
+  The first live channel is the anchor only while nothing was ever chosen; a
+  chosen anchor that ends is replaced by the next selected stream.
 - Local wall state (`Wall` in `app.rs`): anchor + selected live channels, sync
   groups (multiple independent groups, each with a color, members, synced and
   syncing flags, shift table; `Sync as group` / `Update group` / `Sync` /

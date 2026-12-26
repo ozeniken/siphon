@@ -7,7 +7,13 @@ Status: implemented (`registry.rs`, the Riffle control plane).
 One long-lived daemon; the stream is chosen by the control plane — a
 `StreamOpen` carrying a `StreamKey`. Nothing remote is fetched at startup: no
 GQL, no variant resolution, no DVR discovery, no scheduler. Startup is: tracing,
-`Client`, one `ArenaSet`, the downloader workers, the listeners.
+the claim on the admin endpoint, `Client`, one `ArenaSet`, the downloader workers,
+the remote listeners.
+
+A `config.json` that cannot be read, or that a newer Siphon wrote, is moved to
+`config.json.bad` and the UI shows where it went. The daemon then runs on a new
+one. `daemon.log` moves to `daemon.log.old` when it passes 4 MiB, at startup and
+while running.
 
 ## CLI
 
@@ -32,26 +38,37 @@ control plane at all.
 
 ## Resolution and lifetime
 
-`Registry` keyed by `(channel id, quality)`.
+A pipeline (`StreamRuntime`) serves one `(channel id, quality)` of one broadcast.
 
-1. `attach` resolves the key through a small keyed async gate (one mutex per
-   stream key / channel). The channel entry does one GQL variant fetch per login
-   and caches the title plus the variant list. An offline channel is `Failed`
-   ("is offline"), an unknown one `NotFound`.
-2. The stream entry picks the variant by id and builds the per-variant pipeline:
-   `StreamRuntime`, `WakeSet`, consumer-registration channel, `Dvr`, scheduler
-   task.
-3. A lane claims the runtime with `attach`; a key already attached takes a second
+1. A channel is resolved with one GQL and usher round trip, and what that
+   returns (broadcast id, variants) is shared by every quality while the channel
+   has a pipeline. It is dropped with the last pipeline, on `stream-down`, when
+   the playlist ends, and when the playback token changes, because the list
+   depends on the account. "Is offline" is said only when the edge says so (an
+   empty master, or a 404); any other failure is "couldn't resolve".
+2. A recording resolves in its own task and continues from a `registry::Job`, so
+   the loop does not wait for it. It asks again every `RESOLVE_RETRY` while the
+   master lists no video (the first one of a broadcast may have only the audio)
+   or still names the broadcast that just ended.
+3. The variant is picked by id and gets its own `WakeSet`, consumer-registration
+   channel, `Dvr` and scheduler task.
+4. A lane claims the runtime with `attach`; a key already attached takes a second
    claim instead of spawning a second pipeline. The lane set itself is per
    connection.
-4. **Last lane detaches: drop the stream immediately** unless something is
-   recording or the channel's record preference is on. `StreamRuntime::stop` sets
-   the stop flag, stops the `Dvr` and the disk output, and drops the registration
-   sender; the scheduler sees its consumer gone and returns.
-5. A followed channel keeps its row; `stream-down` clears the fetched variant
-   data so the next broadcast re-resolves. An entry created by an ad-hoc request
-   for an unfollowed channel is dropped with its last pipeline. There is no
-   expiry timer.
+5. **The last consumer drops the pipeline**: no lane, and nothing recording. The
+   record preference does not keep one alive. `StreamRuntime::stop` stops the
+   `Dvr` and the disk output and drops the registration sender; the scheduler
+   sees its consumer gone and returns.
+6. When the playlist ends the runtime is marked ended: nobody can join it, but it
+   stays while its recorder copies the end of the broadcast from the DVR. The next
+   broadcast gets a runtime of its own next to it, so two can share a
+   `(channel id, quality)` for a while.
+7. A recorder that was stopped is still writing until it has closed its files. A
+   new recording of the same broadcast and variant waits for it
+   (`Consumers::waiting`): two recorders in one directory would overwrite each
+   other.
+8. A followed channel keeps its row. An entry created by an ad-hoc request for an
+   unfollowed channel is dropped with its last pipeline. There is no expiry timer.
 
 ## Sharing
 

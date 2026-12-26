@@ -725,6 +725,18 @@ pub const SHEET: &str = css!(
 .channel-row.narrow .ch-toggles {
     margin-left: auto;
 }
+.ch-missing {
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 12px 8px 56px;
+    border-bottom: 1px solid var(--line-2);
+}
+.ch-missing__text {
+    flex: 1 1 200px;
+    font-size: 12px;
+    color: var(--ink-2);
+}
 .avatar {
     width: 32px;
     height: 32px;
