@@ -2033,11 +2033,31 @@ impl App {
                 let attempt = *attempt;
                 self.start_chat_bttv_connect(attempt);
             }
+            bttv::Socket::Open(open) if now >= open.silent_until() + bttv::Open::PONG_WAIT => {
+                self.chat_bttv_disconnect("bttv-idle").await;
+            }
             bttv::Socket::Open(_) => {
+                self.chat_bttv_ping_if_quiet().await;
                 self.chat_bttv_sync_joins().await;
                 self.chat_bttv_flush_lookups().await;
             }
             _ => {}
+        }
+    }
+
+    /// The BTTV server has no heartbeat of its own, so a half-open connection
+    /// looks like a quiet room until something asks for an answer.
+    async fn chat_bttv_ping_if_quiet(&mut self) {
+        let bttv::Socket::Open(open) = &mut self.chat.bttv.socket else {
+            return;
+        };
+        if open.pinged() || Instant::now() < open.silent_until() {
+            return;
+        }
+        open.pinged_at = Some(Instant::now());
+        if let Err(error) = open.socket.ping().await {
+            tracing::info!(target: "chat", "BTTV ping failed: {error}");
+            self.chat_bttv_disconnect("bttv-send-failed").await;
         }
     }
 
@@ -2120,6 +2140,7 @@ impl App {
                     socket,
                     attempt,
                     joined: HashSet::new(),
+                    pinged_at: None,
                 }));
                 self.chat.bttv.last_broadcast = None;
                 tracing::info!(target: "chat", "BTTV live updates connected");
@@ -3317,12 +3338,12 @@ async fn post_chat_gql(
             auth.device_id,
             auth.session_id,
             body,
+            crate::http::Replay::Safe,
         )
         .await;
     }
-    let headers: [(&str, &str); 3] = [
+    let headers: [(&str, &str); 2] = [
         ("Client-Id", crate::constants::DEFAULT_CLIENT_ID),
-        ("Content-Type", "application/json"),
         (
             "User-Agent",
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36",
@@ -3430,8 +3451,15 @@ async fn run_gql_mutation(
     query: &str,
 ) -> Result<(), String> {
     let body = sonic_rs::json!({ "query": query });
-    let (status, value) =
-        crate::watchpoints::post_authed(client, access, device_id, session_id, &body).await?;
+    let (status, value) = crate::watchpoints::post_authed(
+        client,
+        access,
+        device_id,
+        session_id,
+        &body,
+        crate::http::Replay::Never,
+    )
+    .await?;
     if status != 200 {
         return Err(format!("{field} returned {status}"));
     }

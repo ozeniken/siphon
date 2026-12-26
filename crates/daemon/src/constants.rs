@@ -112,7 +112,11 @@ pub const DVR_SLOTS_MAX: usize = 192;
 /// Attempts per segment before giving up.
 pub const DOWNLOAD_RETRIES: u32 = 4;
 
+/// Per resolved address.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one address may stay unanswered before the next is tried beside it
+/// (RFC 8305's connection attempt delay).
+pub const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Socket read staging size: bigger than the socket queue buys no syscalls, and

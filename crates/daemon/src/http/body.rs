@@ -5,6 +5,7 @@ use crate::constants::MAX_CHUNK_LINE as MAX_LINE;
 use crate::http::error::Error;
 use crate::http::pool::Pool;
 use crate::http::pool::PoolKey;
+use crate::http::transport::Carry;
 use crate::http::transport::Conn;
 
 /// How the response body is delimited.
@@ -54,8 +55,7 @@ pub struct Body {
     /// connection could never be returned.
     conn: Option<Open>,
     state: State,
-    carry: Vec<u8>,
-    off: usize,
+    carry: Carry,
     reusable: bool,
 }
 
@@ -70,8 +70,10 @@ impl Body {
         Self {
             conn: Some(Open { conn, lease }),
             state,
-            carry,
-            off: 0,
+            carry: Carry {
+                data: carry,
+                off: 0,
+            },
             reusable,
         }
     }
@@ -180,16 +182,9 @@ impl Body {
     }
 
     async fn fill(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
-        let available = self.carry.len() - self.off;
-        if available > 0 {
-            let take = available.min(dst.len());
-            dst[..take].copy_from_slice(&self.carry[self.off..self.off + take]);
-            self.off += take;
-            if self.off == self.carry.len() {
-                self.carry.clear();
-                self.off = 0;
-            }
-            return Ok(take);
+        let served = self.carry.serve(dst);
+        if served > 0 {
+            return Ok(served);
         }
 
         let open = self.conn.as_mut().ok_or(Error::Closed)?;
@@ -210,24 +205,15 @@ impl Body {
 
     async fn read_line(&mut self) -> Result<Vec<u8>, Error> {
         loop {
-            if let Some(position) = self.carry[self.off..]
-                .iter()
-                .position(|&byte| byte == b'\n')
-            {
-                let end = self.off + position;
-                let mut line = self.carry[self.off..end].to_vec();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                self.off = end + 1;
-                if self.off == self.carry.len() {
-                    self.carry.clear();
-                    self.off = 0;
-                }
+            let pending = self.carry.pending();
+            if let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+                let line = &pending[..end];
+                let line = line.strip_suffix(b"\r").unwrap_or(line).to_vec();
+                self.carry.consume(end + 1);
                 return Ok(line);
             }
 
-            if self.carry.len() - self.off > MAX_LINE {
+            if pending.len() > MAX_LINE {
                 return Err(Error::Protocol("chunk line too long"));
             }
             self.refill().await?;
@@ -235,17 +221,13 @@ impl Body {
     }
 
     async fn refill(&mut self) -> Result<(), Error> {
-        if self.off == self.carry.len() {
-            self.carry.clear();
-            self.off = 0;
-        }
         let mut scratch = [0u8; 4096];
         let open = self.conn.as_mut().ok_or(Error::Closed)?;
         let read = open.conn.read_into(&mut scratch).await?;
         if read == 0 {
             return Err(Error::Closed);
         }
-        self.carry.extend_from_slice(&scratch[..read]);
+        self.carry.data.extend_from_slice(&scratch[..read]);
         Ok(())
     }
 }
