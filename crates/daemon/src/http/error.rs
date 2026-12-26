@@ -14,6 +14,9 @@ pub enum Error {
     #[error("malformed response: {0}")]
     Protocol(&'static str),
 
+    #[error("body exceeds the {0} byte limit")]
+    TooLarge(usize),
+
     #[error("timed out: {0}")]
     Timeout(&'static str),
 
@@ -55,7 +58,7 @@ impl Error {
                 true
             }
             // Deterministic for this URL, or a state we cannot make progress on.
-            Self::Url(_) | Self::Scheme(_) | Self::Redirects => false,
+            Self::Url(_) | Self::Scheme(_) | Self::Redirects | Self::TooLarge(_) => false,
         }
     }
 }
@@ -85,5 +88,6 @@ mod tests {
         assert!(!Error::Url("no scheme".into()).retryable());
         assert!(!Error::Scheme("ftp".into()).retryable());
         assert!(!Error::Redirects.retryable());
+        assert!(!Error::TooLarge(1).retryable());
     }
 }
