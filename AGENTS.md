@@ -65,7 +65,7 @@ through `recordDir`; nothing records until a directory is configured.
   workflow installs Nix and calls it, so there are no xwin/shaderc/libplacebo
   shell scripts to keep in sync. `notes/nix-build.md` has the pieces and pins.
 - Build: `cargo build --workspace`
-- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy` and `.#windows-clippy`, which reuse the dependency layer.
+- Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy`, `.#linux-clippy-no-video` and `.#windows-clippy`, which reuse the dependency layer.
 - **Always invoke cargo workspace-wide** (`--workspace --all-targets` for
   check/clippy — `--all-targets` is what keeps `#[cfg(test)]` code linted;
   plain `--workspace` for test/build; `--workspace --bin <name>` to build
@@ -76,7 +76,7 @@ through `recordDir`; nothing records until a directory is configured.
   misses on all of them. This is the same reason the Nix derivations build
   `--workspace --bin …` rather than `-p …` (`nix/linux.nix`). Repeat
   invocations must keep the identical shape to hit the cache.
-- Format: `cargo +nightly fmt` — `crates/daemon/rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
+- Format: `cargo +nightly fmt` — `rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
 - One-channel recorder: `siphon-daemon record <login> [variant] [--mode live|dvr|both]
   [--list] --output <dir>` — one variant, no config, no control plane. Without
   `[variant]` it takes the highest-scoring one; `--list` prints the live master's
@@ -87,7 +87,7 @@ through `recordDir`; nothing records until a directory is configured.
   The shipped binaries come from `nix build .#windows`, whose derivation sets
   `CARGO_PROFILE_RELEASE_LTO=fat` and `..._CODEGEN_UNITS=1`, so a Nix build is
   much slower than the local one and is worth backgrounding.
-- Tests: `cargo test --workspace` (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
+- Tests: `cargo test --workspace`; CI runs `nix build .#linux-tests`, the same with `siphon-ui/video` on (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace
   --all-targets --features siphon-ui/video` (or `nix build .#windows` for the payload). The shell exports
@@ -131,6 +131,7 @@ playlists. The mock's Hermes socket is on its own port, so point the daemon at i
 with `SIPHON_HERMES_URL=ws://127.0.0.1:8001/v1`.
 
 1. In `servermock/`: `pnpm install`, then `pnpm dev` (`node --watch main.ts`). It needs the built fixtures in `captures/servermock/` (`pnpm run build:fixtures`; ~2.8 GB, gitignored — `SEGMENTS_DIR` points it elsewhere). `SPEED=8` by default (`SPEED=1` replays at real time); it ends with `#EXT-X-ENDLIST`, and `touch servermock/main.ts` restarts it from the top.
+   For fMP4 and both orientations, `node scripts/capture-twitch.ts -c <login> -o captures/<name>` records a live broadcast (it needs `N_m3u8DL-RE` on `PATH`), and `CAPTURE_DIR=<that directory> pnpm run build:fmp4-fixtures` turns it into `captures/servermock-fmp4/`; run the mock on it with `SEGMENTS_DIR`.
 2. `cargo run --workspace --bin siphon-daemon -- daemon -d http://127.0.0.2:8000`; the pipeline starts on the mock's `stream-up`. The media lane pushes objects (`media/lane.rs`) — datagrams over QUIC, class-1 frames on the pipe — the UI's `MediaReceiver` (`crates/ui/src/media.rs`) reassembles them into whole access units, and `decode/player.rs` plays them in a build with `siphon-ui/video`. Without a window, the end-to-end checks are the pipeline rows, the logs, the receiver's counters, the objects a test collects and whatever recording is enabled. The mock also serves a scripted IRC-over-WebSocket on `:8002` (`SIPHON_CHAT_URL=ws://127.0.0.1:8002/`) and replays pin/prediction/poll Hermes topics, so the Watch dock's chat path is exercisable against it.
 3. `cargo run --workspace --bin siphon` opens the Siphon window against the running daemon (add `--features siphon-ui/video` to see the stream); it starts one when nothing has the admin endpoint.
 
@@ -161,9 +162,8 @@ detail: `notes/architecture.md`.
 - `scheduler.rs` — manifest poll, Twitch tags, fetch dispatch, consumer fan-out; the `#EXT-X-TWITCH-*` quirks are in `notes.txt`.
 - `variant.rs` — master-playlist resolution through Twitch GQL + usher.
 - `config.rs`, `gql.rs`, `hermes.rs`, `notify.rs`, `update.rs` — the Siphon backend: persisted config, GQL, Hermes pubsub, the Discord webhook, update check (`notes/riffle.md`). Toasts and the word filter are the UI's (`crates/ui/src/notify.rs`).
-- Both programs log through `crates/shared/src/logging.rs`, to `daemon.log` and
-  `ui.log` in the per-user state dir (`%LOCALAPPDATA%`, `~/.local/state`),
-  rotated at 4 MiB.
+- `logging.rs` — the daemon's stdout/stderr, appended to `daemon.log` in the
+  per-user state dir (`%LOCALAPPDATA%`, `~/.local/state`) and rotated at 4 MiB.
 - `app.rs`, `bus.rs`, `riffle.rs`, `metrics.rs` — the backend app loop, entity update bus, Riffle control-plane server and telemetry.
 - `registry.rs` — the stream registry and monitors behind `daemon` mode (`notes/daemon-mode.md`).
 - `downloader.rs` — bounded fetch workers streaming into spools.

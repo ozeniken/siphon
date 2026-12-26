@@ -81,8 +81,8 @@
           # whole source string rather than by crate name, and the value is the
           # tree hash of the pinned commit.
           cargoHashes = {
-            "git+https://github.com/sheoiken/zgui?rev=215ed97b07da516ba38fa43122b6e60b48e99136#215ed97b07da516ba38fa43122b6e60b48e99136" =
-              "sha256-ALGlXw0pNZVamhKtMFDzkvvOhFIGS5BWh6uPJj8qea4=";
+            "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" =
+              "sha256-JiQKDzcKERMFtYBZvMmB3cH3oq1mVzMh7pdFBiWeef8=";
           };
           # crane splits a cargo invocation into a dependency layer and the
           # crates on top; cargo stays the resolver. The toolchain override is
@@ -183,10 +183,6 @@
             }
           );
 
-          # `default` and `linux` are the same derivation; name it once. The
-          # installer consumes the Windows payload, so that is one binding too.
-          # Both Rust packages return `{ package, clippy }`: the lint shares the
-          # dependency artifacts, so it does not recompile them.
           # The FFmpeg the UI's video path links: nixpkgs' headless build
           # with its default GPL licensing switched off, which is what keeps
           # the distribution LGPL (`notes/video-decode.md`). Every
@@ -211,10 +207,14 @@
             withDav1d = false;
           };
 
+          # `default` and `linux` are the same derivation; name it once. The
+          # installer consumes the Windows payload, so that is one binding too.
+          # Both Rust packages return their packages next to the lint, which shares
+          # the dependency artifacts and so does not recompile them.
           linux = callPackage ./nix/linux.nix { };
-          # The Windows payload links libplacebo's archive into the executable:
-          # no DLL beside it, and the payload is two files. The LGPL material for
-          # that is the source and this flake (README.md).
+          # The Windows payload links libplacebo's archive into the executable,
+          # so the only DLLs beside it are FFmpeg's. The LGPL material for that is
+          # the source and this flake (README.md).
           # The project baseline is x86-64-v3 (AVX2/FMA era): the default
           # payload is built for it, matching the Linux derivation.
           msvc = callPackage ./nix/msvc.nix { cpu = "x86-64-v3"; };
@@ -262,12 +262,14 @@
             windows-deps = windows.deps;
             windows-zen4-deps = windows-zen4.deps;
 
-            # The full-workspace lints. They are here as well as in `checks`
-            # because `nix build .#foo` only inserts the system for `packages`
-            # and `legacyPackages`: `. #checks.x86_64-linux.linux-clippy` needs
-            # the system spelled out, `.#linux-clippy` does not.
+            # The full-workspace lints and the tests. They are here as well as
+            # in `checks` because `nix build .#foo` only inserts the system for
+            # `packages` and `legacyPackages`: `.#checks.x86_64-linux.linux-clippy`
+            # needs the system spelled out, `.#linux-clippy` does not.
             linux-clippy = linux.clippy;
+            linux-clippy-no-video = linux.clippyNoVideo;
             windows-clippy = windows.clippy;
+            linux-tests = linux.tests;
 
             # What the installer stages beside the executables; also buildable
             # on its own to inspect the text.
@@ -278,7 +280,9 @@
           # derivation under the name that resolves without the system.
           checks = {
             linux-clippy = linux.clippy;
+            linux-clippy-no-video = linux.clippyNoVideo;
             windows-clippy = windows.clippy;
+            linux-tests = linux.tests;
 
             # `notes/nix-build.md` says the tree is clean under nixfmt/statix/
             # deadnix; this is the one CI can enforce without another toolchain.

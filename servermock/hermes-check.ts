@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 
 const ws = new WebSocket("ws://127.0.0.1:8001/v1");
 const messages: Record<string, unknown>[] = [];
-let subId: string | undefined;
+const subscription = { id: "hermes-check-00000001", topic: "video-playback-by-id.1" };
+let subscribed = false;
 
 const deadline = setTimeout(() => {
   console.error("hermes-check: timed out", messages);
@@ -16,10 +17,19 @@ const deadline = setTimeout(() => {
 }, 5000);
 
 ws.addEventListener("open", () => {
+  // The message `hermes.rs` sends.
   ws.send(
-    JSON.stringify({ type: "subscribe", topics: ["video-playback-by-id.1"], nonce: "n1" }),
+    JSON.stringify({
+      type: "subscribe",
+      id: "hermes-check-message1",
+      subscribe: {
+        id: subscription.id,
+        type: "pubsub",
+        pubsub: { topic: subscription.topic },
+      },
+      timestamp: new Date().toISOString(),
+    }),
   );
-  ws.send(JSON.stringify({ type: "ping" }));
 });
 
 ws.addEventListener("message", (event) => {
@@ -29,20 +39,16 @@ ws.addEventListener("message", (event) => {
     case "welcome":
       assert.equal(message.welcome.keepaliveSec, 15);
       break;
-    case "pong":
-      break;
     case "subscribeResponse":
-      assert.equal(message.result, "ok");
-      assert.equal(message.nonce, "n1");
-      assert.equal(message.subscription.topic, "video-playback-by-id.1");
-      subId = String(message.subscription.id);
-      assert.equal(subId.length, 21);
+      assert.equal(message.subscribeResponse.result, "ok");
+      assert.deepEqual(message.subscribeResponse.subscription, subscription);
+      subscribed = true;
       break;
     case "notification": {
       const pubsub = JSON.parse(message.notification.pubsub) as Record<string, unknown>;
       assert.equal(pubsub.type, "stream-up");
-      assert.ok(subId);
-      assert.equal(message.notification.subscription.id, subId);
+      assert.ok(subscribed);
+      assert.equal(message.notification.subscription.id, subscription.id);
       clearTimeout(deadline);
       console.log("hermes-check: ok");
       ws.close();

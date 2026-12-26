@@ -659,3 +659,36 @@ fn discontinuity_markers_are_written_when_the_archive_reaches_them() {
 
     fs::remove_dir_all(&dir).ok();
 }
+
+/// An event that lands in the same pass as a live segment must survive the
+/// segment winning: a lost `Stop` or `ChunkDone` leaves the recording waiting
+/// for something that already happened.
+#[test]
+fn an_event_landing_beside_a_live_message_is_kept() {
+    use futures_util::future::poll_immediate;
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (live_tx, live_rx) = kanal::bounded(1);
+        let live_rx = live_rx.to_async();
+        let (events_tx, events_rx) = kanal::bounded(1);
+        let mut events = event_stream(events_rx.to_async());
+        {
+            let next = next_incoming(Some(&live_rx), &mut events);
+            pin_mut!(next);
+            assert!(
+                poll_immediate(next.as_mut()).await.is_none(),
+                "nothing is ready, so both receives are armed"
+            );
+            assert!(live_tx.try_send(SegmentMessage::Discontinuity()).unwrap());
+            assert!(events_tx.try_send(Event::Stop).unwrap());
+            assert!(matches!(
+                poll_immediate(next).await,
+                Some(Some(Incoming::Live(Ok(SegmentMessage::Discontinuity()))))
+            ));
+        }
+        assert!(matches!(
+            poll_immediate(next_incoming(Some(&live_rx), &mut events)).await,
+            Some(Some(Incoming::Event(Event::Stop)))
+        ));
+    });
+}

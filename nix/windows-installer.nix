@@ -14,10 +14,6 @@
 # its payload under one directory so extracting it does not scatter files. The
 # symbols zip carries the PDBs a minidump needs to resolve; they stay out of the
 # installer, where a user would never need them.
-#
-# This used to be `scripts/package-win.sh`, which the release workflow ran with
-# the runner's own xwin setup. The flake builds the payload, so the packaging
-# moved in with it and there is one pipeline instead of two.
 {
   lib,
   stdenvNoCC,
