@@ -361,7 +361,7 @@ impl Conn {
             sink,
             lane,
             Rc::clone(&ids),
-            Some(config),
+            config,
         ) else {
             return false;
         };

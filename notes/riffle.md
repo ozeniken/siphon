@@ -102,7 +102,8 @@ place:
   carrier — the `Datagrams` handle over QUIC, the connection's out buffer on the
   pipe — and two bounded queues. Everything that sends media goes through it, so
   the ordering is in one place: `high` (audio, and video from a lane at the edge)
-  is drained completely before `low` (video from a lane that is catching up). A
+  is looked at before every datagram taken from `low` (video from a lane that is
+  catching up). The task ends with the last producer and the connection. A
   caught-up burst fills a queue, and the producer waits for room rather than
   dropping: a fragment of a keyframe is not cheaper than the whole access unit,
   it is a broken picture. On the pipe the sender writes class-1 frames straight
