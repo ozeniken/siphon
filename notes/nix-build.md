@@ -31,7 +31,7 @@ Linux, so that is the one host that can produce both.
 | Rust 1.100.0 and its Windows standard library | `rust-overlay` in `flake.lock`; the version is `rustVersion` in `flake.nix` |
 | Cargo dependencies, including the `zgui` git workspace | `Cargo.lock` + the `cargoHashes` table in `flake.nix` (crane's `outputHashes`) |
 | Chillax (the UI's brand face) | `nix/sources.nix`: `fetchzip` of Fontshare's endpoint, hashed over the unpacked tree because the zip is generated per request |
-| libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `LIBPLACEBO_REV` |
+| libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `libplaceboRev` |
 | shaderc's third-party checkouts | `nix/sources.nix`: a fixed-output derivation that runs `utils/git-sync-deps` once and records the tree |
 | Visual Studio 18 channel manifest | `nix/sources.nix`: `nix/vs-channel.json`, a copy of `aka.ms/vs/18/stable/channel`, which moves with each release |
 | MSVC CRT + Windows SDK payloads | `nix/sources.nix`: a fixed-output derivation around `xwin download`, pinned to SDK `10.0.28000` and toolset `14.52` |
@@ -216,8 +216,8 @@ uses the quick profile and cross artifacts land under
 `target/x86_64-pc-windows-msvc/`:
 
 ```sh
-nix develop .#windows -c cargo build --release -p siphon-ui
-nix develop            -c cargo run -p siphon-ui     # native UI
+nix develop .#windows -c cargo build --release --workspace --bin siphon
+nix develop            -c cargo run --workspace --bin siphon     # native UI
 ```
 
 A persistent `CARGO_TARGET_DIR` shared by builds would be the obvious

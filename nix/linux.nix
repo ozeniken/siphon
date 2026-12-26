@@ -1,7 +1,6 @@
 # The native Linux build: the daemon and the ZGUI window, linked against
-# nixpkgs' libplacebo. This is the same binary `cargo build -p siphon-ui -p
-# daemon` produces on a Fedora box with the -devel packages installed; the
-# point of the derivation is that it needs none of them.
+# nixpkgs' libplacebo, with the `video` feature on. The point of the derivation
+# is that it needs none of the distribution's -devel packages.
 #
 # Three derivations, so that editing one crate does not redo the others:
 # the dependency layer, `siphon` on top of it, and `siphon-daemon` on top of

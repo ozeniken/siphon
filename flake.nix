@@ -183,10 +183,6 @@
             }
           );
 
-          # `default` and `linux` are the same derivation; name it once. The
-          # installer consumes the Windows payload, so that is one binding too.
-          # Both Rust packages return `{ package, clippy }`: the lint shares the
-          # dependency artifacts, so it does not recompile them.
           # The FFmpeg the UI's video path links: nixpkgs' headless build
           # with its default GPL licensing switched off, which is what keeps
           # the distribution LGPL (`notes/video-decode.md`). Every
@@ -211,10 +207,14 @@
             withDav1d = false;
           };
 
+          # `default` and `linux` are the same derivation; name it once. The
+          # installer consumes the Windows payload, so that is one binding too.
+          # Both Rust packages return their packages next to the lint, which shares
+          # the dependency artifacts and so does not recompile them.
           linux = callPackage ./nix/linux.nix { };
-          # The Windows payload links libplacebo's archive into the executable:
-          # no DLL beside it, and the payload is two files. The LGPL material for
-          # that is the source and this flake (README.md).
+          # The Windows payload links libplacebo's archive into the executable,
+          # so the only DLLs beside it are FFmpeg's. The LGPL material for that is
+          # the source and this flake (README.md).
           # The project baseline is x86-64-v3 (AVX2/FMA era): the default
           # payload is built for it, matching the Linux derivation.
           msvc = callPackage ./nix/msvc.nix { cpu = "x86-64-v3"; };
