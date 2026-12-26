@@ -88,6 +88,8 @@ use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED;
 use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
 use windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE;
@@ -246,6 +248,10 @@ struct Drag {
     object: Cell<HANDLE>,
     /// Whether the frame the window waits for has been committed.
     drawn: Cell<bool>,
+    /// Whether DWM is still holding the last step back.
+    held: Cell<bool>,
+    /// Posted by a step to itself, to let go of it once `WM_SIZE` has returned.
+    release: u32,
 }
 
 impl Drag {
@@ -278,6 +284,9 @@ impl Drag {
             size: Cell::new((0, 0)),
             object: Cell::new(HANDLE::default()),
             drawn: Cell::new(false),
+            held: Cell::new(false),
+            // SAFETY: a plain registration of a constant name.
+            release: unsafe { RegisterWindowMessageW(w!("SiphonLayoutCompleted")) },
         });
         // SAFETY: the pointer stays valid until `remove`, which takes the
         // subclass off before the chain lets go of its reference.
@@ -303,6 +312,7 @@ impl Drag {
     }
 
     fn remove(&self, hwnd: HWND) {
+        self.complete(hwnd);
         // SAFETY: both windows are ours; each call undoes one in `install`.
         unsafe {
             (self.layout.enable)(self.child, 0);
@@ -321,9 +331,19 @@ impl Drag {
         }
     }
 
+    /// Lets DWM show the last step's size. One call does it: the step counts
+    /// one layout, whichever of the two windows reports it.
+    fn complete(&self, hwnd: HWND) {
+        if self.held.take() {
+            // SAFETY: our window, on its own thread.
+            unsafe { (self.layout.completed)(hwnd) };
+        }
+    }
+
     /// One size step of a drag: returns once a frame of the new size has been
-    /// committed with the step's object, then lets DWM show both.
+    /// committed with the step's object, and has DWM show both right after.
     fn resized(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        self.complete(hwnd);
         self.close_object();
         let mut object = HANDLE::default();
         // SAFETY: our window, on its own thread.
@@ -353,10 +373,16 @@ impl Drag {
         }
         self.awaited.set(None);
         self.close_object();
-        // SAFETY: as above.
-        unsafe {
-            (self.layout.completed)(hwnd);
-            (self.layout.completed)(self.child);
+        self.held.set(true);
+        // Not from in here: this window has a redirection bitmap, and for such a
+        // window a step completed inside `WM_SIZE` leaves its timeout running.
+        // That then fires in the first long pause and ends synchronization for
+        // the rest of the drag.
+        // SAFETY: a message of our own to our own window.
+        let posted = self.release != 0
+            && unsafe { PostMessageW(Some(hwnd), self.release, WPARAM(0), LPARAM(0)) }.is_ok();
+        if !posted {
+            self.complete(hwnd);
         }
         result
     }
@@ -378,11 +404,16 @@ unsafe extern "system" fn drag_proc(
         Rc::from_raw(data)
     };
     match message {
+        _ if message == drag.release && message != 0 => {
+            drag.complete(hwnd);
+            return LRESULT(0);
+        }
         WM_ENTERSIZEMOVE => {
             drag.active.set(true);
             drag.size.set((0, 0));
         }
         WM_EXITSIZEMOVE => {
+            drag.complete(hwnd);
             drag.active.set(false);
             // The frame that goes back to buffers of the window's size.
             drag.surface.request_redraw();
@@ -453,7 +484,8 @@ struct RestBuffer {
 struct DragBuffer {
     target: Target,
     texture: IDCompositionTexture,
-    /// Reached when the compositor has let go of it.
+    /// Reached when no later compositor frame will show it. The GPU can still
+    /// be reading it then.
     free: Option<(ID3D12Fence, u64)>,
 }
 
@@ -800,23 +832,25 @@ impl State {
         (index < events.len()).then_some(index)
     }
 
-    /// The composition texture replaced longest ago, once the compositor is done
-    /// with it.
+    /// The composition texture replaced longest ago, once the compositor has
+    /// taken the last commit.
+    ///
+    /// A texture's fence passes when DWM starts the frame that no longer shows
+    /// it, while the GPU may still be reading it for the frame before. So the
+    /// wait is for the texture replaced last, not for the one handed out: no two
+    /// commits then share a DWM frame, and the oldest texture is at least one
+    /// whole frame past its own fence.
     fn free_drag(&self) -> Option<usize> {
-        let first = self.shown.map_or(0, |shown| (shown + 1) % self.drag.len());
-        let Some((fence, value)) = &self.drag.get(first)?.free else {
-            return Some(first);
+        let Some(shown) = self.shown else {
+            return Some(0);
         };
-        let started = Instant::now();
-        // SAFETY: a live fence.
-        while unsafe { fence.GetCompletedValue() } < *value {
-            if started.elapsed() >= Duration::from_millis(u64::from(BUFFER_WAIT_MS)) {
-                return None;
-            }
-            // SAFETY: a plain wait; the compositor lets go on its own clock.
-            unsafe { DCompositionWaitForCompositorClock(None, BUFFER_WAIT_MS) };
+        let count = self.drag.len();
+        if let Some((fence, value)) = &self.drag[(shown + count - 1) % count].free
+            && interop::wait_fence(fence, *value, BUFFER_WAIT_MS).is_err()
+        {
+            return None;
         }
-        Some(first)
+        Some((shown + 1) % count)
     }
 
     /// The next buffer to draw `shape` into, which [`Self::show`] must follow,
@@ -1137,6 +1171,10 @@ impl Composition {
             height: self.height.max(1),
             hdr: self.hdr,
         };
+        if self.drag.awaited.get().is_none() {
+            // DWM takes no commit of ours while it holds a step back.
+            self.drag.complete(self.hwnd);
+        }
         let acquired = self.state.borrow_mut().acquire(
             shape,
             self.drag.active.get(),
