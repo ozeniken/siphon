@@ -1453,6 +1453,7 @@ impl App {
             return;
         }
         self.reset_subscription_ids();
+        self.chat_requery_rooms();
         // Authenticate before the subscription batch (the protocol's order):
         // the OAuth topics gate on the answer.
         self.hermes_state.authenticated = false;

@@ -47,8 +47,8 @@ pub fn badge_url<'a>(
 /// The picture and amount of a cheer token such as `cheer100`.
 #[must_use]
 pub fn cheer(room: &TwitchArt, global: &TwitchArt, token: &str) -> Option<(String, u32)> {
-    let split = token.rfind(|c: char| !c.is_ascii_digit())? + 1;
-    let (prefix, amount) = token.split_at(split);
+    let prefix = token.trim_end_matches(|c: char| c.is_ascii_digit());
+    let amount = &token[prefix.len()..];
     let bits: u32 = amount.parse().ok().filter(|bits| *bits > 0)?;
     let prefix = prefix.to_ascii_lowercase();
     let cheer = room
@@ -167,7 +167,6 @@ pub fn parse(data: &Value) -> TwitchArt {
 }
 
 /// Loads the global pictures through the provider disk cache.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
 pub async fn load_global(client: &Rc<Client>) -> Option<TwitchArt> {
     let fetch = async {
         let body = sonic_rs::to_vec(&sonic_rs::json!({ "query": GLOBAL_QUERY })).ok()?;
@@ -176,13 +175,9 @@ pub async fn load_global(client: &Rc<Client>) -> Option<TwitchArt> {
         let data = value["data"].clone();
         (!data.is_null()).then_some(data)
     };
-    Box::pin(crate::chat::emote::load_provider_set(
-        "twitch-art-global",
-        "Twitch",
-        fetch,
-    ))
-    .await
-    .map(|data| parse(&data))
+    Box::pin(crate::chat::emote::load_hourly("twitch-art-global", fetch))
+        .await
+        .map(|data| parse(&data))
 }
 
 #[cfg(test)]
@@ -209,6 +204,9 @@ mod tests {
         assert_eq!(cheer(&none, &art(), "cheer"), None);
         assert_eq!(cheer(&none, &art(), "100"), None);
         assert_eq!(cheer(&none, &art(), "kappa5"), None);
+        for token in ["\u{2764}", "\u{2764}5", "caf\u{e9}100"] {
+            assert_eq!(cheer(&none, &art(), token), None, "{token}");
+        }
         assert_eq!(
             badge_url(&none, &art(), "vip", "1").map(String::as_str),
             Some("u/vip")

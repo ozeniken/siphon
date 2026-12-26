@@ -15,6 +15,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use siphon_shared::riffle::RpcError;
+
 use crate::gql::GqlError;
 use crate::http::Client;
 use crate::http::StatusCode;
@@ -126,6 +128,23 @@ impl PictureCache {
     #[must_use]
     pub fn path_for(&self, id: u128) -> Option<PathBuf> {
         Some(self.dir()?.join(format!("{id:032x}")))
+    }
+
+    /// A cached picture's bytes for the app, which takes at most `cap` of them.
+    pub async fn read(&self, id: u128, cap: usize) -> Result<Vec<u8>, RpcError> {
+        let path = self.path_for(id).ok_or(RpcError::NotFound)?;
+        let size = compio::fs::metadata(&path)
+            .await
+            .map_err(|_| RpcError::NotFound)?
+            .len();
+        if size > u64::try_from(cap).unwrap_or(u64::MAX) {
+            return Err(RpcError::Failed(format!(
+                "the picture is {size} bytes, over the {cap} byte cap"
+            )));
+        }
+        compio::fs::read(&path)
+            .await
+            .map_err(|error| RpcError::Failed(format!("picture read failed: {error}")))
     }
 
     /// Whether the picture named by `id` is actually in the cache. A stored

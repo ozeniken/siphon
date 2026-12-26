@@ -48,8 +48,8 @@ Base: `https://api.betterttv.net/3`; no key, any origin; `cached/*` responses
 
 | Feature | Surface/API | Key wire fields/behavior | Limits/auth | Siphon status | Gap/notes |
 |---|---|---|---|---|---|
-| Global emotes | `GET /3/cached/emotes/global` | JSON **array** of Emote objects (65 live). No wrapper. | public; 8 MiB fetch cap in Siphon | Implemented | [code] `load_global_sets` → `parse_bttv_list`; 1 h disk cache. |
-| Channel + shared emotes | `GET /3/cached/users/twitch/{id}` | `{id, bots[], avatar, channelEmotes[], sharedEmotes[]}`; id is BTTV's id, not Twitch's | public; 404 when no BTTV profile | Implemented | [code] `load_room_sets` merges `channelEmotes` then `sharedEmotes` (`extend`: shared wins a code collision). 344 emotes live on channel 22484632. |
+| Global emotes | `GET /3/cached/emotes/global` | JSON **array** of Emote objects (65 live). No wrapper. | public; 8 MiB fetch cap in Siphon | Implemented | [code] `fetch_set` → `parse_bttv_list`; disk copy first, then fetched. |
+| Channel + shared emotes | `GET /3/cached/users/twitch/{id}` | `{id, bots[], avatar, channelEmotes[], sharedEmotes[]}`; id is BTTV's id, not Twitch's | public; 404 when no BTTV profile | Implemented | [code] `parse_bttv_channel` merges `channelEmotes` then `sharedEmotes` (`extend`: shared wins a code collision). 344 emotes live on channel 22484632. |
 | Personal emotes (REST path) | `GET /3/users/me/emotes` (auth) / `GET /3/cached/users/{provider}/{id}?include=badges` | Auth endpoint carries a BTTV OAuth bearer; cached endpoint does **not** expose personal emotes | BTTV login + bearer | Missing | Siphon has no BTTV OAuth; it discovers personal emotes over the socket instead (below). |
 | Emote identity/alias | Emote `code`, `codeOriginal?`, `id` | `code` is what chat types — the **alias** when one is set; `codeOriginal` is the original code on shared/personal emotes only. Live sample: `{"code":"MegaLUL","codeOriginal":"MEGALUL",…}` | — | Partial | [code] `parse_bttv_list` keys on `code` only. Typing `MEGALUL` does not resolve the aliased `MegaLUL` (or vice versa). Applies to `lookup_user.emotes` too. |
 | Emote flags/shape | Emote `animated`, `modifier?`, `modifiers?`, `imageType`, `width?`, `height?`, `userId`/`user{}`, `restrictions?` | `modifier` documented as global-emotes-only; [live] global modifiers `c!`/`h!`/`l!` carry `modifier:true`. `imageType` is deprecated ("gif"/"png", never "webp") | — | Partial | [code] uses `animated`, `modifier`, `modifiers`; ignores `imageType`, width/height, `restrictions`, uploader. |
@@ -203,8 +203,7 @@ effects: u32 }` with 18 `FFZ_EFFECT_*` constants minus Rotate90/NoSpace
 tree). `crates/ui/src/app.rs::{emote_effects_transform, emote_effects_filter,
 ChatStackSegmentView, ChatSegmentView, group_segments}` and four CSS animation
 blocks in `crates/ui/src/css.rs` (duplicated across the theme sheets). No live
-FFZ channel: sets load on join and are only kept fresh for 1 h on disk
-(`SET_TTL_MS`).
+FFZ channel: sets are fetched on every join, behind their disk copy.
 
 ### FFZ badges
 
@@ -276,6 +275,5 @@ emote is static in v1.
    Twitch/7TV/BTTV animated emotes).
 7. **P2 — alias/metadata parity**: expose `hidden`, width/height, owner/artist,
    4x URLs for tooltips/emote picker; no current message-rendering impact.
-8. **P2 — live updates**: FFZ has no documented emote event channel; keep the
-   1 h stale-while-revalidate cache, optionally shorten it for rooms whose
-   modifiers changed.
+8. **P2 — live updates**: FFZ has no documented emote event channel; a
+   room open for long could be fetched again on a timer.
