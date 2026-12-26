@@ -147,7 +147,6 @@ mod tests {
             code: format!("e{image}"),
             width: 56,
             height: 56,
-            animated: false,
         }
     }
 

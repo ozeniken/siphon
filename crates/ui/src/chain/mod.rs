@@ -21,7 +21,6 @@ use zgui::render::GpuUnavailable;
 use zgui::render::RenderTarget;
 use zgui::render::Renderer;
 use zgui::runtime::AppError;
-use zgui::surface::wgpu;
 use zgui_render_wgpu::Gpu;
 use zgui_render_wgpu::SharedGraphics;
 
@@ -29,6 +28,8 @@ use crate::decode::VideoSlot;
 use crate::placebo::Placebo;
 use crate::renderer::UiRenderer;
 use crate::renderer::VideoRect;
+use crate::renderer::compose_renderer;
+use crate::renderer::ui_texture;
 
 #[cfg(windows)]
 mod composition;
@@ -51,6 +52,14 @@ fn wants_hdr(display: &crate::settings::Display) -> bool {
     #[cfg(not(windows))]
     let on = false;
     on && display.present().hdr != siphon_shared::settings::HdrMode::Off
+}
+
+#[cfg(windows)]
+pub use display::sdr_white;
+/// The SDR white point in nits, which only Windows reports.
+#[cfg(not(windows))]
+pub const fn sdr_white() -> f32 {
+    200.0
 }
 
 /// The frame a chain acquired for this presentation, and the extent of the
@@ -80,39 +89,13 @@ pub fn renderer(
     let height = u32::try_from(target.size.height)
         .map_err(|_| gpu_error("the target height is not positive"))?;
 
-    // The UI texture is always exactly the window's extent, whatever the chain
-    // covers: ZGUI composes into it and libplacebo edge-extends it over the
-    // rest of a larger canvas when resizing.
-    let ui = gpu.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("siphon.ui"),
-        size: wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Bgra8Unorm,
-        // COPY_SRC/COPY_DST: a rebuilt texture is seeded with the one it
-        // replaces, because ZGUI only copies its damage into a supplied one.
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-            | wgpu::TextureUsages::TEXTURE_BINDING
-            | wgpu::TextureUsages::COPY_SRC
-            | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
+    // The UI texture is always exactly the window's extent.
+    let ui = ui_texture(gpu, width, height);
     let placebo =
         Rc::new(Placebo::import(gpu).map_err(|error| gpu_error(format!("libplacebo: {error}")))?);
     let chain = Chain::new(gpu, &placebo, surface, &gpu_surface, width, height, display)
         .map_err(|error| gpu_error(format!("{error}")))?;
-    let size = target.size;
-    let mut inner = graphics
-        .renderer_supplied(target, vec![ui.clone()])
-        .map_err(AppError::from)?;
-    // Outlined text (a painted name) and icons are drawn by this, and are
-    // silently blank without it.
-    zgui_render_vector_vello::attach(&mut inner, size);
+    let inner = compose_renderer(graphics, target, &ui).map_err(AppError::from)?;
     let renderer = UiRenderer::new(
         inner,
         chain,

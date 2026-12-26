@@ -2135,7 +2135,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let status_connected =
         Signal::derive_local(move || !matches!(conn.get(), ConnHealth::Connecting));
     let auth = state.auth;
-    let avatars = state.avatars;
+    let avatars = state.avatars.paths;
     // The auth view is authoritative (it follows the credential); the
     // cached config account is the fallback name when a snapshot has not
     // overtaken it yet, e.g. the identity behind "log in again".
@@ -2639,7 +2639,7 @@ fn ChannelRow(
     let initials = Signal::derive_local(move || initials(&display_name.get()));
     let avatar_path = Signal::derive_local(move || {
         let id = channel.with(|c| c.avatar)?;
-        state.avatars.with(|paths| paths.get(&id).cloned())
+        state.avatars.paths.with(|paths| paths.get(&id).cloned())
     });
     let hue = Signal::derive_local(move || channel.with(|c| chat_hue(c.chat_color)));
     let edge_color = Signal::derive_local(move || chat_css_color(channel.with(|c| c.chat_color)));
@@ -2769,6 +2769,19 @@ fn ChannelRow(
         move |()| remove_channel(Rc::clone(&intents), &channel.get_untracked(), toasts)
     });
     let start_watch = view.start_watch;
+    let missing = Signal::derive_local(move || channel.with(|c| c.missing));
+    let missing_remove = {
+        let intents = Rc::clone(&view.intents);
+        move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::RemoveChannel(id));
+        }
+    };
+    let missing_keep = {
+        let intents = Rc::clone(&view.intents);
+        move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::KeepChannel(id));
+        }
+    };
 
     view! {
         ContextMenu {
@@ -2867,6 +2880,27 @@ fn ChannelRow(
                         on:click = remove_click
                     ) {
                         text {"×"}
+                    }
+                }
+                if move || missing.get() {
+                    row(class = "ch-missing") {
+                        text(class = "ch-missing__text") {
+                            "Twitch no longer finds this channel. It may be banned or deleted."
+                        }
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = move || format!("Remove {}", display_name.get()),
+                            on:click = missing_remove.clone()
+                        ) {"Remove"}
+                        control(
+                            class = "btn btn-dark",
+                            tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = move || format!("Keep {}", display_name.get()),
+                            on:click = missing_keep.clone()
+                        ) {"Keep"}
                     }
                 }
             }
@@ -3045,7 +3079,10 @@ fn RecordingRow(
             .iter()
             .find(|row| row.with_untracked(|channel| channel.id == channel_id))
             .and_then(|row| row.with(|channel| channel.avatar))?;
-        state.avatars.with(|paths| paths.get(&avatar).cloned())
+        state
+            .avatars
+            .paths
+            .with(|paths| paths.get(&avatar).cloned())
     });
     let edge_color = Signal::derive_local(move || {
         let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
@@ -3473,7 +3510,7 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
         },
     );
     let auth = state.auth;
-    let avatars = state.avatars;
+    let avatars = state.avatars.paths;
     let account = Signal::derive_local(move || {
         auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
             .or_else(|| {
@@ -3949,6 +3986,22 @@ fn RemoteDaemon(
             text(class = "remote-status", class:bad = bad, class:good = good) {
                 {move || status.get()}
             }
+            Show(when = move || settings.with(|settings| !settings.active().is_local())) {
+                control(
+                    class = "btn",
+                    tabindex = Focus::Sequential,
+                    on:click = {
+                        let intents = Rc::clone(&intents);
+                        move |_| {
+                            crate::settings::update(settings, ClientSettings::use_local);
+                            phase.set(PairPhase::Idle);
+                            intents.use_local_daemon();
+                        }
+                    }
+                ) {
+                    text {"Use the local daemon"}
+                }
+            }
         }
     }
 }
@@ -4000,7 +4053,7 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let balance =
         Signal::derive_local(move || active_points.get().and_then(|points| points.balance));
     let balance_label = Signal::derive_local(move || balance.get().map(format_balance));
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let room = active_room_signal(state.chat_rooms, active_chat);
     let points_icon = Signal::derive_local(move || {
         let id = room.get()?.points_icon?;
@@ -5289,7 +5342,7 @@ fn ChatDockBody(
         let settings = state.settings;
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let send_chat: Rc<dyn Fn()> = {
         let wall = wall.clone();
         let intents = Rc::clone(&intents);
@@ -5532,7 +5585,7 @@ fn ChatPinCardBody(
                 .map_or_else(Vec::new, |pinned| pinned.message.segments)
         }
     });
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let unpin: Rc<dyn Fn()> = {
         let intents = Rc::clone(&view.intents);
         Rc::new(move || {
@@ -6007,7 +6060,7 @@ fn ChatThreadPanelBody(
         let settings = state.settings;
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
-    let images = state.emote_images;
+    let images = state.emotes.paths;
     let items = Signal::derive_local({
         let wall = wall.clone();
         move || {

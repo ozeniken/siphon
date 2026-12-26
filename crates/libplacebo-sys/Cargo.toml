@@ -4,7 +4,7 @@
 name = "libplacebo-sys"
 version = "0.1.0"
 edition = "2024"
-description = "Bindings, link directives, the header-only libav glue and an optional meson build for libplacebo"
+description = "Bindings, link directives, and the header-only libav glue for libplacebo"
 authors = ["Ozeniken"]
 license.workspace = true
 publish = false
@@ -30,15 +30,12 @@ libav = []
 [build-dependencies]
 bindgen = "0.73.2"
 cc = "1.11.1"
-# Discovery is declarative: pkg-config on Linux, an environment-variable
-# override for the Windows prefix, and the build-internal hook that runs the
-# meson build below when the caller asks for it. Keep the `build.rs` header in
-# sync with `LIBPLACEBO_SOURCE` and friends.
+# Discovery is declarative: pkg-config, or an environment-variable override for
+# an explicit prefix.
 system-deps = "10"
 
 # libplacebo is a system dependency found through pkg-config on both platforms.
-# `LIBPLACEBO_PREFIX` names a prefix explicitly, and `LIBPLACEBO_SOURCE=build`
-# compiles a checkout when no installed copy exists.
+# `LIBPLACEBO_PREFIX` names a prefix explicitly.
 [package.metadata.system-deps]
 libplacebo = "0"
 

@@ -3,7 +3,7 @@
 //! state; `chat.rs` interprets the commands.
 //!
 //! Format per line: `@tags :prefix COMMAND params :trailing`. Tags take
-//! `IRCv3` escaping (`\:` `\;` `\s` `\\` `\r` `\n`). Unknown tags and commands
+//! `IRCv3` escaping (`\:` for `;`, `\s` for a space, `\\` `\r` `\n`). Unknown tags and commands
 //! are ignored by the caller, never errors here.
 
 use siphon_shared::riffle::ChatBadge;
@@ -56,15 +56,13 @@ fn unescape(value: &str) -> String {
             continue;
         }
         match chars.next() {
-            Some(':') => out.push(':'),
-            Some(';') => out.push(';'),
+            Some(':') => out.push(';'),
             Some('s') => out.push(' '),
-            Some('\\') | None => out.push('\\'),
+            // A lone backslash at the end is dropped.
+            None => {}
             Some('r') => out.push('\r'),
             Some('n') => out.push('\n'),
-            Some(other) => {
-                out.push(other);
-            }
+            Some(other) => out.push(other),
         }
     }
     out
@@ -156,10 +154,9 @@ pub fn parse_color(tag: &str) -> Option<ChatColor> {
     u32::from_str_radix(hex, 16).ok().map(ChatColor::Twitch)
 }
 
-/// One Twitch emote occurrence: the emote's id and its range in UTF-16 code
-/// units (the indexing Twitch's own web client slices with — astral
-/// characters count two). Converted to byte ranges against the text by
-/// [`utf16_range`].
+/// One Twitch emote occurrence: the emote's id and its range in characters
+/// (Unicode code points), the last one included. [`byte_range`] turns it into
+/// a range of the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwitchEmote {
     pub id: String,
@@ -192,32 +189,17 @@ pub fn parse_emotes(tag: &str) -> Vec<TwitchEmote> {
     out
 }
 
-/// The byte range a UTF-16 code-unit range names in `text`, or `None` when
-/// it falls outside (or splits a character, which Twitch never sends).
+/// The byte range that the characters `start..=end` take in `text`, or `None`
+/// when it falls outside.
 #[must_use]
-pub fn utf16_range(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
-    let mut units = 0usize;
-    let mut from = None;
-    for (index, c) in text.char_indices() {
-        if units == start {
-            from = Some(index);
-        }
-        if units > end {
-            break;
-        }
-        units += c.len_utf16();
-        if units == end + 1 {
-            return from.map(|first| (first, index + c.len_utf8()));
-        }
-        if units > end + 1 {
-            return None;
-        }
-    }
-    if units == end + 1 {
-        from.map(|first| (first, text.len()))
-    } else {
-        None
-    }
+pub fn byte_range(text: &str, start: usize, end: usize) -> Option<(usize, usize)> {
+    let mut chars = text.char_indices().skip(start);
+    let (from, first) = chars.next()?;
+    let (last_at, last) = match end.checked_sub(start)? {
+        0 => (from, first),
+        more => chars.nth(more - 1)?,
+    };
+    Some((from, last_at + last.len_utf8()))
 }
 
 #[cfg(test)]
@@ -259,9 +241,8 @@ mod tests {
 
     #[test]
     fn tags_unescape_per_ircv3() {
-        let line = parse_line("@system-msg=alice\\ssubscribed\\:thanks\\s\\n PRIVMSG #x :hi")
-            .expect("line");
-        assert_eq!(line.tag("system-msg"), Some("alice subscribed:thanks \n"));
+        let line = parse_line("@system-msg=a\\sb\\:\\sc:\\\\\\n\\ PRIVMSG #x :hi").expect("line");
+        assert_eq!(line.tag("system-msg"), Some("a b; c:\\\n"));
     }
 
     #[test]
@@ -288,22 +269,23 @@ mod tests {
     }
 
     #[test]
-    fn emote_ranges_count_utf16_units() {
-        // An astral emoji is one scalar but two UTF-16 units: the range
-        // after it must still land on the emote, which is the indexing
-        // Twitch's web client slices with.
-        let text = "😀 Kappa!";
-        assert_eq!(utf16_range(text, 3, 7), Some((5, text.len() - 1)));
-        assert_eq!(&text[5..text.len() - 1], "Kappa");
+    fn emote_ranges_count_characters() {
+        // An emoji before an emote counts one, as Twitch counts it.
+        let text = "\u{1f600} Kappa!";
+        assert_eq!(byte_range(text, 2, 6), Some((5, 10)));
+        assert_eq!(&text[5..10], "Kappa");
+        assert_eq!(byte_range(text, 0, 0), Some((0, 4)));
+        assert_eq!(byte_range(text, 7, 7), Some((10, 11)));
+        assert_eq!(byte_range(text, 2, 99), None);
+        assert_eq!(byte_range(text, 6, 2), None);
         assert_eq!(
-            parse_emotes("25:3-7"),
+            parse_emotes("25:2-6"),
             [TwitchEmote {
                 id: "25".to_owned(),
-                start: 3,
-                end: 7
+                start: 2,
+                end: 6
             }]
         );
-        assert_eq!(utf16_range(text, 3, 99), None);
     }
 
     #[test]

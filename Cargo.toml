@@ -41,7 +41,6 @@ rust_2021_compatibility = { level = "deny", priority = -1 }
 rust_2024_compatibility = { level = "deny", priority = -1 }
 unused = { level = "deny", priority = -1 }
 
-
 unsafe_op_in_unsafe_fn = "deny"
 unused_qualifications = "warn"
 variant_size_differences = "warn"
@@ -52,27 +51,23 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 
-
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
 multiple_unsafe_ops_per_block = "deny"
 str_to_string = "warn"
 
-
-missing_errors_doc = "allow" # Turn off another noisy pedantic lint
-# unreachable_pub = "warn"
-
-# Bad rules for this project (see badrules.md for rationale)
+# Pedantic lints that are only noise here.
+missing_errors_doc = "allow"
 too_many_lines = "allow"
 
 
 # The release profile is the quick local one: no LTO and full codegen
-# parallelism, so `cargo build --release` is usable while iterating. The
-# release workflow overrides the two knobs for the shipped binaries:
+# parallelism, so `cargo build --release` is usable while iterating.
+# `nix/windows.nix` overrides the two knobs for the shipped binaries:
 #
 #   CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
 #
-# A clean shipped build is therefore slow, which is what that job is for.
+# A clean shipped build is therefore slow.
 [profile.release]
 opt-level = 3
 lto = false
@@ -84,7 +79,7 @@ strip = true
 panic = "abort"
 # The dependencies do the UI's per-frame work — layout, painting, text shaping,
 # wgpu and the Win32 bindings — and an optimized build of them is several times
-# faster than an unoptimized one. The daemon and the RPC crate stay at the dev
+# faster than an unoptimized one. The daemon and the shared crate stay at the dev
 # default, so this costs a one-off dependency build and nothing on incremental
 # rebuilds of the workspace.
 [profile.dev.package."*"]
