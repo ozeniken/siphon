@@ -233,6 +233,7 @@ in
 {
   inherit
     chillax
+    crtVersion
     ffmpegWindows
     ffmpegWindowsTag
     ffmpegWindowsVersion
