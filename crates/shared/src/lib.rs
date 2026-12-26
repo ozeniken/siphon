@@ -3,7 +3,8 @@
 //! [`build`] is the commit the binaries were compiled from. [`riffle`] is
 //! the typed protocol they speak, [`settings`] the per-client settings a UI
 //! persists for itself, [`store`] the file layer both that and the daemon's own
-//! config are read and written through, and [`wake`] the task wakes both use.
+//! config are read and written through, [`time`] the clock and calendar, and
+//! [`wake`] the task wakes both use.
 //!
 //! Backend state and client state are deliberately separate: a daemon has one
 //! config, but several UIs may attach to it — over a pipe today, over a network
@@ -13,6 +14,7 @@ pub mod build;
 pub mod riffle;
 pub mod settings;
 pub mod store;
+pub mod time;
 pub mod wake;
 
 /// FNV-1a: a short hash whose value is the same in every build, for names that
