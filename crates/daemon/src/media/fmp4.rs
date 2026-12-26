@@ -13,15 +13,18 @@
 //!
 //! Two things differ. Timing is per track: PES timestamps are already 90 kHz,
 //! but fMP4 times are counts in each track's own `mdhd` timescale, so
-//! [`Sample::dts`], [`Sample::pts`] and [`Sample::duration`] are in that
-//! timescale and [`TrackInfo::timescale`] converts them. And there is no carry and
-//! no `finish_segment`: a sample's bytes are contiguous in `mdat`, so a segment
-//! is fed whole and nothing spans a call.
+//! [`Sample::dts`] and [`Sample::pts`] are in that timescale and
+//! [`TrackInfo::timescale`] converts them. And there is no carry and no
+//! `finish_segment`: a sample's bytes are contiguous in `mdat`, so a segment is
+//! fed whole and nothing spans a call.
+//!
+//! A track this demuxer cannot read (AV1, a codec record it does not know) is
+//! left out, so the others still play.
 
 use siphon_shared::riffle::AudioConfig;
-use siphon_shared::riffle::StreamConfig;
 use siphon_shared::riffle::VideoCodec;
 use siphon_shared::riffle::VideoConfig;
+use tracing::debug;
 
 use crate::media::aac;
 use crate::media::codec::CodecConfig;
@@ -51,11 +54,7 @@ const TFHD_BASE_OFFSET: u32 = 0x0000_0001;
 const TFHD_SAMPLE_DESCRIPTION: u32 = 0x0000_0002;
 const TFHD_DEFAULT_DURATION: u32 = 0x0000_0008;
 const TFHD_DEFAULT_SIZE: u32 = 0x0000_0010;
-const TFHD_DEFAULT_FLAGS: u32 = 0x0000_0020;
 const TFHD_DEFAULT_BASE_IS_MOOF: u32 = 0x0002_0000;
-
-/// Bit 16 of a sample flags word: `sample_is_non_sync_sample`.
-const SAMPLE_NON_SYNC: u32 = 0x0001_0000;
 
 /// A decode time above this is not a stream. Capping it keeps the running
 /// clock, the composition offsets and the presentation time from overflowing on
@@ -92,22 +91,11 @@ pub struct TrackInfo {
 }
 
 impl TrackInfo {
-    #[must_use]
-    pub const fn id(&self) -> u32 {
-        self.id
-    }
-
-    /// The track's media timescale: `dts`, `pts` and `duration` are counts of
-    /// these units per second.
+    /// The track's media timescale: `dts` and `pts` are counts of these units per
+    /// second.
     #[must_use]
     pub const fn timescale(&self) -> u32 {
         self.config.timescale()
-    }
-
-    /// The codec of a video track, `None` for audio.
-    #[must_use]
-    pub const fn codec(&self) -> Option<VideoCodec> {
-        self.config.codec()
     }
 
     #[must_use]
@@ -119,30 +107,6 @@ impl TrackInfo {
     pub const fn audio(&self) -> Option<&AudioConfig> {
         self.config.audio()
     }
-
-    /// Bytes per length prefix in the media segments, as `avcC`/`hvcC` declares
-    /// it (`lengthSizeMinusOne`); 4 is the default, and it is what an audio
-    /// track carries.
-    #[must_use]
-    pub const fn nal_length_size(&self) -> u8 {
-        self.nal_length_size
-    }
-
-    /// The per-sample facts the demuxer needs, copied out so the segment loop
-    /// holds no borrow of the init segment while it writes to the store.
-    const fn params(&self) -> TrackParams {
-        TrackParams {
-            track: self.id,
-            timescale: self.timescale(),
-            video: match &self.config {
-                CodecConfig::Video(config) => Some(VideoParams {
-                    codec: config.codec,
-                    nal_length_size: self.nal_length_size,
-                }),
-                CodecConfig::Audio(_) => None,
-            },
-        }
-    }
 }
 
 /// `trex` defaults for a track: what a `tfhd`/`trun` that omits a field falls
@@ -151,7 +115,6 @@ impl TrackInfo {
 struct SampleDefaults {
     duration: Option<u32>,
     size: Option<u32>,
-    flags: Option<u32>,
 }
 
 /// An init segment: what the tracks are, and the defaults their fragments may
@@ -160,6 +123,8 @@ struct SampleDefaults {
 pub struct Init {
     tracks: Vec<TrackInfo>,
     defaults: Vec<SampleDefaults>,
+    /// IDs of the tracks left out, whose fragments are skipped.
+    skipped: Vec<u32>,
 }
 
 impl Init {
@@ -171,6 +136,7 @@ impl Init {
     pub fn parse(bytes: &[u8]) -> Result<Self, Error> {
         let mut tracks = Vec::new();
         let mut defaults = Vec::new();
+        let mut skipped = Vec::new();
         let mut found = false;
 
         for iso in Boxes::new(bytes, 0) {
@@ -182,7 +148,10 @@ impl Init {
             for child in iso.children() {
                 let child = child?;
                 match &child.kind {
-                    b"trak" => tracks.push(parse_trak(&child)?),
+                    b"trak" => match parse_trak(&child)? {
+                        (_, Some(track)) => tracks.push(track),
+                        (id, None) => skipped.push(id),
+                    },
                     b"mvex" => defaults = parse_mvex(&child)?,
                     _ => {}
                 }
@@ -193,7 +162,11 @@ impl Init {
             return Err(Error::Missing("moov"));
         }
         if tracks.is_empty() {
-            return Err(Error::Missing("trak"));
+            return Err(if skipped.is_empty() {
+                Error::Missing("trak")
+            } else {
+                Error::Unsupported("codec in every track")
+            });
         }
 
         // `trex` is keyed by track ID; line the defaults up by index so the
@@ -208,12 +181,11 @@ impl Init {
             })
             .collect();
 
-        Ok(Self { tracks, defaults })
-    }
-
-    #[must_use]
-    pub fn tracks(&self) -> &[TrackInfo] {
-        &self.tracks
+        Ok(Self {
+            tracks,
+            defaults,
+            skipped,
+        })
     }
 
     #[must_use]
@@ -226,15 +198,14 @@ impl Init {
         self.tracks.iter().find(|track| track.audio().is_some())
     }
 
-    /// Both track configs in the Riffle `StreamConfig` shape, as a sink
-    /// (the media lane) sends them to its client. Unlike MPEG-TS there is
-    /// nothing to wait for: the init segment carries both records whole.
+    /// Both codec configs, video and audio. Unlike MPEG-TS there is nothing to
+    /// wait for: the init segment carries both records whole.
     #[must_use]
-    pub fn stream_config(&self) -> StreamConfig {
-        StreamConfig {
-            video: self.video().and_then(TrackInfo::video).cloned(),
-            audio: self.audio().and_then(TrackInfo::audio).cloned(),
-        }
+    pub fn configs(&self) -> (Option<&VideoConfig>, Option<&AudioConfig>) {
+        (
+            self.video().and_then(TrackInfo::video),
+            self.audio().and_then(TrackInfo::audio),
+        )
     }
 }
 
@@ -256,11 +227,10 @@ impl Fmp4Demuxer {
         }
     }
 
-    /// The init segment's configs in the Riffle shape; see
-    /// [`Init::stream_config`].
+    /// See [`Init::configs`].
     #[must_use]
-    pub fn stream_config(&self) -> StreamConfig {
-        self.init.stream_config()
+    pub fn configs(&self) -> (Option<&VideoConfig>, Option<&AudioConfig>) {
+        self.init.configs()
     }
 
     /// Demux one complete media segment, appending its samples to `store`.
@@ -279,10 +249,14 @@ impl Fmp4Demuxer {
     }
 
     fn segment(&mut self, bytes: &[u8], store: &mut SampleStore) -> Result<(), Error> {
+        let mut budget = Budget {
+            samples: bytes.len(),
+            bytes: bytes.len(),
+        };
         for iso in Boxes::new(bytes, 0) {
             let iso = iso?;
             if iso.kind == *b"moof" {
-                self.moof(&iso, bytes, store)?;
+                self.moof(&iso, bytes, &mut budget, store)?;
             }
         }
         Ok(())
@@ -292,6 +266,7 @@ impl Fmp4Demuxer {
         &mut self,
         moof: &IsoBox<'_>,
         bytes: &[u8],
+        budget: &mut Budget,
         store: &mut SampleStore,
     ) -> Result<(), Error> {
         // `mfhd`'s sequence number is deliberately ignored: fragments are
@@ -299,60 +274,63 @@ impl Fmp4Demuxer {
         //
         // Without `tfhd`'s base offset and without `default-base-is-moof`, the
         // spec falls back to the end of the previous `traf`'s data.
-        let mut data_end = moof.start;
+        let mut data_end = Some(moof.start);
         for child in moof.children() {
             let child = child?;
             if child.kind == *b"traf" {
-                data_end = self.traf(&child, moof.start, data_end, bytes, store)?;
+                data_end = self.traf(&child, moof.start, data_end, bytes, budget, store)?;
             }
         }
         Ok(())
     }
 
+    /// Returns where this `traf`'s data ends, which is the implicit base of the
+    /// next one. `None` for a track that was left out: its samples are not read,
+    /// so nobody knows.
     fn traf(
         &mut self,
         traf: &IsoBox<'_>,
         moof_start: usize,
-        previous_end: usize,
+        previous_end: Option<usize>,
         bytes: &[u8],
+        budget: &mut Budget,
         store: &mut SampleStore,
-    ) -> Result<usize, Error> {
+    ) -> Result<Option<usize>, Error> {
         let mut header = None;
         let mut decode_time = None;
-        let mut dependencies = None;
         for child in traf.children() {
             let child = child?;
             match &child.kind {
                 b"tfhd" => header = Some(Tfhd::parse(child.body)?),
                 b"tfdt" => decode_time = Some(parse_tfdt(child.body)?),
-                b"sdtp" => dependencies = Some(Dependencies::new(child.body)),
                 _ => {}
             }
         }
 
         let header = header.ok_or(Error::Missing("tfhd"))?;
+        if self.init.skipped.contains(&header.track_id) {
+            return Ok(None);
+        }
         let index = self
             .init
             .tracks
             .iter()
             .position(|track| track.id == header.track_id)
             .ok_or(Error::Unsupported("track outside the init segment"))?;
-        let params = self.init.tracks[index].params();
-        let defaults = self.init.defaults[index];
 
         let base = if let Some(offset) = header.base_data_offset {
             usize::try_from(offset).map_err(|_| Error::Truncated("tfhd base_data_offset"))?
         } else if header.default_base_is_moof {
             moof_start
         } else {
-            previous_end
+            previous_end.ok_or(Error::Unsupported("traf after a track that was left out"))?
         };
 
         let fragment = Fragment {
             base,
-            params,
+            track: &self.init.tracks[index],
             header,
-            defaults,
+            defaults: self.init.defaults[index],
             bytes,
         };
         let mut dts = decode_time.unwrap_or(self.next_dts[index]);
@@ -360,19 +338,27 @@ impl Fmp4Demuxer {
         for child in traf.children() {
             let child = child?;
             if child.kind == *b"trun" {
-                data_end = fragment.trun(child.body, &mut dts, &mut dependencies, store)?;
+                data_end = fragment.trun(child.body, data_end, &mut dts, budget, store)?;
             }
         }
         self.next_dts[index] = dts;
-        Ok(data_end)
+        Ok(Some(data_end))
     }
+}
+
+/// What one segment may still yield. Its samples lie in it and are at least a
+/// byte each, so more samples or more bytes than it has is a lie: runs that
+/// overlap, or that repeat a size of zero, to keep the demuxer busy.
+struct Budget {
+    samples: usize,
+    bytes: usize,
 }
 
 /// One track's sample tables within one `traf`.
 #[derive(Clone, Copy)]
 struct Fragment<'a> {
     base: usize,
-    params: TrackParams,
+    track: &'a TrackInfo,
     header: Tfhd,
     defaults: SampleDefaults,
     bytes: &'a [u8],
@@ -381,13 +367,14 @@ struct Fragment<'a> {
 impl Fragment<'_> {
     /// Parse one `trun`, emitting its samples and advancing `dts`.
     ///
-    /// Returns the end offset of the run's data, which is the implicit base of
-    /// a following `traf`.
+    /// A run without a data offset follows the one before it, which ended at
+    /// `previous_end`. Returns where this one's data ends.
     fn trun(
         &self,
         body: &[u8],
+        previous_end: usize,
         dts: &mut i64,
-        dependencies: &mut Option<Dependencies<'_>>,
+        budget: &mut Budget,
         store: &mut SampleStore,
     ) -> Result<usize, Error> {
         let mut table = Reader::new(body);
@@ -397,28 +384,24 @@ impl Fragment<'_> {
             return Err(Error::Unsupported("trun version"));
         }
         let count = table.u32()?;
-        let data_offset = if flags & TRUN_DATA_OFFSET != 0 {
-            Some(i64::from(table.i32()?))
+        let mut offset = if flags & TRUN_DATA_OFFSET != 0 {
+            i64::try_from(self.base)
+                .ok()
+                .and_then(|base| base.checked_add(i64::from(table.i32().ok()?)))
         } else {
-            None
-        };
-        let first_flags = if flags & TRUN_FIRST_FLAGS != 0 {
-            Some(table.u32()?)
-        } else {
-            None
-        };
-
-        let base = i64::try_from(self.base).map_err(|_| Error::Truncated("trun data offset"))?;
-        let mut offset = base + data_offset.unwrap_or(0);
-
-        // A sample is at least one byte of `mdat`, so a count above the
-        // segment's length is a lie — and it keeps a `trun` that carries no
-        // per-sample fields from spinning without ever touching the buffer.
-        if count as usize > self.bytes.len() {
-            return Err(Error::Truncated("trun sample count"));
+            i64::try_from(previous_end).ok()
+        }
+        .ok_or(Error::Truncated("trun data offset"))?;
+        if flags & TRUN_FIRST_FLAGS != 0 {
+            table.skip(4)?;
         }
 
-        for index in 0..count {
+        budget.samples = budget
+            .samples
+            .checked_sub(count as usize)
+            .ok_or(Error::Truncated("trun sample count"))?;
+
+        for _ in 0..count {
             let duration = if flags & TRUN_DURATION != 0 {
                 Some(table.u32()?)
             } else {
@@ -429,11 +412,10 @@ impl Fragment<'_> {
             } else {
                 None
             };
-            let own_flags = if flags & TRUN_SAMPLE_FLAGS != 0 {
-                Some(table.u32()?)
-            } else {
-                None
-            };
+            // The keyframe is read from the bitstream, not from these flags.
+            if flags & TRUN_SAMPLE_FLAGS != 0 {
+                table.skip(4)?;
+            }
             let composition = if flags & TRUN_COMPOSITION != 0 {
                 if version == 1 {
                     i64::from(table.i32()?)
@@ -453,25 +435,6 @@ impl Fragment<'_> {
                 .or(self.defaults.size)
                 .ok_or(Error::Missing("sample size"))?;
 
-            // `first_sample_flags` overrides the first sample only, which is how
-            // a muxer marks a keyframe followed by deltas without listing flags
-            // for every sample.
-            let flags = if index == 0 {
-                first_flags.or(own_flags)
-            } else {
-                own_flags
-            }
-            .or(self.header.default_flags)
-            .or(self.defaults.flags);
-
-            // Always consume an `sdtp` byte, even when the `trun` answered, so
-            // the table stays aligned for a later `trun` that does not.
-            let dependency = match dependencies {
-                Some(dependencies) => dependencies.advance()?,
-                None => true,
-            };
-            let sync = flags.map_or(dependency, |flags| flags & SAMPLE_NON_SYNC == 0);
-
             let end = offset
                 .checked_add(i64::from(size))
                 .ok_or(Error::Truncated("sample range"))?;
@@ -481,18 +444,12 @@ impl Fragment<'_> {
                 .bytes
                 .get(start..stop)
                 .ok_or(Error::Truncated("sample range"))?;
+            budget.bytes = budget
+                .bytes
+                .checked_sub(data.len())
+                .ok_or(Error::Truncated("sample range"))?;
 
-            emit(
-                data,
-                store,
-                self.params,
-                Timing {
-                    dts: *dts,
-                    composition,
-                    duration: i64::from(duration),
-                },
-                sync,
-            )?;
+            emit(data, store, self.track, *dts, *dts + composition)?;
 
             *dts += i64::from(duration);
             offset = end;
@@ -502,35 +459,26 @@ impl Fragment<'_> {
     }
 }
 
-/// One sample's timing, in the track's timescale.
-#[derive(Clone, Copy)]
-struct Timing {
-    dts: i64,
-    composition: i64,
-    duration: i64,
-}
-
 /// Copy one sample into `store`, converting video to Annex B.
 fn emit(
     data: &[u8],
     store: &mut SampleStore,
-    params: TrackParams,
-    timing: Timing,
-    sync: bool,
+    track: &TrackInfo,
+    dts: i64,
+    pts: i64,
 ) -> Result<(), Error> {
-    let data_start = store.bytes_mut(params.video.is_some()).len();
+    let video = track.video();
     let nals_start = store.nals.len();
 
-    let keyframe = {
-        let (bytes, nals) = store.parts_mut(params.video.is_some());
-        if let Some(video) = params.video {
-            annex_b(data, video, bytes, nals)?
-        } else {
-            bytes.extend_from_slice(data);
-            false
-        }
+    let (bytes, nals) = store.parts_mut(video.is_some());
+    let data_start = bytes.len();
+    let keyframe = if let Some(video) = video {
+        annex_b(data, video.codec, track.nal_length_size, bytes, nals)?
+    } else {
+        bytes.extend_from_slice(data);
+        false
     };
-    let data_end = store.bytes_mut(params.video.is_some()).len();
+    let data_end = bytes.len();
 
     // An access unit with no bytes is not worth a `Sample`; a zero-length AAC
     // frame is the same. Dropping it is a buffer rollback, not a copy.
@@ -540,14 +488,11 @@ fn emit(
     }
 
     store.push(Sample {
-        video: params.video.is_some(),
-        track: params.track,
-        timescale: params.timescale,
-        dts: timing.dts,
-        pts: timing.dts + timing.composition,
-        duration: timing.duration,
+        video: video.is_some(),
+        timescale: track.timescale(),
+        dts,
+        pts,
         keyframe,
-        sync,
         data_start,
         data_end,
         nals_start,
@@ -562,11 +507,12 @@ fn emit(
 /// Returns whether the sample carries a random access point.
 fn annex_b(
     sample: &[u8],
-    video: VideoParams,
+    codec: VideoCodec,
+    nal_length_size: u8,
     data: &mut Vec<u8>,
     nals: &mut Vec<(usize, usize)>,
 ) -> Result<bool, Error> {
-    let prefix_len = usize::from(video.nal_length_size);
+    let prefix_len = usize::from(nal_length_size);
     let base = data.len();
     let mut pos = 0;
     let mut keyframe = false;
@@ -590,7 +536,7 @@ fn annex_b(
         let start = data.len();
         data.extend_from_slice(nal);
         nals.push((start - base, data.len() - base));
-        keyframe |= is_keyframe(video.codec, nal);
+        keyframe |= is_keyframe(codec, nal);
         pos = end;
     }
 
@@ -612,47 +558,6 @@ fn is_keyframe(codec: VideoCodec, nal: &[u8]) -> bool {
     }
 }
 
-/// What the demuxer needs to know about a track, copied out of its `TrackInfo`.
-///
-/// A projection, not a second model: the segment loop writes to the store while
-/// it reads the sample tables, so holding a borrow of the init segment would
-/// fight the borrow checker for no benefit. `VideoParams` is the two facts
-/// Annex B conversion needs, and nothing here outlives one `traf`.
-#[derive(Clone, Copy)]
-struct TrackParams {
-    track: u32,
-    timescale: u32,
-    video: Option<VideoParams>,
-}
-
-#[derive(Clone, Copy)]
-struct VideoParams {
-    codec: VideoCodec,
-    nal_length_size: u8,
-}
-
-/// `sdtp`: one dependency byte per sample of the `traf`, in table order.
-struct Dependencies<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Dependencies<'a> {
-    const fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
-    }
-
-    /// Whether the next sample is a sync sample.
-    ///
-    /// `sdtp` has no explicit sync bit: `sample_depends_on == 2` (an I picture)
-    /// is the only value that describes a random access point.
-    fn advance(&mut self) -> Result<bool, Error> {
-        let byte = *self.bytes.get(self.pos).ok_or(Error::Truncated("sdtp"))?;
-        self.pos += 1;
-        Ok((byte >> 4) & 0x03 == 2)
-    }
-}
-
 /// The fields of a `tfhd` the sample tables can fall back to.
 #[derive(Clone, Copy)]
 struct Tfhd {
@@ -660,7 +565,6 @@ struct Tfhd {
     base_data_offset: Option<u64>,
     default_duration: Option<u32>,
     default_size: Option<u32>,
-    default_flags: Option<u32>,
     default_base_is_moof: bool,
 }
 
@@ -684,14 +588,12 @@ impl Tfhd {
         }
         let default_duration = read_default(&mut reader, flags, TFHD_DEFAULT_DURATION)?;
         let default_size = read_default(&mut reader, flags, TFHD_DEFAULT_SIZE)?;
-        let default_flags = read_default(&mut reader, flags, TFHD_DEFAULT_FLAGS)?;
 
         Ok(Self {
             track_id,
             base_data_offset,
             default_duration,
             default_size,
-            default_flags,
             default_base_is_moof: flags & TFHD_DEFAULT_BASE_IS_MOOF != 0,
         })
     }
@@ -740,7 +642,6 @@ fn parse_mvex(mvex: &IsoBox<'_>) -> Result<Vec<(u32, SampleDefaults)>, Error> {
         reader.skip(4)?; // default_sample_description_index
         let duration = reader.u32()?;
         let size = reader.u32()?;
-        let flags = reader.u32()?;
         // A zero entry is "not set" in a `trex`, so it must not shadow a
         // `tfhd`/`trun` value.
         defaults.push((
@@ -748,49 +649,41 @@ fn parse_mvex(mvex: &IsoBox<'_>) -> Result<Vec<(u32, SampleDefaults)>, Error> {
             SampleDefaults {
                 duration: (duration != 0).then_some(duration),
                 size: (size != 0).then_some(size),
-                flags: (flags != 0).then_some(flags),
             },
         ));
     }
     Ok(defaults)
 }
 
-/// One `trak` of the init segment: ID, timescale, handler and sample entry.
-fn parse_trak(trak: &IsoBox<'_>) -> Result<TrackInfo, Error> {
-    let id = parse_tkhd(child(trak, *b"tkhd")?.ok_or(Error::Missing("tkhd"))?.body)?;
+/// One `trak` of the init segment: its ID, and the track unless it holds
+/// something this demuxer does not handle.
+fn parse_trak(trak: &IsoBox<'_>) -> Result<(u32, Option<TrackInfo>), Error> {
+    // Both `tkhd` and `mdhd` open with two times, and then hold what is wanted.
+    let id = after_times(child(trak, *b"tkhd")?.ok_or(Error::Missing("tkhd"))?.body)?;
     let mdia = child(trak, *b"mdia")?.ok_or(Error::Missing("mdia"))?;
 
-    let timescale = parse_mdhd(child(&mdia, *b"mdhd")?.ok_or(Error::Missing("mdhd"))?.body)?;
+    let timescale = after_times(child(&mdia, *b"mdhd")?.ok_or(Error::Missing("mdhd"))?.body)?;
     let handler = parse_hdlr(child(&mdia, *b"hdlr")?.ok_or(Error::Missing("hdlr"))?.body)?;
     let minf = child(&mdia, *b"minf")?.ok_or(Error::Missing("minf"))?;
     let stbl = child(&minf, *b"stbl")?.ok_or(Error::Missing("stbl"))?;
     let stsd = child(&stbl, *b"stsd")?.ok_or(Error::Missing("stsd"))?;
 
-    parse_stsd(id, timescale, handler, &stsd)
+    match parse_stsd(id, timescale, handler, &stsd) {
+        Ok(info) => Ok((id, Some(info))),
+        Err(error @ Error::Unsupported(_)) => {
+            debug!(%error, id, "fMP4 track left out");
+            Ok((id, None))
+        }
+        Err(error) => Err(error),
+    }
 }
 
-fn parse_tkhd(body: &[u8]) -> Result<u32, Error> {
+/// The word after a header box's creation and modification times.
+fn after_times(body: &[u8]) -> Result<u32, Error> {
     let mut reader = Reader::new(body);
     let version = reader.u8()?;
     reader.skip(3)?;
-    // creation_time and modification_time, then the track ID.
-    if version == 1 {
-        reader.skip(16)?;
-    } else {
-        reader.skip(8)?;
-    }
-    reader.u32()
-}
-
-fn parse_mdhd(body: &[u8]) -> Result<u32, Error> {
-    let mut reader = Reader::new(body);
-    let version = reader.u8()?;
-    reader.skip(3)?;
-    if version == 1 {
-        reader.skip(16)?;
-    } else {
-        reader.skip(8)?;
-    }
+    reader.skip(if version == 1 { 16 } else { 8 })?;
     reader.u32()
 }
 
@@ -906,12 +799,12 @@ fn length_size(record: &[u8], at: usize) -> Result<u8, Error> {
 fn audio_specific_config(body: &[u8]) -> Result<&[u8], Error> {
     let mut reader = Reader::new(body);
     reader.skip(4)?; // version + flags
-    find_descriptor(reader.rest(), 0x05)
+    find_descriptor(reader.rest(), 0x05, 2)
 }
 
 /// Walk MPEG-4 descriptors for `wanted`, descending into the ES and decoder
-/// config descriptors after skipping their fixed fields.
-fn find_descriptor(mut buf: &[u8], wanted: u8) -> Result<&[u8], Error> {
+/// config descriptors after skipping their fixed fields, `depth` levels at most.
+fn find_descriptor(mut buf: &[u8], wanted: u8, depth: u8) -> Result<&[u8], Error> {
     while !buf.is_empty() {
         let (&tag, rest) = buf
             .split_first()
@@ -967,8 +860,9 @@ fn find_descriptor(mut buf: &[u8], wanted: u8) -> Result<&[u8], Error> {
             _ => &[],
         };
 
-        if !nested.is_empty()
-            && let Ok(found) = find_descriptor(nested, wanted)
+        if depth > 0
+            && !nested.is_empty()
+            && let Ok(found) = find_descriptor(nested, wanted, depth - 1)
         {
             return Ok(found);
         }
@@ -1155,17 +1049,9 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::path::PathBuf;
 
     use super::*;
-
-    /// The fixtures are gitignored, so a checkout without `captures/` skips.
-    fn fixture(relative: &str) -> Option<PathBuf> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../captures")
-            .join(relative);
-        path.exists().then_some(path)
-    }
+    use crate::testing::fixture;
 
     fn read(path: &Path) -> Vec<u8> {
         std::fs::read(path).expect("fixture reads")
@@ -1189,27 +1075,24 @@ mod tests {
         };
 
         let init = Init::parse(&read(&dir.join("init.mp4"))).expect("init parses");
-        assert_eq!(init.tracks().len(), 2);
+        assert_eq!(init.tracks.len(), 2);
 
         let video = init.video().expect("video track");
         let video_config = video.video().expect("video config");
-        assert_eq!(video.codec(), Some(VideoCodec::H264));
         assert_eq!(video_config.codec, VideoCodec::H264);
         // 54 bytes is the `avcC` payload, which is what `extradata` means.
         assert_eq!(video_config.extradata.len(), 54);
         assert_eq!((video_config.width, video_config.height), (1920, 1080));
         assert_eq!(video.timescale(), 1_000_000);
-        assert_eq!(video.nal_length_size(), 4);
+        assert_eq!(video.nal_length_size, 4);
 
         let audio = init.audio().expect("audio track");
         let audio_config = audio.audio().expect("audio config");
-        assert_eq!(audio.codec(), None);
         assert_eq!(audio_config.sample_rate, 48_000);
         assert_eq!(audio_config.channels, 2);
         assert_eq!(audio_config.extradata, [0x11, 0x90]); // AAC-LC, 48 kHz, stereo
         assert_eq!(audio.timescale(), 48_000);
 
-        let (video_id, audio_id) = (video.id(), audio.id());
         let mut demuxer = Fmp4Demuxer::new(init);
         let mut store = SampleStore::new();
         let mut video_samples = 0;
@@ -1229,20 +1112,15 @@ mod tests {
                 bytes_out += store.data(sample).len();
                 if sample.is_video() {
                     segment_video += 1;
-                    assert_eq!(sample.track(), video_id);
-                    assert!(sample.duration() > 0);
-                    assert!(sample.composition_offset() >= 0);
+                    assert!(sample.pts() >= sample.dts());
                     assert!(matches!(store.nals(sample), [_, ..]));
                     // Annex B, not the length prefixes the mdat holds.
                     assert_eq!(store.data(sample).get(..4), Some(&[0, 0, 0, 1][..]));
                     if sample.keyframe() {
                         segment_keyframes += 1;
-                        assert!(sample.sync(), "an IDR cannot be a non-sync sample");
                     }
                 } else {
                     segment_audio += 1;
-                    assert_eq!(sample.track(), audio_id);
-                    assert_eq!(sample.duration(), 1024);
                     assert!(matches!(store.nals(sample), []));
                 }
             }
@@ -1264,9 +1142,7 @@ mod tests {
                     .find(|sample| sample.is_video())
                     .expect("video sample");
                 assert_eq!(first.dts(), 64_050_000);
-                assert_eq!(first.composition_offset(), 50_000);
                 assert_eq!(first.pts(), 64_100_000);
-                assert_eq!(first.duration(), 16_000);
             }
 
             video_samples += segment_video;
@@ -1296,14 +1172,14 @@ mod tests {
         let init = Init::parse(&read(&dir.join("_init.mp4"))).expect("init parses");
         let video = init.video().expect("video track");
         let config = video.video().expect("video config");
-        assert_eq!(video.codec(), Some(VideoCodec::H265));
+        assert_eq!(config.codec, VideoCodec::H265);
         // 131 bytes is the `hvcC` payload.
         assert_eq!(config.extradata.len(), 131);
         // `hvcC` configurationVersion, so the raw record is what was copied.
         assert_eq!(config.extradata.first(), Some(&1));
         assert_eq!((config.width, config.height), (1080, 1920));
         assert_eq!(video.timescale(), 1_000_000);
-        assert_eq!(video.nal_length_size(), 4);
+        assert_eq!(video.nal_length_size, 4);
         assert_eq!(init.audio().map(TrackInfo::timescale), Some(48_000));
 
         let mut demuxer = Fmp4Demuxer::new(init);
@@ -1326,7 +1202,6 @@ mod tests {
                 }
                 samples += 1;
                 segment_video += 1;
-                assert!(sample.duration() > 0);
                 let nals = store.nals(sample);
                 assert!(matches!(nals, [_, ..]));
 
@@ -1339,7 +1214,6 @@ mod tests {
                 assert_eq!(sample.keyframe(), is_irap);
                 if is_irap {
                     segment_irap += 1;
-                    assert!(sample.sync(), "an IRAP is a sync sample");
                 }
             }
             println!(
@@ -1373,5 +1247,126 @@ mod tests {
             store.samples().is_empty(),
             "a failed segment must leave nothing half-demuxed"
         );
+    }
+
+    fn iso(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + body.len()).expect("a small box");
+        [&size.to_be_bytes()[..], &kind, body].concat()
+    }
+
+    fn words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_be_bytes()).collect()
+    }
+
+    /// `trak` with a 1 kHz clock and one sample entry.
+    fn trak(id: u32, handler: [u8; 4], entry: &[u8]) -> Vec<u8> {
+        let stsd = iso(*b"stsd", &[&words(&[0, 1])[..], entry].concat());
+        let minf = iso(*b"minf", &iso(*b"stbl", &stsd));
+        let mdhd = iso(*b"mdhd", &words(&[0, 0, 0, 1_000]));
+        let hdlr = iso(*b"hdlr", &[&[0; 8][..], &handler].concat());
+        let mdia = iso(*b"mdia", &[mdhd, hdlr, minf].concat());
+        let tkhd = iso(*b"tkhd", &words(&[0, 0, 0, id]));
+        iso(*b"trak", &[tkhd, mdia].concat())
+    }
+
+    /// Track 1 is AV1, which is not demuxed; track 2 is AAC-LC, 48 kHz stereo.
+    fn av1_and_aac() -> Vec<u8> {
+        let av01 = iso(*b"av01", &[0; VISUAL_ENTRY]);
+        let descriptors = [
+            &[0x03, 22, 0, 0, 0][..],
+            &[0x04, 17],
+            &[0; 13],
+            &[0x05, 2, 0x11, 0x90],
+        ]
+        .concat();
+        let esds = iso(*b"esds", &[&[0; 4][..], &descriptors].concat());
+        let mp4a = iso(*b"mp4a", &[&[0; AUDIO_ENTRY][..], &esds].concat());
+        iso(
+            *b"moov",
+            &[trak(1, *b"vide", &av01), trak(2, *b"soun", &mp4a)].concat(),
+        )
+    }
+
+    /// A segment of one `traf` per `(track, truns)`, each with a default
+    /// duration of 10 and samples of two bytes, and `data` in the `mdat`.
+    /// Data offsets count from the `moof`.
+    fn segment(trafs: &[(u32, Vec<u8>)], data: &[u8]) -> Vec<u8> {
+        let trafs: Vec<u8> = trafs
+            .iter()
+            .flat_map(|(track, truns)| {
+                let flags = TFHD_DEFAULT_BASE_IS_MOOF | TFHD_DEFAULT_DURATION | TFHD_DEFAULT_SIZE;
+                let tfhd = iso(*b"tfhd", &words(&[flags, *track, 10, 2]));
+                iso(*b"traf", &[&tfhd[..], truns].concat())
+            })
+            .collect();
+        [iso(*b"moof", &trafs), iso(*b"mdat", data)].concat()
+    }
+
+    /// An AV1 rendition has a picture this demuxer cannot read, and sound it
+    /// can.
+    #[test]
+    fn a_track_that_cannot_be_read_does_not_silence_the_others() {
+        let init = Init::parse(&av1_and_aac()).expect("the audio track is readable");
+        assert!(init.video().is_none());
+        let (_, audio) = init.configs();
+        assert_eq!(audio.map(|config| config.sample_rate), Some(48_000));
+
+        let mut demuxer = Fmp4Demuxer::new(init);
+        let mut store = SampleStore::new();
+        // The `moof` is 112 bytes and the `mdat` header 8.
+        let truns = |offset| iso(*b"trun", &words(&[TRUN_DATA_OFFSET, 1, offset]));
+        let bytes = segment(&[(1, truns(120)), (2, truns(122))], b"vvaa");
+        demuxer.feed(&bytes, &mut store).expect("demuxes");
+        let samples = store.samples();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(store.data(samples[0]), b"aa");
+
+        let only_av1 = iso(
+            *b"moov",
+            &trak(1, *b"vide", &iso(*b"av01", &[0; VISUAL_ENTRY])),
+        );
+        assert!(matches!(Init::parse(&only_av1), Err(Error::Unsupported(_))));
+    }
+
+    /// A run without a data offset goes on where the one before it ended.
+    #[test]
+    fn a_second_run_follows_the_first() {
+        let mut demuxer = Fmp4Demuxer::new(Init::parse(&av1_and_aac()).expect("init"));
+        let mut store = SampleStore::new();
+        // The `moof` is 76 bytes and the `mdat` header 8.
+        let truns = [
+            iso(*b"trun", &words(&[TRUN_DATA_OFFSET, 1, 84])),
+            iso(*b"trun", &words(&[0, 1])),
+        ]
+        .concat();
+        let bytes = segment(&[(2, truns)], b"aabb");
+        demuxer.feed(&bytes, &mut store).expect("demuxes");
+        let read: Vec<(i64, &[u8])> = store
+            .samples()
+            .iter()
+            .map(|&sample| (sample.dts(), store.data(sample)))
+            .collect();
+        assert_eq!(read, [(0, &b"aa"[..]), (10, &b"bb"[..])]);
+    }
+
+    /// Runs that point at the same bytes again would make a small segment large.
+    #[test]
+    fn a_segment_cannot_yield_more_than_it_holds() {
+        let mut demuxer = Fmp4Demuxer::new(Init::parse(&av1_and_aac()).expect("init"));
+        let mut store = SampleStore::new();
+        let runs = iso(*b"trun", &words(&[TRUN_DATA_OFFSET, 20, 8])).repeat(10);
+        let bytes = segment(&[(2, runs)], &[0; 8]);
+        assert!(demuxer.feed(&bytes, &mut store).is_err());
+        assert_eq!(store.samples().len(), 0);
+    }
+
+    #[test]
+    fn nested_descriptors_are_not_followed_forever() {
+        let mut nested = vec![0x05, 0];
+        for _ in 0..10 {
+            let length = u8::try_from(nested.len() + 3).expect("short");
+            nested = [&[0x03, length, 0, 0, 0][..], &nested].concat();
+        }
+        assert!(find_descriptor(&nested, 0x05, 2).is_err());
     }
 }

@@ -809,7 +809,9 @@ pub struct LaneProducer<S: Sink> {
     /// nothing. Cleared wherever the demuxer is reset, so a discontinuity
     /// re-sends even an unchanged config: the re-send is the client's cue
     /// to flush and reopen.
-    sent_config: Option<StreamConfig>,
+    ///
+    /// With it the origin it was stamped with; the config here keeps 0.
+    sent_config: Option<(StreamConfig, i64)>,
     /// Whether the playhead estimate has been anchored to the broadcast
     /// timeline. A seek-at-open anchors it in `app` (the GOP keyframe);
     /// a live open anchors it at the first access unit (see `feed_units`).
@@ -1387,28 +1389,34 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // first TS segment before its parameter sets) sends nothing, and
         // the units it still offers are held by the client until the
         // segment that completes the config.
-        let mut config = source.stream_config();
+        let (video, audio) = source.configs();
         // Stamp the broadcast-timeline origin (this producer's anchor
         // offset) so the client can report consumed positions in
         // broadcast ms. Zero until the first access unit anchors it;
         // the changed config then re-sends at the next segment.
-        if let Some(video) = &mut config.video {
-            let anchor = match container {
-                Container::Ts => self.demux.shared_anchor,
-                Container::Fmp4 => self.demux.anchor[0],
-            };
-            if let Some(anchor) = anchor {
-                self.stable_origin = Some(anchor);
-            }
-            video.origin_ms = self.stable_origin.unwrap_or(0);
+        let anchor = match container {
+            Container::Ts => self.demux.shared_anchor,
+            Container::Fmp4 => self.demux.anchor[0],
+        };
+        if anchor.is_some() && video.is_some() {
+            self.stable_origin = anchor;
         }
-        if (config.video.is_some() || config.audio.is_some())
-            && self.sent_config.as_ref() != Some(&config)
-        {
+        let origin_ms = self.stable_origin.unwrap_or(0);
+        let unchanged = self.sent_config.as_ref().is_some_and(|(sent, origin)| {
+            sent.video.as_ref() == video && sent.audio.as_ref() == audio && *origin == origin_ms
+        });
+        if (video.is_some() || audio.is_some()) && !unchanged {
+            let mut config = StreamConfig {
+                video: video.cloned(),
+                audio: audio.cloned(),
+            };
+            self.sent_config = Some((config.clone(), origin_ms));
+            if let Some(video) = &mut config.video {
+                video.origin_ms = origin_ms;
+            }
             if let Some(sink) = &self.config {
                 sink.send(&config);
             }
-            self.sent_config = Some(config);
             self.video_gap = false;
         }
         // The carrier's budget is per path and moves with PMTU discovery, so it

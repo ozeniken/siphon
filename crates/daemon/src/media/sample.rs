@@ -13,18 +13,12 @@ pub const TS_TIMESCALE: u32 = 90_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sample {
     pub(super) video: bool,
-    /// Container track id. Always 0 for MPEG-TS.
-    pub(super) track: u32,
     /// Ticks of this track's clock per second.
     pub(super) timescale: u32,
     pub(super) pts: i64,
     pub(super) dts: i64,
-    pub(super) duration: i64,
     /// The elementary stream says this is a random access point.
     pub(super) keyframe: bool,
-    /// The container marked it a sync sample. [`Self::keyframe`] is
-    /// authoritative.
-    pub(super) sync: bool,
     pub(super) data_start: usize,
     pub(super) data_end: usize,
     pub(super) nals_start: usize,
@@ -50,28 +44,6 @@ impl Sample {
         self.timescale
     }
 
-    /// The `tkhd`/`tfhd` track id this sample belongs to; 0 for MPEG-TS.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub const fn track(self) -> u32 {
-        self.track
-    }
-
-    /// Sample duration, in [`Self::timescale`] units; 0 when the container does
-    /// not say (MPEG-TS).
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub const fn duration(self) -> i64 {
-        self.duration
-    }
-
-    /// The composition offset, in [`Self::timescale`] units.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub const fn composition_offset(self) -> i64 {
-        self.pts - self.dts
-    }
-
     #[must_use]
     pub const fn is_video(self) -> bool {
         self.video
@@ -83,14 +55,6 @@ impl Sample {
     #[must_use]
     pub const fn keyframe(self) -> bool {
         self.keyframe
-    }
-
-    /// Whether the container calls this a sync sample (`trun` sample flags or
-    /// `sdtp`; true when the fragment says nothing).
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub const fn sync(self) -> bool {
-        self.sync
     }
 }
 
@@ -144,15 +108,6 @@ impl SampleStore {
     #[must_use]
     pub fn nals(&self, sample: Sample) -> &[(usize, usize)] {
         &self.nals[sample.nals_start..sample.nals_end]
-    }
-
-    /// The byte buffer for one track, for a demuxer appending to it.
-    pub(super) const fn bytes_mut(&mut self, video: bool) -> &mut Vec<u8> {
-        if video {
-            &mut self.video
-        } else {
-            &mut self.audio
-        }
     }
 
     /// The byte buffer for one track and the NAL ranges at the same time.
