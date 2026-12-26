@@ -1,7 +1,8 @@
 ; Per-user installer for Siphon, built by makensis on Linux.
 ;
 ;   nix/windows-installer.nix, which runs makensis with
-;   -DVERSION=... -DPAYLOAD=... -DVCREDIST=... -DOUTFILE=...
+;   -DVERSION=... -DPAYLOAD=... -DMANIFEST=... -DVCREDIST=... -DVCRT_MINOR=...
+;   -DOUTFILE=...
 ;
 ; The script is deliberately small: no registry beyond the two keys the updater
 ; and Apps & features need, no services, no machine-wide state. Everything
@@ -16,6 +17,7 @@ Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "TextFunc.nsh"
 
 !ifndef VERSION
   !error "VERSION is not defined (pass -DVERSION=<x.y.z>)"
@@ -30,6 +32,13 @@ Unicode true
   !error "VCREDIST is not defined (pass -DVCREDIST=<path to vcredist.ps1>)"
 !endif
 
+!ifndef MANIFEST
+  !error "MANIFEST is not defined (pass -DMANIFEST=<the payload's file names, one per line>)"
+!endif
+!ifndef VCRT_MINOR
+  !error "VCRT_MINOR is not defined (pass -DVCRT_MINOR=<the 14.x toolset's x>)"
+!endif
+
 !define APP_NAME "Siphon"
 !define APP_EXE "siphon.exe"
 !define DAEMON_EXE "siphon-daemon.exe"
@@ -37,6 +46,10 @@ Unicode true
 ; update.rs reads InstallDir from here to tell an install from a portable copy.
 !define REG_KEY "Software\Ozeniken\Siphon"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Siphon"
+; Installed beside the payload, naming every file of it. Upgrades and the
+; uninstaller delete what it lists and nothing else: the folder is the user's
+; choice, so anything in it may be theirs.
+!define MANIFEST_NAME "siphon-files.txt"
 
 Name "${APP_NAME} ${VERSION}"
 Caption "${APP_NAME} ${VERSION} Setup"
@@ -78,23 +91,122 @@ VIAddVersionKey "LegalCopyright" "MIT OR Apache-2.0"
   Pop $0
   nsExec::Exec '"$SYSDIR\taskkill.exe" /IM "${DAEMON_EXE}" /F'
   Pop $0
-  ; taskkill returns before the process has fully released its files.
-  Sleep 400
 !macroend
+
+; taskkill returns before a process has released its files, and a scanner can
+; hold an exe a little longer. Leaves 0 in $0 once both exes can be opened for
+; writing, 1 when ten seconds were not enough. The DLLs need no check of their
+; own: only these two processes load them.
+!macro DefineWaitForFiles un
+  Function ${un}WaitForFiles
+    StrCpy $1 0
+    ${Do}
+      StrCpy $0 0
+      ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+        ClearErrors
+        FileOpen $2 "$INSTDIR\${APP_EXE}" a
+        ${If} ${Errors}
+          StrCpy $0 1
+        ${Else}
+          FileClose $2
+        ${EndIf}
+      ${EndIf}
+      ${If} ${FileExists} "$INSTDIR\${DAEMON_EXE}"
+        ClearErrors
+        FileOpen $2 "$INSTDIR\${DAEMON_EXE}" a
+        ${If} ${Errors}
+          StrCpy $0 1
+        ${Else}
+          FileClose $2
+        ${EndIf}
+      ${EndIf}
+      ${If} $0 == 0
+      ${OrIf} $1 >= 50
+        ${Break}
+      ${EndIf}
+      IntOp $1 $1 + 1
+      Sleep 200
+    ${Loop}
+  FunctionEnd
+!macroend
+!insertmacro DefineWaitForFiles ""
+!insertmacro DefineWaitForFiles "un."
+
+; Reads one line of a manifest into `out`, without its line ending. Empty at the
+; end of the file.
+!macro ReadName handle out
+  ClearErrors
+  FileRead ${handle} ${out}
+  ${If} ${Errors}
+    StrCpy ${out} ""
+  ${Else}
+    ${TrimNewLines} ${out} ${out}
+  ${EndIf}
+!macroend
+
+; Deletes the files the previous version's manifest ($PLUGINSDIR\old-files.txt)
+; lists and the one just installed does not.
+Function RemoveStaleFiles
+  FileOpen $2 "$PLUGINSDIR\old-files.txt" r
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  ${Do}
+    !insertmacro ReadName $2 $3
+    ${If} $3 == ""
+      ${Break}
+    ${EndIf}
+    StrCpy $5 0
+    FileOpen $4 "$INSTDIR\${MANIFEST_NAME}" r
+    ${Do}
+      !insertmacro ReadName $4 $6
+      ${If} $6 == ""
+        ${Break}
+      ${EndIf}
+      ${If} $6 == $3
+        StrCpy $5 1
+        ${Break}
+      ${EndIf}
+    ${Loop}
+    FileClose $4
+    ${If} $5 == 0
+      Delete "$INSTDIR\$3"
+    ${EndIf}
+  ${Loop}
+  FileClose $2
+FunctionEnd
+
+; A folder that already holds something other than Siphon gets a `Siphon`
+; subfolder, so a README.md in it is not replaced by ours. Any one of our files
+; marks an install: a scanner may have taken one of the exes.
+Function PickInstallDir
+  ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+  ${OrIf} ${FileExists} "$INSTDIR\${DAEMON_EXE}"
+  ${OrIf} ${FileExists} "$INSTDIR\${MANIFEST_NAME}"
+    Return
+  ${EndIf}
+  ${DirState} "$INSTDIR" $0
+  ${If} $0 == 1
+    StrCpy $INSTDIR "$INSTDIR\${APP_NAME}"
+  ${EndIf}
+FunctionEnd
 
 ; The binaries use the dynamic CRT: the UCRT ships with Windows 10/11, and the
 ; VCRuntime/C++ runtime comes from the VC++ redistributable. When that is
-; missing, install Microsoft's copy (one UAC prompt) instead of letting the app
-; fail at launch with a missing MSVCP140.dll.
+; missing or older than the toolset the binaries were built with, install
+; Microsoft's copy (one UAC prompt) instead of letting the app fail at launch
+; with a missing or outdated MSVCP140.dll.
 Function EnsureVCRuntime
   SetRegView 64
   ReadRegDWORD $0 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Installed"
+  ReadRegDWORD $1 HKLM "SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" "Minor"
   SetRegView 32
   ${If} $0 == 1
+  ${AndIf} $1 >= ${VCRT_MINOR}
     Return
   ${EndIf}
 
-  DetailPrint "Microsoft Visual C++ runtime not found; installing it"
+  DetailPrint "Microsoft Visual C++ runtime missing or too old; installing it"
   InitPluginsDir
   File /oname=$PLUGINSDIR\vcredist.ps1 "${VCREDIST}"
   nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\vcredist.ps1"'
@@ -106,7 +218,7 @@ Function EnsureVCRuntime
 
   DetailPrint "Visual C++ runtime install failed ($0)"
   IfSilent +2
-  MessageBox MB_ICONEXCLAMATION|MB_OK "Siphon needs the Microsoft Visual C++ 2015-2022 Redistributable (x64). Install it from https://aka.ms/vs/17/release/vc_redist.x64.exe, then run this installer again."
+  MessageBox MB_ICONEXCLAMATION|MB_OK "Siphon needs the Microsoft Visual C++ v14 Redistributable (x64), 14.${VCRT_MINOR} or newer. Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again."
 FunctionEnd
 
 Section "Siphon" SecMain
@@ -123,22 +235,54 @@ Section "Siphon" SecMain
     StrCpy $R1 1
   ${EndIf}
 
+  Call PickInstallDir
   !insertmacro CloseSiphon
+  Call WaitForFiles
+  ${If} $0 != 0
+    ; Nothing has been touched yet, so the old version still works.
+    ${If} $R1 == 1
+      Exec '"$INSTDIR\${APP_EXE}"'
+    ${EndIf}
+    Abort "Siphon's files are in use. Close Siphon and run this installer again."
+  ${EndIf}
   Call EnsureVCRuntime
 
-  ; A clean install directory: an upgrade that drops a DLL must not leave the
-  ; old one behind, and nothing user-owned lives here.
-  RMDir /r "$INSTDIR"
-  SetOutPath "$INSTDIR"
-  File /r "${PAYLOAD}/*"
-  WriteUninstaller "$INSTDIR\uninstall.exe"
+  InitPluginsDir
+  ${If} ${FileExists} "$INSTDIR\${MANIFEST_NAME}"
+    CopyFiles /SILENT "$INSTDIR\${MANIFEST_NAME}" "$PLUGINSDIR\old-files.txt"
+  ${Else}
+    ; Versions up to 0.5.1 left no manifest. Only the FFmpeg DLLs carry a version
+    ; in their names; everything else is overwritten below.
+    ${If} ${FileExists} "$INSTDIR\${DAEMON_EXE}"
+      Delete "$INSTDIR\avcodec-*.dll"
+      Delete "$INSTDIR\avutil-*.dll"
+      Delete "$INSTDIR\swresample-*.dll"
+    ${EndIf}
+  ${EndIf}
 
+  ; The new files go down before anything stale is removed, and a failed write
+  ; stops here: past this point the registry says this version is installed.
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  File /r "${PAYLOAD}/*"
+  File "/oname=${MANIFEST_NAME}" "${MANIFEST}"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    Abort "Could not write Siphon's files to $INSTDIR. Free some disk space or check the folder, then run this installer again."
+  ${EndIf}
+  Call RemoveStaleFiles
+
+  ReadRegStr $R2 HKCU "${REG_KEY}" "InstallDir"
   WriteRegStr HKCU "${REG_KEY}" "InstallDir" "$INSTDIR"
 
   ; Autostart is the whole launch model: the window comes up at sign-in, into
   ; the tray, and starts the daemon itself when the admin port is idle. There is
   ; no service and nothing runs while the user is logged out.
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
+  ; Written on a first install or when the folder moved, so an update does not
+  ; bring back a value the user deleted.
+  ${If} $R2 != $INSTDIR
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
+  ${EndIf}
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
@@ -167,14 +311,35 @@ SectionEnd
 Section "Uninstall"
   SetShellVarContext current
   !insertmacro CloseSiphon
+  Call un.WaitForFiles
+  ${If} $0 != 0
+    Abort "Siphon's files are in use. Close Siphon and run the uninstaller again."
+  ${EndIf}
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\Uninstall.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
-  ; The install tree only. Config, logs and recordings stay in
-  ; %LOCALAPPDATA%\com.iken.siphon for a reinstall to pick up.
-  RMDir /r "$INSTDIR"
+  ; Our own files only, then the folder if that left it empty. Config, logs and
+  ; recordings stay in %LOCALAPPDATA%\com.iken.siphon for a reinstall to pick up.
+  FileOpen $2 "$INSTDIR\${MANIFEST_NAME}" r
+  ${IfNot} ${Errors}
+    ${Do}
+      !insertmacro ReadName $2 $3
+      ${If} $3 == ""
+        ${Break}
+      ${EndIf}
+      Delete "$INSTDIR\$3"
+    ${Loop}
+    FileClose $2
+  ${EndIf}
+  Delete "$INSTDIR\${MANIFEST_NAME}"
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
+
+  ; The toast registration and icon `notify::register_aumid` writes.
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\twitch-siphon"
+  Delete "$TEMP\twitch-siphon-icon.png"
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
   DeleteRegKey HKCU "${UNINST_KEY}"

@@ -362,13 +362,12 @@ pub struct CachedImage {
 }
 
 impl CachedImage {
-    pub(super) fn picture(self, code: &str, animated: bool) -> EmotePicture {
+    pub(super) fn picture(self, code: &str) -> EmotePicture {
         EmotePicture {
             image: self.id,
             code: code.to_owned(),
             width: self.width,
             height: self.height,
-            animated,
         }
     }
 }
@@ -419,7 +418,7 @@ pub fn build_segments(
         let url = twitch_image_url(id);
         match images.get(&url) {
             Some(image) => segments.push(ChatSegment::Emote {
-                picture: image.picture(code, false),
+                picture: image.picture(code),
                 zero_width: false,
             }),
             None => push_text(&mut segments, code),
@@ -499,9 +498,7 @@ fn push_text_run(
             .then(|| resolve_third_party(token, room, global, personal))
             .flatten();
         if let Some(def) = third_party {
-            let picture = images
-                .get(&def.url)
-                .map(|image| image.picture(token, def.animated));
+            let picture = images.get(&def.url).map(|image| image.picture(token));
             // FFZ effect modifiers (`ffzX`, `ffzY`, `ffzW`, `ffzCursed`, …)
             // are told apart from emotes, and kept even before their picture
             // lands.

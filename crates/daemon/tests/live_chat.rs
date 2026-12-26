@@ -18,6 +18,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures_util::FutureExt as _;
+use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::Client;
@@ -27,7 +28,6 @@ use siphon_shared::riffle::Update;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 
-const APP_ID: &str = "com.iken.siphon.debug";
 const YUGI2X: u64 = 936_171_791;
 
 /// The probe token from `~/.twitch-tv-token.json`: `(access, refresh)`. The

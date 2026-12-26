@@ -571,20 +571,19 @@ pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,
 pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind
                              (Normal|Action|Announcement|Notice{..}), text: String (raw, for search/copy),
                              segments, reply: Option<ReplyRef>, bits: Option<u32>,
-                             first_msg: bool, deleted: bool, own: bool,
+                             first_msg: bool, deleted: bool,
                              source: Option<SharedSource{channel_login}> }
-pub struct PinnedChatView { message: ChatMessageView, pinned_by: ChatUserView-ish,
-                            starts_at_ms, ends_at_ms: Option<i64>, updated_at_ms }
+pub struct PinnedChatView { message: ChatMessageView, pin_id,
+                            pinned_by_display_name, ends_at_ms: Option<i64> }
 pub enum PredictionStatus { Active, Locked, ResolvePending, Resolved, CancelPending, Canceled }
 pub struct PredictionOutcomeView { id, title, color: OutcomeColor, points: u64, users: u64,
                                    top_predictors: Vec<TopPredictor{display_name, points, won: Option<u64>}> }
 pub struct PredictionView { id, title, status, outcomes, winning_outcome_id: Option<String>,
-                            started_at_ms, locks_at_ms: Option<i64>, ended_at_ms: Option<i64>,
-                            window_seconds, your_bet: Option<YourBet{outcome_id, points, won}> }
+                            locks_at_ms: Option<i64>,
+                            your_bet: Option<YourBet{outcome_id, points, won}> }
 pub struct PollView { id, title, status, choices: Vec<PollChoiceView{id,title,
-                             votes_total, votes_bits, votes_channel_points, voters}>,
-                      total_votes, started_at_ms, ended_at_ms: Option<i64>,
-                      duration_seconds, multi_choice: bool }
+                             votes_total}>,
+                      total_votes }
 pub enum ChatRoomStatus { Joining, Joined, Failed(String), SignedOut }
 pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll,
                           recent: Vec<ChatMessageView> }   // snapshot only
@@ -607,8 +606,7 @@ duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 (ships once the TOS-confirmation probe passes), `GetEmoteImage { id: u128 }` →
 `Response::EmoteImage(Vec<u8>)`.
 
-Snapshot gains `chat_rooms: Vec<ChatRoomView>` with `#[serde(default)]`
-(like `auth`): recent = last 100 ring messages, so a reconnected UI resyncs
+Snapshot gains `chat_rooms: Vec<ChatRoomView>`: recent = last 100 ring messages, so a reconnected UI resyncs
 without replays. Append-only messages that raced the snapshot dedupe by id
 in the UI.
 

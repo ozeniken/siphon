@@ -20,9 +20,5 @@
 *.mkv binary
 *.mp4 binary
 
-# Bit-for-bit test material: `servermock/segments` holds real Twitch segments.
-# (`*.ts` is deliberately not listed above: those are TypeScript sources.)
-servermock/segments/** -text
-
 # Pinned by hash in `nix/sources.nix`; one normalised line ending breaks it.
 nix/vs-channel.json -text -diff

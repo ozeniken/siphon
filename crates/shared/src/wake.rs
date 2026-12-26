@@ -38,11 +38,6 @@ impl CellWake {
         }
     }
 
-    /// [`Self::wake`] under the name a write-side producer uses.
-    pub fn signal(&self) {
-        self.wake();
-    }
-
     /// Consume the latch.
     pub const fn take_signal(&self) -> bool {
         self.signaled.replace(false)
@@ -56,12 +51,7 @@ impl CellWake {
                 return Poll::Ready(());
             }
             self.park(context);
-            // A signal between the check above and the park is in the latch.
-            if self.signaled.replace(false) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
+            Poll::Pending
         })
         .await;
     }

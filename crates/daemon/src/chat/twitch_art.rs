@@ -100,7 +100,7 @@ pub fn apply_cheers(
                 out.push(ChatSegment::Text(text[plain..start].to_owned()));
             }
             out.push(ChatSegment::Cheer {
-                picture: image.picture(token, true),
+                picture: image.picture(token),
                 bits,
             });
             plain = start + token.len();
