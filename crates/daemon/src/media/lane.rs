@@ -102,7 +102,7 @@ impl Priority {
         match class {
             Class::Audio => Self::High,
             _ if at_edge => Self::High,
-            _ => Self::Low,
+            Class::Video => Self::Low,
         }
     }
 }
@@ -196,10 +196,10 @@ pub const PIPE_BUDGET: usize = 64 * 1024;
 /// How much of a pipe connection's out buffer media may take.
 ///
 /// The buffer belongs to the control plane too, and `MAX_OUT` drops a
-/// connection that outgrows it. Media stops at half, so a lane can never be the
-/// reason a connection loses control frames: the tail the control plane gets is
-/// always at least this much, whatever the lane is doing.
-pub const PIPE_MEDIA_OUT: usize = crate::riffle::MAX_OUT / 2;
+/// connection that outgrows it. Media stops at `BACKLOG`, so a lane can never be
+/// the reason a connection loses control frames: `MAX_OUT` leaves room for the
+/// largest one on top of it.
+pub const PIPE_MEDIA_OUT: usize = crate::riffle::BACKLOG;
 
 /// Wakes the daemon loop when a pipe frame has been queued.
 ///
@@ -272,7 +272,7 @@ impl Carrier {
     /// whose frames are the carrier's own queue.
     fn notify(&self) {
         if let Self::Pipe { wake, .. } = self {
-            wake.signal();
+            wake.wake();
         }
     }
 
@@ -707,7 +707,7 @@ impl ConfigSink {
             config: config.clone(),
         });
         if codec::encode(&message, &mut self.out.borrow_mut()).is_ok() {
-            self.wake.signal();
+            self.wake.wake();
         }
     }
 }
@@ -1227,7 +1227,6 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 writer,
                 span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
                 done: None,
-                stats: None,
             };
             if vod.downloaders.send(fetch).await.is_err() {
                 break;
@@ -1864,7 +1863,6 @@ mod tests {
                 position_ms,
                 None,
                 Instant::now(),
-                0,
             );
             let handle = lanes.handle(&key).expect("the lane opened");
             let (slot, registrations) = kanal::unbounded();

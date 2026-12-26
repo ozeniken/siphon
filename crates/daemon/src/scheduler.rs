@@ -27,7 +27,6 @@ use crate::http::Client;
 use crate::http::StatusCode;
 use crate::media::BroadcastMs;
 use crate::media::SegmentMeta;
-use crate::metrics::FetchStats;
 use crate::metrics::StreamMetrics;
 use crate::playlist::Event;
 use crate::playlist::ManifestParseError;
@@ -377,9 +376,6 @@ impl StreamScheduler {
                 }
                 Err(error) => {
                     if let Some(metrics) = &self.metrics {
-                        metrics
-                            .poll_failures
-                            .set(metrics.poll_failures.get().saturating_add(1));
                         metrics.set_error(Some(error.to_string()));
                     }
                     if error.is_inner::<Offline>() {
@@ -515,9 +511,6 @@ impl StreamScheduler {
         use crate::constants::EDGE_POLL_MIN as MIN_EDGE_POLL;
 
         let start = Instant::now();
-        if let Some(metrics) = &self.metrics {
-            metrics.polls.set(metrics.polls.get().saturating_add(1));
-        }
 
         // Consumers first: a playlist that ends on this very fetch would
         // otherwise dispatch its whole window to nobody, and the consumer (a
@@ -627,10 +620,6 @@ impl StreamScheduler {
                     writer,
                     span: span.clone(),
                     done: None,
-                    stats: self.metrics.as_ref().map(|metrics| FetchStats {
-                        metrics: Rc::clone(metrics),
-                        meta,
-                    }),
                 })
                 .await
                 .union()?;
@@ -687,10 +676,6 @@ impl StreamScheduler {
                 writer,
                 span,
                 done: None,
-                stats: self.metrics.as_ref().map(|metrics| FetchStats {
-                    metrics: Rc::clone(metrics),
-                    meta,
-                }),
             })
             .await
             .union()?;
@@ -731,7 +716,6 @@ impl StreamScheduler {
                 writer,
                 span,
                 done: None,
-                stats: None,
             })
             .await
             .union()?;
@@ -855,10 +839,6 @@ impl StreamScheduler {
         self.priming = false;
         if let Some(metrics) = &self.metrics {
             metrics.segment_tail.set(self.window.segment_tail);
-            metrics.prefetch_tail.set(self.window.prefetch_tail);
-            metrics
-                .window
-                .set(u32::try_from(self.window.segments.len()).unwrap_or(u32::MAX));
             metrics.set_error(None);
         }
         Ok(self.window.prefetch_tail - original_prefetch_tail)

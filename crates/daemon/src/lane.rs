@@ -26,7 +26,6 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
-use siphon_shared::riffle::ConnStats;
 use siphon_shared::riffle::LaneState;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::StreamKey;
@@ -145,8 +144,7 @@ struct Shared {
     sent_any: [Cell<bool>; 2],
     dropped_video: Cell<u32>,
     dropped_audio: Cell<u32>,
-    /// When the last object was dropped, for `recovering` and
-    /// [`ConnStats::last_drop_age_ms`].
+    /// When the last object was dropped, for `recovering`.
     last_drop: Cell<Option<Instant>>,
 }
 
@@ -383,8 +381,6 @@ pub struct Lane {
     key: StreamKey,
     /// The playback estimate and the counters, shared with the producer task.
     handle: LaneHandle,
-    /// Unix milliseconds when the lane was opened.
-    started_ms: u64,
 }
 
 impl Lane {
@@ -427,12 +423,7 @@ impl Lane {
             position_ms: self.position_ms(),
             playhead_ms: self.playhead_ms(now),
             buffered_ahead_ms: self.handle.buffered_ahead_ms(now),
-            rate: self
-                .handle
-                .playback()
-                .map_or(1.0, |playback| playback.rate()),
             dropped_video: self.handle.dropped_video(),
-            dropped_audio: self.handle.dropped_audio(),
             // A video drop inside one GOP's worth of time is what "recovering"
             // means: the picture smears for about that long and then heals at an
             // IDR (`notes/riffle.md`, "Video: unreliable ordered").
@@ -441,7 +432,6 @@ impl Lane {
                     .handle
                     .last_drop_age_ms(now)
                     .is_some_and(|age| age < u32::try_from(RECOVERY_MS).unwrap_or(0)),
-            started_ms: self.started_ms,
         }
     }
 }
@@ -469,7 +459,6 @@ impl Lanes {
         position_ms: u64,
         live_edge_ms: Option<u64>,
         now: Instant,
-        wall_ms: u64,
     ) -> bool {
         let state = Playback {
             reported_ms: position_ms,
@@ -483,14 +472,7 @@ impl Lanes {
         }
         let handle = LaneHandle::default();
         handle.write(state, live_edge_ms);
-        self.lanes.insert(
-            key.clone(),
-            Lane {
-                key,
-                handle,
-                started_ms: wall_ms,
-            },
-        );
+        self.lanes.insert(key.clone(), Lane { key, handle });
         true
     }
 
@@ -555,31 +537,6 @@ impl Lanes {
     pub fn iter(&self) -> impl Iterator<Item = &StreamKey> {
         self.lanes.keys()
     }
-
-    /// The connection's drop counters, summed over its lanes.
-    ///
-    /// Datamosh makes drops normal, so they are reported: without them "smearing
-    /// because the link is lossy" is indistinguishable from "smearing because
-    /// something is broken" (`notes/riffle.md`, "Telemetry"). Datagram send
-    /// failures are the carrier's, not a lane's, and the caller adds them.
-    #[must_use]
-    pub fn stats(&self, now: Instant) -> ConnStats {
-        let mut stats = ConnStats::default();
-        for lane in self.lanes.values() {
-            stats.dropped_video = stats
-                .dropped_video
-                .saturating_add(lane.handle.dropped_video());
-            stats.dropped_audio = stats
-                .dropped_audio
-                .saturating_add(lane.handle.dropped_audio());
-            stats.last_drop_age_ms =
-                match (stats.last_drop_age_ms, lane.handle.last_drop_age_ms(now)) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                };
-        }
-        stats
-    }
 }
 
 /// A rate from the wire, clamped to what the estimate can use.
@@ -628,7 +585,6 @@ mod tests {
             10_000,
             None,
             start,
-            1_000,
         );
 
         let rate_two = start + Duration::from_secs(2);
@@ -644,7 +600,6 @@ mod tests {
             10_000,
             None,
             start,
-            1_000,
         );
         assert_eq!(
             lanes.view(&key(7), rate_two, 0).unwrap().playhead_ms,
@@ -658,7 +613,6 @@ mod tests {
             20_000,
             None,
             rate_two,
-            1_000,
         );
         assert_eq!(
             lanes.view(&key(7), rate_two, 0).unwrap().playhead_ms,
@@ -678,7 +632,6 @@ mod tests {
             5_000,
             Some(5_000),
             start,
-            1_000,
         ));
         assert!(!lanes.open(
             key(7),
@@ -686,13 +639,12 @@ mod tests {
             1_000,
             Some(1_000),
             start,
-            2_000,
         ));
 
         let view = lanes.view(&key(7), start, 0).unwrap();
         assert_eq!(view.position_ms, 1_000);
-        assert_eq!(view.rate, 2.0);
-        assert_eq!(view.started_ms, 1_000, "the original attach time stays");
+        let handle = lanes.handle(&key(7)).unwrap();
+        assert_eq!(handle.playback().unwrap().rate(), 2.0);
         assert_eq!(lanes.iter().count(), 1);
     }
 
@@ -705,7 +657,6 @@ mod tests {
             0,
             None,
             Instant::now(),
-            1_000,
         );
         assert!(lanes.remove(&key(7)));
         assert!(!lanes.contains(&key(7)));
@@ -727,7 +678,6 @@ mod tests {
             10_000,
             None,
             start,
-            1_000,
         );
 
         assert_eq!(
@@ -754,11 +704,10 @@ mod tests {
             0,
             None,
             start,
-            1_000,
         );
-        let view = lanes.view(&key(7), start, 0).unwrap();
-        assert_eq!(view.rate, 1.0);
-        assert_eq!(lanes.handle(&key(7)).unwrap().buffer_ms(), 0);
+        let handle = lanes.handle(&key(7)).unwrap();
+        assert_eq!(handle.playback().unwrap().rate(), 1.0);
+        assert_eq!(handle.buffer_ms(), 0);
 
         lanes.open(
             key(7),
@@ -766,7 +715,6 @@ mod tests {
             0,
             None,
             start,
-            1_000,
         );
         assert_eq!(lanes.handle(&key(7)).unwrap().buffer_ms(), MAX_BUFFER_MS);
     }
@@ -782,7 +730,6 @@ mod tests {
             0,
             None,
             start,
-            1_000,
         );
         let handle = lanes.handle(&key(7)).unwrap();
 
@@ -816,7 +763,6 @@ mod tests {
             10_000,
             None,
             start,
-            1_000,
         );
         let handle = lanes.handle(&key(7)).unwrap();
 
@@ -835,7 +781,6 @@ mod tests {
 
         let view = lanes.view(&key(7), start, 0).unwrap();
         assert_eq!(view.dropped_video, 2);
-        assert_eq!(view.dropped_audio, 1);
         assert!(view.recovering, "a video drop now is a smear now");
         let after = start + Duration::from_secs(RECOVERY_MS / 1_000 + 1);
         assert!(!lanes.view(&key(7), after, 0).unwrap().recovering);
@@ -854,7 +799,6 @@ mod tests {
             60_000,
             Some(60_000),
             start,
-            1_000,
         );
         let handle = lanes.handle(&key(7)).unwrap();
         handle.note_sent(Track::Video, 59_000);
@@ -878,47 +822,6 @@ mod tests {
         assert!(!lanes.begin_at(&key(8), seek, None, start), "not attached");
     }
 
-    /// The connection's stats are the lanes' counters summed, and a lane that
-    /// has not dropped anything does not make the connection look recovering.
-    #[test]
-    fn the_connection_stats_sum_the_lanes() {
-        let start = Instant::now();
-        let mut lanes = Lanes::default();
-        assert_eq!(lanes.stats(start).last_drop_age_ms, None);
-        assert!(!lanes.stats(start).recovering());
-
-        lanes.open(
-            key(7),
-            playback(PlaybackPosition::Live, 1.0, 30_000),
-            0,
-            None,
-            start,
-            1_000,
-        );
-        lanes.open(
-            key(8),
-            playback(PlaybackPosition::Live, 1.0, 30_000),
-            0,
-            None,
-            start,
-            1_000,
-        );
-        lanes
-            .handle(&key(7))
-            .unwrap()
-            .note_drop(Track::Video, start);
-        lanes
-            .handle(&key(8))
-            .unwrap()
-            .note_drop(Track::Audio, start);
-
-        let stats = lanes.stats(start);
-        assert_eq!(stats.dropped_video, 1);
-        assert_eq!(stats.dropped_audio, 1);
-        assert_eq!(stats.last_drop_age_ms, Some(0));
-        assert!(stats.recovering(), "a video drop a moment ago");
-    }
-
     /// A lane with everything it was sent is paused, not attached: that is what
     /// the producer's stop looks like from the UI.
     #[test]
@@ -931,7 +834,6 @@ mod tests {
             0,
             None,
             start,
-            1_000,
         );
         lanes
             .handle(&key(7))

@@ -159,8 +159,6 @@ enum Key {
     Pending,
     Channel(u64),
     Pipeline(u64, Option<QualityRef>),
-    Arena,
-    Downloader,
     Error,
     Update,
     ChatMessage(u64, String),
@@ -184,8 +182,6 @@ impl Key {
                 pipeline.key.quality.clone(),
             )),
             Update::PipelineRemove(key) => Some(Self::Pipeline(key.channel, key.quality.clone())),
-            Update::Arena(_) => Some(Self::Arena),
-            Update::Downloader(_) => Some(Self::Downloader),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
             Update::ChatMessage(message) => {
@@ -195,14 +191,12 @@ impl Key {
             Update::ChatPrediction { channel, .. } => Some(Self::ChatPrediction(*channel)),
             Update::ChatPoll { channel, .. } => Some(Self::ChatPoll(*channel)),
             Update::ChatRoomState { channel, .. } => Some(Self::ChatRoom(*channel)),
-            // The segment ring, the event log and stream events are
-            // append-only; coalescing would lose entries, and for a stream
-            // event the transition *is* the value. Lanes are per connection and
-            // written straight to the owning connection's outbound queue, so
-            // they never reach the bus at all; naming them here means a future
+            // The event log and stream events are append-only; coalescing would lose
+            // entries, and for a stream event the transition *is* the value. Lanes are per
+            // connection and written straight to the owning connection's outbound queue,
+            // so they never reach the bus at all; naming them here means a future
             // publisher cannot coalesce one connection's row with another's.
-            Update::Segment { .. }
-            | Update::Log(_)
+            Update::Log(_)
             | Update::StreamEvent(_)
             | Update::Lane(_)
             | Update::ChatNotice { .. }
@@ -280,7 +274,6 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
-            own: false,
             source: None,
         };
         let bus = Bus::new();

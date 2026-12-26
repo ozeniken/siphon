@@ -93,7 +93,6 @@ use crate::http::Client;
 use crate::http::timeout;
 use crate::http::ws::WsStream;
 use crate::metrics::DiskMetrics;
-use crate::metrics::DownloaderMetrics;
 use crate::registry::Options as RegistryOptions;
 use crate::registry::Recording as RegistryRecording;
 use crate::registry::Registry;
@@ -326,12 +325,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     let arena = Rc::new(ArenaSet::new());
     let wakes = WakeSet::new();
     let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-    let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(
-        &client,
-        &downloaders_rx,
-        &downloader_metrics,
-    );
+    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(&client, &downloaders_rx);
 
     let notifier = args
         .notify
@@ -589,16 +583,30 @@ fn list_variants(login: &str, variants: &[Variant]) {
 #[allow(clippy::future_not_send)]
 async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::Error>> {
     let client = Rc::new(Client::new());
+    // First of all, because it is what makes this the only daemon: a second one
+    // would record the same broadcasts into the same files. `--no-admin` is the
+    // way to run one beside it on purpose, and it leaves the pid file alone too.
+    let admin = if args.no_admin {
+        None
+    } else {
+        let endpoint = args
+            .admin
+            .clone()
+            .unwrap_or_else(|| siphon_shared::riffle::admin_endpoint(config::APP_ID));
+        let listener = riffle::AdminListener::bind(endpoint.clone())
+            .await
+            .map_err(|error| format!("cannot listen on {endpoint}: {error}"))?;
+        if let Err(error) = pid::write(config::APP_ID) {
+            error!(%error, "failed to write the daemon pid file");
+        }
+        Some(listener)
+    };
+
     let arena = Rc::new(ArenaSet::new());
 
     // Global: one client, one slot pool, one downloader queue for every stream.
     let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-    let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(
-        &client,
-        &downloaders_rx,
-        &downloader_metrics,
-    );
+    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(&client, &downloaders_rx);
 
     let notifier = args
         .notify
@@ -625,7 +633,6 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         Rc::clone(&client),
         arena,
         downloaders_tx.to_async(),
-        Rc::clone(&downloader_metrics),
         RegistryOptions {
             client_id: cfg.client_id.clone(),
             device_id: config.device_id,
@@ -645,21 +652,11 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     );
     registry.sync_channels(&config.channels);
 
-    if let Err(error) = pid::write(config::APP_ID) {
-        error!(%error, "failed to write the daemon pid file");
-    }
-
     let (accept_tx, accept_rx) = kanal::bounded(constants::ACCEPT_QUEUE);
     let mut trust = None;
     let mut trust_shared = siphon_shared::riffle::quic::SharedTrust::default();
-    if !args.no_admin {
-        let endpoint = args
-            .admin
-            .clone()
-            .unwrap_or_else(|| siphon_shared::riffle::admin_endpoint(config::APP_ID));
-        if let Err(error) = riffle::spawn_listener(endpoint, accept_tx.clone()) {
-            error!(%error, "rpc: listener failed");
-        }
+    if let Some(admin) = admin {
+        compio::runtime::spawn(admin.serve(accept_tx.clone())).detach();
         // The pipe is the local transport and is always bound. QUIC exists for
         // another machine, so `network.listen` empty means no UDP listener at
         // all — that emptiness is the whole remote gate.
@@ -716,7 +713,9 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
 /// The window is a file, because the daemon that owns the QUIC listener is a
 /// separate process: this writes `pairing.json` into the state directory, the
 /// running daemon's verifier reads it to admit one unknown key, the daemon
-/// writes the attempt's code back, and this prints it and writes the answer.
+/// writes the attempt's code back, and this prints it and writes the answer. An
+/// attempt that is replaced while the operator is looking at it is asked about
+/// again, with the new code.
 /// Nothing else is started — no registry, no HTTP client, no UI.
 ///
 /// Deliberately synchronous: nothing else runs in this process, so the one
@@ -726,6 +725,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write as _;
 
     use siphon_shared::riffle::quic::Identity;
+    use siphon_shared::riffle::quic::PairingAttempt;
     use siphon_shared::riffle::quic::PairingWindow;
     use siphon_shared::riffle::quic::Trust;
 
@@ -763,6 +763,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let deadline = std::time::Instant::now() + window;
+    let mut asked: Option<PairingAttempt> = None;
     loop {
         std::thread::sleep(POLL);
         let Some(current) = PairingWindow::read(trust.pairing()) else {
@@ -782,11 +783,17 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         if attempt.decision != siphon_shared::riffle::quic::Decision::Pending {
-            // Already answered (this process wrote it and is about to exit).
+            // Answered by another `pair` that shares this window.
             return Ok(());
         }
 
         println!();
+        if let Some(asked) = &asked {
+            println!("another client connected; your answer was not used");
+            if asked.sas == attempt.sas {
+                println!("WARNING: it has the same code but another key. Refuse it.");
+            }
+        }
         println!("pairing code: {}", attempt.sas);
         println!("client key:   {}", attempt.spki);
         print!("approve this client? [y/N] ");
@@ -794,7 +801,10 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         let approve = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-        PairingWindow::decide(trust.pairing(), &attempt.sas, approve)?;
+        if !PairingWindow::decide(trust.pairing(), &attempt, approve)? {
+            asked = Some(attempt);
+            continue;
+        }
         if approve {
             println!("approved: the client finishes the handshake on its side");
         } else {

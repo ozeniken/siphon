@@ -17,8 +17,8 @@ With an insanely low idle usage of < 10 MB.
 ## Windows
 
 The Windows build uses the dynamic MSVC runtime: the UCRT is part of Windows
-10/11, and the [Microsoft Visual C++ 2015-2022 Redistributable
-(x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe) provides the VCRuntime
+10/11, and the [Microsoft Visual C++ v14 Redistributable
+(x64)](https://aka.ms/vc14/vc_redist.x64.exe) provides the VCRuntime
 and C++ runtime. The installer downloads and installs it when it is missing
 (one UAC prompt); the portable zip expects it to be present. Nothing is bundled
 with either artifact.
