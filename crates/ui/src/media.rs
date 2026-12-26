@@ -27,10 +27,8 @@
 //! loss is a different number on a different machine, so folding it into the
 //! daemon's counters would make one number mean two things.
 //!
-//! There is no decoder or player yet: [`run`] is the network task, and the
-//! counters plus the last delivered unit's lane and `pts` are the surface a
-//! view can read. The production sink is [`FeedSink`]: it copies each unit
-//! into an owned [`Packet`] and hands it to the decoder on a channel, but
+//! [`run`] is the network task, and its sink is [`FeedSink`]: it copies each
+//! unit into an owned [`Packet`] and hands it to the decoder on a channel, but
 //! only once the lane's `StreamConfig` has arrived — on QUIC the control
 //! stream and the datagrams can overtake each other, so units that beat
 //! their config are held (bounded) and flushed behind it.
@@ -74,21 +72,11 @@ const REPORT_INTERVAL: Duration = Duration::from_millis(250);
 /// Buffers kept for reuse, so a stream does not allocate one per access unit.
 const POOL_DEPTH: usize = 16;
 
-/// The classes the datagram lane carries. Control rides the bidirectional
-/// stream and blobs their own; neither has a timestamp prefix, so neither is
-/// assembled here.
-const fn is_media(class: Class) -> bool {
-    matches!(class, Class::Video | Class::Audio)
-}
-
 fn slot(class: Class) -> usize {
     usize::from(class.as_u8())
 }
 
 /// One reassembled access unit, borrowed for the length of [`Sink::deliver`].
-// No field is read by the unit sink below; this is the contract a real sink
-// receives, not internal state.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct AccessUnit<'a> {
     pub lane: u16,
@@ -115,18 +103,10 @@ pub trait Sink {
     }
 }
 
-/// The sink that counts without consuming: the tests' starting point, and
-/// what a receiver with no decoder attached would use. `run` uses
-/// [`FeedSink`].
-impl Sink for () {
-    fn deliver(&mut self, _unit: AccessUnit<'_>) {}
-}
-
 /// One access unit, owned: the copy [`FeedSink`] makes before handing a unit
 /// to the decoder, because the unit only borrows the reassembler's buffer
 /// for the length of the call.
-// Unread until the decoder lands; this is the handoff contract, not state.
-#[allow(dead_code)]
+#[cfg_attr(not(video_backend), allow(dead_code))]
 #[derive(Debug)]
 pub struct Packet {
     pub lane: u16,
@@ -141,8 +121,7 @@ pub struct Packet {
 /// packets, in the order the lane produced them. A second `Config` for a
 /// lane (a discontinuity, a new init segment) means flush and reopen;
 /// the packets that follow it belong to the new configuration.
-// Unread until the decoder lands; see `Packet`.
-#[allow(dead_code)]
+#[cfg_attr(not(video_backend), allow(dead_code))]
 #[derive(Debug)]
 pub enum FeedMsg {
     /// A lane's configuration. `key` rides along because packets carry
@@ -162,13 +141,19 @@ pub enum FeedMsg {
 const PENDING_PACKETS: usize = 256;
 const PENDING_BYTES: usize = 32 * 1024 * 1024;
 
-/// One lane's feed state: whether its config has been forwarded, and what is
-/// held behind it.
+/// How many packets may wait for one stream's player, and how many bytes. The
+/// daemon's burst at lane open (about 10 s of media) has to fit whole; past
+/// that the player has stalled.
+const QUEUED_PACKETS: usize = 4096;
+const QUEUED_BYTES: usize = 64 * 1024 * 1024;
+
+/// One lane's feed state: the stream it carries, and what is held until its
+/// config says so.
 #[derive(Default)]
 struct LaneFeed {
-    configured: bool,
     /// The stream this lane belongs to, learned from its config: packets
     /// carry only the lane number, so this is the fan-out routing key.
+    /// `None` until then.
     key: Option<StreamKey>,
     pending: VecDeque<Packet>,
     pending_bytes: usize,
@@ -201,30 +186,35 @@ impl LaneFeed {
     }
 }
 
+/// What waits for room in one stream's channel.
+#[derive(Default)]
+struct StreamQueue {
+    messages: VecDeque<FeedMsg>,
+    /// Packet bytes in `messages`.
+    bytes: usize,
+    /// Video was dropped: what follows is undecodable up to a keyframe.
+    skipping: bool,
+}
+
 /// Per-stream feed senders, registered by the app as players start and
 /// removed as they stop. One shared registry (not a receiver handed from
 /// player to player) is what makes multi-player fan-out structural: a
 /// player can only ever receive its own stream's messages, and a player
 /// stopping cannot strand the next one's feed.
-pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, kanal::AsyncSender<FeedMsg>>>>;
+pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, kanal::Sender<FeedMsg>>>>;
 
 /// The production sink: completed access units, copied into [`Packet`]s and
 /// forwarded to the decoder — but per lane, only behind that lane's
 /// configuration, and per stream to whichever player registered for it.
 ///
-/// Completed units queue here first (per stream) and [`Self::drain`]
-/// awaits channel space: a full feed applies backpressure to the receiver
-/// task instead of dropping the unit (measured at lane open: the daemon's
-/// initial burst overflowed the bounded channel and dropped ~560 packets
-/// that the decoder would have played). The queues are memory-bounded in
-/// practice by the daemon's buffer-ahead cap (~10 s of media per stream),
-/// since producers stop offering past it. Only a closed feed still drops,
-/// counted by class like before.
+/// Completed units queue here first (per stream), and [`Self::try_drain`]
+/// moves them on as the channel takes them, so a burst is not lost to a full
+/// channel. The receiver never waits for a player: that would stop every other
+/// stream, and on the pipe the control plane behind it. A player that stalls
+/// until its queue is full loses the queue, and resumes at a keyframe.
 pub struct FeedSink {
     sinks: FeedSinks,
-    /// Test-only single sender used when no player is registered.
-    fallback: Option<kanal::AsyncSender<FeedMsg>>,
-    queues: HashMap<StreamKey, VecDeque<FeedMsg>>,
+    queues: HashMap<StreamKey, StreamQueue>,
     lanes: HashMap<u16, LaneFeed>,
     dropped_video: u64,
     dropped_audio: u64,
@@ -235,7 +225,6 @@ impl FeedSink {
     pub fn new(sinks: FeedSinks) -> Self {
         Self {
             sinks,
-            fallback: None,
             queues: HashMap::new(),
             lanes: HashMap::new(),
             dropped_video: 0,
@@ -243,39 +232,13 @@ impl FeedSink {
         }
     }
 
-    /// Test sink: every stream routes to the one channel.
-    #[cfg(test)]
-    fn with_fallback(tx: kanal::AsyncSender<FeedMsg>) -> Self {
-        Self {
-            fallback: Some(tx),
-            ..Self::new(Arc::new(Mutex::new(HashMap::new())))
-        }
-    }
-
-    fn sender_for(&self, key: &StreamKey) -> Option<kanal::AsyncSender<FeedMsg>> {
-        let registered = self
-            .sinks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned();
-        registered.or_else(|| self.fallback.clone())
-    }
-
-    /// Packets dropped because the feed would not take them, by class.
-    #[must_use]
-    pub const fn dropped(&self, class: Class) -> u64 {
-        match class {
-            Class::Video => self.dropped_video,
-            _ => self.dropped_audio,
-        }
-    }
-
-    const fn note_dropped(&mut self, class: Class) {
-        match class {
-            Class::Video => self.dropped_video = self.dropped_video.saturating_add(1),
-            _ => self.dropped_audio = self.dropped_audio.saturating_add(1),
-        }
+    fn note_dropped(&mut self, class: Class) {
+        let count = if class == Class::Video {
+            &mut self.dropped_video
+        } else {
+            &mut self.dropped_audio
+        };
+        *count = count.saturating_add(1);
     }
 
     /// Queues one packet for its stream's decoder, behind everything
@@ -288,106 +251,81 @@ impl FeedSink {
         else {
             return;
         };
-        self.queues
-            .entry(key.clone())
-            .or_default()
-            .push_back(FeedMsg::Packet(packet));
-        self.try_drain_key(&key);
-    }
-
-    /// Sends one stream's queued messages while its channel takes them
-    /// without waiting; a full channel (or no registered player yet)
-    /// leaves the rest queued for [`Self::drain`]. A closed feed drops
-    /// and counts by class.
-    fn try_drain_key(&mut self, key: &StreamKey) {
-        let Some(tx) = self.sender_for(key) else {
-            return;
-        };
-        let dropped = {
-            let Some(queue) = self.queues.get_mut(key) else {
-                return;
-            };
-            let mut dropped: Vec<Class> = Vec::new();
-            while !queue.is_empty() {
-                // `try_send_option` leaves the message in the option on
-                // both full and closed, so it goes back only when full.
-                let mut message = Some(
-                    queue
-                        .pop_front()
-                        .expect("the queue was just checked non-empty"),
-                );
-                match tx.try_send_option(&mut message) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        queue.push_front(message.expect("still queued"));
-                        break;
-                    }
-                    Err(_) => {
-                        if let Some(FeedMsg::Packet(packet)) = message {
-                            dropped.push(packet.class);
-                        }
-                    }
+        let queue = self.queues.entry(key.clone()).or_default();
+        let mut dropped = Vec::new();
+        if queue.messages.len() >= QUEUED_PACKETS
+            || queue.bytes.saturating_add(packet.bytes.len()) > QUEUED_BYTES
+        {
+            queue.messages.retain(|message| match message {
+                FeedMsg::Packet(packet) => {
+                    dropped.push(packet.class);
+                    false
                 }
-            }
-            dropped
-        };
+                FeedMsg::Config { .. } => true,
+            });
+            queue.bytes = 0;
+            queue.skipping = true;
+        }
+        if packet.class == Class::Video && packet.keyframe {
+            queue.skipping = false;
+        }
+        if packet.class == Class::Video && queue.skipping {
+            dropped.push(packet.class);
+        } else {
+            queue.bytes = queue.bytes.saturating_add(packet.bytes.len());
+            queue.messages.push_back(FeedMsg::Packet(packet));
+        }
         for class in dropped {
             self.note_dropped(class);
         }
+        self.try_drain_key(&key);
     }
 
+    /// Sends one stream's queued messages while its channel takes them. A
+    /// stream without a player has nothing to wait for: players register before
+    /// their stream is opened, so these are a closed one's leftovers.
+    fn try_drain_key(&mut self, key: &StreamKey) {
+        let sender = self
+            .sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        let Some(tx) = sender else {
+            self.queues.remove(key);
+            return;
+        };
+        let Some(queue) = self.queues.get_mut(key) else {
+            return;
+        };
+        while let Some(message) = queue.messages.pop_front() {
+            let bytes = match &message {
+                FeedMsg::Packet(packet) => packet.bytes.len(),
+                FeedMsg::Config { .. } => 0,
+            };
+            // `try_send_option` leaves the message in place when it is not sent.
+            let mut message = Some(message);
+            match tx.try_send_option(&mut message) {
+                Ok(true) => queue.bytes = queue.bytes.saturating_sub(bytes),
+                Ok(false) => {
+                    queue.messages.extend(message);
+                    queue.messages.rotate_right(1);
+                    return;
+                }
+                Err(_) => {
+                    self.queues.remove(key);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Sends what every stream's channel has room for. Called by [`run`] on
+    /// every pass.
     fn try_drain(&mut self) {
         let keys: Vec<StreamKey> = self.queues.keys().cloned().collect();
         for key in keys {
             self.try_drain_key(&key);
-        }
-    }
-
-    /// Sends everything queued that has a registered player, waiting for
-    /// channel space. This is the receiver task's backpressure point:
-    /// while it waits, no further datagrams are read and the sender's own
-    /// queues absorb the burst instead of the units being dropped here.
-    /// Items for streams with no player yet stay queued (bounded by the
-    /// producer's buffer-ahead cap) and flush when one registers.
-    pub async fn drain(&mut self) {
-        loop {
-            self.try_drain();
-            // One awaited send per pass, on the first queued stream that
-            // has a player; other streams already try-drained above.
-            let mut candidate: Option<(StreamKey, kanal::AsyncSender<FeedMsg>)> = None;
-            for (key, queue) in &self.queues {
-                if queue.is_empty() {
-                    continue;
-                }
-                if let Some(tx) = self.sender_for(key) {
-                    candidate = Some((key.clone(), tx));
-                    break;
-                }
-            }
-            let Some((key, tx)) = candidate else {
-                return;
-            };
-            let message = self
-                .queues
-                .get_mut(&key)
-                .and_then(VecDeque::pop_front)
-                .expect("the candidate queue was just found non-empty");
-            let dropped_class = match &message {
-                FeedMsg::Packet(packet) => Some(packet.class),
-                FeedMsg::Config { .. } => None,
-            };
-            if tx.send(message).await.is_err() {
-                // The player is gone (unregistered between try_drain and
-                // the send): unregister it so its remaining queue holds
-                // for a future registration instead of spinning here,
-                // and count the lost message.
-                if let Ok(mut sinks) = self.sinks.lock() {
-                    sinks.remove(&key);
-                }
-                if let Some(class) = dropped_class {
-                    self.note_dropped(class);
-                }
-            }
         }
     }
 
@@ -398,6 +336,7 @@ impl FeedSink {
         self.queues
             .entry(key.clone())
             .or_default()
+            .messages
             .push_back(FeedMsg::Config {
                 lane,
                 key: key.clone(),
@@ -405,7 +344,6 @@ impl FeedSink {
             });
         let pending = {
             let feed = self.lanes.entry(lane).or_default();
-            feed.configured = true;
             feed.key = Some(key.clone());
             feed.pending_bytes = 0;
             std::mem::take(&mut feed.pending)
@@ -419,7 +357,11 @@ impl FeedSink {
 
 impl Sink for FeedSink {
     fn feed_dropped(&self, class: Class) -> u64 {
-        self.dropped(class)
+        if class == Class::Video {
+            self.dropped_video
+        } else {
+            self.dropped_audio
+        }
     }
 
     fn deliver(&mut self, unit: AccessUnit<'_>) {
@@ -431,116 +373,56 @@ impl Sink for FeedSink {
             keyframe: unit.keyframe,
             bytes: unit.bytes.to_vec(),
         };
-        let configured = self
+        if self
             .lanes
             .get(&packet.lane)
-            .is_some_and(|feed| feed.configured);
-        if configured {
+            .is_some_and(|feed| feed.key.is_some())
+        {
             self.forward(packet);
             return;
         }
         // Behind the config: hold, evicting the oldest video packet for an
         // audio frame but never the other way round — a held keyframe is
         // worth more than the newest non-keyframe, and audio is short and
-        // clock-bearing besides. The counters are written as fields here,
-        // not through `note_dropped`, because the lane entry borrows
-        // `self.lanes` and a method call would borrow all of `self`.
+        // clock-bearing besides.
         let feed = self.lanes.entry(packet.lane).or_default();
         if !feed.has_room(packet.bytes.len()) {
-            if packet.class == Class::Audio && feed.evict_video() {
-                self.dropped_video = self.dropped_video.saturating_add(1);
-            } else {
-                match packet.class {
-                    Class::Video => {
-                        self.dropped_video = self.dropped_video.saturating_add(1);
-                    }
-                    _ => {
-                        self.dropped_audio = self.dropped_audio.saturating_add(1);
-                    }
-                }
+            if packet.class != Class::Audio || !feed.evict_video() {
+                self.note_dropped(packet.class);
                 return;
             }
+            self.dropped_video = self.dropped_video.saturating_add(1);
         }
         feed.pending_bytes = feed.pending_bytes.saturating_add(packet.bytes.len());
         feed.pending.push_back(packet);
     }
 }
 
-/// What the window can show of the receive side.
+/// What the window shows of the receive side: units the receiver completed
+/// but the feed to the decoder dropped, held past the bound awaiting a config
+/// or a stalled player.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MediaView {
-    pub delivered: u64,
-    /// Dropped objects, by class.
-    pub dropped_video: u64,
-    pub dropped_audio: u64,
-    pub dropped_control: u64,
-    pub dropped_blob: u64,
-    /// Units the receiver completed but the feed to the decoder dropped:
-    /// held past the pending bound awaiting a config, or the feed closed
-    /// under them. A merely full feed queues instead (see `FeedSink`).
-    /// Separate from the reassembly drops above: these arrived whole.
     pub dropped_feed_video: u64,
     pub dropped_feed_audio: u64,
-    /// How long ago the last whole-object drop happened.
-    pub last_drop_age_ms: Option<u64>,
-    /// The lane of the last delivered access unit.
-    pub last_lane: Option<u16>,
-    /// Its presentation time, in the track's timescale.
-    pub last_pts: Option<i64>,
 }
 
 /// Receive-side counters. Local to this client, by design: see the module docs.
 #[derive(Debug, Default)]
 pub struct MediaStats {
-    delivered: u64,
+    /// Objects dropped incomplete, by class.
     dropped: [u64; 4],
-    last_drop: Option<Instant>,
-    last_lane: Option<u16>,
-    last_pts: Option<i64>,
 }
 
 impl MediaStats {
-    #[must_use]
-    pub const fn delivered(&self) -> u64 {
-        self.delivered
-    }
-
     #[must_use]
     pub fn dropped(&self, class: Class) -> u64 {
         self.dropped[slot(class)]
     }
 
-    /// The counters as the window reads them, with the drop age resolved at
-    /// `now` because an age is only meaningful at a moment.
-    #[must_use]
-    pub fn view(&self, now: Instant) -> MediaView {
-        MediaView {
-            delivered: self.delivered(),
-            dropped_video: self.dropped(Class::Video),
-            dropped_audio: self.dropped(Class::Audio),
-            dropped_control: self.dropped(Class::Control),
-            dropped_blob: self.dropped(Class::Blob),
-            // The sink's own drops are merged in by `MediaReceiver::view`.
-            dropped_feed_video: 0,
-            dropped_feed_audio: 0,
-            last_drop_age_ms: self.last_drop.map(|at| {
-                u64::try_from(now.saturating_duration_since(at).as_millis()).unwrap_or(u64::MAX)
-            }),
-            last_lane: self.last_lane,
-            last_pts: self.last_pts,
-        }
-    }
-
-    const fn note_delivered(&mut self, lane: u16, pts: i64) {
-        self.delivered = self.delivered.saturating_add(1);
-        self.last_lane = Some(lane);
-        self.last_pts = Some(pts);
-    }
-
-    fn note_drop(&mut self, class: Class, now: Instant) {
+    fn note_drop(&mut self, class: Class) {
         let count = &mut self.dropped[slot(class)];
         *count = count.saturating_add(1);
-        self.last_drop = Some(now);
     }
 }
 
@@ -671,11 +553,11 @@ impl<S: Sink> MediaReceiver<S> {
     }
 
     #[must_use]
-    pub fn view(&self, now: Instant) -> MediaView {
-        let mut view = self.stats.view(now);
-        view.dropped_feed_video = self.sink.feed_dropped(Class::Video);
-        view.dropped_feed_audio = self.sink.feed_dropped(Class::Audio);
-        view
+    pub fn view(&self) -> MediaView {
+        MediaView {
+            dropped_feed_video: self.sink.feed_dropped(Class::Video),
+            dropped_feed_audio: self.sink.feed_dropped(Class::Audio),
+        }
     }
 
     /// The sink, for the task that owns the receiver to configure it (a
@@ -695,7 +577,8 @@ impl<S: Sink> MediaReceiver<S> {
         let Ok(object) = Object::decode_datagram(datagram) else {
             return;
         };
-        if !is_media(object.class) {
+        // Nothing else on this carrier has the timestamp prefix.
+        if object.class != Class::Video && object.class != Class::Audio {
             return;
         }
         let Ok(start) = usize::try_from(object.frag_offset) else {
@@ -738,7 +621,7 @@ impl<S: Sink> MediaReceiver<S> {
         // not recoverable: drop the object whole rather than splice it.
         if partial.total_len != object.total_len {
             let partial = pending.swap_remove(index);
-            stats.note_drop(partial.class, now);
+            stats.note_drop(partial.class);
             pool.give(partial.buffer);
             return;
         }
@@ -760,7 +643,7 @@ impl<S: Sink> MediaReceiver<S> {
             while at < older.len() {
                 if older[at].obj_id < object.obj_id {
                     let dropped = older.swap_remove(at);
-                    stats.note_drop(dropped.class, now);
+                    stats.note_drop(dropped.class);
                     pool.give(dropped.buffer);
                 } else {
                     at += 1;
@@ -769,11 +652,10 @@ impl<S: Sink> MediaReceiver<S> {
         }
 
         let Some((pts, dts)) = timestamps(&partial.buffer.bytes) else {
-            stats.note_drop(partial.class, now);
+            stats.note_drop(partial.class);
             pool.give(partial.buffer);
             return;
         };
-        stats.note_delivered(object.lane, pts);
         sink.deliver(AccessUnit {
             lane: object.lane,
             class: partial.class,
@@ -798,7 +680,7 @@ impl<S: Sink> MediaReceiver<S> {
                     if now.saturating_duration_since(pending[at].first_seen) >= REASSEMBLY_DEADLINE
                     {
                         let dropped = pending.swap_remove(at);
-                        stats.note_drop(dropped.class, now);
+                        stats.note_drop(dropped.class);
                         pool.give(dropped.buffer);
                     } else {
                         at += 1;
@@ -831,28 +713,29 @@ pub enum Source {
     Frames(kanal::AsyncReceiver<RiffleFrame>),
 }
 
-/// What one wait produced.
+/// One object in its datagram form, as its carrier hands it over.
 enum Arrival {
     Datagram(Vec<u8>),
     Frame(RiffleFrame),
-    /// The carrier is gone: the connection closed.
-    Closed,
-    /// Nothing arrived before the tick.
-    Idle,
 }
 
-async fn arrive(source: &Source) -> Arrival {
+impl Arrival {
+    fn object(&self) -> &[u8] {
+        match self {
+            Self::Datagram(datagram) => datagram,
+            Self::Frame(frame) => frame.payload(),
+        }
+    }
+}
+
+/// The next object, or `None` once the connection has closed.
+///
+/// Dropping this before it completes can lose a frame that the channel had
+/// already handed over.
+async fn arrive(source: &Source) -> Option<Arrival> {
     match source {
-        Source::Datagrams(datagrams) => match compio::time::timeout(TICK, datagrams.recv()).await {
-            Ok(Some(datagram)) => Arrival::Datagram(datagram),
-            Ok(None) => Arrival::Closed,
-            Err(_) => Arrival::Idle,
-        },
-        Source::Frames(frames) => match compio::time::timeout(TICK, frames.recv()).await {
-            Ok(Ok(frame)) => Arrival::Frame(frame),
-            Ok(Err(_)) => Arrival::Closed,
-            Err(_) => Arrival::Idle,
-        },
+        Source::Datagrams(datagrams) => datagrams.recv().await.map(Arrival::Datagram),
+        Source::Frames(frames) => frames.recv().await.ok().map(Arrival::Frame),
     }
 }
 
@@ -873,8 +756,11 @@ pub async fn run(
 ) {
     let mut receiver = MediaReceiver::new(FeedSink::new(feed));
     let mut last_report = Instant::now();
+    let mut lost = [0; 2];
+    // Kept across ticks: see `arrive`.
+    let mut next = std::pin::pin!(arrive(&source));
     loop {
-        let arrival = arrive(&source).await;
+        let arrival = compio::time::timeout(TICK, next.as_mut()).await;
         // Checked every pass, not only on idle: a config that lands a
         // segment behind its packets is the normal QUIC case, and the tick
         // alone would hold a whole segment for up to 100 ms. Before the
@@ -883,22 +769,27 @@ pub async fn run(
             receiver.sink_mut().set_config(lane, &key, config);
         }
         match arrival {
-            Arrival::Datagram(datagram) => receiver.push(&datagram, Instant::now()),
-            Arrival::Frame(frame) => receiver.push(frame.payload(), Instant::now()),
-            Arrival::Closed => break,
-            Arrival::Idle => receiver.expire(Instant::now()),
+            Ok(Some(arrival)) => {
+                next.set(arrive(&source));
+                receiver.push(arrival.object(), Instant::now());
+            }
+            Ok(None) => break,
+            Err(_) => receiver.expire(Instant::now()),
         }
-        // Backpressure point: wait for feed space before reading more,
-        // so a decoder-side backlog queues here (bounded by the
-        // daemon's buffer-ahead cap) instead of dropping packets.
-        receiver.sink_mut().drain().await;
+        receiver.sink_mut().try_drain();
         let now = Instant::now();
         if now.saturating_duration_since(last_report) >= REPORT_INTERVAL {
             last_report = now;
-            let _ = events.try_send(UiEvent::Media(receiver.view(now)));
+            let _ = events.try_send(UiEvent::Media(receiver.view()));
+            let dropped = [Class::Video, Class::Audio].map(|class| receiver.stats.dropped(class));
+            if dropped != lost {
+                lost = dropped;
+                let [video, audio] = dropped;
+                tracing::debug!(target: "media", video, audio, "objects lost in transit so far");
+            }
         }
     }
-    let _ = events.try_send(UiEvent::Media(receiver.view(Instant::now())));
+    let _ = events.try_send(UiEvent::Media(receiver.view()));
 }
 
 #[cfg(test)]
@@ -961,14 +852,11 @@ mod tests {
         while offset < payload.len() {
             let end = (offset + chunk).min(payload.len());
             let start = u32::try_from(offset).unwrap();
-            let mut flags = if keyframe {
+            let flags = if keyframe {
                 Flags::KEYFRAME
             } else {
                 Flags::NONE
             };
-            if end == payload.len() {
-                flags = flags.union(Flags::LAST_FRAGMENT);
-            }
             let object = Object {
                 class,
                 lane,
@@ -1003,7 +891,6 @@ mod tests {
         assert_eq!(unit.class, Class::Video);
         assert!(unit.keyframe);
         assert_eq!(unit.bytes, data);
-        assert_eq!(receiver.stats.delivered(), 1);
     }
 
     #[test]
@@ -1061,7 +948,6 @@ mod tests {
         assert_eq!(video_unit.bytes, video);
         assert_eq!(audio_unit.lane, 2);
         assert_eq!(audio_unit.bytes, audio);
-        assert_eq!(receiver.stats.delivered(), 2);
     }
 
     #[test]
@@ -1086,7 +972,6 @@ mod tests {
             1,
             "the partial object is counted once"
         );
-        assert!(receiver.view(now).last_drop_age_ms.is_some());
     }
 
     #[test]
@@ -1102,7 +987,6 @@ mod tests {
         }
         assert_eq!(receiver.sink.units.len(), 1);
         assert_eq!(receiver.sink.units[0].bytes, vec![0x55; 40]);
-        assert_eq!(receiver.stats.delivered(), 1);
         assert_eq!(receiver.stats.dropped(Class::Video), 0);
     }
 
@@ -1122,7 +1006,6 @@ mod tests {
             receiver.push(&datagram, now);
         }
         assert_eq!(receiver.sink.units.len(), 1);
-        assert_eq!(receiver.stats.delivered(), 1);
     }
 
     #[test]
@@ -1137,8 +1020,6 @@ mod tests {
         assert_eq!(unit.pts, -90_123);
         assert_eq!(unit.dts, -90_456);
         assert_eq!(unit.bytes, data, "the prefix is not part of the bytes");
-        assert_eq!(receiver.view(now).last_lane, Some(6));
-        assert_eq!(receiver.view(now).last_pts, Some(-90_123));
     }
 
     /// The pipe delivers one object per class-1 frame on the control stream.
@@ -1175,7 +1056,6 @@ mod tests {
 
         assert_eq!(from_pipe.sink.units.len(), 1);
         assert_eq!(from_pipe.sink.units, from_datagrams.sink.units);
-        assert_eq!(from_pipe.stats.delivered(), 1);
     }
 
     #[test]
@@ -1210,13 +1090,15 @@ mod tests {
         }
     }
 
-    /// A receiver feeding a real channel, with a capacity a test can fill.
-    fn feed_receiver(cap: usize) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
+    /// A receiver feeding `channel`'s player, with a capacity a test can fill.
+    fn feed_receiver(
+        channel: u64,
+        cap: usize,
+    ) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
         let (tx, rx) = kanal::bounded(cap);
-        (
-            MediaReceiver::new(FeedSink::with_fallback(tx.to_async())),
-            rx,
-        )
+        let sinks = HashMap::from([(StreamKey::new(channel, None), tx)]);
+        let sink = FeedSink::new(Arc::new(Mutex::new(sinks)));
+        (MediaReceiver::new(sink), rx)
     }
 
     fn next_feed(rx: &kanal::Receiver<FeedMsg>) -> Option<FeedMsg> {
@@ -1226,11 +1108,10 @@ mod tests {
     #[test]
     fn packets_wait_for_the_config_then_flush_behind_it_in_order() {
         let now = Instant::now();
-        let (mut receiver, rx) = feed_receiver(8);
+        let (mut receiver, rx) = feed_receiver(4, 8);
         for datagram in fragments(4, Class::Video, 9, (90_001, 89_999), true, &[0xAB; 40], 100) {
             receiver.push(&datagram, now);
         }
-        assert_eq!(receiver.stats.delivered(), 1, "reassembled, but held");
         assert!(
             next_feed(&rx).is_none(),
             "nothing reaches the decoder unconfigured"
@@ -1261,7 +1142,7 @@ mod tests {
     #[test]
     fn a_configured_lane_forwards_immediately_while_another_still_waits() {
         let now = Instant::now();
-        let (mut receiver, rx) = feed_receiver(8);
+        let (mut receiver, rx) = feed_receiver(1, 8);
         receiver
             .sink_mut()
             .set_config(1, &StreamKey::new(1, None), test_config());
@@ -1286,26 +1167,20 @@ mod tests {
             next_feed(&rx).is_none(),
             "lane 2 is still held for its config"
         );
-        assert_eq!(receiver.view(now).dropped_feed_video, 0);
+        assert_eq!(receiver.view(), MediaView::default());
     }
 
     #[test]
     fn a_full_feed_queues_instead_of_dropping() {
         let now = Instant::now();
-        // One slot: the config takes it, and the packet behind it waits in
-        // the sink's queue — the receiver task drains it (awaiting space)
-        // rather than dropping a whole, reassembled unit under a burst.
-        let (mut receiver, rx) = feed_receiver(1);
+        let (mut receiver, rx) = feed_receiver(1, 1);
         receiver
             .sink_mut()
             .set_config(1, &StreamKey::new(1, None), test_config());
         for datagram in fragments(1, Class::Video, 1, (7, 7), true, &[0x03; 10], 100) {
             receiver.push(&datagram, now);
         }
-        let view = receiver.view(now);
-        assert_eq!(view.dropped_feed_video, 0);
-        assert_eq!(view.dropped_feed_audio, 0);
-        assert_eq!(view.delivered, 1, "reassembled whole, queued at the feed");
+        assert_eq!(receiver.view(), MediaView::default());
         // The config took the one slot; freeing it lets the packet through.
         assert!(matches!(next_feed(&rx), Some(FeedMsg::Config { .. })));
         receiver.sink_mut().try_drain();
@@ -1313,5 +1188,55 @@ mod tests {
             next_feed(&rx),
             Some(FeedMsg::Packet(packet)) if packet.pts == 7
         ));
+    }
+
+    fn unit(class: Class, pts: i64, keyframe: bool) -> AccessUnit<'static> {
+        AccessUnit {
+            lane: 1,
+            class,
+            pts,
+            dts: pts,
+            keyframe,
+            bytes: &[0x03; 10],
+        }
+    }
+
+    #[test]
+    fn a_stalled_player_resumes_at_a_keyframe() {
+        let (mut receiver, rx) = feed_receiver(1, 1);
+        let sink = receiver.sink_mut();
+        // The config takes the channel's one slot.
+        sink.set_config(1, &StreamKey::new(1, None), test_config());
+        for pts in 0..=QUEUED_PACKETS as i64 {
+            sink.deliver(unit(Class::Video, pts, false));
+        }
+        sink.deliver(unit(Class::Audio, 1, false));
+        sink.deliver(unit(Class::Video, 2, true));
+        sink.deliver(unit(Class::Video, 3, false));
+        let mut played = Vec::new();
+        while let Some(message) = next_feed(&rx) {
+            if let FeedMsg::Packet(packet) = message {
+                played.push(packet.pts);
+            }
+            sink.try_drain();
+        }
+        assert_eq!(played, [1, 2, 3]);
+        assert_eq!(sink.dropped_video, QUEUED_PACKETS as u64 + 1);
+        assert_eq!(sink.dropped_audio, 0);
+    }
+
+    #[test]
+    fn a_closed_players_queue_is_not_played_by_the_next() {
+        let (mut receiver, rx) = feed_receiver(1, 1);
+        let key = StreamKey::new(1, None);
+        let sink = receiver.sink_mut();
+        sink.set_config(1, &key, test_config());
+        sink.deliver(unit(Class::Video, 1, true));
+        drop(rx);
+        sink.try_drain();
+        let (tx, rx) = kanal::bounded(8);
+        sink.sinks.lock().expect("unpoisoned").insert(key, tx);
+        sink.try_drain();
+        assert!(next_feed(&rx).is_none());
     }
 }
