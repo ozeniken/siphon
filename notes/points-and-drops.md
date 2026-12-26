@@ -55,7 +55,10 @@ From the measurements, all in `constants.rs` when implemented:
   3 rounds per broadcast, 24 h retry reset. Confirm window 10 min after the
   last event; confirmation normally arrives as a `viewer-milestones` push,
   with the streak list re-read every 45 s (instead of the ordinary 5 min)
-  only as a fallback. Ordering: in-round attempts first,
+  only as a fallback, and only until 40 min after the last event: a channel
+  that stays offline settles neither way. A new attempt starts from the streak
+  Twitch already counts, since it settles when that number goes up. A resting
+  or suspended channel is not due and gives its slot up. Ordering: in-round attempts first,
   then highest streak count, then the user's channel order. One attempt is
   kept per channel; a new broadcast or a newer Twitch stamp restarts it.
 - **HLS watcher:** media playlist poll every 10 s, HEADs the newest ≤6
@@ -151,6 +154,10 @@ rule already exists in `auth.rs`; keep it.
    today's immediate-subscribe behaviour. (Protocol reference:
    `../twitch-hermes-docs/docs/protocol.md`.)
 3. `handle_notification` arms for the new topics:
+   - Both nest their fields under `data` as far as is known from the topic
+     (`data.balance.balance`, `data.point_gain.reason_code`, `data.claim.id`);
+     no real frame has been captured here yet. The mock edge sends them flat,
+     and the parser takes either.
    - `community-points-user-v1`: `points-earned` (`WATCH` = ledger + slot
      evidence; `WATCH_STREAK` = confirm the attempt immediately),
      `points-spent` (ledger), `claim-available` (enqueue a claim job;
@@ -216,7 +223,9 @@ the loop tick. One 20 s cycle:
    watched on another device) and never expire on a local timer. A
    `SUSPENDED` row settles its attempt dead: clear it and stop farming that
    channel until the list shows it `ACTIVE` again (recovery methods are
-   deferred, see Risks). Persist changes.
+   deferred, see Risks). An answer with `errors` or no `data` is a failed read,
+   whatever its status. Persist changes. A logout or a new login drops all of
+   this state, and answers to jobs started before it.
 2. Compute due streak channels (list-driven; local credit-age fallback only
    when the list read fails). Reserve their slots.
 3. Pick credited channels (≤2), precedence **due > genuine > farm**: due

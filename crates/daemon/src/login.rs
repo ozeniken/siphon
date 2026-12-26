@@ -234,6 +234,7 @@ impl App {
         self.config.account = None;
         self.chat_on_logout().await;
         self.drop_oauth_subs();
+        self.reset_watchpoints();
         if let Err(error) = auth::clear_async().await {
             tracing::error!(target: "auth", "could not clear stored credentials: {error}");
         }
@@ -397,6 +398,7 @@ impl App {
                 self.publish_auth();
                 self.publish_config();
                 self.queue_save();
+                self.reset_watchpoints();
                 self.bus
                     .log(LogLevel::Info, "auth", format!("signed in as {login}"));
                 self.chat_on_login().await;
@@ -677,6 +679,7 @@ impl App {
         self.login_state.scopes.clear();
         self.chat_on_logout().await;
         self.drop_oauth_subs();
+        self.reset_watchpoints();
         if clear_tokens {
             self.login_state.refresh = None;
         }

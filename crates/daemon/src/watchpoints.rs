@@ -50,12 +50,31 @@ const EXHAUSTED_REST_MS: i64 = 24 * 60 * 60 * 1_000;
 const STREAK_READ_MS: i64 = 5 * 60 * 1_000;
 const CONFIRM_READ_MS: i64 = 45_000;
 const CONFIRM_AFTER_MS: i64 = 10 * 60 * 1_000;
+/// How long after its last event an attempt still speeds the streak reads up. One
+/// whose channel stays offline settles neither way, and is persisted.
+const CONFIRM_UNTIL_MS: i64 = 40 * 60 * 1_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// `ChannelPointsContext` persisted hash (measured working; the catalog
 /// in twitch-gql-queries carries a newer one).
 const CONTEXT_HASH: &str = "374314de591e69925fce3ddc2bcf085796f56ebb8cad67a0daa3165c03adc345";
 /// `ClaimCommunityPoints` persisted hash from the queries catalog.
-const CLAIM_HASH: &str = "n02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0";
+const CLAIM_HASH: &str = "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0";
+
+// Twitch answers a hash it does not know with an error only at run time, and only
+// once a claim is waiting, so a mangled one is refused here.
+const _: () = assert!(is_sha256_hex(CONTEXT_HASH) && is_sha256_hex(CLAIM_HASH));
+
+const fn is_sha256_hex(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if !matches!(bytes[index], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        index += 1;
+    }
+    bytes.len() == 64
+}
 
 /// One credited slot: when the channel last heartbeat and when the
 /// reservation lapses (60 s of quiet frees it for another channel).
@@ -87,6 +106,9 @@ pub struct Watchpoints {
     claim_in_flight: HashSet<String>,
     context_in_flight: HashSet<u64>,
     session_id: Option<u128>,
+    /// Which sign-in all of this belongs to; a job started for an earlier one
+    /// reports about another account.
+    epoch: Generation,
     last_streak_read_ms: i64,
     next_cycle: Instant,
 }
@@ -103,6 +125,7 @@ impl Default for Watchpoints {
             claim_in_flight: HashSet::new(),
             context_in_flight: HashSet::new(),
             session_id: None,
+            epoch: Generation::default(),
             last_streak_read_ms: 0,
             next_cycle: Instant::now() + Duration::from_secs(20),
         }
@@ -117,21 +140,12 @@ impl Watchpoints {
     }
 }
 
-/// One streak-list row as parsed from `BatchGetWatchStreaks`.
-#[derive(Debug, Clone)]
-pub struct StreakListRow {
-    pub channel_id: u64,
-    pub value: u32,
-    pub suspended: bool,
-    pub achieved_at_ms: i64,
-}
-
 /// Both streak-list reads from one job: every streak, and the subset
 /// Twitch says needs progress today.
 #[derive(Debug, Clone)]
 pub struct StreaksData {
-    pub all: Vec<StreakListRow>,
-    pub needs_progress: Vec<StreakListRow>,
+    pub all: Vec<(u64, StreakRow)>,
+    pub needs_progress: Vec<(u64, StreakRow)>,
 }
 
 /// `ChannelPointsContext` for one channel: the balance and the bonus
@@ -198,6 +212,13 @@ fn settle(attempt: &StreakAttempt, row: &StreakRow) -> Settle {
     }
 }
 
+/// Whether this attempt is resting between rounds of the broadcast that is on now.
+/// Another broadcast restarts it, rest included.
+fn resting(attempt: &StreakAttempt, broadcast_id: Option<NonZeroU64>, now_ms: i64) -> bool {
+    attempt.rest_until_ms.is_some_and(|until| now_ms < until)
+        && attempt.broadcast_id == broadcast_id.map(NonZeroU64::get)
+}
+
 /// Records one heartbeat on an attempt, advancing the round/rest
 /// machine. Returns false while the channel is resting (the caller
 /// never farms a resting channel; this is the guard, not the policy).
@@ -234,7 +255,7 @@ fn record_event(attempt: &mut StreakAttempt, broadcast_id: u64, now_ms: i64) -> 
 }
 
 /// One authed GQL POST for watchpoints: TV client id, the TV access
-/// token, the stable device id and a per-install session id. Returns
+/// token, the stable device id and this run's session id. Returns
 /// `(status, json)`; transport failures are strings. No body or header
 /// here ever carries a secret worth echoing into an error. A mutation passes
 /// [`Replay::Never`], so a lost answer cannot make it run twice.
@@ -284,6 +305,25 @@ pub async fn post_authed(
     ))
 }
 
+/// The `data` of one answer. Twitch reports a query it refused, or a persisted hash
+/// it does not know, as a 200 with `errors`; reading on would take the missing
+/// fields for zeros and empty lists.
+fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Value, String> {
+    if status != 200 {
+        return Err(format!("{what} returned {status}"));
+    }
+    if let Some(error) = value["errors"].as_array().and_then(|errors| errors.first()) {
+        let message = error["message"].as_str().unwrap_or("no reason given");
+        return Err(format!("{what} was refused: {message}"));
+    }
+    let data = &value["data"];
+    if data.is_object() {
+        Ok(data)
+    } else {
+        Err(format!("{what} answered without data"))
+    }
+}
+
 fn as_u32(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -301,7 +341,7 @@ fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| value[*key].as_str())
 }
 
-fn parse_streak_rows(rows: &Value) -> Vec<StreakListRow> {
+fn parse_streak_rows(rows: &Value) -> Vec<(u64, StreakRow)> {
     let Some(rows) = rows.as_array() else {
         return Vec::new();
     };
@@ -312,8 +352,7 @@ fn parse_streak_rows(rows: &Value) -> Vec<StreakListRow> {
             let channel_id = num_field(row, &["channel_id", "channelId"])
                 .filter(|id| *id != 0)
                 .or_else(|| num_field(&row["channel"], &["id"]))?;
-            Some(StreakListRow {
-                channel_id,
+            let row = StreakRow {
                 value: as_u32(num_field(row, &["value"]).unwrap_or_default()),
                 suspended: row["isSuspended"].as_bool().unwrap_or(false)
                     || row["state"].as_str() == Some("SUSPENDED"),
@@ -321,7 +360,8 @@ fn parse_streak_rows(rows: &Value) -> Vec<StreakListRow> {
                     .as_str()
                     .and_then(crate::time::parse_iso_ms)
                     .unwrap_or(0),
-            })
+            };
+            Some((channel_id, row))
         })
         .collect()
 }
@@ -342,10 +382,8 @@ async fn fetch_streaks(
         });
         let (status, value) =
             post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
-        if status != 200 {
-            return Err(format!("streak read returned {status}"));
-        }
-        lists.push(parse_streak_rows(&value["data"]["batchGetWatchStreaks"]));
+        let data = answer_data("the streak read", status, &value)?;
+        lists.push(parse_streak_rows(&data["batchGetWatchStreaks"]));
     }
     let mut lists = lists.into_iter();
     Ok(StreaksData {
@@ -411,11 +449,9 @@ async fn send_minute_watched(
     });
     let (status, value) =
         post_authed(client, access, device_id, session_id, &body, Replay::Never).await?;
-    if status != 200 {
-        return Err(format!("heartbeat returned {status}"));
-    }
+    let data = answer_data("the heartbeat", status, &value)?;
     Ok(
-        u16::try_from(num_field(&value["data"]["sendSpadeEvents"], &["statusCode"]).unwrap_or(0))
+        u16::try_from(num_field(&data["sendSpadeEvents"], &["statusCode"]).unwrap_or(0))
             .unwrap_or(u16::MAX),
     )
 }
@@ -436,12 +472,10 @@ async fn fetch_points_context(
     });
     let (status, value) =
         post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
-    if status != 200 {
-        return Err(format!("points context returned {status}"));
-    }
-    let points = &value["data"]["community"]["channel"]["self"]["communityPoints"];
+    let data = answer_data("the points context", status, &value)?;
+    let points = &data["community"]["channel"]["self"]["communityPoints"];
     Ok(PointsContext {
-        balance: num_field(points, &["balance"]).unwrap_or_default(),
+        balance: num_field(points, &["balance"]).ok_or("the points context has no balance")?,
         claim_id: str_field(&points["availableClaim"], &["id"]).map(str::to_owned),
     })
 }
@@ -463,28 +497,65 @@ async fn claim_community_points(
     });
     let (status, value) =
         post_authed(client, access, device_id, session_id, &body, Replay::Never).await?;
-    if status != 200 {
-        return Err(format!("claim returned {status}"));
+    parse_claim(answer_data("the claim", status, &value)?)
+}
+
+/// A claim counts as settled only when the answer says what it paid and what the
+/// balance is now: the id is then remembered and never claimed again.
+fn parse_claim(data: &Value) -> Result<ClaimOutcome, String> {
+    let settled = &data["claimCommunityPoints"];
+    let error = &settled["error"];
+    if !error.is_null() {
+        let reason = str_field(error, &["code", "message"]).unwrap_or("no reason given");
+        return Err(format!("the claim was rejected: {reason}"));
     }
-    let settled = &value["data"]["claimCommunityPoints"];
-    if !settled["error"].is_null() {
-        return Err("the claim was rejected".to_owned());
-    }
-    let claim = &settled["claim"];
-    let earned = if claim.is_array() {
-        claim
-            .as_array()
-            .and_then(|claims| claims.first())
-            .map_or(0, |first| {
-                num_field(first, &["pointsEarnedTotal"]).unwrap_or_default()
-            })
-    } else {
-        num_field(claim, &["pointsEarnedTotal"]).unwrap_or_default()
+    let earned = num_field(&settled["claim"], &["pointsEarnedTotal"]);
+    let current = num_field(settled, &["currentPoints"]);
+    let (Some(earned), Some(current)) = (earned, current) else {
+        return Err("the claim answer names no claim".to_owned());
     };
-    Ok(ClaimOutcome {
-        earned,
-        current: num_field(settled, &["currentPoints"]).unwrap_or_default(),
-    })
+    Ok(ClaimOutcome { earned, current })
+}
+
+/// What a `community-points-user-v1` push says, wherever it says it.
+///
+/// Twitch nests the fields under `data` and then under the thing they describe,
+/// `data.balance.balance`, `data.point_gain.reason_code`, `data.claim.id`; the mock
+/// edge sends them flat.
+#[derive(Debug, PartialEq, Eq)]
+struct PointsPush<'a> {
+    kind: &'a str,
+    channel_id: Option<u64>,
+    balance: Option<u64>,
+    reason: &'a str,
+    claim_id: Option<&'a str>,
+}
+
+impl<'a> PointsPush<'a> {
+    fn parse(pubsub: &'a Value) -> Self {
+        let fields = push_fields(pubsub);
+        let (balance, gain, claim) = (&fields["balance"], &fields["point_gain"], &fields["claim"]);
+        Self {
+            kind: str_field(pubsub, &["type"]).unwrap_or_default(),
+            channel_id: [fields, balance, gain, claim]
+                .into_iter()
+                .find_map(|part| num_field(part, &["channel_id", "channelId", "channelID"]))
+                .or_else(|| num_field(&fields["channel"], &["id"])),
+            balance: num_field(balance, &["balance"])
+                .or_else(|| num_field(fields, &["balance", "currentPoints"])),
+            reason: str_field(gain, &["reason_code"])
+                .or_else(|| str_field(fields, &["reason", "eventType", "event_type"]))
+                .unwrap_or_default(),
+            claim_id: str_field(claim, &["id"])
+                .or_else(|| str_field(fields, &["claim_id", "claimId", "id"])),
+        }
+    }
+}
+
+/// The object a push keeps its fields in.
+fn push_fields(pubsub: &Value) -> &Value {
+    let data = &pubsub["data"];
+    if data.is_object() { data } else { pubsub }
 }
 
 impl App {
@@ -512,6 +583,24 @@ impl App {
         }
     }
 
+    /// Forgets everything known about the account so far: its points and streaks
+    /// are not the next one's, and neither are its attempts. Claimed ids stay;
+    /// they are unique across accounts.
+    pub(crate) fn reset_watchpoints(&mut self) {
+        let mut epoch = self.watchpoints.epoch;
+        epoch.bump();
+        self.watchpoints = Watchpoints {
+            session_id: self.watchpoints.session_id,
+            epoch,
+            ..Watchpoints::default()
+        };
+        if !self.config.watchpoints.attempts.is_empty() {
+            self.config.watchpoints.attempts.clear();
+            self.queue_save();
+        }
+        self.sync_all_points();
+    }
+
     /// The stable per-install device id, generated (and queued for
     /// saving) on first use after a config that predates one.
     pub(crate) fn ensure_device_id(&mut self) -> u128 {
@@ -526,7 +615,7 @@ impl App {
         device_id
     }
 
-    /// The per-install client session id, generated on first use.
+    /// This run's client session id, generated on first use.
     pub(crate) fn ensure_session_id(&mut self) -> u128 {
         if self.watchpoints.session_id.is_none() {
             let nanos = std::time::SystemTime::now()
@@ -570,9 +659,9 @@ impl App {
         let awaiting = active
             && self.config.watchpoints.attempts.iter().any(|attempt| {
                 attempt.events_in_round > 0
-                    && attempt
-                        .last_event_ms
-                        .is_some_and(|last| now_ms.saturating_sub(last) >= CONFIRM_AFTER_MS)
+                    && attempt.last_event_ms.is_some_and(|last| {
+                        (CONFIRM_AFTER_MS..CONFIRM_UNTIL_MS).contains(&now_ms.saturating_sub(last))
+                    })
             });
         let read_interval = if awaiting {
             CONFIRM_READ_MS
@@ -591,7 +680,7 @@ impl App {
         self.watchpoints
             .slots
             .retain(|_, slot| slot.expires_ms > now_ms);
-        let desired = self.pick_credited();
+        let desired = self.pick_credited(now_ms);
         self.watchpoints
             .slots
             .retain(|channel, _| desired.contains(channel));
@@ -667,15 +756,42 @@ impl App {
         if attempts_changed {
             self.queue_save();
         }
-        for event in &heartbeats {
+        for event in heartbeats {
             self.spawn_heartbeat(event);
         }
         self.sync_all_points();
     }
 
+    /// Whether a channel is on air with the broadcast id a heartbeat names.
+    fn is_live(&self, channel_id: u64) -> bool {
+        self.channels_state
+            .by_id
+            .get(&channel_id)
+            .is_some_and(|detail| detail.live && detail.stream_id.is_some())
+    }
+
+    /// Whether a heartbeat could still move this due channel's streak. A resting
+    /// or suspended one would only keep a slot from the others.
+    fn can_progress(&self, channel_id: u64, now_ms: i64) -> bool {
+        let suspended = self
+            .watchpoints
+            .rows
+            .get(&channel_id)
+            .is_some_and(|row| row.suspended);
+        let broadcast_id = self
+            .channels_state
+            .by_id
+            .get(&channel_id)
+            .and_then(|detail| detail.stream_id);
+        !suspended
+            && !self.config.watchpoints.attempts.iter().any(|attempt| {
+                attempt.channel_id == channel_id && resting(attempt, broadcast_id, now_ms)
+            })
+    }
+
     /// Due channels, best first: attempts in flight before mere due-ness,
     /// then highest confirmed streak, then config order.
-    fn due_order(&self) -> Vec<u64> {
+    fn due_order(&self, now_ms: i64) -> Vec<u64> {
         let order: HashMap<u64, usize> = self
             .config
             .channels
@@ -683,18 +799,12 @@ impl App {
             .enumerate()
             .map(|(index, channel)| (channel.id, index))
             .collect();
-        let live = |id: u64| {
-            self.channels_state
-                .by_id
-                .get(&id)
-                .is_some_and(|detail| detail.live && detail.stream_id.is_some())
-        };
         let mut due: Vec<u64> = self
             .watchpoints
             .due
             .iter()
             .copied()
-            .filter(|id| live(*id))
+            .filter(|id| self.is_live(*id) && self.can_progress(*id, now_ms))
             .collect();
         due.sort_by_key(|id| {
             let attempted = self
@@ -729,37 +839,22 @@ impl App {
     /// The credited set for this cycle: due first, genuine next, farm
     /// fillers (sticky holders, then config order) last — at most two,
     /// because Twitch credits two channels at most.
-    fn pick_credited(&self) -> Vec<u64> {
-        let due = self.due_order();
+    fn pick_credited(&self, now_ms: i64) -> Vec<u64> {
+        let due = self.due_order(now_ms);
         let genuine: Vec<u64> = self
             .genuine_channels()
             .into_iter()
-            .filter(|id| {
-                self.channels_state
-                    .by_id
-                    .get(id)
-                    .is_some_and(|detail| detail.live && detail.stream_id.is_some())
-            })
+            .filter(|id| self.is_live(*id))
             .collect();
         let mut farm: Vec<u64> = self
             .watchpoints
             .farm_order
             .iter()
             .copied()
-            .filter(|id| {
-                self.channels_state
-                    .by_id
-                    .get(id)
-                    .is_some_and(|detail| detail.live && detail.stream_id.is_some())
-            })
+            .filter(|id| self.is_live(*id))
             .collect();
         for channel in &self.config.channels {
-            let live = self
-                .channels_state
-                .by_id
-                .get(&channel.id)
-                .is_some_and(|detail| detail.live && detail.stream_id.is_some());
-            if live && !farm.contains(&channel.id) {
+            if self.is_live(channel.id) && !farm.contains(&channel.id) {
                 farm.push(channel.id);
             }
         }
@@ -768,13 +863,21 @@ impl App {
 
     /// Records one heartbeat on a channel's attempt (creating it on
     /// first sight). True when the persisted attempt actually changed.
+    ///
+    /// A new attempt starts from the streak Twitch already counts, because it is
+    /// settled by that number going up.
     fn record_streak_event(&mut self, channel_id: u64, broadcast_id: u64, now_ms: i64) -> bool {
         let attempts = &mut self.config.watchpoints.attempts;
         let Some(attempt) = attempts
             .iter_mut()
             .find(|attempt| attempt.channel_id == channel_id)
         else {
+            let row = self.watchpoints.rows.get(&channel_id);
             attempts.push(StreakAttempt {
+                last_value: row.map_or(0, |row| row.value),
+                last_achieved_ms: row
+                    .map(|row| row.achieved_at_ms)
+                    .filter(|achieved| *achieved > 0),
                 channel_id,
                 broadcast_id: Some(broadcast_id),
                 events_in_round: 1,
@@ -791,44 +894,44 @@ impl App {
             return;
         };
         let client = Rc::clone(&self.client);
+        let epoch = self.watchpoints.epoch;
         self.spawn_job(async move {
             let result = fetch_streaks(&client, &access, device_id, session_id).await;
-            JobDone::StreaksFetched(result)
+            JobDone::StreaksFetched(epoch, result)
         });
     }
 
-    fn spawn_heartbeat(&mut self, event: &HeartbeatInput) {
+    fn spawn_heartbeat(&mut self, event: HeartbeatInput) {
         let Some((access, device_id, session_id)) = self.authed_parts() else {
             return;
         };
         let client = Rc::clone(&self.client);
-        let input = HeartbeatInput {
-            channel_id: event.channel_id,
-            login: event.login.clone(),
-            broadcast_id: event.broadcast_id,
-            game: event.game.clone(),
-            game_id: event.game_id,
-            user_id: event.user_id,
-        };
         self.spawn_job(async move {
-            let ok = send_minute_watched(&client, &access, device_id, session_id, &input)
-                .await
-                .inspect_err(|error| {
-                    tracing::info!(
-                        target: "watchpoints",
-                        "heartbeat for {} failed: {error}",
-                        input.login
-                    );
-                })
-                .is_ok();
-            JobDone::HeartbeatDone(input.channel_id.get(), ok)
+            if let Err(error) =
+                send_minute_watched(&client, &access, device_id, session_id, &event).await
+            {
+                tracing::info!(
+                    target: "watchpoints",
+                    "heartbeat for {} failed: {error}",
+                    event.login
+                );
+            }
+            JobDone::HeartbeatDone
         });
     }
 
     /// Applies a streak-list read: refreshes rows and due-ness, settles
-    /// attempts against the stamps (achieved/dead/restarted), persists
-    /// any attempt change, and re-syncs the rows.
-    pub(crate) fn on_streaks_fetched(&mut self, result: Result<StreaksData, String>) {
+    /// attempts against the stamps (achieved/dead/restarted), drops those
+    /// of channels no longer followed, persists any attempt change, and
+    /// re-syncs the rows.
+    pub(crate) fn on_streaks_fetched(
+        &mut self,
+        epoch: Generation,
+        result: Result<StreaksData, String>,
+    ) {
+        if epoch != self.watchpoints.epoch {
+            return;
+        }
         let data = match result {
             Ok(data) => data,
             Err(error) => {
@@ -841,18 +944,9 @@ impl App {
         self.watchpoints.due = data
             .needs_progress
             .iter()
-            .map(|row| row.channel_id)
+            .map(|(channel_id, _)| *channel_id)
             .collect();
-        for row in data.all.iter().chain(&data.needs_progress) {
-            self.watchpoints.rows.insert(
-                row.channel_id,
-                StreakRow {
-                    value: row.value,
-                    suspended: row.suspended,
-                    achieved_at_ms: row.achieved_at_ms,
-                },
-            );
-        }
+        self.watchpoints.rows = data.all.into_iter().chain(data.needs_progress).collect();
         let logins: HashMap<u64, String> = self
             .channels_state
             .by_id
@@ -863,6 +957,15 @@ impl App {
         let mut settled: Vec<u64> = Vec::new();
         let mut achieved_logins: Vec<String> = Vec::new();
         for attempt in &mut self.config.watchpoints.attempts {
+            if !self
+                .config
+                .channels
+                .iter()
+                .any(|channel| channel.id == attempt.channel_id)
+            {
+                settled.push(attempt.channel_id);
+                continue;
+            }
             let Some(row) = self.watchpoints.rows.get(&attempt.channel_id).copied() else {
                 continue;
             };
@@ -929,10 +1032,11 @@ impl App {
             return;
         };
         let client = Rc::clone(&self.client);
+        let epoch = self.watchpoints.epoch;
         self.spawn_job(async move {
             let result =
                 fetch_points_context(&client, &access, device_id, session_id, &login).await;
-            JobDone::PointsContextFetched(channel_id, result)
+            JobDone::PointsContextFetched(epoch, channel_id, result)
         });
     }
 
@@ -940,9 +1044,13 @@ impl App {
     /// enqueues its claim job, and the row re-syncs.
     pub(crate) fn on_points_context_fetched(
         &mut self,
+        epoch: Generation,
         channel_id: u64,
         result: Result<PointsContext, String>,
     ) {
+        if epoch != self.watchpoints.epoch {
+            return;
+        }
         self.watchpoints.context_in_flight.remove(&channel_id);
         let context = match result {
             Ok(context) => context,
@@ -988,10 +1096,11 @@ impl App {
             return;
         };
         let client = Rc::clone(&self.client);
+        let epoch = self.watchpoints.epoch;
         self.spawn_job(async move {
             let result =
                 claim_community_points(&client, &access, device_id, session_id, &claim_id).await;
-            JobDone::ClaimFinished(channel_id, Some(claim_id), result)
+            JobDone::ClaimFinished(epoch, channel_id, claim_id, result)
         });
     }
 
@@ -999,13 +1108,15 @@ impl App {
     /// persisted redeemed, and the outcome logs where the user can see it.
     pub(crate) fn on_claim_finished(
         &mut self,
+        epoch: Generation,
         channel_id: u64,
-        claim_id: Option<String>,
+        claim_id: String,
         result: Result<ClaimOutcome, String>,
     ) {
-        if let Some(claim_id) = &claim_id {
-            self.watchpoints.claim_in_flight.remove(claim_id);
+        if epoch != self.watchpoints.epoch {
+            return;
         }
+        self.watchpoints.claim_in_flight.remove(&claim_id);
         let login = self
             .channels_state
             .by_id
@@ -1014,16 +1125,14 @@ impl App {
         match result {
             Ok(outcome) => {
                 self.set_balance(channel_id, outcome.current);
-                if let Some(claim_id) = claim_id {
-                    let claimed = &mut self.config.watchpoints.claimed;
-                    if !claimed.contains(&claim_id) {
-                        claimed.push(claim_id);
-                        if claimed.len() > 512 {
-                            claimed.drain(..claimed.len() - 512);
-                        }
+                let claimed = &mut self.config.watchpoints.claimed;
+                if !claimed.contains(&claim_id) {
+                    claimed.push(claim_id);
+                    if claimed.len() > 512 {
+                        claimed.drain(..claimed.len() - 512);
                     }
-                    self.queue_save();
                 }
+                self.queue_save();
                 self.watchpoints.claim_channels.remove(&channel_id);
                 self.bus.log(
                     LogLevel::Info,
@@ -1044,28 +1153,27 @@ impl App {
 
     /// A `community-points-user-v1` push: points-earned is ledger and
     /// slot evidence (a `WATCH_STREAK` reason confirms the attempt at
-    /// once), points-spent moves the balance when it carries one, and
+    /// once), points-spent moves the balance, and
     /// claim-available enqueues the claim.
     pub(crate) fn on_points_notification(&mut self, pubsub: &Value) {
-        let kind = str_field(pubsub, &["type"]).unwrap_or_default();
-        let channel_id = num_field(pubsub, &["channel_id", "channelId", "channelID"])
-            .or_else(|| num_field(&pubsub["channel"], &["id"]));
+        let PointsPush {
+            kind,
+            channel_id,
+            balance,
+            reason,
+            claim_id,
+        } = PointsPush::parse(pubsub);
         match kind {
-            "points-earned" => {
-                if let Some(channel_id) = channel_id
-                    && let Some(balance) = num_field(pubsub, &["balance", "currentPoints"])
-                {
+            "points-earned" | "points-spent" => {
+                let Some(channel_id) = channel_id else {
+                    return;
+                };
+                if let Some(balance) = balance {
                     self.set_balance(channel_id, balance);
                 }
-                let reason =
-                    str_field(pubsub, &["reason", "eventType", "event_type"]).unwrap_or_default();
                 if reason.contains("WATCH_STREAK") {
-                    if let Some(channel_id) = channel_id {
-                        self.confirm_attempt(channel_id, "points-earned push");
-                    }
-                } else if let Some(channel_id) = channel_id
-                    && self.config.watchpoints_active
-                {
+                    self.confirm_attempt(channel_id, "points-earned push");
+                } else if reason == "WATCH" && self.config.watchpoints_active {
                     // Slot evidence: the channel is being credited, so
                     // hold its slot from the push rather than the send.
                     let now_ms = crate::time::now_ms();
@@ -1080,12 +1188,9 @@ impl App {
                 }
             }
             "claim-available" => {
-                let claim_id = str_field(pubsub, &["claim_id", "claimId", "id"])
-                    .or_else(|| str_field(&pubsub["claim"], &["id"]))
-                    .map(str::to_owned);
                 if let Some(channel_id) = channel_id {
                     self.watchpoints.claim_channels.insert(channel_id);
-                    self.enqueue_claim(channel_id, claim_id);
+                    self.enqueue_claim(channel_id, claim_id.map(str::to_owned));
                     self.sync_points_detail(channel_id);
                 } else {
                     // No channel named: a context catch-up on every
@@ -1110,32 +1215,40 @@ impl App {
     /// `achieved` confirms the attempt immediately; `streak-recovered`
     /// after a break records the same row.
     pub(crate) fn on_milestones_notification(&mut self, pubsub: &Value) {
-        let event_type = str_field(pubsub, &["event_type", "eventType"]).unwrap_or_default();
-        let Some(channel_id) = num_field(pubsub, &["channel_id", "channelId", "channelID"]) else {
+        let fields = push_fields(pubsub);
+        let event_type = str_field(fields, &["event_type", "eventType"]).unwrap_or_default();
+        if !event_type.contains("achieved") && !event_type.contains("recovered") {
+            return;
+        }
+        let Some(channel_id) = num_field(fields, &["channel_id", "channelId", "channelID"]) else {
             return;
         };
-        let value = as_u32(
-            num_field(pubsub, &["watch_streak_value", "watchStreakValue", "value"])
-                .unwrap_or_default(),
-        );
-        let now_ms = crate::time::now_ms();
+        let value = num_field(fields, &["watch_streak_value", "watchStreakValue", "value"]);
         self.watchpoints.rows.insert(
             channel_id,
             StreakRow {
-                value,
+                value: value.map_or_else(
+                    || {
+                        self.watchpoints
+                            .rows
+                            .get(&channel_id)
+                            .map_or(0, |row| row.value)
+                    },
+                    as_u32,
+                ),
                 suspended: false,
-                achieved_at_ms: now_ms,
+                achieved_at_ms: crate::time::now_ms(),
             },
         );
-        if event_type.contains("achieved") || event_type.contains("recovered") {
-            self.confirm_attempt(channel_id, "viewer-milestones push");
-        }
-        self.sync_points_detail(channel_id);
+        self.confirm_attempt(channel_id, "viewer-milestones push");
     }
 
     /// Settles one channel's attempt as counted: drops it, persists,
-    /// logs, and re-syncs the row. Shared by both push confirmations.
+    /// logs, and re-syncs the row. Shared by both push confirmations. The
+    /// channel stops being due with it, or the next heartbeat would start
+    /// another attempt at the streak it just counted.
     fn confirm_attempt(&mut self, channel_id: u64, source: &str) {
+        self.watchpoints.due.remove(&channel_id);
         let before = self.config.watchpoints.attempts.len();
         self.config
             .watchpoints
@@ -1228,22 +1341,11 @@ impl App {
     /// Sends the registered OAuth subscriptions that have not been sent
     /// on this session yet (auth gate opened).
     pub(crate) async fn subscribe_oauth_pending(&mut self) {
-        let Some(user_id) = self.config.account.as_ref().map(|a| a.user_id) else {
-            return;
-        };
         let pairs: Vec<(crate::utils::NanoId, crate::hermes::Topic)> = self
             .hermes_state
             .sub_ids
             .iter()
-            .filter(|(topic, entry)| {
-                entry.attempt == Generation::default()
-                    && matches!(
-                        topic,
-                        crate::hermes::Topic::CommunityPointsUser(id)
-                            | crate::hermes::Topic::ViewerMilestones(id)
-                            if *id == user_id
-                    )
-            })
+            .filter(|(topic, entry)| topic.is_oauth() && entry.attempt == Generation::default())
             .map(|(topic, entry)| (entry.sub_id, *topic))
             .collect();
         self.subscribe(&pairs).await;
@@ -1330,6 +1432,94 @@ mod tests {
         assert_eq!(att.events_in_round, 1);
         assert_eq!(att.round, 0);
         assert_eq!(att.rest_until_ms, None);
+    }
+
+    #[test]
+    fn only_the_same_broadcast_keeps_an_attempt_resting() {
+        let mut att = attempt(0, 1);
+        att.rest_until_ms = Some(1_000);
+        assert!(resting(&att, NonZeroU64::new(99), 999));
+        assert!(!resting(&att, NonZeroU64::new(99), 1_000));
+        assert!(!resting(&att, NonZeroU64::new(100), 999));
+    }
+
+    /// A persisted hash Twitch dropped, or any other refused query, is a 200.
+    #[test]
+    fn a_refused_query_is_not_an_empty_answer() {
+        let answer = |json: &str| {
+            let value: Value = sonic_rs::from_str(json).expect("json");
+            answer_data("the read", 200, &value).map(|_| ())
+        };
+        assert!(answer(r#"{"data":{"ok":1}}"#).is_ok());
+        assert!(answer(r#"{"data":null}"#).is_err());
+        assert!(answer("null").is_err());
+        let error = answer(r#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#).unwrap_err();
+        assert!(error.contains("PersistedQueryNotFound"), "{error}");
+    }
+
+    #[test]
+    fn a_claim_settles_only_when_the_answer_names_it() {
+        let claim = |json: &str| {
+            let value: Value = sonic_rs::from_str(json).expect("json");
+            parse_claim(&value).map(|outcome| (outcome.earned, outcome.current))
+        };
+        assert_eq!(
+            claim(
+                r#"{"claimCommunityPoints":{"claim":{"id":"c","pointsEarnedTotal":50},
+                    "currentPoints":1050,"error":null}}"#
+            ),
+            Ok((50, 1050))
+        );
+        assert!(claim(r#"{"claimCommunityPoints":null}"#).is_err());
+        assert!(
+            claim(
+                r#"{"claimCommunityPoints":{"claim":null,"currentPoints":0,
+                    "error":{"code":"NOT_FOUND"}}}"#
+            )
+            .is_err()
+        );
+    }
+
+    /// The nested shape is Twitch's, the flat one the mock edge's.
+    #[test]
+    fn points_pushes_parse_nested_and_flat() {
+        let parse = |json: &str, expected: PointsPush<'_>| {
+            let value: Value = sonic_rs::from_str(json).expect("json");
+            assert_eq!(PointsPush::parse(&value), expected, "{json}");
+        };
+        let earned = PointsPush {
+            kind: "points-earned",
+            channel_id: Some(7),
+            balance: Some(1_010),
+            reason: "WATCH",
+            claim_id: None,
+        };
+        parse(
+            r#"{"type":"points-earned","data":{"channel_id":"7",
+                "point_gain":{"channel_id":"7","total_points":10,"reason_code":"WATCH"},
+                "balance":{"channel_id":"7","balance":1010}}}"#,
+            earned,
+        );
+        parse(
+            r#"{"type":"points-earned","reason":"WATCH","channel_id":7,"balance":1010}"#,
+            PointsPush {
+                kind: "points-earned",
+                channel_id: Some(7),
+                balance: Some(1_010),
+                reason: "WATCH",
+                claim_id: None,
+            },
+        );
+        parse(
+            r#"{"type":"claim-available","data":{"claim":{"id":"chest","channel_id":"7"}}}"#,
+            PointsPush {
+                kind: "claim-available",
+                channel_id: Some(7),
+                balance: None,
+                reason: "",
+                claim_id: Some("chest"),
+            },
+        );
     }
 
     #[test]

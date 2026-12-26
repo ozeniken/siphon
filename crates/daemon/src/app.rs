@@ -191,16 +191,21 @@ pub enum JobDone {
     /// for and the picture's content id, if one resolved.
     AccountAvatarResolved(u64, Option<u128>),
     /// A streak-list read finished.
-    StreaksFetched(Result<crate::watchpoints::StreaksData, String>),
-    /// One heartbeat attempt finished (transport only; credit reads
-    /// are authoritative, this just logs failures).
-    HeartbeatDone(u64, bool),
+    StreaksFetched(Generation, Result<crate::watchpoints::StreaksData, String>),
+    /// One heartbeat went out, or failed and logged it. Credit is only ever
+    /// known from a later read, so nothing follows from either.
+    HeartbeatDone,
     /// A points-context catch-up for one channel finished.
-    PointsContextFetched(u64, Result<crate::watchpoints::PointsContext, String>),
+    PointsContextFetched(
+        Generation,
+        u64,
+        Result<crate::watchpoints::PointsContext, String>,
+    ),
     /// A bonus claim finished; the id rides along for the claimed set.
     ClaimFinished(
+        Generation,
         u64,
-        Option<String>,
+        String,
         Result<crate::watchpoints::ClaimOutcome, String>,
     ),
     SaveFinished(Result<(), ConfigError>),
@@ -1200,22 +1205,15 @@ impl App {
             JobDone::AccountAvatarResolved(user_id, avatar) => {
                 self.on_account_avatar_resolved(user_id, avatar);
             }
-            JobDone::StreaksFetched(result) => {
-                self.on_streaks_fetched(result);
+            JobDone::StreaksFetched(epoch, result) => {
+                self.on_streaks_fetched(epoch, result);
             }
-            JobDone::HeartbeatDone(channel_id, ok) => {
-                if !ok {
-                    tracing::info!(
-                        target: "watchpoints",
-                        "heartbeat for channel {channel_id} failed to send"
-                    );
-                }
+            JobDone::HeartbeatDone => {}
+            JobDone::PointsContextFetched(epoch, channel_id, result) => {
+                self.on_points_context_fetched(epoch, channel_id, result);
             }
-            JobDone::PointsContextFetched(channel_id, result) => {
-                self.on_points_context_fetched(channel_id, result);
-            }
-            JobDone::ClaimFinished(channel_id, claim_id, result) => {
-                self.on_claim_finished(channel_id, claim_id, result);
+            JobDone::ClaimFinished(epoch, channel_id, claim_id, result) => {
+                self.on_claim_finished(epoch, channel_id, claim_id, result);
             }
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();
