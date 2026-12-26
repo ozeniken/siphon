@@ -5,49 +5,13 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
 import { startChat } from "./chat.ts";
+import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
 import { notifyPointsEarned, startHermes } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
 // picks the group from the playlist path: landscape must never serve portrait's
 // HEVC bytes. Both shapes are read from one manifest; `groups` selects fMP4.
-
-interface Chunk {
-  index: number;
-  file: string;
-  start_ms: number;
-  duration_ms: number;
-  pdt_ms: number;
-}
-
-interface Live {
-  index: number;
-  file: string;
-  start_ms: number;
-  duration_ms: number;
-  sequence: number;
-  chunk: number;
-}
-
-interface GroupFixture {
-  /** Init segment path, relative to SEGMENTS_DIR. fMP4 only. */
-  init?: string;
-  /** Twitch's closing empty entry: no media, but it declares a second. */
-  eos?: { file: string; start_ms: number; duration_ms: number };
-  /** `#EXT-X-STREAM-INF` attributes for the master, from the capture. */
-  streamInf?: string;
-  live: Live[];
-  chunks: Chunk[];
-}
-
-interface Manifest {
-  source: string;
-  pdt_origin_ms: number;
-  groups?: { landscape: GroupFixture; portrait: GroupFixture };
-  /** Legacy flat TS fixture fields. */
-  live?: Live[];
-  chunks?: Chunk[];
-}
 
 interface Entry {
   /** Assigned when the playlist is emitted: ads shift the live sequence. */
@@ -58,18 +22,17 @@ interface Entry {
   url: string;
   ad: boolean;
   disc: boolean;
-  live?: Live;
+  live?: LiveFixture;
 }
 
 interface DvrGroup {
   index: number;
   start_ms: number;
   duration_ms: number;
-  pdt_ms: number;
   disc: boolean;
   /** Real captured chunk (default), or the live pieces to concatenate. */
   file?: string;
-  pieces?: Live[];
+  pieces?: LiveFixture[];
 }
 
 interface Group {
@@ -82,7 +45,7 @@ interface Group {
   dvrGroups: DvrGroup[];
   streamDuration: number;
   /** Absolute URL paths, not origin-prefixed yet. */
-  livePath(live: Live): string;
+  livePath(live: LiveFixture): string;
   chunkPath(index: number): string;
 }
 
@@ -92,14 +55,13 @@ interface Group {
 const SEGMENTS_DIR =
   process.env.SEGMENTS_DIR ??
   fileURLToPath(new URL("../captures/servermock", import.meta.url));
-const manifest: Manifest = JSON.parse(
+const manifest = JSON.parse(
   await readFile(path.join(SEGMENTS_DIR, "manifest.json"), "utf8"),
-) as Manifest;
+) as TsManifest | Fmp4Manifest;
 
-const FMP4 = manifest.groups !== undefined;
-const fixtures: Record<string, GroupFixture> = FMP4
-  ? (manifest.groups as Record<string, GroupFixture>)
-  : { ts: { live: manifest.live!, chunks: manifest.chunks! } };
+const FMP4 = "groups" in manifest;
+const fixtures: Record<string, GroupFixture> =
+  "groups" in manifest ? manifest.groups : { ts: manifest };
 
 // Wall-clock multiplier for the simulated broadcast. Set SPEED=1 to replay at
 // real time (the daemon's pacer honors it); the default races ahead.
@@ -132,42 +94,29 @@ const CHUNK_SEGS = Math.max(0, Math.floor(envNumber("CHUNK_SEGS") ?? 0));
 const session_id = String(Math.floor(Date.now() * 1000 + Math.random() * 1000));
 
 // Both groups share one simulated timeline in TS mode, so the same generators
-// serve both; only the advertised paths differ. The extra aliases are the
-// per-variant URLs the daemon derives from STABLE-VARIANT-ID when it walks the
-// master playlist (`chunked` is the debug landscape id). In fMP4 mode each
-// alias maps to its group's own init and fragment bytes.
-const LIVE_PATHS = new Set([
-  "/index.m3u8",
-  "/chunked.m3u8",
-  "/portrait.m3u8",
-  "/1080p60-portrait.m3u8",
-]);
-const DVR_PATHS = new Set([
-  "/index-dvr.m3u8",
-  "/chunked-dvr.m3u8",
-  "/portrait-dvr.m3u8",
-  "/1080p60-portrait-dvr.m3u8",
-]);
+// serve both; only the advertised paths differ. In fMP4 mode each path maps to
+// its group's own init and fragment bytes.
+const LIVE_PATHS = ["/index.m3u8", "/portrait.m3u8"];
+const DVR_PATHS = ["/index-dvr.m3u8", "/portrait-dvr.m3u8"];
 
 function basename(file: string): string {
   return file.slice(file.lastIndexOf("/") + 1);
-}
-
-function pad(n: number, width: number): string {
-  return String(n).padStart(width, "0");
 }
 
 function iso(date_ms: number): string {
   return new Date(date_ms).toISOString();
 }
 
-function currentContentMs(spark_time_ms: number): number {
-  const now = Date.now();
-  const sim_now = spark_time_ms + (now - spark_time_ms) * SPEED;
-  return Math.min(sim_now - spark_time_ms, streamDuration);
+/** Simulated time since the broadcast started; keeps running after it ends. */
+function simulatedMs(spark_time_ms: number): number {
+  return (Date.now() - spark_time_ms) * SPEED;
 }
 
-function segmentComplete(segment: Live, content_now: number): boolean {
+function currentContentMs(spark_time_ms: number): number {
+  return Math.min(simulatedMs(spark_time_ms), streamDuration);
+}
+
+function segmentComplete(segment: LiveFixture, content_now: number): boolean {
   return content_now >= segment.start_ms + segment.duration_ms;
 }
 
@@ -196,7 +145,6 @@ function buildDvrGroups(fixture: GroupFixture): DvrGroup[] {
         index: groups.length,
         start_ms: pieces[0].start_ms,
         duration_ms: last.start_ms + last.duration_ms - pieces[0].start_ms,
-        pdt_ms: fixture.chunks[pieces[0].chunk]?.pdt_ms ?? manifest.pdt_origin_ms,
         disc: false,
         pieces,
       });
@@ -209,7 +157,6 @@ function buildDvrGroups(fixture: GroupFixture): DvrGroup[] {
     index: chunk.index,
     start_ms: chunk.start_ms,
     duration_ms: chunk.duration_ms,
-    pdt_ms: chunk.pdt_ms,
     disc: false,
     file: chunk.file,
   }));
@@ -219,14 +166,14 @@ function buildDvrGroups(fixture: GroupFixture): DvrGroup[] {
 
 const groups: Record<string, Group> = {};
 /** URL path -> emitted section, shared by the request router. */
-const liveByPath = new Map<string, { group: Group; live: Live }>();
+const liveByPath = new Map<string, { group: Group; live: LiveFixture }>();
 const chunkByPath = new Map<string, { group: Group; dvr: DvrGroup }>();
 const initByPath = new Map<string, Group>();
 const eosByPath = new Map<string, Group>();
 
 function makeGroup(name: string, fixture: GroupFixture): Group {
   const base = FMP4 ? `/${name}` : "";
-  const livePath = (live: Live): string =>
+  const livePath = (live: LiveFixture): string =>
     FMP4 ? `${base}/live/${pad(live.index, 6)}.m4s` : `/${basename(live.file)}`;
   const chunkPath = (index: number): string =>
     FMP4 ? `${base}/chunks/${pad(index, 3)}.m4s` : `/dvr/${index}.ts`;
@@ -469,8 +416,10 @@ function generateDvrPlaylist(
   // Only advertise groups that have fully landed (plus DVR_LAG_MS of extra
   // simulated publish delay). The in-progress group is the DVR/live edge;
   // that is what gives the DVR playlist its natural ~0-10s lag.
+  // The clock is the uncapped one, or the last groups would never clear the lag.
+  const published_ms = simulatedMs(spark_time_ms) - DVR_LAG_MS;
   const available_groups = group.dvrGroups.filter(
-    (group) => group.start_ms + group.duration_ms + DVR_LAG_MS <= content_now,
+    (group) => group.start_ms + group.duration_ms <= published_ms,
   );
   const target_duration = Math.max(
     12,
@@ -504,7 +453,7 @@ function generateDvrPlaylist(
 ${origin}${group.chunkPath(dvr.index)}`;
   }
 
-  if (content_now >= group.streamDuration) {
+  if (available_groups.length === group.dvrGroups.length) {
     m3u8 += `
 #EXT-X-ENDLIST
 `;
@@ -536,7 +485,7 @@ const TS_PACKET_SIZE = 188;
 function streamPrefetchSegment(
   res: ServerResponse,
   bytes: Buffer,
-  segment: Live,
+  segment: LiveFixture,
   spark_time_ms: number,
 ): void {
   res.setHeader("content-type", "video/mp2t");
@@ -545,19 +494,17 @@ function streamPrefetchSegment(
   res.flushHeaders();
 
   const total = bytes.length;
-  const segment_start_ms = spark_time_ms + segment.start_ms;
   let sent = 0;
   let closed = false;
 
-  const timer = setInterval(() => {
+  const pump = (): void => {
     if (closed || res.destroyed) {
       return;
     }
 
-    const sim_now = spark_time_ms + (Date.now() - spark_time_ms) * SPEED;
     const fraction = Math.max(
       0,
-      Math.min(1, (sim_now - segment_start_ms) / segment.duration_ms),
+      Math.min(1, (simulatedMs(spark_time_ms) - segment.start_ms) / segment.duration_ms),
     );
 
     const target =
@@ -578,7 +525,8 @@ function streamPrefetchSegment(
       clearInterval(timer);
       res.end();
     }
-  }, 10);
+  };
+  const timer = setInterval(pump, 10);
 
   res.on("close", () => {
     closed = true;
@@ -587,16 +535,7 @@ function streamPrefetchSegment(
 
   // Do not wait for the first timer tick when the segment is already partly
   // produced.
-  const sim_now = spark_time_ms + (Date.now() - spark_time_ms) * SPEED;
-  const fraction = Math.max(
-    0,
-    Math.min(1, (sim_now - segment_start_ms) / segment.duration_ms),
-  );
-  const target = Math.floor((total * fraction) / TS_PACKET_SIZE) * TS_PACKET_SIZE;
-  if (target > 0) {
-    res.write(bytes.subarray(0, target));
-    sent = target;
-  }
+  pump();
 }
 
 function playlist(res: ServerResponse, body: string): void {
@@ -607,15 +546,11 @@ function playlist(res: ServerResponse, body: string): void {
 }
 
 /**
- * A two-group live master, for exercising dual-format resolution. Twitch uses
- * absolute CDN URLs here; the daemon's live-master parser also ignores lines
- * that do not start with `http`, so relative paths would drop both variants.
- */
-/**
  * The multivariant playlist, built from the groups this fixture set actually
  * has: a set captured from one variant is a one-entry master, not a two-entry
  * one that points at a 404. The attributes come from the capture's own master
- * when it had one.
+ * when it had one. The URLs are absolute, as Twitch's are: the daemon's parser
+ * ignores lines that do not start with `http`.
  */
 function masterPlaylist(origin: string): string {
   let body = "#EXTM3U\n#EXT-X-VERSION:6\n";
@@ -719,10 +654,6 @@ function mockUserFor(channel: MockChannel, origin: string) {
   };
 }
 
-function mockUser(origin: string) {
-  return mockUserFor(MOCK_PRIMARY, origin);
-}
-
 /** TV device-flow login, modeled for the offline dev loop. The mode picks
  * the token endpoint's answer: `approve` (default) pends twice then issues
  * tokens, `deny`/`expire` fail the attempt, `pending` never approves. */
@@ -798,7 +729,7 @@ function oauthValidate(req: import("node:http").IncomingMessage, res: import("no
 }
 
 /** Mock points ledger: SendEvents heartbeats credit +10 each, a streak
- * counts at 4 events on the mock channel, the bonus chest opens at 3
+ * counts at 4 events on its channel, the bonus chest opens at 3
  * events and pays +50 once. Deliberately simpler than Twitch's slot
  * gate — the mock proves the daemon's loop, not Twitch's rules. */
 let mockBalance = 1000;
@@ -811,12 +742,17 @@ function totalMinuteWatched(): number {
   return total;
 }
 
-function mockStreakRow(counted: boolean) {
+function streakCounted(channel: MockChannel): boolean {
+  return (minuteWatchedByChannel.get(channel.id) ?? 0) >= 4;
+}
+
+function mockStreakRow(channel: MockChannel) {
+  const counted = streakCounted(channel);
   return {
     channel: {
-      id: MOCK_CHANNEL_ID,
-      owner: { login: MOCK_LOGIN },
-      stream: { id: MOCK_BROADCAST_ID, createdAt: new Date(Date.now() - 60_000).toISOString() },
+      id: channel.id,
+      owner: { login: channel.login },
+      stream: { id: channel.broadcastId, createdAt: new Date(Date.now() - 60_000).toISOString() },
     },
     value: counted ? 1 : 0,
     achievedAt: counted ? new Date().toISOString() : null,
@@ -859,7 +795,7 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "UsersByIds": {
       const ids = (variables?.ids ?? []) as string[];
       const account = {
-        ...mockUser(origin),
+        ...mockUserFor(MOCK_PRIMARY, origin),
         id: "424242",
         login: "mockuser",
         displayName: "Mock User",
@@ -879,10 +815,11 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
       return { data: { sendSpadeEvents: { statusCode: 204 } } };
     }
     case "BatchGetWatchStreaks": {
-      const counted = (minuteWatchedByChannel.get(MOCK_CHANNEL_ID) ?? 0) >= 4;
-      const row = mockStreakRow(counted);
-      const rows = variables?.filter === "NEEDS_PROGRESS" ? (counted ? [] : [row]) : [row];
-      return { data: { batchGetWatchStreaks: rows } };
+      const channels =
+        variables?.filter === "NEEDS_PROGRESS"
+          ? MOCK_USERS.filter((channel) => !streakCounted(channel))
+          : MOCK_USERS;
+      return { data: { batchGetWatchStreaks: channels.map(mockStreakRow) } };
     }
     case "ChannelPointsContext": {
       const availableClaim =
@@ -930,7 +867,7 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
           },
         },
       };
-    // The archive routes are not modeled; the recorder promotes live.
+    // The archive routes are not modeled; the daemon uses the mock's DVR paths.
     default:
       return { data: null };
   }

@@ -1,6 +1,6 @@
 //! Every tunable and architectural constant, in one place.
 //!
-//! Format-local values (`INDEX_MAGIC`, `INDEX_VERSION`) stay in `disk.rs` because
+//! Format-local values (`INDEX_MAGIC`, `INDEX_VERSION`) stay in `disk/index.rs` because
 //! they describe the on-disk format, which mirrors `index.hexpat`.
 
 // The endpoint accessors read their `OnceLock` in a dev build, so they cannot be
@@ -51,30 +51,19 @@ pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 /// client, not an OAuth device client — the device endpoint answers
 /// `invalid client` for it.) See `notes/points-and-drops.md` (Auth).
 pub const TV_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
-/// No client secret: this is a public-client device flow. The token
-/// endpoint accepts polls/refreshes carrying the miner-style session
-/// headers (`Client-ID`, `X-Device-Id`, a browser UA — see `auth.rs`),
-/// probed live 2026-12-14 (`authorization_pending`, no secret demanded).
-/// An early scopeless curl probe drew a transient `missing client
-/// secret` for that one code; it does not reproduce.
 /// Scopes the TV enrollment requests: the set a working TV token was
 /// issued with (measured), space-delimited for the device endpoint.
 pub const TV_SCOPES: &str = "channel_read chat:edit chat:read user_blocks_edit user_blocks_read user_follows_edit user_read";
 pub const TWITCH_DEVICE_ENDPOINT: &str = "https://id.twitch.tv/oauth2/device";
+/// Takes no client secret: this is a public-client device flow. Polls and
+/// refreshes carry the session headers in `auth.rs` instead.
 pub const TWITCH_TOKEN_ENDPOINT: &str = "https://id.twitch.tv/oauth2/token";
-
-// `--debug <base>` replays the mock edge instead of Twitch. Dev builds only: a
-// release binary has no such mode, and the addresses are the flag's, not these.
-// Only the names the mock pretends to serve live here.
 
 /// Admin connections the app loop may have queued before the listener drops
 /// one. A connection that cannot be served promptly is better refused than
 /// queued; the listener logs and drops on overflow.
 pub const ACCEPT_QUEUE: usize = 64;
 
-/// The mock's segments were captured from this channel.
-#[cfg(debug_assertions)]
-pub const DEBUG_CHANNEL_TITLE: &str = "sunnys";
 /// The variants the debug channel pretends the mock offers. `test` keeps them
 /// for the release-profile test binary.
 #[cfg(any(test, debug_assertions))]
@@ -107,26 +96,21 @@ pub const ARENA_BYTES: usize = SLOTS_PER_ARENA * SLOT_SIZE;
 /// Slots one spool — one segment — may hold.
 ///
 /// Twitch caps a source at 8 Mbps, so a 10 s DVR segment is ~10.6 MB and these 64
-/// slots are 12.3 MB: room for a spike, but small enough that one lagging consumer
-/// cannot pin the pool. Arenas themselves are allocated on demand with no cap, so
-/// this is the only way a spool write fails.
+/// slots are 12.3 MB: room for a spike, but small enough that one segment cannot
+/// pin the pool. It is a size limit, not a window: a segment past it fails.
+/// Arenas themselves are allocated on demand with no cap.
 pub const SEGMENT_SLOTS_MAX: usize = 64;
 
 /// Slots one DVR chunk spool may hold.
 ///
-/// A 12 Mbps source makes a 10 s DVR chunk ~15 MB, which does not fit the live
-/// cap. The disk output gives these spools their own arena, so this cap only
-/// bounds one chunk and never competes with live segments.
-pub const DVR_SLOTS_MAX: usize = 96;
+/// A chunk is up to ~12 s, so 192 slots (37 MB) hold a 24 Mbps source, twice the
+/// highest bitrate Twitch serves; a chunk that does not fit is a hole in the
+/// archive. These spools have their own arena, so this never competes with live
+/// segments.
+pub const DVR_SLOTS_MAX: usize = 192;
 
 /// Attempts per segment before giving up.
 pub const DOWNLOAD_RETRIES: u32 = 4;
-
-/// How long a downloader waits for a lagging consumer to release slots.
-pub const ARENA_BACKOFF: Duration = Duration::from_millis(50);
-
-/// Consecutive slot-arena waits before the segment is abandoned.
-pub const ARENA_RETRIES: u32 = 40;
 
 /// Per resolved address.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -173,29 +157,27 @@ pub const MAX_JSON: usize = 256 * 1024;
 /// Cap on one downloaded installer.
 pub const MAX_UPDATE: usize = 64 * 1024 * 1024;
 
-/// Endpoint overrides, set once at startup from `--debug <base>`. Dev builds
-/// only: a release binary has no such flag, so the statics are not there and
-/// the accessors below are their Twitch constants.
+/// The mock edge `--debug <base>` replays instead of Twitch, set once at
+/// startup. Dev builds only: a release binary has no such flag and no such
+/// state, and the accessors below are their Twitch constants.
 #[cfg(debug_assertions)]
-static GQL_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static EDGE: std::sync::OnceLock<Edge> = std::sync::OnceLock::new();
+
 #[cfg(debug_assertions)]
-static HLS_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-#[cfg(debug_assertions)]
-static PUBLIC_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-#[cfg(debug_assertions)]
-static DEVICE_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-#[cfg(debug_assertions)]
-static TOKEN_ENDPOINT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-#[cfg(debug_assertions)]
-static MOCK_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+struct Edge {
+    base: String,
+    gql: String,
+    hls: String,
+    validate: String,
+    device: String,
+    token: String,
+}
 
 #[must_use]
 pub fn gql_endpoint() -> &'static str {
     #[cfg(debug_assertions)]
-    {
-        if let Some(endpoint) = GQL_ENDPOINT.get() {
-            return endpoint;
-        }
+    if let Some(edge) = EDGE.get() {
+        return &edge.gql;
     }
     TWITCH_GQL_ENDPOINT
 }
@@ -203,10 +185,8 @@ pub fn gql_endpoint() -> &'static str {
 #[must_use]
 pub fn hls_base() -> &'static str {
     #[cfg(debug_assertions)]
-    {
-        if let Some(base) = HLS_BASE.get() {
-            return base;
-        }
+    if let Some(edge) = EDGE.get() {
+        return &edge.hls;
     }
     TWITCH_HLS_BASE
 }
@@ -214,10 +194,8 @@ pub fn hls_base() -> &'static str {
 #[must_use]
 pub fn public_endpoint() -> &'static str {
     #[cfg(debug_assertions)]
-    {
-        if let Some(endpoint) = PUBLIC_ENDPOINT.get() {
-            return endpoint;
-        }
+    if let Some(edge) = EDGE.get() {
+        return &edge.validate;
     }
     TWITCH_OAUTH_ENDPOINT
 }
@@ -225,10 +203,8 @@ pub fn public_endpoint() -> &'static str {
 #[must_use]
 pub fn device_endpoint() -> &'static str {
     #[cfg(debug_assertions)]
-    {
-        if let Some(endpoint) = DEVICE_ENDPOINT.get() {
-            return endpoint;
-        }
+    if let Some(edge) = EDGE.get() {
+        return &edge.device;
     }
     TWITCH_DEVICE_ENDPOINT
 }
@@ -236,39 +212,36 @@ pub fn device_endpoint() -> &'static str {
 #[must_use]
 pub fn token_endpoint() -> &'static str {
     #[cfg(debug_assertions)]
-    {
-        if let Some(endpoint) = TOKEN_ENDPOINT.get() {
-            return endpoint;
-        }
+    if let Some(edge) = EDGE.get() {
+        return &edge.token;
     }
     TWITCH_TOKEN_ENDPOINT
 }
 
 /// The base `--debug` named, for the paths that are not one endpoint: the mock's
-/// playlists and the archive route the registry recognizes. `None` when this
-/// build has no `--debug` or the flag was not given.
+/// playlists and the archive route the registry recognizes. `None` when the flag
+/// was not given.
 #[cfg(debug_assertions)]
 #[must_use]
 pub fn mock_base() -> Option<&'static str> {
-    MOCK_BASE.get().map(String::as_str)
+    EDGE.get().map(|edge| edge.base.as_str())
 }
 
-/// Points GQL, usher and OAuth at `base`. Called once, from `main`, and
-/// compiled into dev builds only. Hermes is not derived from it: the mock's
-/// socket is on its own port, so `SIPHON_HERMES_URL` names that.
+/// Points GQL, usher and OAuth at `base`. Called once, from `main`. Hermes is
+/// not derived from it: the mock's socket is on its own port, so
+/// `SIPHON_HERMES_URL` names that.
 #[cfg(debug_assertions)]
 pub fn use_edge(base: &str) {
     let base = base.trim_end_matches('/');
-    let _ = MOCK_BASE.set(base.to_owned());
-    let _ = GQL_ENDPOINT.set(format!("{base}/gql"));
-    let _ = HLS_BASE.set(format!("{base}/api/v2/channel/hls"));
-    let _ = PUBLIC_ENDPOINT.set(format!("{base}/oauth2/validate"));
-    let _ = DEVICE_ENDPOINT.set(format!("{base}/oauth2/device"));
-    let _ = TOKEN_ENDPOINT.set(format!("{base}/oauth2/token"));
+    let _ = EDGE.set(Edge {
+        base: base.to_owned(),
+        gql: format!("{base}/gql"),
+        hls: format!("{base}/api/v2/channel/hls"),
+        validate: format!("{base}/oauth2/validate"),
+        device: format!("{base}/oauth2/device"),
+        token: format!("{base}/oauth2/token"),
+    });
 }
-
-/// Segments kept per pipeline for `ListSegments` and the UI ring.
-pub const SEGMENT_RING: usize = 64;
 
 /// Event-log lines a snapshot carries.
 pub const LOG_CAP: usize = 512;
@@ -281,11 +254,22 @@ pub const EDGE_CATCHUP_POLL: Duration = Duration::from_millis(100);
 /// Scheduler restart backoff after a failed poll.
 pub const SCHEDULER_BACKOFF_MIN: Duration = Duration::from_millis(200);
 pub const SCHEDULER_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// How long a playlist may keep answering 403/404/410 before the broadcast
+/// counts as over. Long enough to ride out an edge that briefly lost it.
+pub const PLAYLIST_GONE_AFTER: Duration = Duration::from_secs(30);
+
+/// How long after its playlist ended a broadcast that the master still names is
+/// taken for the old one. Longer than a recording goes on asking.
+pub const BROADCAST_ENDED_FOR: Duration = Duration::from_secs(90);
+/// How often, and how many times, a recording asks again for a channel whose
+/// master is not ready: it names the broadcast that ended, or has no video yet.
+pub const RESOLVE_RETRY: Duration = Duration::from_secs(5);
+pub const RESOLVE_ATTEMPTS: u32 = 12;
 
 /// How long a Hermes connection may take to say `welcome`.
 pub const HERMES_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 /// Missed keepalives before the socket is considered dead.
-pub const HERMES_KEEPALIVE_MISSES: u64 = 2;
+pub const HERMES_KEEPALIVE_MISSES: u32 = 2;
 /// Longest reconnect backoff.
 pub const HERMES_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(15);
 /// How long a connection must stay up before a later failure resets the
@@ -318,6 +302,8 @@ pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// Update check cadence, request timeout and the release feed.
 pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(6);
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long the installer's body may take to download.
+pub const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(15);
 pub const RELEASES_URL: &str = "https://api.github.com/repos/ozeniken/siphon/releases/latest";
 
 /// How often the QUIC verifier's trust snapshot is re-read from `peers.json`

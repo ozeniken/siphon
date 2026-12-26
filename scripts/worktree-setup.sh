@@ -26,17 +26,12 @@ shopt -s inherit_errexit || {
 	exit 1
 }
 
-base=${OPENCODE_WORKTREE_BASE:?run from the worktree startup step}
-new=${OPENCODE_WORKTREE_PATH:?run from the worktree startup step}
+base=${OPENCODE_WORKTREE_BASE:?set it to the main checkout}
+new=${OPENCODE_WORKTREE_PATH:?set it to the new worktree}
 
-for path in captures; do
-	src="$base/$path"
-	dst="$new/$path"
-
-	[ -d "$src" ] || continue
-	[ -e "$dst" ] && continue
-
-	mkdir -p "$(dirname "$dst")"
+src="$base/captures"
+dst="$new/captures"
+if [ -d "$src" ] && [ ! -e "$dst" ]; then
 	case "$(uname -s)" in
 		Linux) cp -a --reflink=auto "$src" "$dst" ;;
 		*)
@@ -46,6 +41,6 @@ for path in captures; do
 			}
 			;;
 	esac
-done
+fi
 
 pnpm -C "$new/servermock" install

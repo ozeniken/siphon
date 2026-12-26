@@ -39,7 +39,7 @@ pub struct Bus {
     logs: RefCell<VecDeque<LogEntry>>,
     next_log: Cell<u64>,
     /// Wakes the loop when an update lands.
-    wake: RefCell<Rc<ConsumerWake>>,
+    wake: Rc<ConsumerWake>,
 }
 
 impl Bus {
@@ -50,14 +50,8 @@ impl Bus {
             pending: RefCell::new(Coalescer::default()),
             logs: RefCell::new(VecDeque::with_capacity(LOG_CAP)),
             next_log: Cell::new(1),
-            wake: RefCell::new(ConsumerWake::new()),
+            wake: ConsumerWake::new(),
         })
-    }
-
-    /// Current revision a snapshot should carry.
-    #[must_use]
-    pub const fn revision(&self) -> u64 {
-        self.revision.get()
     }
 
     /// Appends one event with no stream identity.
@@ -112,7 +106,7 @@ impl Bus {
         self.pending
             .borrow_mut()
             .push(Broadcast { revision, update });
-        self.wake.borrow().wake();
+        self.wake.wake();
     }
 
     /// Takes everything queued since the last drain, oldest revision first.
@@ -132,7 +126,7 @@ impl Bus {
             if self.has_pending() {
                 return Poll::Ready(());
             }
-            self.wake.borrow().park(context);
+            self.wake.park(context);
             if self.has_pending() {
                 Poll::Ready(())
             } else {
@@ -159,8 +153,6 @@ enum Key {
     Pending,
     Channel(u64),
     Pipeline(u64, Option<QualityRef>),
-    Arena,
-    Downloader,
     Error,
     Update,
     ChatMessage(u64, String),
@@ -184,8 +176,6 @@ impl Key {
                 pipeline.key.quality.clone(),
             )),
             Update::PipelineRemove(key) => Some(Self::Pipeline(key.channel, key.quality.clone())),
-            Update::Arena(_) => Some(Self::Arena),
-            Update::Downloader(_) => Some(Self::Downloader),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
             Update::ChatMessage(message) => {
@@ -195,14 +185,12 @@ impl Key {
             Update::ChatPrediction { channel, .. } => Some(Self::ChatPrediction(*channel)),
             Update::ChatPoll { channel, .. } => Some(Self::ChatPoll(*channel)),
             Update::ChatRoomState { channel, .. } => Some(Self::ChatRoom(*channel)),
-            // The segment ring, the event log and stream events are
-            // append-only; coalescing would lose entries, and for a stream
-            // event the transition *is* the value. Lanes are per connection and
-            // written straight to the owning connection's outbound queue, so
-            // they never reach the bus at all; naming them here means a future
+            // The event log and stream events are append-only; coalescing would lose
+            // entries, and for a stream event the transition *is* the value. Lanes are per
+            // connection and written straight to the owning connection's outbound queue,
+            // so they never reach the bus at all; naming them here means a future
             // publisher cannot coalesce one connection's row with another's.
-            Update::Segment { .. }
-            | Update::Log(_)
+            Update::Log(_)
             | Update::StreamEvent(_)
             | Update::Lane(_)
             | Update::ChatNotice { .. }
@@ -280,7 +268,6 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
-            own: false,
             source: None,
         };
         let bus = Bus::new();
@@ -353,14 +340,5 @@ mod tests {
         let pending = bus.take_pending();
         assert_eq!(pending.len(), 2);
         assert!(!bus.has_pending());
-    }
-
-    #[test]
-    fn revisions_are_monotonic_across_drains() {
-        let bus = Bus::new();
-        bus.publish(Update::Conn(ConnHealth::Connected));
-        assert_eq!(bus.take_pending()[0].revision, 1);
-        bus.publish(Update::Conn(ConnHealth::Connecting));
-        assert_eq!(bus.take_pending()[0].revision, 2);
     }
 }
