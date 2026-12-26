@@ -50,10 +50,8 @@ a separate snapshot-only structure.
   `title`, `record` (the persisted
   preference, mirrored from config), `stopped: Option<NonZeroU64>` (the broadcast
   id the user stopped) and lazily fetched `data: Option<Rc<ChannelData>>`.
-- `streams: HashMap<StreamId, Rc<StreamRuntime>>` — `StreamId` is
-  `(channel id, quality)`. The wire `StreamKey` carries the same pair; the login
-  is a display field on the runtime, and `ChannelUri` (what an RTSP request
-  names) is the only place a channel is addressed by login.
+- `streams: Vec<Rc<StreamRuntime>>` — oldest first, looked up by `(channel id,
+  quality)` and, when the key names it, the broadcast.
 - Deleted: `monitors`, `once`, `suppressed`, `max_streams`, `ensure_capacity`,
   the capacity eviction, the `debug` flag.
 - `set_record(login, bool)` is the whole monitor concept: the bool is the intent.
@@ -62,16 +60,14 @@ a separate snapshot-only structure.
   writes the current broadcast id into `stopped`; a restream has a new id, so it
   is not suppressed.
 - The registry is a field of the loop's `App`, not an `Rc` it hands around, so
-  it cannot clone itself into a task. What has to happen after the call returns
-  — resolving a channel for `monitor_live`/`record_once`/`restart_pipeline`, and
-  a recorder that ended — is a `registry::Job` queued on the loop's existing job
-  channel; the loop applies it. There is no `watch_finished` task and no
-  finished-recordings channel any more: the disk watcher queues the job itself.
-- The gate (one async mutex per key) is keyed by the `(login, quality)` pair
-  itself: resolution is rare, so the owned key beats a hash that could collide
-  two resolutions into one another.
-- `StreamRuntime.recording` is `RefCell<Option<Recorder { disk, metrics }>>`, so
-  "recording but no metrics" is unrepresentable.
+  a task cannot hold it. What a task finds out (a resolved channel, a playlist or
+  a recorder that ended) is a `registry::Job` queued on the loop's existing job
+  channel; the loop applies it.
+- Opening a lane and seeking are split the same way. Resolving the channel and
+  reading the archive for a keyframe run in a task; `JobDone::Lane` brings the
+  answer back with the connection's id and the request's, and the loop finishes
+  the request then. What the client asks of the same lane meanwhile waits in
+  `Conn::lane_work`; a close, or a client that leaves, ends the work.
 
 ### Scheduler
 
@@ -85,8 +81,10 @@ open, so a later viewer resumes it without respawning.
 
 No 1-second tick. The loop computes the nearest deadline — Hermes welcome /
 keepalive, reconnect, update check, telemetry flush — and sleeps exactly that
-long. Telemetry is still needed only while a UI is connected, so it is a deadline
-armed at 1 Hz only then.
+long. Due deadlines are kept on every pass, whichever event won it: a loop that
+always has another event ready would otherwise never reach its timer. Telemetry
+is still needed only while a UI is connected, so it is a deadline armed at 1 Hz
+only then.
 
 The Hermes socket read is **cancel-safe**. The loop drops `next_text()` whenever
 another branch wins, so the in-flight transport read lives in the `WsStream` and
@@ -99,12 +97,13 @@ ERR002, SUB006) stay Pending so that deadline replays the socket, SUB004 adopts
 the surviving subscription id instead of dropping its notifications, and the
 rest are marked Rejected and surfaced. HTTP reads keep `IO_TIMEOUT`; the
 upgraded WebSocket clears it and
-relies on the two-keepalive deadline above. The one-shot `record` welcome wait
-arms its own 10 s timeout, since it has no loop ticking.
+relies on the two-keepalive deadline above. `record` waits for a channel with no
+loop ticking, so it arms the same limits itself, reconnects with the same backoff,
+and asks GQL once per subscription for a broadcast that started in between.
 
 ### Constants
 
-Tunables live in `constants.rs`: segment ring, RPC backlog cap, log cap,
+Tunables live in `constants.rs`: RPC backlog cap, log cap,
 notification cap, edge poll bounds, scheduler backoff, Hermes liveness, update
 cadence. Format-local values (TS packet size, NAL types, index magic) stay in
 their modules.

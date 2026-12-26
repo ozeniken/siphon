@@ -269,7 +269,6 @@ pub struct ChatMsg {
     pub bits: Option<u32>,
     pub first_msg: bool,
     pub deleted: bool,
-    pub own: bool,
     pub source: Option<SharedSource>,
 }
 
@@ -337,7 +336,6 @@ impl ChatMsg {
             bits: self.bits,
             first_msg: self.first_msg,
             deleted: self.deleted,
-            own: self.own,
             source: self.source.clone(),
         }
     }
@@ -1389,7 +1387,7 @@ impl App {
             ),
             _ => (text.to_owned(), ChatKind::Normal, text.to_owned()),
         };
-        let nonce = self.rng.nano_id().to_string();
+        let nonce = crate::utils::NanoId::random().to_string();
         let line = build_send_line(&nonce, &login, &body, reply_to);
         let own = ChatMsg {
             id: format!("local:{nonce}"),
@@ -1409,7 +1407,6 @@ impl App {
             bits: None,
             first_msg: false,
             deleted: false,
-            own: true,
             source: None,
         };
         // Kick third-party image downloads for the codes in this message so
@@ -1541,15 +1538,11 @@ impl App {
                     && let Some(pinned) = room.pinned.as_mut()
                     && pinned.pin_id == pin_id
                 {
-                    let updated = epoch_ms(&data["updated_at"]);
                     let ends = epoch_ms(&data["ends_at"]);
-                    if let Some(updated) = updated {
-                        pinned.updated_at_ms = updated;
-                    }
                     if let Some(ends) = ends {
                         pinned.ends_at_ms = Some(ends);
                     }
-                    updated.is_some() || ends.is_some()
+                    ends.is_some()
                 } else {
                     false
                 };
@@ -1979,7 +1972,11 @@ impl App {
                 "that prediction is not accepting bets".to_owned(),
             ));
         }
-        let transaction_id = format!("{}-{}", self.rng.nano_id(), self.rng.nano_id());
+        let transaction_id = format!(
+            "{}-{}",
+            crate::utils::NanoId::random(),
+            crate::utils::NanoId::random()
+        );
         let query = format!(
             "mutation {{ makePrediction(input: {{eventID: {}, outcomeID: {}, points: {points}, transactionID: {}}}) {{ __typename error }} }}",
             gql_quote(prediction_id),
@@ -2864,7 +2861,6 @@ impl App {
             twitch.sort_by_key(|(start, _, _)| *start);
         }
         let sender = Self::irc_sender(line);
-        let own = sender.id != 0 && sender.id == self.chat.account_id;
         let reply = line.tag("reply-parent-msg-id").map(|parent_id| {
             let (sender_login, sender_display_name, body) = self
                 .chat
@@ -2926,7 +2922,6 @@ impl App {
             bits: line.tag("bits").and_then(|raw| raw.parse().ok()),
             first_msg: line.tag("first-msg") == Some("1"),
             deleted: false,
-            own,
             source,
         };
         for (_, _, emote_id) in &twitch {
@@ -3085,7 +3080,6 @@ impl App {
             bits: None,
             first_msg: false,
             deleted: false,
-            own: false,
             source: None,
         };
         let id = msg.id.clone();
@@ -3290,7 +3284,6 @@ fn pinned_from_hermes(data: &sonic_rs::Value, channel: u64) -> Option<PinnedChat
         &message["sender"],
         hermes_badges(&message["sender"]["badges"]),
     );
-    let own = false;
     let msg = ChatMsg {
         id: message["id"].as_str()?.to_owned(),
         sender,
@@ -3302,13 +3295,8 @@ fn pinned_from_hermes(data: &sonic_rs::Value, channel: u64) -> Option<PinnedChat
         bits: None,
         first_msg: false,
         deleted: false,
-        own,
         source: None,
     };
-    // The pin's timestamps ride on the message object in this payload.
-    let starts = epoch_ms(&message["starts_at"])
-        .or_else(|| epoch_ms(&data["starts_at"]))
-        .unwrap_or(0);
     Some(PinnedChatView {
         pin_id: data["id"].as_str()?.to_owned(),
         message: msg.view(
@@ -3319,19 +3307,11 @@ fn pinned_from_hermes(data: &sonic_rs::Value, channel: u64) -> Option<PinnedChat
             None,
             false,
         ),
-        pinned_by_login: data["pinned_by"]["login"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
         pinned_by_display_name: data["pinned_by"]["display_name"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
-        starts_at_ms: starts,
         ends_at_ms: epoch_ms(&message["ends_at"]).or_else(|| epoch_ms(&data["ends_at"])),
-        updated_at_ms: epoch_ms(&message["updated_at"])
-            .or_else(|| epoch_ms(&data["updated_at"]))
-            .unwrap_or(starts),
     })
 }
 
@@ -3411,7 +3391,6 @@ fn history_msg(message: &sonic_rs::Value) -> Option<ChatMsg> {
         bits: None,
         first_msg: false,
         deleted: false,
-        own: false,
         source: None,
     })
 }
@@ -3441,10 +3420,8 @@ fn pin_from_gql(channel: u64, channel_value: &sonic_rs::Value) -> Option<Box<Pin
         bits: None,
         first_msg: false,
         deleted: false,
-        own: false,
         source: None,
     };
-    let starts = iso_ms(&node["startsAt"]).unwrap_or(0);
     Some(Box::new(PinnedChatView {
         pin_id: node["id"].as_str()?.to_owned(),
         message: msg.view(
@@ -3455,17 +3432,11 @@ fn pin_from_gql(channel: u64, channel_value: &sonic_rs::Value) -> Option<Box<Pin
             None,
             false,
         ),
-        pinned_by_login: node["pinnedBy"]["login"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
         pinned_by_display_name: node["pinnedBy"]["displayName"]
             .as_str()
             .unwrap_or_default()
             .to_owned(),
-        starts_at_ms: starts,
         ends_at_ms: iso_ms(&node["endsAt"]),
-        updated_at_ms: iso_ms(&node["updatedAt"]).unwrap_or(starts),
     }))
 }
 
@@ -3609,10 +3580,7 @@ fn prediction_from_hermes(event: &sonic_rs::Value) -> Option<PredictionView> {
         status: prediction_status(event["status"].as_str().unwrap_or_default()),
         outcomes,
         winning_outcome_id: event["winning_outcome_id"].as_str().map(str::to_owned),
-        started_at_ms: started,
         locks_at_ms: locks_at,
-        ended_at_ms: ts_any(event, "ended_at", "endedAt"),
-        window_seconds: u32::try_from(window).unwrap_or(u32::MAX),
         your_bet: None,
     })
 }
@@ -3688,10 +3656,7 @@ fn prediction_from_gql(node: &sonic_rs::Value) -> Option<PredictionView> {
         status: prediction_status(node["status"].as_str().unwrap_or_default()),
         outcomes,
         winning_outcome_id: node["winningOutcome"]["id"].as_str().map(str::to_owned),
-        started_at_ms: started,
         locks_at_ms: locks_at,
-        ended_at_ms: ts_any(node, "ended_at", "endedAt"),
-        window_seconds: u32::try_from(window).unwrap_or(u32::MAX),
         your_bet,
     })
 }
@@ -3777,7 +3742,6 @@ fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
         bits: None,
         first_msg: false,
         deleted: false,
-        own: false,
         source: None,
     })
 }
@@ -3802,17 +3766,6 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
                 title: choice["title"].as_str().unwrap_or_default().to_owned(),
                 votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"])
                     .max(num_any(votes, &["total"])),
-                votes_bits: num_any(choice, &["votes_bits", "votesBits", "bit_votes"]),
-                votes_channel_points: num_any(
-                    choice,
-                    &[
-                        "votes_channel_points",
-                        "votesChannelPoints",
-                        "channel_points_votes",
-                    ],
-                )
-                .max(num_any(votes, &["communityPoints"])),
-                voters: num_any(choice, &["voters", "total_voters", "totalVoters"]),
             })
         })
         .collect();
@@ -3829,20 +3782,6 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
             .to_owned(),
         choices,
         total_votes: if total > 0 { total } else { summed },
-        started_at_ms: ts_any(value, "started_at", "startedAt")
-            .or_else(|| ts_any(value, "created_at", "createdAt"))
-            .unwrap_or(0),
-        ended_at_ms: ts_any(value, "ended_at", "endedAt"),
-        duration_seconds: u32::try_from(num_any(
-            value,
-            &["duration_seconds", "durationSeconds", "duration"],
-        ))
-        .unwrap_or(u32::MAX),
-        multi_choice: value["multi_choice"].as_bool().unwrap_or(false)
-            || value["multiChoice"].as_bool().unwrap_or(false)
-            || value["settings"]["multichoice"]["isEnabled"]
-                .as_bool()
-                .unwrap_or(false),
     })
 }
 
@@ -3951,6 +3890,10 @@ pub async fn get_emote_image(
 mod tests {
     use super::*;
 
+    fn has_badge(user: &ChatUserView, set: &str) -> bool {
+        user.badges.iter().any(|badge| badge.set == set)
+    }
+
     #[test]
     fn notice_lines_are_keyed_by_msg_id() {
         assert!(notice_text("msg_slowmode").contains("Slow mode"));
@@ -4014,10 +3957,8 @@ mod tests {
         assert_eq!(pinned.pin_id, "5e8a453c-285f-4a84-a152-142e35bb8e28");
         assert_eq!(pinned.message.id, "033d267c-203a-4345-8c31-2f14271814a4");
         assert_eq!(pinned.message.sender.login, "fossabot");
-        assert!(pinned.message.sender.is_mod());
-        assert_eq!(pinned.pinned_by_login, "ozeniken");
+        assert!(has_badge(&pinned.message.sender, "moderator"));
         // Hermes timestamps are seconds; the protocol carries ms.
-        assert_eq!(pinned.starts_at_ms, 1_797_320_086_000);
         assert_eq!(pinned.ends_at_ms, Some(1_797_321_286_000));
     }
 
@@ -4066,10 +4007,7 @@ mod tests {
         .expect("the fixture is JSON");
         let poll = poll_from_value(&value).expect("the poll parses");
         assert_eq!(poll.total_votes, 5);
-        assert!(poll.multi_choice);
         assert_eq!(poll.choices[0].votes_total, 5);
-        assert_eq!(poll.choices[0].votes_channel_points, 3);
-        assert_eq!(poll.choices[0].voters, 2);
     }
 
     #[test]
@@ -4143,7 +4081,6 @@ mod tests {
         let view = poll_from_value(&poll).expect("poll");
         assert_eq!(view.choices.len(), 2);
         assert_eq!(view.total_votes, 10);
-        assert_eq!(view.choices[0].votes_channel_points, 5);
     }
 
     #[test]
@@ -4158,7 +4095,7 @@ mod tests {
         assert_eq!(sender.login, "mocksub");
         assert_eq!(sender.display_name, "MockSub");
         assert_eq!(sender.id, 777);
-        assert!(sender.is_subscriber());
+        assert!(has_badge(&sender, "subscriber"));
     }
 
     #[test]

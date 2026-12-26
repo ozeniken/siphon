@@ -1,13 +1,14 @@
 # Channel points, watch streaks, and Drops
 
-Status: design only — nothing here is implemented yet (2026-12-14). The rules
-and constants are ported from measured behaviour
+Status: points, watch streaks and bonus chests are implemented in
+`crates/daemon/src/watchpoints.rs`; Drops are design only. The rules
+and constants are ported from measured behaviour.
+
 ## Goal
 
-The daemon already pulls streams (UI attach or recording) but earns nothing
-from it: it sends no `minute-watched` heartbeat today, so watching or
-recording through Siphon accrues no channel points, no watch streaks, and no
-Drop progress. Add all three without disturbing the pipeline: points and
+The daemon already pulls streams (UI attach or recording), but Twitch credits
+channel points, watch streaks and Drop progress only to a client that reports
+it. Earn all three without disturbing the pipeline: points and
 streaks from the heartbeat alone, Drops from segment traffic the pipeline
 either already produces (genuine watching) or a headers-only HEAD watcher
 produces on its own (farming).

@@ -14,10 +14,6 @@
 # its payload under one directory so extracting it does not scatter files. The
 # symbols zip carries the PDBs a minidump needs to resolve; they stay out of the
 # installer, where a user would never need them.
-#
-# This used to be `scripts/package-win.sh`, which the release workflow ran with
-# the runner's own xwin setup. The flake builds the payload, so the packaging
-# moved in with it and there is one pipeline instead of two.
 {
   lib,
   stdenvNoCC,
@@ -99,23 +95,31 @@ stdenvNoCC.mkDerivation {
     epoch="$SOURCE_DATE_EPOCH"
     find "$stage" -exec touch -h -d "@$epoch" {} +
 
+    # The manifest is what upgrades and the uninstaller delete by: one name per
+    # line, and the payload is flat, so no name has a directory in it.
+    find "$stage" -type f -printf '%P\n' | LC_ALL=C sort > "$TMPDIR/siphon-files.txt"
+    touch -d "@$epoch" "$TMPDIR/siphon-files.txt"
+
     # `File` inside the script resolves against the script's own directory, so
-    # both paths handed to `makensis` have to be absolute.
+    # every path handed to `makensis` has to be absolute.
     makensis -V2 -DVERSION=${version} -DPAYLOAD="$stage" \
+      -DMANIFEST="$TMPDIR/siphon-files.txt" \
+      -DVCRT_MINOR=${lib.versions.minor sources.crtVersion} \
       -DVCREDIST="$PWD/installer/vcredist.ps1" \
       -DOUTFILE="$dist/${base}-x64-setup.exe" "$PWD/installer/siphon.nsi"
 
     # The portable copy is the same payload zipped under its directory: there is
     # no single exe to ship any more. The name deliberately does not end in
     # `-setup.exe`, so the updater never mistakes it for an installer. `-X`
-    # drops the extra fields that carry more of the same timestamps.
-    ( cd "$dist" && zip -qrX "${base}-x64-portable.zip" "${base}" )
+    # drops the extra fields that carry more of the same timestamps, and the
+    # sorted list keeps the entry order independent of the filesystem.
+    ( cd "$dist" && find "${base}" | LC_ALL=C sort | zip -qX "${base}-x64-portable.zip" -@ )
 
     symbols="$dist/${base}-symbols"
     mkdir -p "$symbols"
     cp ${windows}/symbols/*.pdb "$symbols/"
     find "$symbols" -exec touch -h -d "@$epoch" {} +
-    ( cd "$dist" && zip -qrX "${base}-x64-symbols.zip" "${base}-symbols" )
+    ( cd "$dist" && find "${base}-symbols" | LC_ALL=C sort | zip -qX "${base}-x64-symbols.zip" -@ )
 
     runHook postBuild
   '';

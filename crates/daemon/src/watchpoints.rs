@@ -1212,16 +1212,7 @@ impl App {
             crate::hermes::Topic::CommunityPointsUser(user_id),
             crate::hermes::Topic::ViewerMilestones(user_id),
         ] {
-            if !self.hermes_state.sub_ids.contains_key(&topic) {
-                self.hermes_state.sub_ids.insert(
-                    topic,
-                    crate::hermes::SubEntry {
-                        sub_id: self.rng.nano_id(),
-                        attempt: Generation::default(),
-                        state: crate::hermes::SubState::Pending,
-                    },
-                );
-            }
+            self.ensure_topic(topic);
         }
     }
 
