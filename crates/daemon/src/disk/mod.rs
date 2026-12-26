@@ -58,9 +58,12 @@ use compio::buf::IoBuf;
 use compio::fs::File;
 use compio::fs::OpenOptions;
 use compio::io::AsyncWriteAtExt;
+use futures_util::StreamExt;
 use futures_util::future::Either;
 use futures_util::future::select;
 use futures_util::pin_mut;
+use futures_util::stream;
+use futures_util::stream::LocalBoxStream;
 use kanal::AsyncReceiver;
 use kanal::AsyncSender;
 use kanal::Receiver;
@@ -609,7 +612,7 @@ struct Disk {
     pub(super) dir: PathBuf,
     pub(super) client: Rc<Client>,
     pub(super) live_rx: Option<AsyncReceiver<SegmentMessage>>,
-    pub(super) events_rx: AsyncReceiver<Event>,
+    pub(super) events: LocalBoxStream<'static, Event>,
     pub(super) events_tx: AsyncSender<Event>,
     pub(super) downloaders: AsyncSender<ToDownloader>,
     pub(super) live_wake: Rc<ConsumerWake>,
@@ -677,7 +680,7 @@ async fn run_disk(
         dir,
         client,
         live_rx: Some(live_rx.to_async()),
-        events_rx: events_rx.to_async(),
+        events: event_stream(events_rx.to_async()),
         events_tx: events_tx.clone(),
         downloaders: downloaders.clone(),
         live_wake,
@@ -879,14 +882,15 @@ impl Disk {
                 break;
             }
 
-            match self.next_incoming().await {
+            let live = self.live_rx.as_ref().filter(|_| self.live.open);
+            match next_incoming(live, &mut self.events).await {
                 Some(Incoming::Live(Ok(message))) => self.on_live(message).await?,
                 Some(Incoming::Live(Err(_))) => {
                     self.live.open = false;
                     self.on_live_closed().await?;
                 }
-                Some(Incoming::Event(Ok(event))) => self.on_event(event).await?,
-                Some(Incoming::Event(Err(_))) | None => break,
+                Some(Incoming::Event(event)) => self.on_event(event).await?,
+                None => break,
             }
 
             if self.phase.live() == Live::Draining {
@@ -897,24 +901,6 @@ impl Disk {
             self.check_done();
         }
         Ok(())
-    }
-
-    /// Whatever happened next: a live message while the live source is open,
-    /// otherwise a disk event. The events channel closing ends the recording.
-    async fn next_incoming(&self) -> Option<Incoming> {
-        let events = self.events_rx.recv();
-        if !self.live.open {
-            return Some(Incoming::Event(events.await));
-        }
-        let Some(live_rx) = &self.live_rx else {
-            return Some(Incoming::Event(events.await));
-        };
-        let live = live_rx.recv();
-        pin_mut!(live, events);
-        match select(live, events).await {
-            Either::Left((message, _)) => Some(Incoming::Live(message)),
-            Either::Right((event, _)) => Some(Incoming::Event(event)),
-        }
     }
 
     async fn on_event(&mut self, event: Event) -> Result<(), DiskOutputError> {
@@ -2103,5 +2089,37 @@ impl Disk {
 
 enum Incoming {
     Live(Result<SegmentMessage, kanal::ReceiveError>),
-    Event(Result<Event, kanal::ReceiveError>),
+    Event(Event),
+}
+
+/// The recording's events as one stream, so a single receive stays armed for
+/// the whole recording. kanal hands a value straight to a waiting receive:
+/// dropping that receive because a live message won would drop the event too.
+fn event_stream(events: AsyncReceiver<Event>) -> LocalBoxStream<'static, Event> {
+    stream::unfold(events, |events| async move {
+        let event = events.recv().await.ok()?;
+        Some((event, events))
+    })
+    .boxed_local()
+}
+
+/// Whatever happened next: a live message while there is a live source,
+/// otherwise a disk event. `None` is the events channel closing, which ends the
+/// recording.
+///
+/// Live is polled first, so only an event can be ready and lose; it stays in
+/// the stream for the next call.
+async fn next_incoming(
+    live: Option<&AsyncReceiver<SegmentMessage>>,
+    events: &mut LocalBoxStream<'static, Event>,
+) -> Option<Incoming> {
+    let Some(live) = live else {
+        return events.next().await.map(Incoming::Event);
+    };
+    let live = live.recv();
+    pin_mut!(live);
+    match select(live, events.next()).await {
+        Either::Left((message, _)) => Some(Incoming::Live(message)),
+        Either::Right((event, _)) => event.map(Incoming::Event),
+    }
 }
