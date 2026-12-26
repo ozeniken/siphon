@@ -1,6 +1,6 @@
 //! Real-time WSOLA tempo stretching for the player's audio ring.
 //!
-//! Adapted from the WSOLA renderer in `syncprobe/src/analyze.rs` (itself
+//! Adapted from the WSOLA renderer in the removed `syncprobe` crate (itself
 //! the scirc/mpv `scaletempo2` family): 8 ms synthesis hop, 16 ms Hann
 //! window (50% overlap), similarity search of the new frame's overlap
 //! against the previous frame's continuation, overlap-add normalised by

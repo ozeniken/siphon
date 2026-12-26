@@ -311,7 +311,7 @@ high queue, and the sender drains high before low.
 ### Tempo catch-up (WSOLA)
 
 The Watch controls carry a **Catch up** toggle for the anchor player. Audio runs
-through a real-time WSOLA stretcher (adapted from `syncprobe/src/analyze.rs`,
+through a real-time WSOLA stretcher (adapted from the removed `syncprobe` crate,
 the scirc/mpv `scaletempo2` family: 8 ms synthesis hop, 16 ms Hann window with
 50% overlap, similarity search of the new frame's overlap against the previous
 frame's continuation, overlap-add normalised by window weight). The search radius

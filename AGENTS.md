@@ -46,7 +46,7 @@ through `recordDir`; nothing records until a directory is configured.
   the Watch dock is in `crates/ui`.
 - `emote-rendering.md` — animated, provider-agnostic emote rendering,
   modifiers, badges and cheermotes; what is left to check on screen.
-- `audio-sync.md` — `crates/syncprobe`: cross-correlating co-located
+- `audio-sync.md` — findings of the removed `syncprobe` crate: cross-correlating co-located
   broadcasts (PDT acquisition + continuous GCC-PHAT/Kalman offset/skew
   tracking + warp), the capture layout, and the live-ring constraints.
 

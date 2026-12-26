@@ -1,5 +1,10 @@
 # Audio sync: cross-correlating co-located broadcasts
 
+> The `crates/syncprobe` probe described here has been removed: it answered its
+> questions, and the UI's sync groups carry the part that is needed
+> (`decode/align.rs`, `notes/riffle.md`). The measurements below are kept; the
+> code and its commands are in the history up to `ca17c61`.
+
 Status: probe crate built and tested on synthetic pairs; first real
 capture (2026-12-14 CORE SNOW TRIP, six channels) in progress — results
 section fills in below.
