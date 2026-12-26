@@ -23,10 +23,6 @@ pub const CHAT_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 
 /// How long a chat socket may take to say `001` after connecting.
 pub const CHAT_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a chat socket may stay silent (no frame of any kind) before it
-/// is considered dead. Twitch pings regularly, so this only fires on a
-/// genuinely wedged connection.
-pub const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Messages kept per chat room ring.
 pub const CHAT_RING_CAP: usize = 200;
 /// Ring messages a snapshot carries per room.
@@ -34,11 +30,9 @@ pub const CHAT_SNAPSHOT_RECENT: usize = 100;
 /// Concurrent rooms Twitch allows one account; past this the extras stay
 /// `Failed` and the daemon logs (the wall caps far below it).
 pub const CHAT_ROOM_LIMIT: usize = 100;
-/// Global send spacing: Twitch allows 20 messages per 30 s, so one send per
-/// 1.5 s stays inside it with the whole window to spare.
-pub const CHAT_SEND_GLOBAL_SPACING: Duration = Duration::from_millis(1500);
-/// Per-channel send spacing on top of the global gate.
-pub const CHAT_SEND_CHANNEL_SPACING: Duration = Duration::from_millis(1000);
+/// Send spacing: Twitch allows 20 messages per 30 s, so one send per 1.5 s
+/// stays inside it with the whole window to spare.
+pub const CHAT_SEND_SPACING: Duration = Duration::from_millis(1500);
 /// Sends queued behind the gate: past this a new send is refused outright
 /// rather than queued without bound.
 pub const CHAT_SEND_QUEUE_CAP: usize = 10;

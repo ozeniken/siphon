@@ -1343,6 +1343,7 @@ impl App {
         }
         if changed {
             self.reset_subscription_ids();
+            self.chat_requery_rooms();
         }
         // Authenticate before the subscription batch (the protocol's
         // order): a fresh session is not authenticated yet, and the
@@ -1425,6 +1426,7 @@ impl App {
         if !resumed {
             if changed {
                 self.reset_subscription_ids();
+                self.chat_requery_rooms();
             }
             self.hermes_state.authenticated = false;
             self.send_authenticate().await;

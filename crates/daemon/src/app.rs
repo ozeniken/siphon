@@ -226,15 +226,14 @@ pub enum JobDone {
     /// activation or a recorder that ended comes back here to be performed.
     Registry(Job),
     /// A chat socket connect attempt finished (or failed, `socket: None`).
-    ChatConnectFinished(Generation, Box<crate::chat::ChatConnectOutcome>),
+    ChatConnectFinished(Generation, Option<Box<WsStream>>),
     /// One emote image download finished: its URL and picture, if any.
     EmoteImageCached(String, Option<crate::chat::emote::CachedImage>),
-    /// One room's third-party emote set load finished.
-    ChatEmotesLoaded(u64, Generation, Box<crate::chat::emote::LoadedSets>),
-    /// The global third-party emote set load finished.
-    ChatGlobalEmotesLoaded(Box<crate::chat::emote::LoadedSets>),
+    /// One third-party emote set load finished.
+    ChatEmoteSet(crate::chat::SetKey, crate::chat::SetAnswer),
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
-    ChatCosmetics(Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>),
+    /// `None` when the request failed.
+    ChatCosmetics(Option<Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>>),
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A room's pin snapshot fetch finished.
     /// A pin mutation finished; the error rides along for the composer notice.
@@ -244,18 +243,11 @@ pub enum JobDone {
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
-    ChatEventsConnectFinished(Generation, Box<crate::chat::events::EventsConnectOutcome>),
-    /// One 7TV emote-set refetch finished.
-    ChatSevenTvSetRefreshed(
-        String,
-        Option<HashMap<String, crate::chat::emote::EmoteDef>>,
-    ),
+    ChatEventsConnectFinished(Generation, Option<Box<WsStream>>),
     /// Our own account's 7TV personal set ids lookup finished.
     ChatSevenTvOwnSetsDiscovered(u64, Option<Vec<String>>),
     /// A BTTV live-updates connect attempt finished.
-    ChatBttvConnectFinished(Generation, Box<crate::chat::bttv::ConnectOutcome>),
-    /// One channel's BTTV set refetch finished.
-    ChatBttvSetRefreshed(u64, Option<HashMap<String, crate::chat::emote::EmoteDef>>),
+    ChatBttvConnectFinished(Generation, Option<Box<WsStream>>),
 }
 
 /// One in-flight config save, or the want of one.
@@ -520,7 +512,7 @@ impl App {
                 // candidate's late completion is recognizable in the handler.
                 let hermes = &mut self.hermes_state.socket;
                 let chat_socket = &mut self.chat.socket;
-                let chat_events_socket = &mut self.chat.events.socket;
+                let chat_events_socket = &mut self.chat.events;
                 let chat_bttv_socket = &mut self.chat.bttv.socket;
                 let pending_hermes = &mut self.hermes_state.pending;
                 let pending_epoch = match &*pending_hermes {
@@ -688,8 +680,6 @@ impl App {
             }
 
             self.chat_maintain().await;
-            self.chat_events_maintain().await;
-            self.chat_bttv_maintain().await;
             self.flush_bus(&mut conns, &ops);
             self.flush_unsubscribes().await;
         }
@@ -744,67 +734,7 @@ impl App {
         if self.login_state.access.is_some() {
             at = at.min(self.watchpoints.next_cycle());
         }
-        // The chat socket's reconnect, welcome and idle deadlines ride the
-        // same tick the maintain pass above enforces.
-        match &self.chat.socket {
-            crate::chat::ChatSocket::Down { retry_at, .. }
-                if self.chat_ready() && !self.chat.rooms.is_empty() =>
-            {
-                at = at.min(*retry_at);
-            }
-            crate::chat::ChatSocket::Open(open) => {
-                let limit = if open.welcomed {
-                    crate::constants::CHAT_IDLE_TIMEOUT
-                } else {
-                    crate::constants::CHAT_WELCOME_TIMEOUT
-                };
-                at = at.min(open.last_message + limit);
-            }
-            crate::chat::ChatSocket::Down { .. } | crate::chat::ChatSocket::Connecting { .. } => {}
-        }
-        // The 7TV EventAPI socket's reconnect, hello and idle deadlines.
-        match &self.chat.events.socket {
-            crate::chat::events::EventsSocket::Down { retry_at, .. }
-                if self.config.chat_third_party_emotes && !self.chat.rooms.is_empty() =>
-            {
-                at = at.min(*retry_at);
-            }
-            crate::chat::events::EventsSocket::Open(open) => {
-                let limit = if open.welcomed {
-                    open.heartbeat.saturating_mul(3)
-                } else {
-                    crate::chat::events::EVENTS_WELCOME_TIMEOUT
-                };
-                at = at.min(open.last_message + limit);
-            }
-            crate::chat::events::EventsSocket::Down { .. }
-            | crate::chat::events::EventsSocket::Connecting { .. } => {}
-        }
-        // The BTTV live-updates reconnect and liveness deadlines, and the next
-        // queued user announcement while the socket is open.
-        match &self.chat.bttv.socket {
-            crate::chat::bttv::Socket::Down { retry_at, .. }
-                if self.config.chat_third_party_emotes && !self.chat.rooms.is_empty() =>
-            {
-                at = at.min(*retry_at);
-            }
-            crate::chat::bttv::Socket::Open(open) => {
-                at = at.min(open.check_at());
-                if !self.chat.bttv.lookup_queue.is_empty() {
-                    let due = self.chat.bttv.last_broadcast.map_or(now, |last| {
-                        last + crate::chat::bttv::ChatBttv::BROADCAST_INTERVAL
-                    });
-                    at = at.min(due);
-                }
-            }
-            _ => {}
-        }
-        // Only a live socket can flush queued sends; on a down socket the
-        // queue waits for the reconnect deadline instead of waking the
-        // loop every pass.
-        if self.chat.socket.welcomed()
-            && let Some(due) = self.chat.send_gate.next_due()
-        {
+        if let Some(due) = self.chat_deadline() {
             at = at.min(due);
         }
         // A connected replacement waiting on its welcome gets the same
@@ -1275,20 +1205,15 @@ impl App {
             }
             JobDone::Registry(job) => self.registry.apply(job).await,
             JobDone::ChatConnectFinished(generation, outcome) => {
-                self.complete_chat_connect(generation, *outcome);
+                self.complete_chat_connect(generation, outcome);
             }
             JobDone::EmoteImageCached(image_url, cached) => {
                 self.on_emote_image_cached(&image_url, cached);
             }
-            JobDone::ChatEmotesLoaded(channel, generation, sets) => {
-                self.on_chat_emotes_loaded(channel, generation, *sets);
-            }
+            JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
             JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
             JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
-            JobDone::ChatGlobalEmotesLoaded(sets) => {
-                self.on_chat_global_emotes_loaded(*sets);
-            }
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
             }
@@ -1316,19 +1241,13 @@ impl App {
                 }
             }
             JobDone::ChatEventsConnectFinished(generation, outcome) => {
-                self.complete_chat_events_connect(generation, *outcome);
-            }
-            JobDone::ChatSevenTvSetRefreshed(set_id, map) => {
-                self.on_seven_tv_set_refreshed(set_id, map);
+                self.complete_chat_events_connect(generation, outcome);
             }
             JobDone::ChatSevenTvOwnSetsDiscovered(owner, ids) => {
                 self.on_seven_tv_own_sets_discovered(owner, ids);
             }
             JobDone::ChatBttvConnectFinished(generation, outcome) => {
-                self.complete_chat_bttv_connect(generation, *outcome);
-            }
-            JobDone::ChatBttvSetRefreshed(channel, map) => {
-                self.on_bttv_set_refreshed(channel, map);
+                self.complete_chat_bttv_connect(generation, outcome);
             }
         }
     }
