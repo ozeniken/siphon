@@ -11,9 +11,10 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Deserializer;
-use serde::de::Visitor;
+use serde::de::IgnoredAny;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatColor;
+use siphon_shared::riffle::Presence;
 use thiserror::Error;
 
 use crate::constants::DEFAULT_CLIENT_ID;
@@ -52,11 +53,18 @@ pub struct Channels {
     /// Avatar downloads in flight, so a refresh does not start a second one.
     pub avatars_pending: HashSet<u64>,
     pub pending: Vec<String>,
+    /// Followed channels the last baseline did not return. The user is asked
+    /// about one only when the next misses it too.
+    pub unseen: HashSet<u64>,
     /// The GQL baseline: owed at startup and after every welcome,
     /// retried on a minute clock until it succeeds, and never fetched
     /// twice at once.
     pub baseline: Baseline,
 }
+
+/// How many users one request asks for: Twitch's documented page limit for users,
+/// and well inside `MAX_JSON`. The baseline asks for every followed channel.
+const IDS_PER_REQUEST: usize = 100;
 
 const GQL_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -73,8 +81,9 @@ pub enum GqlError {
     Status(StatusCode),
     #[error("request timed out")]
     Timeout,
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
+    /// Twitch answered 200 with `errors` and no data.
+    #[error("gql refused the query: {0}")]
+    Refused(String),
 }
 
 /// One resolved channel, including the stream identity the disk output needs.
@@ -141,8 +150,6 @@ pub struct ChannelDetail {
 /// The game a broadcast is categorized under.
 #[derive(Debug, Clone)]
 pub struct StreamGame {
-    /// Kept for game-change matching; the UI renders the display name.
-    #[allow(dead_code)]
     pub id: u64,
     pub name: String,
     pub display_name: String,
@@ -194,13 +201,13 @@ impl ChannelDetail {
             live: self.live,
             title: self.stream_title.clone(),
             game: self.game.as_ref().map(|game| game.display_name.clone()),
-            game_id: self.game.as_ref().map(|game| game.id),
             viewers: self.viewers,
             collaboration_viewers: self.collaboration_viewers,
             stream_start_ms: self.stream_start,
             last_live_ms: self.last_live,
             stream_id: self.stream_id,
             error: self.error.clone(),
+            missing: channel.is_some_and(|channel| channel.presence == Presence::Missing),
             record: channel.is_some_and(|channel| channel.record),
             points: (self.points_streak.is_some()
                 || self.points_due
@@ -209,7 +216,6 @@ impl ChannelDetail {
                 || self.points_balance.is_some())
             .then_some(siphon_shared::riffle::PointsChannelView {
                 streak_value: self.points_streak,
-                due: self.points_due,
                 credited: self.points_credited,
                 claim_available: self.points_claim,
                 balance: self.points_balance,
@@ -222,13 +228,38 @@ impl ChannelDetail {
 // generic value map; every nullable layer stays `Option` so one missing user
 // or a null `data` collapses to `None` instead of failing the whole batch.
 #[derive(Debug, Deserialize)]
-struct GqlIdsResponse {
-    data: Option<GqlIdsData>,
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct GqlResponse<T> {
+    #[serde(default)]
+    data: Option<T>,
+    #[serde(default)]
+    errors: Option<Vec<GqlMessage>>,
 }
 
 #[derive(Debug, Deserialize)]
-struct GqlLoginResponse {
-    data: Option<GqlLoginData>,
+struct GqlMessage {
+    #[serde(default)]
+    message: String,
+}
+
+impl<T> GqlResponse<T> {
+    /// The data, if any. Errors beside data are only worth a log line: the rest
+    /// of the answer stands. Errors instead of data are why there is none.
+    fn into_data(self) -> Result<Option<T>, GqlError> {
+        let errors = self.errors.unwrap_or_default();
+        if !errors.is_empty() {
+            let message = errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            if self.data.is_none() {
+                return Err(GqlError::Refused(message));
+            }
+            tracing::warn!(target: "gql", "partial answer: {message}");
+        }
+        Ok(self.data)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,51 +329,22 @@ struct GqlStream {
 }
 
 /// GQL `ID` scalars arrive as strings ("12345") but may serialize as numbers;
-/// both are accepted and anything else collapses to `None`.
-fn de_opt_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct IdVisitor;
-
-    impl<'de> Visitor<'de> for IdVisitor {
-        type Value = Option<u64>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an id string, an id number or null")
-        }
-
-        fn visit_none<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Self::Value, E> {
-            Ok(None)
-        }
-
-        fn visit_some<D: Deserializer<'de>>(
-            self,
-            deserializer: D,
-        ) -> Result<Self::Value, D::Error> {
-            // Re-enter the same visitor on the inner value so a number and a
-            // numeric string both land here, and an unparseable id is None.
-            deserializer.deserialize_any(self)
-        }
-
-        fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-            Ok(Some(value))
-        }
-
-        fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
-            Ok(u64::try_from(value).ok())
-        }
-
-        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
-            Ok(value.parse().ok())
-        }
+/// both are accepted and anything else collapses to `None`, so one odd id does
+/// not fail the whole batch.
+fn de_opt_u64<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(u64),
+        Text(String),
+        Other(IgnoredAny),
     }
 
-    deserializer.deserialize_option(IdVisitor)
+    Ok(match Option::deserialize(deserializer)? {
+        Some(Id::Number(id)) => Some(id),
+        Some(Id::Text(text)) => text.parse().ok(),
+        Some(Id::Other(_)) | None => None,
+    })
 }
 
 /// A stable stand-in for users with no `chatColor` (Twitch leaves it null until
@@ -547,13 +549,11 @@ pub async fn fetch_channel(
     }))?;
     tracing::info!(target: "gql", "request: login={login:?}");
     let payload = post(client, configured_client_id(client_id), &body).await?;
-    let response: GqlLoginResponse = sonic_rs::from_slice(&payload)?;
-    let (user, note) = response
-        .data
-        .and_then(|data| data.user)
-        .map_or((None, None), GqlUser::into_channel);
-    let user = user.filter(|user| user.login.eq_ignore_ascii_case(login));
-    if let Some(user) = &user {
+    let mut fetched = parse_user(&payload)?;
+    fetched.user = fetched
+        .user
+        .filter(|user| user.login.eq_ignore_ascii_case(login));
+    if let Some(user) = &fetched.user {
         tracing::info!(
             target: "gql",
             "parsed user {}({}){}",
@@ -564,6 +564,15 @@ pub async fn fetch_channel(
     } else {
         tracing::info!(target: "gql", "no user resolved for login={login:?}");
     }
+    Ok(fetched)
+}
+
+fn parse_user(payload: &[u8]) -> Result<FetchedChannel, GqlError> {
+    let response: GqlResponse<GqlLoginData> = sonic_rs::from_slice(payload)?;
+    let (user, note) = response
+        .into_data()?
+        .and_then(|data| data.user)
+        .map_or((None, None), GqlUser::into_channel);
     Ok(FetchedChannel {
         user,
         impossibles: note.into_iter().collect(),
@@ -571,42 +580,35 @@ pub async fn fetch_channel(
 }
 
 /// Resolves a batch of channel ids for the Hermes baseline and `stream-up`
-/// refreshes.
+/// refreshes. A failed request fails the batch: a partial baseline would read as
+/// the missing channels being gone.
 pub async fn fetch_channels(
     client: &Client,
     client_id: Option<&str>,
     ids: &[u64],
 ) -> Result<FetchedChannels, GqlError> {
-    let body = sonic_rs::to_vec(&sonic_rs::json!({
-        "query": USERS_BY_IDS_QUERY,
-        "variables": { "ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>() },
-        "operationName": "UsersByIds",
-    }))?;
-    tracing::info!(target: "gql", "request: ids={ids:?}");
-    let payload = post(client, configured_client_id(client_id), &body).await?;
-    let response: GqlIdsResponse = sonic_rs::from_slice(&payload)?;
-    let mut users = Vec::new();
-    let mut impossibles = Vec::new();
-    for raw in response
-        .data
-        .and_then(|data| data.users)
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-    {
-        let (user, note) = raw.into_channel();
-        if let Some(user) = user {
-            users.push(user);
-        }
-        if let Some(note) = note {
-            impossibles.push(note);
-        }
+    let mut fetched = FetchedChannels {
+        users: Vec::with_capacity(ids.len()),
+        impossibles: Vec::new(),
+    };
+    for ids in ids.chunks(IDS_PER_REQUEST) {
+        let body = sonic_rs::to_vec(&sonic_rs::json!({
+            "query": USERS_BY_IDS_QUERY,
+            "variables": { "ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>() },
+            "operationName": "UsersByIds",
+        }))?;
+        tracing::info!(target: "gql", "request: ids={ids:?}");
+        let payload = post(client, configured_client_id(client_id), &body).await?;
+        let page = parse_users(&payload)?;
+        fetched.users.extend(page.users);
+        fetched.impossibles.extend(page.impossibles);
     }
     tracing::info!(
         target: "gql",
         "parsed {} user(s): {}",
-        users.len(),
-        users
+        fetched.users.len(),
+        fetched
+            .users
             .iter()
             .map(|user| format!(
                 "{}({}){}",
@@ -617,6 +619,24 @@ pub async fn fetch_channels(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    Ok(fetched)
+}
+
+fn parse_users(payload: &[u8]) -> Result<FetchedChannels, GqlError> {
+    let response: GqlResponse<GqlIdsData> = sonic_rs::from_slice(payload)?;
+    let mut users = Vec::new();
+    let mut impossibles = Vec::new();
+    for raw in response
+        .into_data()?
+        .and_then(|data| data.users)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        let (user, note) = raw.into_channel();
+        users.extend(user);
+        impossibles.extend(note);
+    }
     Ok(FetchedChannels { users, impossibles })
 }
 
@@ -643,22 +663,22 @@ mod tests {
     use super::*;
 
     fn decode_users(body: &[u8]) -> Vec<ChannelDetail> {
-        let response: GqlIdsResponse = sonic_rs::from_slice(body).unwrap();
-        response
-            .data
-            .and_then(|data| data.users)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|raw| raw.and_then(|user| user.into_channel().0))
-            .collect()
+        parse_users(body).unwrap().users
     }
 
     fn decode_login(body: &[u8]) -> Option<ChannelDetail> {
-        let response: GqlLoginResponse = sonic_rs::from_slice(body).unwrap();
-        response
-            .data
-            .and_then(|data| data.user)
-            .and_then(|user| user.into_channel().0)
+        parse_user(body).unwrap().user
+    }
+
+    /// Twitch reports a refused query as a 200 whose data is null; that has to
+    /// carry its reason rather than read as nobody existing.
+    #[test]
+    fn errors_without_data_are_a_failure_and_beside_data_are_not() {
+        let refused = br#"{"errors":[{"message":"too many ids"}],"data":null}"#;
+        let error = parse_users(refused).unwrap_err().to_string();
+        assert!(error.contains("too many ids"), "{error}");
+        let partial = br#"{"errors":[{"message":"service timeout"}],"data":{"users":[null]}}"#;
+        assert!(parse_users(partial).unwrap().users.is_empty());
     }
 
     #[test]
@@ -669,11 +689,11 @@ mod tests {
             "displayName":"Sunnys",
             "broadcastSettings":{"title":"mock broadcast","game":null},
             "stream":null,"lastBroadcast":null}}}"#;
-        let response: GqlLoginResponse = sonic_rs::from_slice(body).unwrap();
-        let user = response.data.and_then(|data| data.user).expect("user");
-        let (detail, note) = user.into_channel();
-        assert!(detail.is_none());
-        let note = note.expect("impossible note");
+        let fetched = parse_user(body).unwrap();
+        assert!(fetched.user.is_none());
+        let [note] = fetched.impossibles.as_slice() else {
+            panic!("one impossible note: {:?}", fetched.impossibles);
+        };
         assert_eq!(
             note.message,
             "impossible: GQL user without profileImageURL (sunnys)"
@@ -790,6 +810,9 @@ mod tests {
                 {"id": "bad", "login": "ghost",
                  "broadcastSettings": {"title": "t", "game": null},
                  "stream": null},
+                {"id": -5, "login": "negative",
+                 "broadcastSettings": {"title": "t", "game": null},
+                 "stream": null},
                 {"id": "789", "login": "nobra",
                  "broadcastSettings": null, "stream": null},
                 {"id": "123", "login": "alice", "displayName": "Alice",
@@ -830,7 +853,6 @@ mod tests {
         let user = &decode_users(without)[0];
         assert!(matches!(user.chat_color, ChatColor::Generated { .. }));
         assert_eq!(user.chat_color, fallback_color(123));
-        assert_eq!(fallback_color(123), fallback_color(123));
         assert_ne!(fallback_color(123), fallback_color(456));
         assert!(fallback_color(123).to_string().starts_with("oklch("));
     }

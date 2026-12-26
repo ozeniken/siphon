@@ -5,8 +5,8 @@
  *   pnpm exec node build-fixtures.ts [chunk-count]   (default: 200)
  *
  * Output: `$SEGMENTS_DIR`, or `../captures/servermock/`. The directory is
- * self-contained (`manifest.json`, `segments.json`, `chunks/`, `live/`), so the
- * mock and the Rust benchmark both take it as their only input.
+ * self-contained (`manifest.json`, `chunks/`, `live/`), so the mock takes it as
+ * its only input.
  *
  * The source chunks are copied with a hardlink and never modified. Each chunk
  * is split into ~2 s live pieces at IDR boundaries. We split at TS packet
@@ -18,7 +18,8 @@
  *
  * Durations are measured with ffprobe (video stream duration, rounded to ms).
  * Chunk durations are the sum of their measured pieces so the served timeline
- * is exactly continuous; the chunk's own ffprobe duration is cross-checked.
+ * is exactly continuous; a few chunks' sums are printed beside the playlist's
+ * EXTINF for comparison.
  */
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
@@ -34,6 +35,7 @@ import {
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { type ChunkFixture, type LiveFixture, pad, sha256, type TsManifest } from "./fixtures.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -50,50 +52,6 @@ const VIDEO_PID = 0x101;
 const TS_PACKET = 188;
 const DEFAULT_CHUNKS = 200;
 const FIRST_SEQUENCE = 10000;
-
-interface ChunkFixture {
-  index: number;
-  file: string;
-  start_ms: number;
-  duration_ms: number;
-  pdt_ms: number;
-}
-
-interface LiveFixture {
-  index: number;
-  file: string;
-  start_ms: number;
-  duration_ms: number;
-  sequence: number;
-  chunk: number;
-}
-
-interface LegacySegment {
-  filename: string;
-  length_ms: number;
-  present_time_ms: number;
-  sequence: number;
-  pdt: string;
-  label: string;
-  ad: boolean;
-}
-
-interface Manifest {
-  source: string;
-  pdt_origin_ms: number;
-  /** `#EXT-X-STREAM-INF` attributes for the mock's master. */
-  streamInf?: string;
-  chunks: ChunkFixture[];
-  live: LiveFixture[];
-}
-
-function pad(n: number, width: number): string {
-  return String(n).padStart(width, "0");
-}
-
-function sha256(buffer: Buffer | Uint8Array): string {
-  return createHash("sha256").update(buffer).digest("hex");
-}
 
 async function ffprobeDuration(file: string): Promise<number> {
   const { stdout } = await execFileAsync(
@@ -139,23 +97,20 @@ async function hasKeyframe(file: string): Promise<boolean> {
   return stdout.includes("K");
 }
 
-async function mapLimit<T, R>(
+async function forEachLimit<T>(
   items: T[],
   limit: number,
-  fn: (item: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
+  fn: (item: T) => Promise<void>,
+): Promise<void> {
   let next = 0;
   async function worker(): Promise<void> {
     while (next < items.length) {
-      const i = next++;
-      results[i] = await fn(items[i], i);
+      await fn(items[next++]);
     }
   }
   await Promise.all(
     Array.from({ length: Math.min(limit, items.length) }, () => worker()),
   );
-  return results;
 }
 
 function parsePlaylist(text: string): { pdt: number; extinf: number }[] {
@@ -298,9 +253,7 @@ async function main(): Promise<void> {
 
   const chunks: ChunkFixture[] = [];
   const live: LiveFixture[] = [];
-  const keys: { index: number; duration_ms: number }[] = [];
-  const legacy: LegacySegment[] = [];
-  const verified: string[] = [];
+  const measured: string[] = [];
   let liveStart = 0;
 
   for (let chunkIndex = 0; chunkIndex < chunkCount; chunkIndex++) {
@@ -343,7 +296,6 @@ async function main(): Promise<void> {
       if (duration_ms <= 0) {
         throw new Error(`zero-length live piece ${file}`);
       }
-      keys.push({ index, duration_ms });
       live.push({
         index,
         file,
@@ -351,17 +303,6 @@ async function main(): Promise<void> {
         duration_ms,
         sequence: FIRST_SEQUENCE + index,
         chunk: chunkIndex,
-      });
-      legacy.push({
-        filename: file,
-        length_ms: duration_ms,
-        present_time_ms: liveStart,
-        sequence: FIRST_SEQUENCE + index,
-        pdt: new Date(
-          playlist[chunkIndex].pdt + (liveStart - chunkStart),
-        ).toISOString(),
-        label: "live",
-        ad: false,
       });
       liveStart += duration_ms;
     }
@@ -376,9 +317,8 @@ async function main(): Promise<void> {
     });
 
     if (chunkIndex === 0 || chunkIndex === 2 || chunkIndex === 50) {
-      verified.push(
+      measured.push(
         `chunk ${pad(chunkIndex, 3)}: ${pieces.length} pieces, ` +
-          `source+pieces sha256 ${sha256(bytes)}, ` +
           `EXTINF ${playlist[chunkIndex].extinf.toFixed(3)}s / measured ` +
           `${(duration_ms / 1000).toFixed(3)}s`,
       );
@@ -390,13 +330,10 @@ async function main(): Promise<void> {
   }
 
   console.log("verifying every live piece starts with a keyframe (ffprobe)…");
-  await mapLimit(keys, 8, async ({ index, duration_ms }) => {
-    const file = path.join(OUT, live[index].file);
+  await forEachLimit(live, 8, async (piece) => {
+    const file = path.join(OUT, piece.file);
     if (!(await hasKeyframe(file))) {
       throw new Error(`no keyframe at start of ${file}`);
-    }
-    if (live[index].duration_ms !== duration_ms) {
-      throw new Error(`duration changed for ${file}`);
     }
   });
 
@@ -408,7 +345,7 @@ async function main(): Promise<void> {
     0,
   );
   const bandwidth = Math.round((totalBytes * 8 * 1000) / totalMs);
-  const manifest: Manifest = {
+  const manifest: TsManifest = {
     source: "natemek 2026-11-21T17:06:17Z",
     pdt_origin_ms: playlist[0].pdt,
     streamInf:
@@ -421,17 +358,11 @@ async function main(): Promise<void> {
     path.join(OUT, "manifest.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
   );
-  // `segments.json` is the Rust benchmark's index, in its old flat schema, with
-  // `filename` relative to this directory. Nothing about the fixtures is
-  // tracked: the whole directory is ignored under `captures/`.
-  const json = `${JSON.stringify(legacy, null, 2)}\n`;
-  writeFileSync(path.join(OUT, "segments.json"), json);
-
-  console.log(verified.join("\n"));
+  console.log(measured.join("\n"));
   console.log(
     `built ${chunks.length} chunks / ${live.length} live pieces ` +
       `(${(liveStart / 1000).toFixed(3)} s), ` +
-      `${keys.length} keyframes verified`,
+      `${live.length} keyframes verified`,
   );
 }
 

@@ -7,7 +7,7 @@
 //! IRC room through the daemon's own chat subsystem, and asserts messages
 //! — with resolved emote segments — flow over Riffle.
 //!
-//! Run: `cargo test -p daemon --test live_chat -- --ignored --nocapture`
+//! Run: `cargo test --workspace --test live_chat -- --ignored --nocapture`
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -18,6 +18,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures_util::FutureExt as _;
+use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::Client;
@@ -27,19 +28,17 @@ use siphon_shared::riffle::Update;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 
-const APP_ID: &str = "com.iken.siphon.debug";
 const YUGI2X: u64 = 936_171_791;
 
-/// The probe token from `~/.twitch-tv-token.json`: `(access, refresh)`.
-fn probe_token() -> Option<(String, String)> {
-    let home = std::env::var_os("HOME")?;
+/// The probe token from `~/.twitch-tv-token.json`: `(access, refresh)`. The
+/// test is only run on purpose, so a missing one fails it.
+fn probe_token() -> (String, String) {
+    let home = std::env::var_os("HOME").expect("HOME");
     let path = std::path::PathBuf::from(home).join(".twitch-tv-token.json");
-    let bytes = std::fs::read(path).ok()?;
-    let value: sonic_rs::Value = sonic_rs::from_slice(&bytes).ok()?;
-    Some((
-        value["access_token"].as_str()?.to_owned(),
-        value["refresh_token"].as_str()?.to_owned(),
-    ))
+    let bytes = std::fs::read(path).expect("~/.twitch-tv-token.json");
+    let value: sonic_rs::Value = sonic_rs::from_slice(&bytes).expect("the token file is JSON");
+    let token = |key: &str| value[key].as_str().expect(key).to_owned();
+    (token("access_token"), token("refresh_token"))
 }
 
 struct DaemonGuard(Child);
@@ -57,10 +56,7 @@ fn live_yugi2x_chat_flows() {
     compio::runtime::Runtime::new()
         .expect("runtime")
         .block_on(async {
-            let Some((access, refresh)) = probe_token() else {
-                println!("skip: no ~/.twitch-tv-token.json");
-                return;
-            };
+            let (access, refresh) = probe_token();
             let root = std::env::temp_dir().join(format!(
                 "siphon-live-chat-{}-{}",
                 std::process::id(),
@@ -263,7 +259,7 @@ fn live_yugi2x_chat_flows() {
             );
             println!(
                 "live emote updates connected: 7TV EventAPI + BTTV (personal entitlement events seen: {}, BTTV user lookups: {})",
-                daemon_log.matches("7TV personal emote set").count(),
+                daemon_log.matches("emote set Personal(").count(),
                 daemon_log.matches("BTTV user lookup").count()
             );
             if messages > 0 {

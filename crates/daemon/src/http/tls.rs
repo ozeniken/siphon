@@ -1,9 +1,5 @@
 use std::sync::Arc;
-use std::time::Duration;
 
-use compio::io::AsyncRead;
-use compio::io::AsyncWriteExt;
-use compio::net::TcpStream;
 use rustls::ClientConfig;
 use rustls::client::UnbufferedClientConnection;
 use rustls::pki_types::ServerName;
@@ -11,13 +7,12 @@ use rustls::unbuffered::ConnectionState;
 use rustls::unbuffered::EncodeError;
 use rustls::unbuffered::EncryptError;
 
-use crate::constants::IO_TIMEOUT;
 use crate::constants::READ_BUFFER;
 use crate::constants::TLS_OUT_BUFFER as OUT_BUFFER;
 use crate::constants::TLS_WRITE_CHUNK as WRITE_CHUNK;
 use crate::http::error::Error;
-use crate::http::timeout;
 use crate::http::transport::Carry;
+use crate::http::transport::Socket;
 
 /// TLS over completion IO, driven through `rustls::unbuffered`.
 ///
@@ -26,32 +21,19 @@ use crate::http::transport::Carry;
 /// handshake transitions — happens in caller-owned buffers and read sizes are ours.
 pub struct TlsConn {
     conn: UnbufferedClientConnection,
-    raw: TcpStream,
+    raw: Socket,
     /// Ciphertext not yet consumed by `process_tls_records`.
     ct: Vec<u8>,
-    /// Scratch for ciphertext reads.
-    inbuf: Vec<u8>,
     /// Scratch for encoded handshake records and encrypted application data.
     out: Vec<u8>,
     /// Decrypted bytes waiting to be served.
     plain: Carry,
     closed: bool,
-    /// Per-read deadline for ciphertext reads. `None` waits indefinitely, for a
-    /// WebSocket whose peer may idle for a full keepalive interval; the TLS
-    /// handshake always runs with `IO_TIMEOUT`.
-    read_timeout: Option<Duration>,
     /// A TLS error was returned once. rustls has already queued its fatal
     /// alert and a second `process_tls_records` on the same connection trips
     /// its `sent_fatal_alert` assertion, so a dead connection answers every
     /// later call with `Closed` instead of touching the state machine again.
     failed: bool,
-}
-
-/// What one state-machine step produced.
-enum Pump {
-    Plaintext,
-    Progress,
-    Eof,
 }
 
 /// Deferred side effect of one state-machine step, handled once the borrow of the
@@ -65,7 +47,7 @@ enum Action {
 
 impl TlsConn {
     pub async fn connect(
-        raw: TcpStream,
+        raw: Socket,
         config: Arc<ClientConfig>,
         host: &str,
     ) -> Result<Self, Error> {
@@ -76,11 +58,9 @@ impl TlsConn {
             conn,
             raw,
             ct: Vec::with_capacity(READ_BUFFER),
-            inbuf: Vec::with_capacity(READ_BUFFER),
             out: vec![0; OUT_BUFFER],
             plain: Carry::default(),
             closed: false,
-            read_timeout: Some(IO_TIMEOUT),
             failed: false,
         };
         this.handshake().await?;
@@ -132,45 +112,32 @@ impl TlsConn {
             }
 
             match action {
-                Action::Write(len) => self.write_raw(len).await?,
-                Action::Read => self.refill().await?,
+                Action::Write(len) => self.send_raw(len).await?,
+                Action::Read => {
+                    if self.raw.read(&mut self.ct).await? == 0 {
+                        return Err(Error::Closed);
+                    }
+                }
                 Action::None => {}
                 Action::Eof => return Err(Error::Closed),
             }
         }
     }
 
-    async fn write_raw(&mut self, len: usize) -> Result<(), Error> {
-        let buf = self.out[..len].to_vec();
-        timeout(IO_TIMEOUT, self.raw.write_all(buf)).await?.0?;
-        Ok(())
+    /// Sends the first `len` bytes of `out`. They are queued before the first
+    /// await, so a dropped future cannot lose or split a record.
+    async fn send_raw(&mut self, len: usize) -> Result<(), Error> {
+        self.raw.queue(&self.out[..len]);
+        self.raw.flush().await
     }
 
-    pub const fn set_read_timeout(&mut self, limit: Option<Duration>) {
-        self.read_timeout = limit;
+    pub const fn socket_mut(&mut self) -> &mut Socket {
+        &mut self.raw
     }
 
-    async fn refill(&mut self) -> Result<(), Error> {
-        let mut buf = std::mem::take(&mut self.inbuf);
-        buf.clear();
-        buf.reserve(READ_BUFFER);
-        let read_timeout = self.read_timeout;
-        let result = match read_timeout {
-            Some(limit) => timeout(limit, self.raw.read(buf)).await?,
-            None => self.raw.read(buf).await,
-        };
-        self.inbuf = result.1;
-        let read = result.0?;
-        if read == 0 {
-            self.closed = true;
-            return Err(Error::Closed);
-        }
-        self.ct.extend_from_slice(&self.inbuf[..read]);
-        Ok(())
-    }
-
-    async fn pump(&mut self) -> Result<Pump, Error> {
-        let plaintext_before = self.plain.data.len();
+    /// Runs one state-machine step for a read. Returns `false` once the peer has
+    /// ended the stream.
+    async fn pump(&mut self) -> Result<bool, Error> {
         let mut discard;
         let mut action = Action::None;
 
@@ -208,32 +175,12 @@ impl TlsConn {
         }
 
         match action {
-            Action::Eof => {
-                self.closed = true;
-                Ok(Pump::Eof)
-            }
-            Action::Write(len) => {
-                self.write_raw(len).await?;
-                Ok(Pump::Progress)
-            }
-            Action::Read => {
-                if self.closed {
-                    return Ok(Pump::Eof);
-                }
-                match self.refill().await {
-                    Ok(()) => Ok(Pump::Progress),
-                    Err(Error::Closed) if self.closed => Ok(Pump::Eof),
-                    Err(error) => Err(error),
-                }
-            }
-            Action::None => {
-                if self.plain.data.len() > plaintext_before {
-                    Ok(Pump::Plaintext)
-                } else {
-                    Ok(Pump::Progress)
-                }
-            }
+            Action::Eof => self.closed = true,
+            Action::Write(len) => self.send_raw(len).await?,
+            Action::Read => self.closed = self.raw.read(&mut self.ct).await? == 0,
+            Action::None => {}
         }
+        Ok(!self.closed)
     }
 
     pub async fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
@@ -245,17 +192,15 @@ impl TlsConn {
             if served > 0 || dst.is_empty() {
                 return Ok(served);
             }
-            if self.closed {
+            if self.closed || !self.pump().await? {
                 return Ok(0);
-            }
-            match self.pump().await? {
-                Pump::Plaintext | Pump::Progress => {}
-                Pump::Eof => return Ok(0),
             }
         }
     }
 
-    pub async fn write_all(&mut self, mut data: &[u8]) -> Result<(), Error> {
+    /// Encrypts all of `data` into the socket's queue. Nothing here waits, so the
+    /// records are either all committed or the connection has failed.
+    pub fn queue(&mut self, mut data: &[u8]) -> Result<(), Error> {
         if self.failed {
             return Err(Error::Closed);
         }
@@ -310,15 +255,11 @@ impl TlsConn {
                 self.ct.drain(..discard);
             }
             if let Some(len) = pending {
-                self.write_raw(len).await?;
+                self.raw.queue(&self.out[..len]);
             }
             data = &data[wrote..];
         }
         Ok(())
-    }
-
-    pub const fn is_closed(&self) -> bool {
-        self.closed || self.failed
     }
 }
 
@@ -336,4 +277,109 @@ const fn encrypt_error(error: EncryptError) -> Error {
         EncryptError::InsufficientSize(_) => "TLS encrypt buffer too small",
         EncryptError::EncryptExhausted => "TLS encrypter exhausted",
     })
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use std::io::Read as _;
+    use std::io::Write as _;
+    use std::time::Duration;
+
+    use rustls::pki_types::PrivateKeyDer;
+
+    use super::*;
+    use crate::http::pool::PoolKey;
+    use crate::http::timeout;
+    use crate::http::transport::Conn;
+
+    /// Talks to a rustls server over loopback in a way each version of the
+    /// protocol once broke: TLS 1.2 ends its handshake with bytes the client must
+    /// discard, and records that arrive around a write, or while a dropped read
+    /// is in flight, must be decrypted exactly once.
+    fn echo_around_writes(version: &'static rustls::SupportedProtocolVersion) {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+            .with_protocol_versions(&[version])
+            .expect("version")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivateKeyDer::Pkcs8(signing_key.serialize_der().into()),
+            )
+            .expect("server config");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).expect("root");
+        let client_config = Arc::new(
+            ClientConfig::builder_with_provider(provider)
+                .with_protocol_versions(&[version])
+                .expect("version")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+
+        let listener = std::net::TcpListener::bind(("localhost", 0)).expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().expect("accept");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            let connection = rustls::ServerConnection::new(Arc::new(server_config)).expect("tls");
+            let mut stream = rustls::StreamOwned::new(connection, socket);
+            stream.write_all(b"hello").expect("write");
+            wait.recv().expect("client is gone");
+            stream.write_all(b"while you read").expect("write");
+            let mut request = [0u8; 4];
+            for _ in 0..8 {
+                stream.read_exact(&mut request).expect("read");
+                assert_eq!(&request, b"ping");
+                stream.write_all(b"pong").expect("write");
+            }
+        });
+
+        compio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let key = PoolKey {
+                    tls: true,
+                    host: "localhost".to_owned(),
+                    port,
+                };
+                let mut conn = Conn::connect(&key, &client_config).await.expect("connect");
+                let mut buffer = [0u8; 64];
+                let read = conn.read_into(&mut buffer).await.expect("read");
+                assert_eq!(&buffer[..read], b"hello");
+
+                let read = timeout(Duration::from_millis(30), conn.read_into(&mut buffer)).await;
+                assert!(read.is_err(), "the read must still be pending");
+                go.send(()).expect("server is gone");
+                compio::time::sleep(Duration::from_millis(30)).await;
+                for _ in 0..8 {
+                    conn.write_all(b"ping").await.expect("write");
+                }
+
+                let expected = [b"while you read".as_slice(), &b"pong".repeat(8)].concat();
+                let mut received = Vec::new();
+                while received.len() < expected.len() {
+                    let read = conn.read_into(&mut buffer).await.expect("read");
+                    assert!(read > 0, "closed after {received:?}");
+                    received.extend_from_slice(&buffer[..read]);
+                }
+                assert_eq!(received, expected);
+            });
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn tls12_keeps_every_record_around_writes() {
+        echo_around_writes(&rustls::version::TLS12);
+    }
+
+    #[test]
+    fn tls13_keeps_every_record_around_writes() {
+        echo_around_writes(&rustls::version::TLS13);
+    }
 }

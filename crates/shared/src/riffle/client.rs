@@ -14,16 +14,11 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
-use std::future::poll_fn;
+use std::future::Future;
+use std::pin::pin;
 use std::rc::Rc;
-use std::task::Poll;
 use std::time::Duration;
 
-use compio::buf::BufResult;
-use compio::buf::IoBuf;
-use compio::buf::IoBufMut;
-use compio::io::AsyncRead;
-use compio::io::AsyncWrite;
 use futures_util::FutureExt as _;
 use kanal::AsyncReceiver;
 use kanal::AsyncSender;
@@ -37,6 +32,8 @@ use crate::riffle::codec::RiffleFrame;
 use crate::riffle::codec::decode;
 use crate::riffle::codec::write;
 use crate::riffle::endpoint;
+use crate::riffle::halves::ReadHalf;
+use crate::riffle::halves::WriteHalf;
 use crate::riffle::protocol::ClientMessage;
 use crate::riffle::protocol::MAGIC;
 use crate::riffle::protocol::PROTOCOL_VERSION;
@@ -45,6 +42,8 @@ use crate::riffle::protocol::Response;
 use crate::riffle::protocol::RpcError;
 use crate::riffle::protocol::ServerMessage;
 use crate::riffle::protocol::Snapshot;
+use crate::riffle::protocol::StreamConfig;
+use crate::riffle::protocol::StreamKey;
 use crate::riffle::protocol::Update;
 use crate::riffle::quic;
 use crate::wake::CellWake as Wake;
@@ -58,65 +57,8 @@ type PlatformStream = compio::net::UnixStream;
 #[cfg(windows)]
 type PlatformStream = compio::fs::named_pipe::NamedPipeClient;
 
-/// The read half of a client connection. Mirrors the daemon's split: the
-/// halves are separate owned values so a read can be armed (and pinned)
-/// while a write is in flight.
-enum ClientReader {
-    /// A pipe or domain socket. The two halves share one `Rc`.
-    Pipe(Rc<PlatformStream>),
-    /// One direction of a QUIC bidirectional stream.
-    Quic(quic::Reader),
-}
-
-impl AsyncRead for ClientReader {
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.read(buf).await
-            }
-            Self::Quic(stream) => stream.read(buf).await,
-        }
-    }
-}
-
-/// The write half of a client connection.
-enum ClientWriter {
-    Pipe(Rc<PlatformStream>),
-    Quic(quic::Writer),
-}
-
-impl AsyncWrite for ClientWriter {
-    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.write(buf).await
-            }
-            Self::Quic(stream) => stream.write(buf).await,
-        }
-    }
-
-    async fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.flush().await
-            }
-            Self::Quic(stream) => stream.flush().await,
-        }
-    }
-
-    async fn shutdown(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.shutdown().await
-            }
-            Self::Quic(stream) => stream.shutdown().await,
-        }
-    }
-}
+type ClientReader = ReadHalf<PlatformStream>;
+type ClientWriter = WriteHalf<PlatformStream>;
 
 #[derive(Debug, Error)]
 pub enum ConnectError {
@@ -166,16 +108,70 @@ struct Outbox {
     closed: Cell<bool>,
 }
 
+impl Outbox {
+    /// Writes everything queued. `false` when the connection is over.
+    async fn flush(&self, wr: &mut ClientWriter) -> bool {
+        loop {
+            if self.closed.get() {
+                return false;
+            }
+            let message = self.queue.borrow_mut().pop_front();
+            let Some(message) = message else { return true };
+            if write(wr, &message).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// Runs `future` to its end, writing whatever is queued meanwhile. `None`
+    /// when the connection ended first, and then the future is dropped.
+    ///
+    /// The future is polled first: a completed one is never dropped for a queued
+    /// request, and losing the wake waiter costs nothing.
+    async fn flush_while<F: Future + Unpin>(
+        &self,
+        wr: &mut ClientWriter,
+        mut future: F,
+    ) -> Option<F::Output> {
+        loop {
+            if !self.flush(wr).await {
+                return None;
+            }
+            let woken = self.wake.wait().fuse();
+            futures_util::pin_mut!(woken);
+            let mut next = (&mut future).fuse();
+            futures_util::select_biased! {
+                done = next => return Some(done),
+                () = woken => {}
+            }
+        }
+    }
+}
+
+/// What a pipe connection carries for its lanes, in the order the daemon sent it.
+#[derive(Debug)]
+pub enum PipeMedia {
+    /// A lane's configuration. It shares the frames' channel so that no frame
+    /// can overtake it.
+    Config {
+        lane: u16,
+        key: StreamKey,
+        config: StreamConfig,
+    },
+    /// One object, in the datagram form.
+    Object(RiffleFrame),
+}
+
 /// A connected RPC client. Requests are correlated by id; updates arrive on the
-/// channel returned by [`Self::events`].
+/// channel returned by [`Self::events`]. Dropping it closes the connection.
 pub struct Client {
     out: Rc<Outbox>,
     events: AsyncReceiver<ClientEvent>,
     pending: Pending,
     next_id: Cell<u64>,
     datagrams: Option<quic::Datagrams>,
-    /// Class-1 media frames of a pipe connection, for [`Self::frames`].
-    frames: Option<AsyncReceiver<RiffleFrame>>,
+    /// The media of a pipe connection, for [`Self::frames`].
+    frames: Option<AsyncReceiver<PipeMedia>>,
 }
 
 impl Client {
@@ -213,8 +209,7 @@ impl Client {
         app_version: &str,
     ) -> Result<(Self, Snapshot), ConnectError> {
         let session = quic::connect(endpoint, pin, identity).await?;
-        let datagrams = session.datagrams();
-        let (reader, writer) = session.into_stream().split();
+        let (reader, writer, datagrams) = session.into_parts();
         Self::connect_over(
             ClientReader::Quic(reader),
             ClientWriter::Quic(writer),
@@ -323,13 +318,14 @@ impl Client {
         self.datagrams.clone()
     }
 
-    /// The class-1 media frames of a pipe connection, or `None` on QUIC.
+    /// The media of a pipe connection, or `None` on QUIC.
     ///
     /// Each frame is one object in the datagram form, so the UI's assembler
-    /// takes its payload exactly as it takes a datagram. Single consumer: the
+    /// takes its payload exactly as it takes a datagram. The lanes'
+    /// `StreamConfig` updates arrive here and not in [`Self::events`]. Single consumer: the
     /// media task owns it for the life of the connection.
     #[must_use]
-    pub const fn frames(&self) -> Option<&AsyncReceiver<RiffleFrame>> {
+    pub const fn frames(&self) -> Option<&AsyncReceiver<PipeMedia>> {
         self.frames.as_ref()
     }
 
@@ -342,6 +338,18 @@ impl Client {
         &self.events
     }
 
+    /// Ends the connection, also while other handles to it are alive.
+    ///
+    /// Requests still waiting fail, and the event, frame and datagram channels
+    /// close, which is how the tasks that read them learn about it.
+    pub fn close(&self) {
+        self.out.closed.set(true);
+        self.out.wake.wake();
+        if let Some(datagrams) = &self.datagrams {
+            datagrams.close();
+        }
+    }
+
     /// Queues one request without waiting for its ack.
     ///
     /// Intents are fire-and-forget: the state change arrives as an `Update`,
@@ -352,33 +360,37 @@ impl Client {
     ///
     /// `Disconnected` when the socket has already closed.
     pub fn send(&self, request: Request) -> Result<(), RpcError> {
+        self.enqueue(request, None)?;
+        Ok(())
+    }
+
+    /// Queues one request under a fresh id, with the waiter for its response
+    /// when somebody is waiting.
+    fn enqueue(
+        &self,
+        request: Request,
+        waiter: Option<Sender<Result<Response, RpcError>>>,
+    ) -> Result<u64, RpcError> {
         if self.out.closed.get() {
             return Err(RpcError::Disconnected);
         }
         let id = self.next_id.get();
         self.next_id.set(id.wrapping_add(1));
+        if let Some(waiter) = waiter {
+            self.pending.borrow_mut().insert(id, waiter);
+        }
         self.out
             .queue
             .borrow_mut()
             .push_back(ClientMessage::Request { id, request });
         self.out.wake.wake();
-        Ok(())
+        Ok(id)
     }
 
     /// Sends one request and waits for its typed result.
     pub async fn request(&self, request: Request) -> Result<Response, RpcError> {
-        if self.out.closed.get() {
-            return Err(RpcError::Disconnected);
-        }
-        let id = self.next_id.get();
-        self.next_id.set(id.wrapping_add(1));
         let (waiter, receiver) = kanal::bounded(1);
-        self.pending.borrow_mut().insert(id, waiter);
-        self.out
-            .queue
-            .borrow_mut()
-            .push_back(ClientMessage::Request { id, request });
-        self.out.wake.wake();
+        let id = self.enqueue(request, Some(waiter))?;
         match compio::time::timeout(REQUEST_TIMEOUT, receiver.to_async().recv()).await {
             Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(RpcError::Disconnected),
@@ -390,6 +402,12 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// The client side of one pairing attempt.
 ///
 /// Split from [`Client`] because the code has to be shown before anything is
@@ -398,7 +416,7 @@ impl Client {
 /// does [`Self::confirm`] send it back. Dropping this closes the provisional
 /// connection, and the daemon forgets it.
 pub struct Pairing {
-    stream: quic::Session,
+    session: quic::Session,
 }
 
 impl Pairing {
@@ -412,29 +430,28 @@ impl Pairing {
         identity: &quic::Identity,
     ) -> Result<Self, ConnectError> {
         Ok(Self {
-            stream: quic::connect(endpoint, pin, identity).await?,
+            session: quic::connect(endpoint, pin, identity).await?,
         })
     }
 
     /// The six characters to compare with the daemon's.
     #[must_use]
     pub const fn sas(&self) -> &quic::Sas {
-        self.stream.sas()
+        self.session.sas()
     }
 
     /// The daemon's key: what `ui.json`'s `Connection::Remote::fingerprint`
     /// keeps once this succeeds.
     #[must_use]
     pub const fn pin(&self) -> &quic::Pin {
-        self.stream.pin()
+        self.session.pin()
     }
 
     /// Sends the code. The daemon answers `Welcome` and the snapshot when it
     /// matches, and drops the connection when it does not.
     pub async fn confirm(self, name: &str) -> Result<(Client, Snapshot), ConnectError> {
-        let sas = *self.stream.sas();
-        let datagrams = self.stream.datagrams();
-        let (reader, writer) = self.stream.into_stream().split();
+        let sas = *self.session.sas();
+        let (reader, writer, datagrams) = self.session.into_parts();
         Client::connect_over(
             ClientReader::Quic(reader),
             ClientWriter::Quic(writer),
@@ -448,6 +465,12 @@ impl Pairing {
     }
 }
 
+/// Owns the connection until it ends: reads frames in order and hands each one
+/// on before the next is read.
+///
+/// Requests are written the whole time, also while a frame waits for room in a
+/// queue. A stalled decoder stops the media behind it, and must not stop the
+/// `StreamClose` that would get rid of it.
 async fn drive(
     mut rd: ClientReader,
     mut wr: ClientWriter,
@@ -455,92 +478,73 @@ async fn drive(
     out: Rc<Outbox>,
     pending: Pending,
     events: AsyncSender<ClientEvent>,
-    frames: Option<AsyncSender<RiffleFrame>>,
+    frames: Option<AsyncSender<PipeMedia>>,
 ) {
-    // One read future per frame, pinned across wake iterations: recreating
-    // (and dropping) it on every wake used to cancel submitted socket reads
-    // mid-flight, losing the bytes already copied and desyncing the stream.
-    // A completed future dropped at the break below has consumed its frame
-    // whole, so recreating it there is safe. The halves are separate
-    // values, so the writes in the inner loop never borrow the read half.
-    'read: loop {
-        let incoming = reader.read_frame(&mut rd).fuse();
-        futures_util::pin_mut!(incoming);
-        loop {
-            loop {
-                let message = out.queue.borrow_mut().pop_front();
-                let Some(message) = message else { break };
-                if write(&mut wr, &message).await.is_err() {
-                    fail(&out, &pending);
-                    return;
+    loop {
+        // One future for the frame's whole read (see the module docs).
+        let incoming = pin!(reader.read_frame(&mut rd));
+        let frame = match out.flush_while(&mut wr, incoming).await {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => {
+                tracing::warn!(target: "riffle", "backend read: {error}");
+                break;
+            }
+            None => break,
+        };
+        // Waiting for room, not dropping: a lost event desynchronizes the
+        // window, and a lost fragment strands the rest of its object. A closed
+        // channel means nobody reads this connection any more.
+        let event = match frame.class() {
+            // Media is not a message and never becomes one: it goes to the
+            // assembler, whole, on its own task.
+            FrameClass::Media => {
+                if let Some(frames) = &frames
+                    && !deliver(&out, &mut wr, frames, PipeMedia::Object(frame)).await
+                {
+                    break;
                 }
+                continue;
             }
-            if events.is_closed() {
-                break 'read;
-            }
-
-            let woken = wait_wake(&out.wake).fuse();
-            futures_util::pin_mut!(woken);
-            // The read is polled first: a completed frame is never dropped
-            // for a queued request. The wake waiter is non-consuming, and
-            // losing it (below, when the read wins) costs nothing.
-            let selected = futures_util::select_biased! {
-                message = &mut incoming => message,
-                () = woken => continue,
-            };
-            let frame = match selected {
-                Ok(frame) => frame,
+            FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
+                Ok(ServerMessage::Update(Update::StreamConfig { lane, key, config }))
+                    if let Some(frames) = &frames =>
+                {
+                    let config = PipeMedia::Config { lane, key, config };
+                    if !deliver(&out, &mut wr, frames, config).await {
+                        break;
+                    }
+                    continue;
+                }
+                Ok(ServerMessage::Update(update)) => ClientEvent::Update(Box::new(update)),
+                Ok(ServerMessage::Snapshot(snapshot)) => ClientEvent::Snapshot(snapshot),
+                Ok(ServerMessage::Response { id, result }) => {
+                    if let Some(waiter) = pending.borrow_mut().remove(&id) {
+                        let _ = waiter.try_send(result);
+                    }
+                    continue;
+                }
+                // The handshake already consumed the only welcome.
+                Ok(ServerMessage::Welcome { .. } | ServerMessage::Rejected(_)) => continue,
                 Err(error) => {
-                    tracing::warn!(target: "riffle", "backend read: {error}");
-                    break 'read;
+                    tracing::warn!(target: "riffle", "backend message decode: {error}");
+                    break;
                 }
-            };
-            match frame.class() {
-                // Media is not a message and never becomes one: it goes to the
-                // assembler, whole, on its own task.
-                FrameClass::Media => {
-                    // Wait for assembler space: dropping a fragment here
-                    // strands the rest of its object. A closed channel
-                    // (the assembler is gone) ends the read.
-                    if let Some(frames) = &frames
-                        && frames.send(frame).await.is_err()
-                    {
-                        break 'read;
-                    }
-                }
-                FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
-                    Ok(ServerMessage::Update(update)) => {
-                        if events
-                            .send(ClientEvent::Update(Box::new(update)))
-                            .await
-                            .is_err()
-                        {
-                            break 'read;
-                        }
-                    }
-                    Ok(ServerMessage::Snapshot(snapshot)) => {
-                        if events.send(ClientEvent::Snapshot(snapshot)).await.is_err() {
-                            break 'read;
-                        }
-                    }
-                    Ok(ServerMessage::Response { id, result }) => {
-                        if let Some(waiter) = pending.borrow_mut().remove(&id) {
-                            let _ = waiter.try_send(result);
-                        }
-                    }
-                    // The handshake already consumed the only welcome.
-                    Ok(ServerMessage::Welcome { .. } | ServerMessage::Rejected(_)) => {}
-                    Err(error) => {
-                        tracing::warn!(target: "riffle", "backend message decode: {error}");
-                        break 'read;
-                    }
-                },
-            }
-            // The frame is consumed whole; arm the next read.
+            },
+        };
+        if !deliver(&out, &mut wr, &events, event).await {
             break;
         }
     }
     fail(&out, &pending);
+}
+
+/// Waits for room in `queue`, writing requests meanwhile. `false` when the
+/// connection is over or nobody reads the queue any more.
+async fn deliver<T>(out: &Outbox, wr: &mut ClientWriter, queue: &AsyncSender<T>, item: T) -> bool {
+    matches!(
+        out.flush_while(wr, pin!(queue.send(item))).await,
+        Some(Ok(()))
+    )
 }
 
 fn fail(out: &Outbox, pending: &Pending) {
@@ -551,17 +555,110 @@ fn fail(out: &Outbox, pending: &Pending) {
     }
 }
 
-async fn wait_wake(wake: &Wake) {
-    poll_fn(|context| {
-        if wake.take_signal() {
-            return Poll::Ready(());
-        }
-        wake.park(context);
-        if wake.take_signal() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
+#[cfg(all(test, unix, not(miri)))]
+mod tests {
+    use compio::io::AsyncWriteExt as _;
+    use compio::net::UnixListener;
+    use compio::net::UnixStream;
+    use futures_util::future::join;
+
+    use super::*;
+    use crate::riffle::codec::encode;
+    use crate::riffle::codec::encode_media;
+
+    /// Connects a client to a daemon the test plays itself.
+    fn with_client(name: &str, test: impl AsyncFnOnce(Client, UnixStream, FrameReader)) {
+        let path = std::env::temp_dir().join(format!("siphon-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        compio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let listener = UnixListener::bind(&path).await.expect("bind");
+                let endpoint = path.to_string_lossy().into_owned();
+                let serve = async {
+                    let (mut stream, _) = listener.accept().await.expect("accept");
+                    let mut frames = FrameReader::new();
+                    let _: ClientMessage = frames.read(&mut stream).await.expect("hello");
+                    let mut reply = Vec::new();
+                    let welcome = ServerMessage::Welcome {
+                        protocol: PROTOCOL_VERSION,
+                        server_version: String::new(),
+                    };
+                    encode(&welcome, &mut reply).expect("encode");
+                    encode(&ServerMessage::Snapshot(Box::default()), &mut reply).expect("encode");
+                    stream.write_all(reply).await.0.expect("write");
+                    (stream, frames)
+                };
+                let (client, (stream, frames)) =
+                    join(Client::connect(&endpoint, "test"), serve).await;
+                let test = test(client.expect("connect").0, stream, frames);
+                compio::time::timeout(Duration::from_secs(10), test)
+                    .await
+                    .expect("in time");
+            });
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A stalled decoder leaves the media queue full, and the request that would
+    /// close its stream still has to reach the daemon.
+    #[test]
+    fn a_full_media_queue_does_not_hold_up_requests() {
+        with_client("media", async |client, mut stream, mut frames| {
+            let mut media = Vec::new();
+            for _ in 0..MEDIA_QUEUE * 2 {
+                encode_media(&[0; 64], &mut media).expect("encode");
+            }
+            stream.write_all(media).await.0.expect("write");
+            // Until the client's task is stuck behind the full queue.
+            while client.frames().expect("a pipe").len() < MEDIA_QUEUE {
+                compio::time::sleep(Duration::from_millis(5)).await;
+            }
+            client.send(Request::GetSnapshot).expect("queued");
+            let message: ClientMessage = frames.read(&mut stream).await.expect("a request");
+            assert!(matches!(message, ClientMessage::Request { .. }));
+        });
+    }
+
+    /// A restarted lane's config and its first frames often share one read, and
+    /// the player drops what it holds when the config arrives.
+    #[test]
+    fn a_config_keeps_its_place_among_the_frames() {
+        with_client("config", async |client, mut stream, _frames| {
+            let config = ServerMessage::Update(Update::StreamConfig {
+                key: StreamKey::new(7, None),
+                lane: 3,
+                config: StreamConfig {
+                    video: None,
+                    audio: None,
+                },
+            });
+            let mut bytes = Vec::new();
+            encode_media(b"old", &mut bytes).expect("encode");
+            encode(&config, &mut bytes).expect("encode");
+            encode_media(b"new", &mut bytes).expect("encode");
+            stream.write_all(bytes).await.0.expect("write");
+
+            let media = client.frames().expect("a pipe");
+            let next = async || media.recv().await.expect("open");
+            assert!(matches!(next().await, PipeMedia::Object(old) if old.payload() == b"old"));
+            assert!(matches!(next().await, PipeMedia::Config { lane: 3, .. }));
+            assert!(matches!(next().await, PipeMedia::Object(new) if new.payload() == b"new"));
+        });
+    }
+
+    /// The daemon hears that this client left although the tasks that read its
+    /// queues still hold them, and those tasks hear it too.
+    #[test]
+    fn closing_ends_both_sides() {
+        with_client("close", async |client, mut stream, mut frames| {
+            let events = client.events().clone();
+            let media = client.frames().expect("a pipe").clone();
+            client.close();
+            let message: Result<ClientMessage, _> = frames.read(&mut stream).await;
+            assert!(message.is_err());
+            assert!(events.recv().await.is_err());
+            assert!(media.recv().await.is_err());
+            assert!(client.send(Request::GetSnapshot).is_err());
+        });
+    }
 }

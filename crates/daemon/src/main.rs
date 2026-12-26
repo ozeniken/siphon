@@ -1,72 +1,44 @@
-// Debug/stat accessors are exercised by the arena tests.
-#[allow(dead_code, clippy::future_not_send)]
-mod app;
-#[allow(dead_code, clippy::future_not_send)]
-mod arena;
-#[allow(clippy::future_not_send)]
-mod auth;
-#[allow(clippy::future_not_send)]
-mod avatar;
-#[allow(dead_code, clippy::future_not_send)]
-mod bus;
-#[allow(clippy::future_not_send)]
-mod chat;
-#[allow(clippy::future_not_send)]
-mod config;
-#[allow(clippy::future_not_send)]
-mod constants;
-#[allow(clippy::future_not_send)]
-mod disk;
-#[allow(clippy::future_not_send)]
-mod downloader;
-#[allow(clippy::future_not_send)]
-mod gql;
-#[allow(clippy::future_not_send)]
-mod hermes;
-#[allow(dead_code, clippy::future_not_send)]
-mod lane;
-#[allow(clippy::future_not_send)]
-mod logging;
-#[allow(clippy::future_not_send)]
-mod login;
-#[allow(clippy::future_not_send)]
-mod watchpoints;
+// compio tasks are deliberately !Send (one thread-per-core reactor).
+#![allow(clippy::future_not_send)]
 
-#[allow(dead_code, clippy::future_not_send)]
+mod app;
+mod arena;
+mod auth;
+mod avatar;
+mod bus;
+mod chat;
+mod config;
+mod constants;
+mod disk;
+mod downloader;
+mod gql;
+mod hermes;
+// The client exposes a slightly wider surface than this binary uses.
+#[allow(dead_code)]
+mod http;
+// Two accessors only its tests read.
+#[allow(dead_code)]
+mod lane;
+mod login;
+mod media;
 mod metrics;
-#[allow(clippy::future_not_send)]
 mod notify;
-#[allow(clippy::future_not_send)]
 mod picture;
 mod pid;
-#[allow(clippy::future_not_send)]
-mod registry;
-#[allow(clippy::future_not_send)]
-mod riffle;
-#[allow(clippy::future_not_send)]
-mod spool;
-#[allow(clippy::future_not_send)]
-mod time;
-#[allow(clippy::future_not_send)]
-mod update;
-// compio tasks are deliberately !Send (one thread-per-core reactor).
-// `dead_code`: the client exposes a slightly wider surface than this binary uses.
-#[allow(dead_code, clippy::future_not_send)]
-mod http;
-#[allow(clippy::future_not_send)]
-mod media;
-#[allow(clippy::future_not_send)]
 mod playlist;
-#[allow(clippy::future_not_send)]
+mod registry;
+mod riffle;
 mod scheduler;
-#[allow(clippy::future_not_send)]
 mod sha1;
-#[allow(clippy::future_not_send)]
+mod spool;
+#[cfg(test)]
+mod testing;
+mod time;
+mod update;
 mod utils;
-#[allow(clippy::future_not_send)]
 mod variant;
-
 mod watch;
+mod watchpoints;
 
 use std::rc::Rc;
 
@@ -84,14 +56,11 @@ use crate::app::App;
 use crate::app::AppInit;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
-#[cfg(debug_assertions)]
-use crate::constants::DEBUG_CHANNEL_TITLE;
 use crate::constants::HERMES_WELCOME_TIMEOUT;
 use crate::http::Client;
 use crate::http::timeout;
 use crate::http::ws::WsStream;
 use crate::metrics::DiskMetrics;
-use crate::metrics::DownloaderMetrics;
 use crate::registry::Options as RegistryOptions;
 use crate::registry::Recording as RegistryRecording;
 use crate::registry::Registry;
@@ -100,9 +69,7 @@ use crate::spool::WakeSet;
 use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
-use crate::variant::VariantPlaylistError;
 use crate::variant::resolve_variants;
-use crate::variant::withheld_above;
 
 // Miri cannot execute a foreign allocator, so it runs on the system allocator.
 #[cfg(not(miri))]
@@ -115,10 +82,6 @@ struct Config {
     /// Twitch client id used for GQL requests
     #[arg(long, global = true)]
     client_id: Option<String>,
-
-    /// Enable low latency mode flags
-    #[arg(short, long, global = true, default_value_t = true)]
-    low_latency: bool,
 
     /// Replay a mock edge at this base URL instead of fetching Twitch
     /// (dev builds only)
@@ -140,7 +103,6 @@ enum Command {
     Pair(Pair),
 }
 
-/// One channel, no UI: wait for it to go live, record it, exit when it ends.
 /// Which side of a broadcast a recording takes.
 #[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
 enum RecordMode {
@@ -153,6 +115,7 @@ enum RecordMode {
     Dvr,
 }
 
+/// One channel, no UI: wait for it to go live, record it, exit when it ends.
 #[derive(Args, Debug)]
 struct Record {
     /// Channel login to record
@@ -221,7 +184,7 @@ struct Pair {
 
 #[compio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    logging::init(config::APP_ID);
+    siphon_shared::logging::init(&siphon_shared::riffle::log_path(config::APP_ID));
 
     let command = Config::command().after_help(format!(
         "Build: {}",
@@ -236,12 +199,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         constants::use_edge(base);
     }
 
-    match &cfg.command {
-        Command::Record(args) => record(&cfg, args).await?,
-        Command::Daemon(args) => daemon(&cfg, args).await?,
-        Command::Pair(args) => pair(args)?,
+    let result = match &cfg.command {
+        Command::Record(args) => record(&cfg, args).await,
+        Command::Daemon(args) => daemon(&cfg, args).await,
+        Command::Pair(args) => pair(args),
+    };
+    // Returning it prints it, but a daemon the UI started has no console.
+    if let Err(error) = &result {
+        error!(%error, "stopped");
     }
-    Ok(())
+    result
 }
 
 /// Whether `--debug` named a mock edge. A release build has no such flag, so
@@ -256,61 +223,33 @@ const fn debug_mode(_: &Config) -> bool {
     false
 }
 
-/// The channel `--debug` pretends to serve: the mock's title, and the live and
-/// portrait variant groups it offers under broadcast id `0`.
+/// The live and portrait variant groups `--debug` pretends to serve, under
+/// broadcast id `0`.
 #[cfg(debug_assertions)]
-fn debug_channel(cfg: &Config) -> Option<(String, Vec<Variant>)> {
+fn debug_channel(cfg: &Config) -> Option<Vec<Variant>> {
     let base = cfg.debug.as_deref()?.trim_end_matches('/');
-    Some((
-        DEBUG_CHANNEL_TITLE.to_owned(),
-        vec![
-            variant::debug_variant(base),
-            variant::debug_portrait_variant(base),
-        ],
-    ))
+    Some(vec![
+        variant::debug_variant(base),
+        variant::debug_portrait_variant(base),
+    ])
 }
 
 #[cfg(not(debug_assertions))]
-const fn debug_channel(_: &Config) -> Option<(String, Vec<Variant>)> {
-    None
-}
-
-/// The mock's DVR playlist for a variant group. `NO_DVR` turns it off so the
-/// no-URL promotion path can be tested.
-#[cfg(debug_assertions)]
-fn debug_dvr_url(cfg: &Config, variant: &Variant) -> Option<String> {
-    let base = cfg.debug.as_deref()?.trim_end_matches('/');
-    if std::env::var_os("NO_DVR").is_some() {
-        return None;
-    }
-    let file = if variant.kind == VariantKind::Portrait {
-        "portrait-dvr.m3u8"
-    } else {
-        "index-dvr.m3u8"
-    };
-    Some(format!("{base}/{file}"))
-}
-
-#[cfg(not(debug_assertions))]
-const fn debug_dvr_url(_: &Config, _: &Variant) -> Option<String> {
+const fn debug_channel(_: &Config) -> Option<Vec<Variant>> {
     None
 }
 
 /// One channel, recorded to disk with no control plane and no viewer.
-#[allow(clippy::future_not_send)]
 async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::Error>> {
     let login = args.channel.to_ascii_lowercase();
     let client = Rc::new(Client::new());
     let debug = debug_mode(cfg);
     // The flag is the ad-hoc mode's token; it is also written to `auth.json`,
     // which is how a daemon start learns it without a command-line secret.
-    let auth_token = auth::resolve(args.auth_token.clone());
+    let auth_token = auth::resolve(args.auth_token.clone()).await;
 
-    let Some((variants, broadcast_id, unavailable)) =
-        resolve_record_variants(cfg, auth_token.as_deref(), &client, &login, args).await?
-    else {
-        return Ok(());
-    };
+    let (variants, broadcast_id, unavailable) =
+        resolve_record_variants(cfg, auth_token.as_deref(), &client, &login, args).await?;
     if args.list {
         list_variants(&login, &variants);
         return Ok(());
@@ -324,16 +263,16 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
             .iter()
             .find(|variant| variant.id.as_ref() == id.as_str())
             .ok_or_else(|| format!("no variant {id}; --list shows the live master's"))?,
-        None => variant::best_variant(&variants).ok_or("the live master has no variants")?,
+        None => variants.first().ok_or("the live master has no variants")?,
     };
 
     let want_live = !matches!(args.mode, RecordMode::Dvr);
     let want_dvr = !matches!(args.mode, RecordMode::Live);
 
-    // The DVR side: discovery when recording one, otherwise no URL at all (the
+    // The DVR side: discovery when recording one, otherwise known to be absent (the
     // disk then promotes the live recording straight into the canonical file).
     let dvr = if want_dvr {
-        let dvr = media::dvr::Dvr::new(debug_dvr_url(cfg, variant));
+        let dvr = media::dvr::Dvr::new(variant, variant::mock_dvr_url(variant));
         media::dvr::spawn(
             Rc::clone(&client),
             (!debug).then(|| login.clone()),
@@ -341,19 +280,13 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         );
         dvr
     } else {
-        media::dvr::Dvr::new(None)
+        media::dvr::Dvr::absent(variant)
     };
-    dvr.set_live_variant(variant);
 
     let arena = Rc::new(ArenaSet::new());
     let wakes = WakeSet::new();
     let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-    let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(
-        &client,
-        &downloaders_rx,
-        &downloader_metrics,
-    );
+    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(&client, &downloaders_rx);
 
     let notifier = args
         .notify
@@ -363,25 +296,10 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     // worth saying out loud at recording start, on stdout and the webhook:
     // logging in with the TV credential is the fix, and silence reads as
     // "this is all there is".
-    let withheld = withheld_above(&unavailable, variant);
-    if !withheld.is_empty() {
-        let listed = withheld
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{} ({} [{}])",
-                    entry.id,
-                    entry.resolution_label(),
-                    entry.reasons
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let message = format!(
-            "record: {login}: recording {} but the master withheld {listed}; \
-             anonymous playback is capped — log in with the TV credential for full quality",
-            variant.id
-        );
+    if let Some(message) =
+        variant::withheld_message(&login, &unavailable, variant, auth_token.is_some())
+    {
+        let message = format!("record: {message}");
         println!("{message}");
         if let Some(notify) = &notifier {
             notify.notify(message);
@@ -406,7 +324,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
             notifier,
             dvr,
             client: Rc::clone(&client),
-            metrics: Rc::new(DiskMetrics::new()),
+            metrics: Rc::new(DiskMetrics::default()),
             live: want_live,
         },
         &wakes,
@@ -459,144 +377,149 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// Resolve the live master, waiting for `stream-up` when the channel is offline.
-#[allow(clippy::future_not_send)]
-/// `None` means the caller should stop (`--list` of an offline channel is an
-/// error rather than a wait).
+/// What a recording starts from: the live master's variants, the broadcast id
+/// and what the master withheld.
+type Resolved = (Vec<Variant>, std::num::NonZeroU64, Vec<Unavailable>);
+
+/// Resolve the live master, waiting for `stream-up` when the channel is offline
+/// (an error with `--list`).
 async fn resolve_record_variants(
     cfg: &Config,
     auth_token: Option<&str>,
     client: &Rc<Client>,
     login: &str,
     args: &Record,
-) -> Result<
-    Option<(Vec<Variant>, std::num::NonZeroU64, Vec<Unavailable>)>,
-    Box<dyn std::error::Error>,
-> {
-    if let Some((_, variants)) = debug_channel(cfg) {
-        return Ok(Some((variants, std::num::NonZeroU64::MIN, Vec::new())));
+) -> Result<Resolved, Box<dyn std::error::Error>> {
+    if let Some(variants) = debug_channel(cfg) {
+        return Ok((variants, std::num::NonZeroU64::MIN, Vec::new()));
     }
-    match resolve_variants(
-        client,
-        cfg.client_id.as_deref(),
-        auth_token,
-        None,
-        login,
-        cfg.low_latency,
-    )
-    .await
-    {
-        Ok(resolved) => Ok(Some(resolved)),
-        // Offline is two answers depending on the edge: an empty master
-        // (`NoVariants`) or an usher 404 (`Status`). Both mean wait for
-        // `stream-up`; treating only the first as "not live" made arming a
-        // recorder for an offline channel exit before it could wait.
-        Err(error)
-            if matches!(error, VariantPlaylistError::NoVariants(_))
-                || matches!(&error, VariantPlaylistError::Status(status) if *status == http::StatusCode::NOT_FOUND) =>
-        {
-            if args.list {
-                return Err(format!("{login} is not live").into());
+    let resolve = || resolve_variants(client, cfg.client_id.as_deref(), auth_token, None, login);
+    match resolve().await {
+        Ok(resolved) => return Ok(resolved),
+        Err(error) if error.is_offline() => {}
+        Err(error) => return Err(error.into()),
+    }
+    if args.list {
+        return Err(format!("{login} is not live").into());
+    }
+    // No UI bus in record mode: any `impossible:` notes were already
+    // logged at parse time, which is this mode's notification.
+    let detail = gql::fetch_channel(client, cfg.client_id.as_deref(), login)
+        .await?
+        .user
+        .ok_or_else(|| format!("no channel named {login}"))?;
+    println!("record: waiting for {login} to go live");
+    wait_for_stream_up(detail.id, async || {
+        gql::fetch_channel(client, cfg.client_id.as_deref(), login)
+            .await
+            .is_ok_and(|fetched| fetched.user.is_some_and(|user| user.live))
+    })
+    .await;
+    tracing::info!(target: "record", %login, "stream-up");
+    // StreamMetadata lags the notification; retry until the master has
+    // the first variant. A just-started broadcast's first master
+    // often carries only the audio rendition — video variants appear
+    // seconds later — so an audio-only resolve is kept as the
+    // fallback while the loop keeps looking for video. A genuinely
+    // audio-only stream costs the full wait, then falls back.
+    let mut audio_only = None;
+    for _ in 0..30 {
+        if let Ok(resolved) = resolve().await {
+            if variant::has_video(&resolved.0) {
+                return Ok(resolved);
             }
-            // No UI bus in record mode: any `impossible:` notes were already
-            // logged at parse time, which is this mode's notification.
-            let detail = gql::fetch_channel(client, cfg.client_id.as_deref(), login)
-                .await?
-                .user
-                .ok_or_else(|| format!("no channel named {login}"))?;
-            println!("record: waiting for {login} to go live");
-            wait_for_stream_up(login, detail.id).await?;
-            // StreamMetadata lags the notification; retry until the master has
-            // the first variant. A just-started broadcast's first master
-            // often carries only the audio rendition — video variants appear
-            // seconds later — so an audio-only resolve is kept as the
-            // fallback while the loop keeps looking for video. A genuinely
-            // audio-only stream costs the full wait, then falls back.
-            let mut audio_only = None;
-            for _ in 0..30 {
-                if let Ok(resolved) = resolve_variants(
-                    client,
-                    cfg.client_id.as_deref(),
-                    auth_token,
-                    None,
-                    login,
-                    cfg.low_latency,
-                )
-                .await
-                {
-                    if resolved
-                        .0
-                        .iter()
-                        .any(|variant| variant.kind != VariantKind::Audio)
-                    {
-                        return Ok(Some(resolved));
-                    }
-                    audio_only = Some(resolved);
-                }
-                compio::time::sleep(std::time::Duration::from_secs(1)).await;
-            }
-            audio_only.map_or_else(
-                || Err(format!("{login} went live but its master never resolved").into()),
-                |resolved| Ok(Some(resolved)),
-            )
+            audio_only = Some(resolved);
         }
-        Err(error) => Err(error.into()),
+        compio::time::sleep(std::time::Duration::from_secs(1)).await;
+    }
+    audio_only.ok_or_else(|| format!("{login} went live but its master never resolved").into())
+}
+
+/// Waits until the channel goes live, across as many sockets as that takes: an
+/// armed recorder may wait for days. `is_live` is asked once per subscription,
+/// for the broadcast that started while there was none.
+async fn wait_for_stream_up(id: u64, is_live: impl AsyncFn() -> bool) {
+    let mut url = hermes::url();
+    let mut delay = std::time::Duration::from_secs(1);
+    loop {
+        let since = std::time::Instant::now();
+        match watch_stream_up(&url, id, &is_live).await {
+            Ok(None) => return,
+            // The server rotates its sockets and names the next one.
+            Ok(Some(next)) => {
+                url = next;
+                continue;
+            }
+            Err(error) => {
+                if since.elapsed() >= constants::HERMES_STABLE_UP {
+                    delay = std::time::Duration::from_secs(1);
+                }
+                tracing::warn!(target: "record", %error, "lost hermes, reconnecting in {delay:?}");
+            }
+        }
+        compio::time::sleep(delay).await;
+        delay = (delay * 2).min(constants::HERMES_MAX_RECONNECT_DELAY);
+        url = hermes::url();
     }
 }
 
-/// Wait for `stream-up` on the channel's `video-playback-by-id` topic. Only the
-/// notification matters: the master is fetched again afterward.
-#[allow(clippy::future_not_send)]
-async fn wait_for_stream_up(login: &str, id: u64) -> Result<(), Box<dyn std::error::Error>> {
-    let mut socket = WsStream::connect(&hermes::url()).await?;
-    // Welcome first: subscribing before it is accepted would be dropped. The
-    // socket's reads have no deadline (a live channel can stay quiet for a
-    // whole keepalive interval), so the welcome gets its own.
+/// One Hermes socket's worth of waiting: `None` once the channel is live, or the
+/// URL the server wants the next socket on. Only the notification matters: the
+/// master is fetched again afterward.
+async fn watch_stream_up(
+    url: &str,
+    id: u64,
+    is_live: &impl AsyncFn() -> bool,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    let mut socket = timeout(HERMES_WELCOME_TIMEOUT, WsStream::connect(url)).await??;
+    // A dead path never fails a read, so silence has to: the welcome's own
+    // deadline first, then missed keepalives.
+    let mut patience = HERMES_WELCOME_TIMEOUT;
     loop {
-        let Some(message) = timeout(HERMES_WELCOME_TIMEOUT, socket.next_text()).await?? else {
-            return Err("hermes closed before the welcome".into());
-        };
-        if sonic_rs::from_str::<sonic_rs::Value>(&message)?["type"].as_str() == Some("welcome") {
-            break;
-        }
-    }
-    let topic = format!("video-playback-by-id.{id}");
-    let subscription = format!("record-{id}");
-    let subscribe = sonic_rs::json!({
-        "type": "subscribe",
-        "id": subscription,
-        "subscribe": {
-            "id": subscription,
-            "type": "pubsub",
-            "pubsub": { "topic": topic },
-        },
-        "timestamp": "1970-01-01T00:00:00Z",
-    });
-    socket.send_text(&sonic_rs::to_string(&subscribe)?).await?;
-    loop {
-        let Some(message) = socket.next_text().await? else {
-            return Err("hermes closed while waiting for stream-up".into());
+        let Some(message) = timeout(patience, socket.next_text()).await?? else {
+            return Err("hermes closed the socket".into());
         };
         let Ok(value) = sonic_rs::from_str::<sonic_rs::Value>(&message) else {
             continue;
         };
         match value["type"].as_str() {
-            Some("notification") => {
-                let Some(pubsub) = value["notification"]["pubsub"].as_str() else {
-                    continue;
-                };
-                let Ok(payload) = sonic_rs::from_str::<sonic_rs::Value>(pubsub) else {
-                    continue;
-                };
-                if payload["type"].as_str() == Some("stream-up") {
-                    tracing::info!(target: "record", %login, "stream-up");
-                    return Ok(());
+            Some("welcome") => {
+                patience = hermes::welcome_keepalive(&value) * constants::HERMES_KEEPALIVE_MISSES;
+                let subscription = format!("record-{id}");
+                let subscribe = sonic_rs::json!({
+                    "type": "subscribe",
+                    "id": subscription,
+                    "subscribe": {
+                        "id": subscription,
+                        "type": "pubsub",
+                        "pubsub": { "topic": format!("video-playback-by-id.{id}") },
+                    },
+                    "timestamp": time::now_iso(),
+                });
+                socket.send_text(&sonic_rs::to_string(&subscribe)?).await?;
+            }
+            Some("PING") => socket.send_text(r#"{"type":"PONG"}"#).await?,
+            Some("reconnect") => {
+                if let Some(next) = value["reconnect"]["url"].as_str() {
+                    return Ok(Some(next.to_owned()));
                 }
             }
-            Some("subscribeResponse")
-                if value["subscribeResponse"]["result"].as_str() != Some("ok") =>
-            {
-                return Err(format!("hermes refused the {login} subscription").into());
+            Some("subscribeResponse") => {
+                if value["subscribeResponse"]["result"].as_str() != Some("ok") {
+                    return Err("hermes refused the subscription".into());
+                }
+                if is_live().await {
+                    return Ok(None);
+                }
+            }
+            Some("notification") => {
+                let stream_up = value["notification"]["pubsub"]
+                    .as_str()
+                    .and_then(|pubsub| sonic_rs::from_str::<sonic_rs::Value>(pubsub).ok())
+                    .is_some_and(|payload| payload["type"].as_str() == Some("stream-up"));
+                if stream_up {
+                    return Ok(None);
+                }
             }
             _ => {}
         }
@@ -605,7 +528,7 @@ async fn wait_for_stream_up(login: &str, id: u64) -> Result<(), Box<dyn std::err
 
 /// One line per variant: id, what it is, and the score a recording ranks by.
 fn list_variants(login: &str, variants: &[Variant]) {
-    let best = variant::best_variant(variants).map(|variant| variant.id.as_ref());
+    let best = variants.first().map(|variant| variant.id.as_ref());
     println!("{login}: {} variant(s)", variants.len());
     for variant in variants {
         let resolution = variant
@@ -633,20 +556,33 @@ fn list_variants(login: &str, variants: &[Variant]) {
     }
 }
 
-/// disk, notifications and the admin RPC.
-#[allow(clippy::future_not_send)]
+/// The backend: every channel, the recorder, notifications and the admin RPC.
 async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::Error>> {
     let client = Rc::new(Client::new());
+    // First of all, because it is what makes this the only daemon: a second one
+    // would record the same broadcasts into the same files. `--no-admin` is the
+    // way to run one beside it on purpose, and it leaves the pid file alone too.
+    let admin = if args.no_admin {
+        None
+    } else {
+        let endpoint = args
+            .admin
+            .clone()
+            .unwrap_or_else(|| siphon_shared::riffle::admin_endpoint(config::APP_ID));
+        let listener = riffle::AdminListener::bind(endpoint.clone())
+            .await
+            .map_err(|error| format!("cannot listen on {endpoint}: {error}"))?;
+        if let Err(error) = pid::write(config::APP_ID) {
+            error!(%error, "failed to write the daemon pid file");
+        }
+        Some(listener)
+    };
+
     let arena = Rc::new(ArenaSet::new());
 
     // Global: one client, one slot pool, one downloader queue for every stream.
     let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-    let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(
-        &client,
-        &downloaders_rx,
-        &downloader_metrics,
-    );
+    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(&client, &downloaders_rx);
 
     let notifier = args
         .notify
@@ -657,12 +593,9 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     // Loaded before the registry because the recording settings live in the
     // persisted config: a `--output` on the command line is a dev override only.
     let config_path = config::default_path(config::APP_ID);
-    let config = config::load(&config_path);
-    // No legacy web token at startup: the account in config is the cache
-    // enrollment wrote, and the TV credential refreshes itself from
-    // `auth.json` in the app loop. A stored legacy web token is ignored
-    // by the daemon (the CLI's explicit `--auth-token` flag still works
-    // for ad-hoc record/play runs).
+    let (config, config_problem) = config::load(&config_path);
+    // No token either: the credential is in `auth.json`, and the app loop
+    // validates and refreshes it.
     // Unbounded by design: every producer is a job already in flight (one
     // connect, one baseline, one save or update at a time, one timeout per
     // subscription, one avatar per channel), and the app loop drains this on
@@ -673,11 +606,9 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         Rc::clone(&client),
         arena,
         downloaders_tx.to_async(),
-        Rc::clone(&downloader_metrics),
         RegistryOptions {
             client_id: cfg.client_id.clone(),
             device_id: config.device_id,
-            low_latency: cfg.low_latency,
             recording: RegistryRecording {
                 output: args
                     .output
@@ -693,21 +624,11 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     );
     registry.sync_channels(&config.channels);
 
-    if let Err(error) = pid::write(config::APP_ID) {
-        error!(%error, "failed to write the daemon pid file");
-    }
-
     let (accept_tx, accept_rx) = kanal::bounded(constants::ACCEPT_QUEUE);
     let mut trust = None;
     let mut trust_shared = siphon_shared::riffle::quic::SharedTrust::default();
-    if !args.no_admin {
-        let endpoint = args
-            .admin
-            .clone()
-            .unwrap_or_else(|| siphon_shared::riffle::admin_endpoint(config::APP_ID));
-        if let Err(error) = riffle::spawn_listener(endpoint, accept_tx.clone()) {
-            error!(%error, "rpc: listener failed");
-        }
+    if let Some(admin) = admin {
+        compio::runtime::spawn(admin.serve(accept_tx.clone())).detach();
         // The pipe is the local transport and is always bound. QUIC exists for
         // another machine, so `network.listen` empty means no UDP listener at
         // all — that emptiness is the whole remote gate.
@@ -738,7 +659,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
             }
         }
     }
-    let app = App::new(AppInit {
+    let mut app = App::new(AppInit {
         config,
         config_path,
         client: Rc::clone(&client),
@@ -751,6 +672,9 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         trust,
         trust_shared,
     });
+    if let Some(problem) = config_problem {
+        app.set_error(problem);
+    }
     compio::runtime::spawn(app.run()).detach();
 
     // Nothing else owns the process now: the app loop and the downloaders run
@@ -764,7 +688,9 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
 /// The window is a file, because the daemon that owns the QUIC listener is a
 /// separate process: this writes `pairing.json` into the state directory, the
 /// running daemon's verifier reads it to admit one unknown key, the daemon
-/// writes the attempt's code back, and this prints it and writes the answer.
+/// writes the attempt's code back, and this prints it and writes the answer. An
+/// attempt that is replaced while the operator is looking at it is asked about
+/// again, with the new code.
 /// Nothing else is started — no registry, no HTTP client, no UI.
 ///
 /// Deliberately synchronous: nothing else runs in this process, so the one
@@ -774,6 +700,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write as _;
 
     use siphon_shared::riffle::quic::Identity;
+    use siphon_shared::riffle::quic::PairingAttempt;
     use siphon_shared::riffle::quic::PairingWindow;
     use siphon_shared::riffle::quic::Trust;
 
@@ -781,7 +708,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
     /// so this is the cheap half of a two-process handshake, not a hot loop.
     const POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
-    let config = config::load(&config::default_path(config::APP_ID));
+    let config = config::read(&config::default_path(config::APP_ID))?.unwrap_or_default();
     if config.network.listen.is_empty() {
         return Err(
             "network.listen is empty in config.json: this daemon has no remote listener to pair with"
@@ -811,6 +738,7 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let deadline = std::time::Instant::now() + window;
+    let mut asked: Option<PairingAttempt> = None;
     loop {
         std::thread::sleep(POLL);
         let Some(current) = PairingWindow::read(trust.pairing()) else {
@@ -830,11 +758,17 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         };
         if attempt.decision != siphon_shared::riffle::quic::Decision::Pending {
-            // Already answered (this process wrote it and is about to exit).
+            // Answered by another `pair` that shares this window.
             return Ok(());
         }
 
         println!();
+        if let Some(asked) = &asked {
+            println!("another client connected; your answer was not used");
+            if asked.sas == attempt.sas {
+                println!("WARNING: it has the same code but another key. Refuse it.");
+            }
+        }
         println!("pairing code: {}", attempt.sas);
         println!("client key:   {}", attempt.spki);
         print!("approve this client? [y/N] ");
@@ -842,7 +776,10 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         let approve = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
-        PairingWindow::decide(trust.pairing(), &attempt.sas, approve)?;
+        if !PairingWindow::decide(trust.pairing(), &attempt, approve)? {
+            asked = Some(attempt);
+            continue;
+        }
         if approve {
             println!("approved: the client finishes the handshake on its side");
         } else {
@@ -856,39 +793,6 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::variant::Variant;
-    use crate::variant::choose_variant;
-    use crate::variant::debug_variant;
-
-    #[test]
-    fn quality_defaults_to_the_first_variant() {
-        let variants = vec![
-            debug_variant("mock"),
-            Variant {
-                id: "audio_only".into(),
-                ..debug_variant("mock")
-            },
-        ];
-        assert_eq!(
-            choose_variant(&variants, None).map(|variant| variant.id.as_ref()),
-            Some("1080p")
-        );
-        assert_eq!(
-            choose_variant(
-                &variants,
-                Some(&siphon_shared::riffle::QualityRef::exact("audio_only"))
-            )
-            .map(|variant| variant.id.as_ref()),
-            Some("audio_only")
-        );
-        assert!(
-            choose_variant(
-                &variants,
-                Some(&siphon_shared::riffle::QualityRef::exact("720p60"))
-            )
-            .is_none()
-        );
-    }
 
     #[test]
     fn cli_parses_the_modes() {
@@ -904,9 +808,6 @@ mod tests {
         // Nor is the token: it reaches the daemon through `auth.json` only, so
         // no startup entry ever carries a secret.
         assert!(Config::try_parse_from(["app", "daemon", "--auth-token", "t"]).is_err());
-        // Nor is a bind address: RTSP is gone, so there is nothing to bind but
-        // the admin endpoint.
-        assert!(Config::try_parse_from(["app", "daemon", "--bind", "0.0.0.0:8554"]).is_err());
 
         let record = Config::try_parse_from(["app", "record", "sunnys", "--auth-token", "t"])
             .expect("record token");

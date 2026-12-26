@@ -2,37 +2,42 @@
 # prefix and environment the `.#windows` package builds with, exported so a
 # plain cargo command targets Windows.
 #
-# This is what replaced `scripts/cargo-win.sh`: a shell script cannot be
-# referenced by CI as a flake output, and the environment it hand-exported had
-# to be kept in sync with the derivation by hand. `CARGO_BUILD_TARGET` is set
-# here, so `cargo build`/`clippy`/`test` cross-compile without a `--target`:
+# `CARGO_BUILD_TARGET` is set here, so `cargo build`/`clippy` cross-compile
+# without a `--target`:
 #
-#   nix develop .#windows -c cargo clippy --workspace --all-targets
-#   nix develop .#windows -c cargo build --release -p siphon-ui
+#   nix develop .#windows -c cargo clippy --workspace --all-targets --features siphon-ui/video
+#   nix develop .#windows -c cargo build --release --workspace --bin siphon
 {
   mkShell,
   rustToolchain,
   pkg-config,
+  python3,
   msvc,
+  sources,
 }:
 
 mkShell {
   nativeBuildInputs = [
     rustToolchain
     pkg-config
+    # `stylo`'s build script regenerates its property tables with Python.
+    python3
   ]
   ++ msvc.nativeBuildInputs;
 
   # `mkShell` exports every `env` entry, so cargo, `cc` and bindgen see exactly
-  # what the package derivation puts in front of them — except the C/C++
-  # compiler: `CC`/`CXX` point at kache's single-executable launcher so the
-  # MSVC-cross object compiles are cached too. The launcher finds the real
-  # `clang-cl` on `PATH` (msvc.nativeBuildInputs already puts nix's there) and
-  # forwards the arguments unchanged, and the derivation keeps its
-  # `${clangBin}/bin/clang-cl`, so `nix build` stays hermetic. Needs
-  # `kache-clang-cl` on the host `PATH`; without it the shell's C builds fail.
+  # what the package derivation puts in front of them.
   env = msvc.env // {
-    CC_x86_64_pc_windows_msvc = "kache-clang-cl";
-    CXX_x86_64_pc_windows_msvc = "kache-clang-cl";
+    SIPHON_CHILLAX_TTF = sources.chillaxTtf;
   };
+
+  # Compiler caching, when this machine has it: kache's single-executable
+  # launcher finds the real `clang-cl` on `PATH` (msvc.nativeBuildInputs puts
+  # nix's there) and forwards the arguments unchanged.
+  shellHook = ''
+    if command -v kache-clang-cl > /dev/null; then
+      export CC_x86_64_pc_windows_msvc=kache-clang-cl
+      export CXX_x86_64_pc_windows_msvc=kache-clang-cl
+    fi
+  '';
 }

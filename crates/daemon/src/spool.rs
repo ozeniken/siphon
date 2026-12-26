@@ -8,7 +8,7 @@
 //!
 //! A spool owns one [`Spool`] block — the shared message box between its writer
 //! and its readers — plus a one-way chain of arena slots. The block holds only the
-//! published total and the closed flag; everything else a reader needs is on the
+//! published total and how the stream stands; everything else a reader needs is on the
 //! slot it is currently pinning. `SlotRef: Clone` duplicates the cursor, so a
 //! consumer can be handed the same spool at the same position; there is no rewind.
 //!
@@ -23,11 +23,9 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::poll_fn;
 use std::rc::Rc;
 use std::rc::Weak;
-use std::task::Context;
 use std::task::Poll;
 
 pub use siphon_shared::wake::CellWake as ConsumerWake;
@@ -37,6 +35,7 @@ pub use crate::arena::ArenaSet;
 use crate::arena::SlotMut;
 pub use crate::arena::SlotRef;
 pub use crate::arena::SlotView;
+use crate::constants::DVR_SLOTS_MAX;
 use crate::constants::SEGMENT_SLOTS_MAX;
 
 /// The consumers a publish must wake.
@@ -78,8 +77,19 @@ pub struct Spool {
     arena: Rc<ArenaSet>,
     /// Total bytes published, the change signal readers park on.
     published: Cell<usize>,
-    /// The writer is gone, so the end of the chain is the end of the stream.
-    closed: Cell<bool>,
+    state: Cell<State>,
+}
+
+/// Where a spool's stream stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    /// The writer is alive: more bytes may come.
+    Open,
+    /// The writer finished: the end of the chain is the end of the segment.
+    Complete,
+    /// The writer went away without finishing: whatever was published is only
+    /// part of the segment.
+    Failed,
 }
 
 impl Spool {
@@ -99,7 +109,7 @@ impl Spool {
         let spool = Rc::new(Self {
             arena: Rc::clone(arena),
             published: Cell::new(0),
-            closed: Cell::new(false),
+            state: Cell::new(State::Open),
         });
 
         let reader = Reader {
@@ -116,23 +126,46 @@ impl Spool {
 
         Ok((writer, reader))
     }
+
+    /// A complete spool that holds `bytes`, for data that is already here.
+    pub fn filled(
+        arena: &Rc<ArenaSet>,
+        wakes: &Rc<WakeSet>,
+        bytes: &[u8],
+    ) -> Result<Reader, ArenaFull> {
+        let (mut writer, reader) = Self::open_with_cap(arena, wakes, DVR_SLOTS_MAX)?;
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            let tail = writer.tail()?;
+            let (head, after) = rest.split_at(tail.len().min(rest.len()));
+            tail[..head.len()].copy_from_slice(head);
+            writer.commit(head.len());
+            rest = after;
+        }
+        writer.finish();
+        Ok(reader)
+    }
 }
 
 pub struct Writer {
     spool: Rc<Spool>,
     wakes: Rc<WakeSet>,
     tail: SlotMut,
-    /// Slots this spool owns, capped so one lagging segment cannot pin the pool.
+    /// Slots ever linked into this spool. A slot a consumer releases is not
+    /// taken off, so the cap bounds the segment's size, not how much of it is
+    /// held at once.
     slots: usize,
     slots_max: usize,
 }
 
 impl Writer {
     /// Writable remainder of the tail slot, linking a new slot when it is full.
+    ///
+    /// An error is final for this spool: waiting frees nothing, because the cap
+    /// counts slots ever linked and the arenas themselves have no limit.
     pub fn tail(&mut self) -> Result<&mut [u8], ArenaFull> {
         if self.tail.is_full() {
             if self.slots >= self.slots_max {
-                self.spool.arena.note_spool_cap();
                 return Err(ArenaFull);
             }
             let id = self.spool.arena.alloc().ok_or(ArenaFull)?;
@@ -158,21 +191,18 @@ impl Writer {
         self.spool.published.get() == 0
     }
 
-    /// Bytes published so far, for the fetch telemetry.
-    #[must_use]
-    pub fn published(&self) -> usize {
-        self.spool.published.get()
-    }
-
-    /// Records that a downloader is waiting for this spool's consumer.
-    pub fn note_arena_wait(&self) {
-        self.spool.arena.note_backoff();
+    /// The whole segment is in: readers see a clean end. A writer dropped
+    /// without this leaves a spool that reports [`Reader::is_failed`].
+    pub fn finish(self) {
+        self.spool.state.set(State::Complete);
     }
 }
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.spool.closed.set(true);
+        if self.spool.state.get() == State::Open {
+            self.spool.state.set(State::Failed);
+        }
         self.wakes.wake_all();
     }
 }
@@ -190,7 +220,14 @@ impl Reader {
     /// not wait checks before it starts.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.spool.closed.get()
+        self.spool.state.get() != State::Open
+    }
+
+    /// Whether the writer gave up, so the published bytes are not the whole
+    /// segment. Only settled once [`Self::is_closed`] is true.
+    #[must_use]
+    pub fn is_failed(&self) -> bool {
+        self.spool.state.get() == State::Failed
     }
 
     /// Next published run as an owned, pinned view. `None` once the writer is gone
@@ -211,15 +248,20 @@ impl Reader {
                 continue;
             }
 
-            if self.spool.closed.get() {
+            if self.is_closed() {
                 return None;
             }
 
-            Wait {
-                spool: &self.spool,
-                wake,
-                seen,
-            }
+            // Checked on every poll: a publish to any spool in the `WakeSet`
+            // wakes this task. Nothing can publish between the check and the
+            // park, because both run in one poll on the only thread.
+            poll_fn(|context| {
+                if self.is_closed() || self.spool.published.get() != seen {
+                    return Poll::Ready(());
+                }
+                wake.park(context);
+                Poll::Pending
+            })
             .await;
         }
     }
@@ -246,39 +288,12 @@ impl std::fmt::Debug for Reader {
     }
 }
 
-struct Wait<'a> {
-    spool: &'a Spool,
-    wake: &'a ConsumerWake,
-    /// Published total observed before checking the cursor.
-    seen: usize,
-}
-
-impl Future for Wait<'_> {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        let changed = || self.spool.closed.get() || self.spool.published.get() != self.seen;
-        if changed() {
-            return Poll::Ready(());
-        }
-
-        self.wake.park(context);
-
-        // Re-check after parking so a publish between the first check and the
-        // registration cannot be lost.
-        if changed() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicU32;
     use std::sync::atomic::Ordering;
+    use std::task::Context;
     use std::task::Waker;
 
     use compio::buf::IoBuf;
@@ -471,19 +486,48 @@ mod tests {
     }
 
     #[test]
-    fn a_publish_wakes_a_parked_consumer() {
-        // Exercise the wake path directly: park the wake slot, publish, and check
-        // that the task was scheduled.
+    fn a_publish_and_a_close_wake_a_parked_reader() {
+        let arena = arena();
+        let wakes = WakeSet::new();
         let wake = ConsumerWake::new();
-        let polls = Arc::new(AtomicU32::new(0));
-        let waker = Waker::from(Arc::new(CountingWake(Arc::clone(&polls))));
-        let context = Context::from_waker(&waker);
-        wake.park(&context);
-        wake.wake();
-        assert_eq!(polls.load(Ordering::Relaxed), 1);
-        // Taking clears the slot: a second wake is a no-op.
-        wake.wake();
-        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        wakes.register(&wake);
+        let (mut writer, mut reader) = Spool::open(&arena, &wakes).expect("spool");
+
+        let count = Arc::new(AtomicU32::new(0));
+        let counter = Waker::from(Arc::new(CountingWake(Arc::clone(&count))));
+        let mut context = Context::from_waker(&counter);
+
+        {
+            let mut next = std::pin::pin!(reader.next_view(&wake));
+            assert!(next.as_mut().poll(&mut context).is_pending());
+            assert_eq!(count.load(Ordering::Relaxed), 0);
+
+            writer.tail().expect("tail")[..1].copy_from_slice(b"a");
+            writer.commit(1);
+            assert_eq!(count.load(Ordering::Relaxed), 1, "commit wakes the reader");
+            assert!(next.as_mut().poll(&mut context).is_ready());
+        }
+
+        let mut next = std::pin::pin!(reader.next_view(&wake));
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        writer.finish();
+        assert_eq!(count.load(Ordering::Relaxed), 2, "the end wakes it too");
+        assert!(matches!(next.poll(&mut context), Poll::Ready(None)));
+    }
+
+    #[test]
+    fn a_writer_that_never_finished_leaves_a_failed_spool() {
+        let arena = arena();
+        let wakes = WakeSet::new();
+
+        let (writer, reader) = Spool::open(&arena, &wakes).expect("spool");
+        assert!(!reader.is_closed() && !reader.is_failed());
+        writer.finish();
+        assert!(reader.is_closed() && !reader.is_failed());
+
+        let (writer, reader) = Spool::open(&arena, &wakes).expect("spool");
+        drop(writer);
+        assert!(reader.is_closed() && reader.is_failed());
     }
 
     struct CountingWake(Arc<AtomicU32>);

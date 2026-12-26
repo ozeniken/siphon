@@ -32,11 +32,13 @@ The elementary stream leaves through Riffle (`notes/riffle.md`).
   AudioSpecificConfig.
 - fMP4 needs no carry: a sample's bytes are contiguous in `mdat`, so a segment is fed
   whole and nothing spans a call. `trun`/`tfhd`/`trex` defaults resolve each sample's
-  size, duration, flags and composition offset, video is rewritten from length prefixes
+  size, duration and composition offset, video is rewritten from length prefixes
   to the same Annex B start codes the TS path emits, and a segment that fails halfway
-  is rolled back out of the store. Keyframes are read from the bitstream — an IDR NAL
-  for H.264, any IRAP for H.265 — while `trun`/`sdtp` only supply the separate `sync`
-  bit.
+  is rolled back out of the store. Keyframes are read from the bitstream (an IDR NAL
+  for H.264, any IRAP for H.265), so the sample flags in `trun` and `sdtp` are skipped.
+  A track that cannot be read (AV1 for now) is left out and the others still play.
+- PES timestamps are 33 bits and start over every 26.5 hours. The TS demuxer continues
+  them past the wrap, so everything after it sees one rising clock.
 
 | source | demux | elementary stream |
 |---|---|---|

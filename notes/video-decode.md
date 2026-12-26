@@ -42,7 +42,7 @@ The earlier "this box cannot decode" was a packaging artifact, not hardware:
 - Media engine state is healthy: GuC 70.49.4 and HuC 7.9.3 loaded and
   authenticated, VP9 hardware decode worked even under the free driver.
 
-So the capability probe at startup must name the package, not just fail:
+So a failure to open the device must name the package, not just fail:
 "install intel-media-driver from RPM Fusion" is the whole fix for a Fedora box.
 
 ## Linux: VA-API, imported by libplacebo
@@ -205,8 +205,8 @@ audio-master clock in `player.rs`).
    prefix (system 7.360.1 is below the hardcoded symbol; the shim removes the
    floor). libav support in libplacebo is unconditional when the headers are
    present, so nothing extra to enable.
-2. Startup capability probe: VA-API profiles from FFmpeg plus libplacebo's
-   `PL_HANDLE_DMA_BUF` import cap, with the RPM Fusion hint on failure.
+2. The RPM Fusion hint when the VA-API device does not open. A codec the driver
+   refuses shows up at its first packets, as the player's error.
 3. Linux zero-copy path end to end: a captured TS file first, then a live channel
    off Riffle's media lane (`notes/riffle.md`).
 4. Windows D3D12 Video. (Done, a live channel plays.)
@@ -243,9 +243,9 @@ the pause drain-drop in `notes/riffle.md`.
 What it took, beyond the path
 above:
 
-- The VA-API surface pool must be pre-sized (64 surfaces, `sw_format` set —
-  current FFmpeg's frames init rejects the context without it). At the
-  default pool the decoder stalls on surface exhaustion, coupling decode
+- The VA-API surface pool must have room for every frame held outside the
+  decoder (`extra_hw_frames`, on top of what FFmpeg sizes for the codec). At
+  the default pool the decoder stalls on surface exhaustion, coupling decode
   rate to the present rate (~4 fps of puts with the decode thread blocked
   in the driver, not computing).
 - The client's read future must never be dropped mid-flight (split
