@@ -1,8 +1,9 @@
 //! Finding, starting and restarting the daemon process.
 //!
 //! A frozen daemon cannot answer an RPC restart, so this path is strictly
-//! process-level: the daemon records its PID, the UI terminates that process
-//! (or falls back to the image name) and starts a fresh one.
+//! process-level: the daemon records its PID, the UI terminates that process and
+//! starts a fresh one. Nothing is ever killed by name: `siphon-daemon record`
+//! and another build's daemon run under the same one.
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -50,152 +51,72 @@ pub fn ensure_running() {
     }
 }
 
-/// Stops the daemon for good: tray Quit and window-close exit run this
-/// synchronously before the UI goes away, so the daemon is down (or
-/// force-killed) by the time the process exits — quitting the UI never
-/// leaves a headless daemon holding the recordings. The common case is
-/// one probe: SIGTERM lands and the endpoint closes within a beat; the
-/// waits are only for a frozen daemon, which gets the by-name kill.
-pub fn stop() {
-    tracing::info!(target: "service", "stopping the daemon");
-    terminate();
-    for _ in 0..STOP_WAITS {
-        if !reachable() {
-            tracing::info!(target: "service", "daemon stopped");
-            return;
+/// Stops the daemon: the window's exit runs this synchronously, so quitting the
+/// UI never leaves a headless daemon holding the recordings. Returns whether
+/// none is left.
+///
+/// The common case is one or two waits; the rest are for a frozen daemon, which
+/// is killed.
+pub fn stop() -> bool {
+    let Some(pid) = read_pid().filter(|pid| is_daemon(*pid)) else {
+        // A daemon that crashed leaves its PID file behind, and there is
+        // nothing to stop.
+        let stopped = !reachable();
+        if !stopped {
+            tracing::error!(target: "service", "a daemon is listening but its pid is unknown");
         }
-        std::thread::sleep(RETRY);
+        return stopped;
+    };
+    tracing::info!(target: "service", "stopping daemon pid {pid}");
+    terminate(pid);
+    if wait_until(STOP_WAITS, || !is_daemon(pid)) {
+        return true;
     }
-    tracing::warn!(target: "service", "daemon still listening, killing by name");
-    kill_by_name();
-    for _ in 0..KILL_WAITS {
-        if !reachable() {
-            tracing::info!(target: "service", "daemon stopped");
-            return;
-        }
-        std::thread::sleep(RETRY);
+    tracing::warn!(target: "service", "daemon pid {pid} did not stop, killing it");
+    kill(pid);
+    let stopped = wait_until(KILL_WAITS, || !is_daemon(pid));
+    if !stopped {
+        tracing::error!(target: "service", "daemon pid {pid} did not stop");
     }
-    tracing::error!(target: "service", "daemon did not stop");
+    stopped
 }
 
 /// Force-restarts the daemon. Runs on its own thread: the UI thread must never
 /// block, and a frozen daemon may take a few seconds to go away.
 pub fn restart() {
-    tracing::info!(target: "service", "restarting the daemon");
-    terminate();
-    let mut phase = Phase::Stopping { waits: STOP_WAITS };
-    loop {
-        let probe = if reachable() {
-            Probe::Reachable
-        } else {
-            Probe::Closed
-        };
-        let (next, step) = phase.step(probe);
-        phase = next;
-        match step {
-            Step::Wait => std::thread::sleep(RETRY),
-            Step::Kill => {
-                tracing::warn!(target: "service", "daemon still listening, killing by name");
-                kill_by_name();
-            }
-            Step::Start => start(),
-            Step::Done => {
-                tracing::info!(target: "service", "daemon is up");
-                return;
-            }
-            Step::GiveUp => {
-                tracing::error!(target: "service", "daemon did not come up after restart");
-                return;
-            }
+    if !stop() {
+        return;
+    }
+    for _ in 0..START_ATTEMPTS {
+        start();
+        if wait_until(START_WAITS, reachable) {
+            tracing::info!(target: "service", "daemon is up");
+            return;
         }
     }
+    tracing::error!(target: "service", "daemon did not come up after restart");
 }
 
-/// How long between probes of the daemon endpoint.
+/// How long between probes.
 const RETRY: Duration = Duration::from_millis(100);
 /// Probes before concluding the terminated daemon is still up.
 const STOP_WAITS: u32 = 40;
-/// Probes after the forced kill before trying to start anyway.
+/// Probes after the forced kill.
 const KILL_WAITS: u32 = 20;
 /// Probes per start attempt.
 const START_WAITS: u32 = 40;
 /// Start attempts before giving up.
 const START_ATTEMPTS: u32 = 3;
 
-/// One probe of the daemon's admin endpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Probe {
-    Reachable,
-    Closed,
-}
-
-/// What the driver does after a transition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Step {
-    Wait,
-    Kill,
-    Start,
-    Done,
-    GiveUp,
-}
-
-/// Where a daemon restart is.
-///
-/// The transitions are pure (`step`), so the retry policy is tested without
-/// spawning a process; `restart` is only the driver that performs the I/O each
-/// `Step` names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
-    /// The daemon answered after a start.
-    Running,
-    /// Terminated, waiting for the endpoint to close.
-    Stopping { waits: u32 },
-    /// Still up after the wait, force-killed, waiting again.
-    Killing { waits: u32 },
-    /// Spawned, waiting for the endpoint.
-    Starting { attempt: u32, waits: u32 },
-    /// Every attempt was spent.
-    Failed,
-}
-
-impl Phase {
-    /// Consume one probe and return the next phase and what to do.
-    const fn step(self, probe: Probe) -> (Self, Step) {
-        match (self, probe) {
-            (Self::Stopping { .. }, Probe::Closed) | (Self::Killing { waits: 0 }, _) => (
-                Self::Starting {
-                    attempt: 1,
-                    waits: 0,
-                },
-                Step::Start,
-            ),
-            (Self::Stopping { waits: 0 }, Probe::Reachable) => {
-                (Self::Killing { waits: KILL_WAITS }, Step::Kill)
-            }
-            (Self::Stopping { waits }, Probe::Reachable) => {
-                (Self::Stopping { waits: waits - 1 }, Step::Wait)
-            }
-            (Self::Killing { waits }, _) => (Self::Killing { waits: waits - 1 }, Step::Wait),
-            (Self::Starting { .. }, Probe::Reachable) => (Self::Running, Step::Done),
-            (Self::Starting { attempt, waits }, Probe::Closed) if waits < START_WAITS => (
-                Self::Starting {
-                    attempt,
-                    waits: waits + 1,
-                },
-                Step::Wait,
-            ),
-            (Self::Starting { attempt, .. }, Probe::Closed) if attempt < START_ATTEMPTS => (
-                Self::Starting {
-                    attempt: attempt + 1,
-                    waits: 0,
-                },
-                Step::Start,
-            ),
-            (Self::Starting { .. }, Probe::Closed) => (Self::Failed, Step::GiveUp),
-            // Running and Failed are terminal.
-            (phase, _) => (phase, Step::Done),
+/// Probes `done` up to `waits` times, and returns whether it came true.
+fn wait_until(waits: u32, done: impl Fn() -> bool) -> bool {
+    for _ in 0..waits {
+        if done() {
+            return true;
         }
+        std::thread::sleep(RETRY);
     }
+    done()
 }
 
 /// Spawns the daemon next to this executable (or `SIPHON_DAEMON`).
@@ -273,20 +194,6 @@ fn inherit_log(command: &mut Command) {
     }
 }
 
-fn terminate() {
-    let Some(pid) = read_pid() else {
-        tracing::warn!(target: "service", "no daemon pid file");
-        kill_by_name();
-        return;
-    };
-    if terminate_pid(pid) {
-        tracing::info!(target: "service", "terminated daemon pid {pid}");
-    } else {
-        tracing::warn!(target: "service", "could not terminate pid {pid}");
-        kill_by_name();
-    }
-}
-
 fn pid_path() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -302,86 +209,97 @@ fn read_pid() -> Option<u32> {
         .ok()
 }
 
+/// Whether `pid` is a running daemon. A stale PID may have been reused, so the
+/// process has to be running the daemon's executable.
 #[cfg(windows)]
-fn terminate_pid(pid: u32) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::OpenProcess;
+fn is_daemon(pid: u32) -> bool {
     use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
-    use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
-    use windows_sys::Win32::System::Threading::TerminateProcess;
 
-    // SAFETY: the returned handle is owned by this function and closed below.
-    let handle = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
-            0,
-            pid,
-        )
-    };
-    if handle.is_null() {
-        return false;
+    with_process(pid, PROCESS_QUERY_LIMITED_INFORMATION, |handle| {
+        let mut buffer = [0u16; 1024];
+        let mut length = buffer.len() as u32;
+        // SAFETY: the handle is open, the buffer is live and `length` starts at
+        // its capacity.
+        let read =
+            unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &raw mut length) };
+        // An exited process some handle still names has no image to report.
+        read != 0
+            && String::from_utf16_lossy(&buffer[..length as usize])
+                .to_ascii_lowercase()
+                .ends_with("siphon-daemon.exe")
+    })
+}
+
+/// Whether `pid` is a running daemon. A stale PID may have been reused, so the
+/// process has to be running the daemon's executable.
+#[cfg(not(windows))]
+fn is_daemon(pid: u32) -> bool {
+    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| is_daemon_exe(&exe))
+}
+
+/// Whether a `/proc/<pid>/exe` target is the daemon's executable. The kernel
+/// marks one that was replaced since it started, as every rebuild does.
+#[cfg(not(windows))]
+fn is_daemon_exe(exe: &std::path::Path) -> bool {
+    exe.file_name()
+        .is_some_and(|name| name == "siphon-daemon" || name == "siphon-daemon (deleted)")
+}
+
+/// Asks the daemon to exit. Windows has no such request for a process without a
+/// window, so there it is the same as [`kill`].
+fn terminate(pid: u32) {
+    #[cfg(windows)]
+    kill(pid);
+    #[cfg(not(windows))]
+    signal(pid, "-TERM");
+}
+
+fn kill(pid: u32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::PROCESS_TERMINATE;
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+
+        with_process(pid, PROCESS_TERMINATE, |handle| {
+            // SAFETY: the handle is open with the right this call needs.
+            unsafe { TerminateProcess(handle, 1) != 0 }
+        });
     }
-    let mut buffer = [0u16; 1024];
-    let mut length = u32::try_from(buffer.len()).unwrap_or(0);
-    // SAFETY: the buffer is live and `length` starts at its capacity.
-    let read =
-        unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &raw mut length) };
-    let path = String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)]);
-    // A stale PID may have been reused: only kill the daemon image.
-    let is_daemon = read != 0 && path.to_ascii_lowercase().ends_with("siphon-daemon.exe");
-    if !is_daemon {
-        // SAFETY: the handle is valid and owned here.
-        unsafe { CloseHandle(handle) };
-        return false;
-    }
-    // SAFETY: the handle is valid and owned here.
-    let terminated = unsafe { TerminateProcess(handle, 1) };
-    // SAFETY: the handle is valid and owned here.
-    unsafe { CloseHandle(handle) };
-    terminated != 0
+    #[cfg(not(windows))]
+    signal(pid, "-KILL");
 }
 
 #[cfg(not(windows))]
-fn terminate_pid(pid: u32) -> bool {
-    // A stale PID may have been reused: only stop the daemon image. `/proc`
-    // names the executable the pid is actually running, symlink and all.
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe"));
-    let is_daemon =
-        exe.is_ok_and(|path| path.file_name().is_some_and(|name| name == "siphon-daemon"));
-    if !is_daemon {
-        return false;
-    }
-    Command::new("kill")
-        .arg(pid.to_string())
+fn signal(pid: u32, signal: &str) {
+    if let Err(error) = Command::new("kill")
+        .args([signal, &pid.to_string()])
         .status()
-        .is_ok_and(|status| status.success())
+    {
+        tracing::error!(target: "service", "could not run kill: {error}");
+    }
 }
 
-fn kill_by_name() {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt as _;
+/// Runs `with` on a handle to `pid`, or returns `false` when it cannot be
+/// opened.
+#[cfg(windows)]
+fn with_process(
+    pid: u32,
+    access: u32,
+    with: impl FnOnce(windows_sys::Win32::Foundation::HANDLE) -> bool,
+) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::OpenProcess;
 
-        let _ = Command::new("taskkill")
-            .args(["/IM", "siphon-daemon.exe", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    // SAFETY: the returned handle is owned by this function and closed below.
+    let handle = unsafe { OpenProcess(access, 0, pid) };
+    if handle.is_null() {
+        return false;
     }
-    #[cfg(not(windows))]
-    {
-        // `-x` matches the process name exactly, so nothing else named with
-        // "daemon" in it is a candidate; this is the force path, hence `-9`.
-        let _ = Command::new("pkill")
-            .args(["-9", "-x", "siphon-daemon"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    let result = with(handle);
+    // SAFETY: the handle is valid and owned here.
+    unsafe { CloseHandle(handle) };
+    result
 }
 
 fn daemon_path() -> PathBuf {
@@ -399,110 +317,19 @@ fn daemon_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
-    fn a_closed_endpoint_starts_the_daemon() {
-        assert_eq!(
-            Phase::Stopping { waits: 5 }.step(Probe::Closed),
-            (
-                Phase::Starting {
-                    attempt: 1,
-                    waits: 0
-                },
-                Step::Start
-            )
-        );
-    }
-
-    #[test]
-    fn a_live_endpoint_is_waited_out_then_killed() {
-        let (phase, step) = Phase::Stopping { waits: 1 }.step(Probe::Reachable);
-        assert_eq!((phase, step), (Phase::Stopping { waits: 0 }, Step::Wait));
-
-        let (phase, step) = phase.step(Probe::Reachable);
-        assert_eq!(
-            (phase, step),
-            (Phase::Killing { waits: KILL_WAITS }, Step::Kill)
-        );
-
-        // After the forced kill the start is tried even if the endpoint still
-        // answers: the spawn loop is what decides whether it comes up.
-        let (phase, step) = Phase::Killing { waits: 0 }.step(Probe::Reachable);
-        assert_eq!(
-            (phase, step),
-            (
-                Phase::Starting {
-                    attempt: 1,
-                    waits: 0
-                },
-                Step::Start
-            )
-        );
-    }
-
-    #[test]
-    fn a_start_succeeds_on_the_first_answer() {
-        assert_eq!(
-            Phase::Starting {
-                attempt: 2,
-                waits: 7
-            }
-            .step(Probe::Reachable),
-            (Phase::Running, Step::Done)
-        );
-    }
-
-    #[test]
-    fn a_start_retries_three_attempts_then_fails() {
-        let mut phase = Phase::Starting {
-            attempt: 1,
-            waits: 0,
-        };
-        for _ in 0..START_WAITS {
-            let (next, step) = phase.step(Probe::Closed);
-            assert_eq!(step, Step::Wait);
-            phase = next;
-        }
-        assert_eq!(
-            phase.step(Probe::Closed),
-            (
-                Phase::Starting {
-                    attempt: 2,
-                    waits: 0
-                },
-                Step::Start
-            )
-        );
-
-        assert_eq!(
-            Phase::Starting {
-                attempt: START_ATTEMPTS,
-                waits: START_WAITS
-            }
-            .step(Probe::Closed),
-            (Phase::Failed, Step::GiveUp)
-        );
-        assert_eq!(
-            Phase::Failed.step(Probe::Reachable),
-            (Phase::Failed, Step::Done)
-        );
-    }
-
-    #[test]
-    fn a_restart_always_terminates() {
-        // An endpoint that answers forever still runs out of waits and attempts.
-        let mut phase = Phase::Stopping { waits: STOP_WAITS };
-        for _ in 0..10_000 {
-            let (next, step) = phase.step(Probe::Reachable);
-            phase = next;
-            if matches!(step, Step::Done | Step::GiveUp) {
-                assert!(matches!(phase, Phase::Running | Phase::Failed));
-                return;
-            }
-        }
-        panic!("the restart phase did not terminate");
+    fn only_the_daemons_executable_is_a_daemon() {
+        assert!(is_daemon_exe(Path::new("/opt/siphon/siphon-daemon")));
+        assert!(is_daemon_exe(Path::new(
+            "/opt/siphon/siphon-daemon (deleted)"
+        )));
+        assert!(!is_daemon_exe(Path::new("/opt/siphon/siphon")));
+        assert!(!is_daemon(std::process::id()));
     }
 }

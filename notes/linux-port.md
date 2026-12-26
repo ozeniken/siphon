@@ -14,11 +14,14 @@ Windows-only.
   `zgui-platform-wayland` dependency.
 - **No tray, no notifications, no single instance.** Closing the window ends the
   process; two UIs against one daemon are fine while iterating.
-- **The daemon is spawned if missing and left running.** `service::ensure_running`
-  starts `siphon-daemon` (next to the executable, or `$SIPHON_DAEMON`) in its own
-  process group. Restart is process-level: the PID file under
-  `dirs::data_local_dir()/<app id>/daemon.pid`, verified against `/proc/<pid>/exe`
-  before `SIGTERM`, falling back to `pkill -9 -x siphon-daemon`.
+- **The daemon lives as long as the window.** `service::ensure_running` starts
+  `siphon-daemon` (next to the executable, or `$SIPHON_DAEMON`) in its own process
+  group when none is listening, and `main` stops it once the window is gone,
+  however it was closed. A second UI on the same daemon loses it too. Stop and
+  restart are process-level: the PID file under
+  `dirs::data_local_dir()/<app id>/daemon.pid`, verified against `/proc/<pid>/exe`,
+  gets `SIGTERM` and then `SIGKILL`. Nothing is killed by name, so a
+  `siphon-daemon record` in a terminal is left alone.
 - **Errors are eros.** No `anyhow` in the UI crate. `{}` is the message plus the
   `caused by:` block, `{:#}` the message alone, `{:?}` the full report: logs want
   `{:?}`, strings handed to `AppError` want `{}`.
