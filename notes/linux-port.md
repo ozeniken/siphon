@@ -1,9 +1,10 @@
 # Linux port
 
 The port is done except video. Linux is where the UI is iterated on away from the
-Windows desktop: same ZGUI view, same daemon, same RPC, and now the same Vulkan
-WSI chain. DXGI is gone. Only the tray, single-instance handover and the Win32
-shell remain Windows-only.
+Windows desktop: same ZGUI view, same daemon, same RPC. Linux presents through a
+Vulkan WSI chain; Windows has its own (`windows-present.md`) and falls back to
+this one. The tray, single-instance handover and the Win32 shell are also
+Windows-only.
 
 ## Decisions
 
@@ -65,17 +66,15 @@ Both presentation choices belong to the client, so they live in
 beside the daemon's `config.json`: a display belongs to the screen a window is on,
 and a second UI must be able to differ.
 
-- **HDR.** `HdrMode::Off | Auto | On` is unchanged as a setting. With WSI it is
-  read once at chain creation and applied as a BT.2020/PQ colorspace hint
-  (`pl_swapchain_colorspace_hint`), so libplacebo picks a 10-bit HDR surface
-  format when the display offers one. Linux stays SDR. Changing the setting
-  does not rebuild the chain yet; neither does the old `SIPHON_HDR` override.
-  Default `Auto`. The grading values follow the display live on Windows:
+- **HDR.** `HdrMode::Off | Auto | On` is unchanged as a setting. Linux
+  stays SDR. Windows presents in HDR when the setting is not `Off` and the
+  monitor the window is on is in HDR, and follows both live
+  (`windows-present.md`). Default `Auto`. The grading values follow the display live on Windows:
   `chain/display.rs` subscribes to WinRT's `AdvancedColorInfoChanged` (the
   event fires for the SDR brightness slider too, so nothing polls) and feeds
   the SDR white level and peak luminance to the chain, waking the surface on
   every change. Linux has no such source and keeps the standing defaults.
-- **Tearing.** No longer a present-mode control. Both platforms use
+- **Tearing.** No longer a present-mode control. The Vulkan chain uses
   `VK_PRESENT_MODE_MAILBOX_KHR` (`chain/wsi.rs`, with FIFO/RELAXED fallbacks):
   no queue, no tearing, latest-frame-wins. The setting stays in `ui.json` so
   client files remain portable between platforms, but it has no effect.
@@ -85,14 +84,12 @@ nothing here has run on Windows hardware.
 
 ## The seam
 
-One `Chain` (`chain/wsi.rs`) on both platforms; the only split inside it is the
-raw surface creation (Win32 `HWND`/`HINSTANCE` vs Wayland `wl_display`/`wl_surface`):
+`Chain` is `chain/wsi.rs` on Linux. On Windows it is `chain/windows.rs`, which
+holds either the composition swapchain or the same WSI chain. In the WSI chain:
 
 | method | behaviour |
 |---|---|
 | `configure(ui)` | `pl_swapchain_resize` to `ui`, returns the granted extent |
-| `settle(ui)` | no-op — there is no larger canvas to shrink back from |
-| `wait_for_frame(ms)` | no-op (mailbox swapchain paces itself) |
 | `begin(ui) -> Option<Acquired>` | `pl_swapchain_start_frame` + `pl_frame_from_swapchain` |
 | `end() -> bool` | `submit_frame` + `swap_buffers` |
 

@@ -31,6 +31,8 @@ mod emote;
 mod format;
 mod gpu;
 mod hdr;
+#[cfg(windows)]
+mod interop;
 mod logging;
 mod matcher;
 mod media;

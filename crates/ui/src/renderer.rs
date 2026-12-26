@@ -617,12 +617,6 @@ impl UiRenderer {
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
-        // Re-arm before anything can bail out: a held drag has no damage of its
-        // own, so the next frame must not depend on this one presenting.
-        chain.request_frame();
-        if !chain.wait_for_frame(100) {
-            return outcome;
-        }
         let Some(acquired) = chain.begin((self.width, self.height)) else {
             return outcome;
         };
@@ -1200,7 +1194,6 @@ impl Renderer for UiRenderer {
 
     fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
         if let Some(chain) = self.chain.as_mut() {
-            chain.settle((self.width, self.height));
             // A display setting that needs a new chain is followed before this
             // frame acquires one: a chain's color space is fixed at its creation.
             chain.apply_display();

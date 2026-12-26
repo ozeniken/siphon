@@ -27,6 +27,8 @@ through `recordDir`; nothing records until a directory is configured.
 - `ui-design-direction.md` — the ZGUI surface: tokens, density, marquees, row states.
 - `linux-port.md` — the UI on Linux: present path, buffer counts, build constraints,
   and what the hardware on the dev box can and cannot do.
+- `windows-present.md` — the Windows swap chain: rest and drag buffers, resize sync,
+  HDR across monitors, and the private interfaces it depends on.
 - `windows-installer.md` — the per-user NSIS installer, the update hand-off and
   the FFmpeg/libplacebo payload the installer has to ship.
 - `video-decode.md` — the planned UI video path: VA-API / D3D12 Video, libav.
@@ -93,7 +95,7 @@ through `recordDir`; nothing records until a directory is configured.
   A plain `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`
   still works against the global `~/.cargo/config.toml` + `~/.cache/xwin`
   setup. No Windows machine is involved.
-- UI: `cargo run --workspace --bin siphon` (binary `siphon`, ZGUI + Vulkan WSI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
+- UI: `cargo run --workspace --bin siphon` (binary `siphon`, ZGUI). It starts `siphon-daemon.exe` next to itself if the admin named pipe is not listening; the tray has Open / Restart service / Quit. `siphon.exe --restart-service` does the same process-level restart headlessly. There is no Windows service: the daemon is the UI's child and both die with the session, so nothing runs while the user is logged out and nothing may assume a clean shutdown.
 - Dev iteration against Nix: the Rust builds are split by crane
   (`nix/windows.nix`, `nix/linux.nix`) into a dependency layer plus one
   derivation per binary, so editing a crate rebuilds that crate, not the ~500
@@ -175,7 +177,7 @@ detail: `notes/architecture.md`.
   typed protocol, postcard framing, the object header, the UI-side client, and
   `quic.rs`, the pinned QUIC carrier), `settings.rs` (the per-client settings
   schema) and `store.rs` (the JSON file layer).
-- `crates/ui` (`siphon-ui`, binary `siphon`) — the ZGUI window presented through Vulkan WSI (libplacebo owns the swapchain on both platforms), the native tray, the Riffle client worker, and the daemon lifecycle (auto-start, PID-file restart). Builds on Linux too; `notes/riffle.md` has the split and the SDR/HDR state.
+- `crates/ui` (`siphon-ui`, binary `siphon`) — the ZGUI window presented through a composition swapchain on Windows (`notes/windows-present.md`) and Vulkan WSI on Linux, the native tray, the Riffle client worker, and the daemon lifecycle (auto-start, PID-file restart). Builds on Linux too; `notes/riffle.md` has the split and the SDR/HDR state.
 
 ## Rules (do not "simplify")
 

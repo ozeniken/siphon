@@ -44,6 +44,7 @@ use windows::Win32::System::WinRT::RoGetActivationFactory;
 use windows::Win32::UI::Shell::DefSubclassProc;
 use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
+use windows::Win32::UI::WindowsAndMessaging::WM_DISPLAYCHANGE;
 use windows::Win32::UI::WindowsAndMessaging::WM_MOVE;
 use windows::core::GUID;
 use windows::core::HSTRING;
@@ -143,7 +144,8 @@ fn monitor_of(hwnd: usize) -> usize {
     unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST).0 as usize }
 }
 
-/// Re-reads the display state when the window moves to a different monitor.
+/// Re-reads the display state when the window moves to a different monitor, or
+/// when the monitors themselves change and the old handle may be stale.
 unsafe extern "system" fn monitor_proc(
     hwnd: HWND,
     message: u32,
@@ -152,10 +154,10 @@ unsafe extern "system" fn monitor_proc(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
-    if message == WM_MOVE {
+    if message == WM_MOVE || message == WM_DISPLAYCHANGE {
         let monitor = monitor_of(hwnd.0 as usize);
         if monitor != 0
-            && MONITOR.swap(monitor, Ordering::AcqRel) != monitor
+            && (MONITOR.swap(monitor, Ordering::AcqRel) != monitor || message == WM_DISPLAYCHANGE)
             && let Some(queue) = QUEUE.get().and_then(Option::as_ref)
         {
             subscribe(queue, monitor);

@@ -19,11 +19,7 @@ use ash::vk;
 use ash::vk::Handle as _;
 use eros::Context as _;
 use libplacebo_sys as pl;
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::Foundation::GENERIC_ALL;
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::Foundation::LUID;
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::D3D12_BOX;
 use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
 use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_DESC;
@@ -38,7 +34,6 @@ use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
 use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION;
 use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_LOCATION_0;
 use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator;
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
@@ -52,12 +47,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-use windows::Win32::Graphics::Dxgi::CreateDXGIFactory2;
-use windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS;
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
-use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
 use windows::core::Interface;
-use windows::core::PCWSTR;
 
 use super::Capabilities;
 use super::ffmpeg::Frame;
@@ -66,6 +56,9 @@ use super::ffmpeg::av_error;
 use super::ffmpeg::codec_has_hw;
 use super::ffmpeg::pick_format;
 use super::sys;
+use crate::interop;
+use crate::interop::Image;
+use crate::interop::Shared;
 use crate::placebo::Placebo;
 
 /// Ids for fences and plane sets, so the renderer can cache its imports.
@@ -120,24 +113,7 @@ impl HwDevice {
     /// No such adapter, no D3D12 video support on it, or `FFmpeg` refused
     /// the device.
     pub fn open() -> eros::Result<Self> {
-        let luid = crate::gpu::adapter_luid().context("the Vulkan adapter has no LUID")?;
-        let luid = u64::from_le_bytes(luid);
-        let luid = LUID {
-            LowPart: (luid & u64::from(u32::MAX)) as u32,
-            HighPart: (luid >> 32) as i32,
-        };
-        // SAFETY: plain factory and device creation with valid out-pointers.
-        let device = unsafe {
-            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))
-                .context("create the DXGI factory")?;
-            let adapter: IDXGIAdapter1 = factory
-                .EnumAdapterByLuid(luid)
-                .context("find the Vulkan adapter in DXGI")?;
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
-                .context("create the D3D12 device")?;
-            device.context("D3D12 returned no device")?
-        };
+        let device = interop::open_device()?;
         // SAFETY: allocates an uninitialized device context or returns null.
         let mut ctx =
             unsafe { sys::av_hwdevice_ctx_alloc(sys::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA) };
@@ -198,21 +174,6 @@ pub fn probe() -> Capabilities {
         h264,
         hevc,
         reason: (!h264 && !hevc).then(|| "FFmpeg was built without D3D12 decoders".to_owned()),
-    }
-}
-
-/// An NT handle, closed on drop.
-struct Shared(HANDLE);
-
-// SAFETY: an NT handle names a kernel object from any thread.
-unsafe impl Send for Shared {}
-// SAFETY: as `Send`.
-unsafe impl Sync for Shared {}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        // SAFETY: from `CreateSharedHandle`, closed once.
-        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
@@ -324,16 +285,14 @@ impl Copier {
             let fence: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
                 .context("create the copy fence")?;
-            let handle = device
-                .CreateSharedHandle(&fence, None, GENERIC_ALL.0, PCWSTR::null())
-                .context("share the copy fence")?;
+            let handle = Shared::new(device, &fence)?;
             Ok(Self {
                 device: device.clone(),
                 queue,
                 fence: Arc::new(Fence {
                     id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                     raw: fence,
-                    handle: Shared(handle),
+                    handle,
                 }),
                 value: 0,
                 pool: Vec::new(),
@@ -398,15 +357,10 @@ impl Copier {
                 .context("create a plane texture")?;
         }
         let texture = texture.context("D3D12 returned no texture")?;
-        // SAFETY: the texture was created shared.
-        let handle = unsafe {
-            self.device
-                .CreateSharedHandle(&texture, None, GENERIC_ALL.0, PCWSTR::null())
-        }
-        .context("share a plane texture")?;
+        let handle = Shared::new(&self.device, &texture)?;
         Ok(Plane {
             texture,
-            handle: Shared(handle),
+            handle,
             width,
             height,
         })
@@ -638,16 +592,6 @@ unsafe extern "C" fn pick_d3d12_format(
     unsafe { pick_format(formats, sys::AVPixelFormat::AV_PIX_FMT_D3D12) }
 }
 
-/// One plane imported into Vulkan.
-#[derive(Clone, Copy)]
-struct Image {
-    raw: vk::Image,
-    memory: vk::DeviceMemory,
-    format: vk::Format,
-    width: u32,
-    height: u32,
-}
-
 /// A plane set's Vulkan images, kept while the decoder keeps the textures.
 struct Import {
     id: u64,
@@ -684,25 +628,7 @@ impl Mapper {
         if let Some(import) = self.fences.iter().find(|import| import.id == fence.id) {
             return Ok(import.semaphore);
         }
-        let device = placebo.device();
-        let mut timeline =
-            vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE);
-        let info = vk::SemaphoreCreateInfo::default().push_next(&mut timeline);
-        // SAFETY: a plain timeline semaphore on the live device.
-        let semaphore = unsafe { device.create_semaphore(&info, None) }
-            .context("create the fence semaphore")?;
-        let import = vk::ImportSemaphoreWin32HandleInfoKHR::default()
-            .semaphore(semaphore)
-            .handle_type(vk::ExternalSemaphoreHandleTypeFlags::D3D12_FENCE)
-            .handle(fence.handle.0.0 as vk::HANDLE);
-        let loader = ash::khr::external_semaphore_win32::Device::new(placebo.instance(), device);
-        // SAFETY: the handle is a shared D3D12 fence; importing it does not
-        // consume it.
-        if let Err(error) = unsafe { loader.import_semaphore_win32_handle(&import) } {
-            // SAFETY: just created, unused.
-            unsafe { device.destroy_semaphore(semaphore, None) };
-            eros::bail!("import the D3D12 fence: {error}");
-        }
+        let semaphore = interop::import_fence(placebo, &fence.handle)?;
         self.fences.push(FenceImport {
             id: fence.id,
             alive: Arc::downgrade(fence),
@@ -712,81 +638,8 @@ impl Mapper {
     }
 
     fn import(placebo: &Placebo, plane: &Plane, format: vk::Format) -> eros::Result<Image> {
-        let device = placebo.device();
-        let handle_type = vk::ExternalMemoryHandleTypeFlags::D3D12_RESOURCE;
-        let handle = plane.handle.0.0 as vk::HANDLE;
-        let mut external = vk::ExternalMemoryImageCreateInfo::default().handle_types(handle_type);
-        let info = vk::ImageCreateInfo::default()
-            .image_type(vk::ImageType::TYPE_2D)
-            .format(format)
-            .extent(vk::Extent3D {
-                width: plane.width,
-                height: plane.height,
-                depth: 1,
-            })
-            .mip_levels(1)
-            .array_layers(1)
-            .samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage())
-            .push_next(&mut external);
-        // SAFETY: a valid description on the live device.
-        let image = unsafe { device.create_image(&info, None) }.context("create a plane image")?;
-        let loader = ash::khr::external_memory_win32::Device::new(placebo.instance(), device);
-        let memory = (|| {
-            let mut properties = vk::MemoryWin32HandlePropertiesKHR::default();
-            // SAFETY: the handle is a shared D3D12 resource.
-            unsafe {
-                loader.get_memory_win32_handle_properties(handle_type, handle, &mut properties)
-            }
-            .context("query the shared texture's memory")?;
-            // SAFETY: `image` is live.
-            let needs = unsafe { device.get_image_memory_requirements(image) };
-            let types = properties.memory_type_bits & needs.memory_type_bits;
-            eros::ensure!(types != 0, "no memory type can import the shared texture");
-            let mut import = vk::ImportMemoryWin32HandleInfoKHR::default()
-                .handle_type(handle_type)
-                .handle(handle);
-            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-            let allocate = vk::MemoryAllocateInfo::default()
-                .allocation_size(needs.size)
-                .memory_type_index(types.trailing_zeros())
-                .push_next(&mut import)
-                .push_next(&mut dedicated);
-            // SAFETY: a dedicated import of the handle for this image.
-            let memory = unsafe { device.allocate_memory(&allocate, None) }
-                .context("import the shared texture")?;
-            // SAFETY: fresh memory, unbound image.
-            if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
-                // SAFETY: just allocated, unused.
-                unsafe { device.free_memory(memory, None) };
-                eros::bail!("bind the shared texture: {error}");
-            }
-            Ok(memory)
-        })();
-        match memory {
-            Ok(memory) => Ok(Image {
-                raw: image,
-                memory,
-                format,
-                width: plane.width,
-                height: plane.height,
-            }),
-            Err(error) => {
-                // SAFETY: just created, unused.
-                unsafe { device.destroy_image(image, None) };
-                Err(error)
-            }
-        }
-    }
-
-    fn destroy_image(placebo: &Placebo, image: Image) {
-        // SAFETY: no texture wraps the image any more and the GPU is done
-        // with it (the caller's condition).
-        unsafe {
-            placebo.device().destroy_image(image.raw, None);
-            placebo.device().free_memory(image.memory, None);
-        }
+        let size = (plane.width, plane.height);
+        Image::import(placebo, &plane.handle, format, size, usage())
     }
 
     fn images(&mut self, placebo: &Placebo, planes: &Arc<Planes>) -> eros::Result<[Image; 2]> {
@@ -802,7 +655,7 @@ impl Mapper {
         let chroma = match Self::import(placebo, &planes.chroma, chroma_format) {
             Ok(chroma) => chroma,
             Err(error) => {
-                Self::destroy_image(placebo, luma);
+                luma.destroy(placebo);
                 return Err(error);
             }
         };
@@ -859,7 +712,7 @@ impl Mapper {
             let alive = import.alive.strong_count() > 0;
             if !alive {
                 for image in import.planes {
-                    Self::destroy_image(placebo, image);
+                    image.destroy(placebo);
                 }
             }
             alive
@@ -879,7 +732,7 @@ impl Mapper {
     pub fn destroy(&mut self, placebo: &Placebo) {
         for import in self.imports.drain(..) {
             for image in import.planes {
-                Self::destroy_image(placebo, image);
+                image.destroy(placebo);
             }
         }
         for import in self.fences.drain(..) {
