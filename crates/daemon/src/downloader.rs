@@ -7,11 +7,8 @@ use siphon_shared::riffle::SegmentRecord;
 use thiserror::Error;
 use tracing::Instrument;
 use tracing::Span;
-use tracing::debug;
 use tracing::warn;
 
-use crate::constants::ARENA_BACKOFF;
-use crate::constants::ARENA_RETRIES;
 use crate::constants::DOWNLOAD_RETRIES;
 use crate::http::Client;
 use crate::http::StatusCode;
@@ -35,8 +32,7 @@ impl FetchError {
     fn retryable(&self) -> bool {
         match self {
             Self::Http(error) => error.retryable(),
-            // `fetch` already waited `ARENA_RETRIES * ARENA_BACKOFF` for a free
-            // slot, so another round would repeat the wait and starve again.
+            // The segment is larger than a spool may be, and will be again.
             Self::Arena(_) => false,
             Self::Status(status) => {
                 status.is_server_error()
@@ -47,55 +43,51 @@ impl FetchError {
     }
 }
 
-pub enum ToDownloader {
-    FetchURL {
-        url: Rc<str>,
-        writer: Writer,
-        span: Span,
-        /// Receives the terminal outcome. The disk output needs to distinguish a
-        /// completed chunk from a fetch that gave up, because a failed DVR chunk
-        /// is skipped instead of being recorded in the canonical index.
-        done: Option<kanal::Sender<FetchOutcome>>,
-        /// Live telemetry for the segment ring; DVR chunks and prefetches that
-        /// are not part of the live pipeline pass `None`.
-        stats: Option<FetchStats>,
-    },
+/// One object to stream into a spool.
+pub struct FetchRequest {
+    pub url: Rc<str>,
+    pub writer: Writer,
+    pub span: Span,
+    /// Receives the terminal outcome, for a caller that must know why a spool
+    /// ended before it reads the end.
+    pub done: Option<kanal::Sender<FetchOutcome>>,
+    /// Live telemetry for the segment ring; `None` for whatever is not part of
+    /// the live pipeline (DVR chunks, init segments).
+    pub stats: Option<FetchStats>,
 }
 
 pub fn spawn_downloaders<const N: usize>(
     client: &Rc<Client>,
-    rx: &kanal::Receiver<ToDownloader>,
+    rx: &kanal::Receiver<FetchRequest>,
     metrics: &Rc<DownloaderMetrics>,
 ) {
     for _ in 0..N {
-        let sync_rx = rx.clone();
         let rx = rx.clone().to_async();
         let client = Rc::clone(client);
         let metrics = Rc::clone(metrics);
         compio::runtime::spawn(async move {
-            worker(rx, &sync_rx, &client, &metrics).await;
+            worker(rx, &client, &metrics).await;
         })
         .detach();
     }
 }
 
 async fn worker(
-    rx: AsyncReceiver<ToDownloader>,
-    queued_rx: &kanal::Receiver<ToDownloader>,
+    rx: AsyncReceiver<FetchRequest>,
     client: &Rc<Client>,
     metrics: &Rc<DownloaderMetrics>,
 ) {
-    while let Ok(message) = rx.recv().await {
+    while let Ok(request) = rx.recv().await {
         metrics
             .queued
-            .set(u32::try_from(queued_rx.len()).unwrap_or(u32::MAX));
-        let ToDownloader::FetchURL {
+            .set(u32::try_from(rx.len()).unwrap_or(u32::MAX));
+        let FetchRequest {
             url,
             mut writer,
             span,
             done,
             stats,
-        } = message;
+        } = request;
         metrics.in_flight.set(metrics.in_flight.get() + 1);
         let started = std::time::Instant::now();
 
@@ -149,6 +141,10 @@ async fn worker(
         if let Some(done) = done {
             let _ = done.send(outcome);
         }
+        // Dropped otherwise, which is what tells the readers it failed.
+        if outcome == FetchOutcome::Complete {
+            writer.finish();
+        }
     }
 }
 
@@ -158,61 +154,18 @@ async fn fetch(
     writer: &mut Writer,
     span: &Span,
 ) -> Result<(), FetchError> {
-    let started = std::time::Instant::now();
     let mut response = client.get(url).instrument(span.clone()).await?;
     // Without this, a 404/503 error page would be published as segment bytes.
     if !response.status.is_success() {
         return Err(FetchError::Status(response.status));
     }
-    let head_ms = started.elapsed().as_millis();
-    let mut reads = 0usize;
-    let mut first_read_ms = 0u128;
-    let mut last_read = started;
-    let mut max_gap_ms = 0u128;
-    let mut max_read = 0usize;
-    let mut slow_gaps = 0usize;
-    let mut arena_waits = 0;
 
     loop {
-        let dst = match writer.tail() {
-            Ok(dst) => dst,
-            Err(error) => {
-                arena_waits += 1;
-                if arena_waits > ARENA_RETRIES {
-                    return Err(error.into());
-                }
-                writer.note_arena_wait();
-                compio::time::sleep(ARENA_BACKOFF).await;
-                continue;
-            }
-        };
-
+        let dst = writer.tail()?;
         let read = response.body.read(dst).instrument(span.clone()).await?;
         if read == 0 {
-            debug!(
-                url = %url.rsplit('/').next().unwrap_or_default().get(..8).unwrap_or(""),
-                head_ms,
-                reads,
-                first_read_ms,
-                max_gap_ms,
-                max_read,
-                slow_gaps,
-                total_ms = started.elapsed().as_millis(),
-                "body end"
-            );
             return Ok(());
         }
-        reads += 1;
-        if reads == 1 {
-            first_read_ms = started.elapsed().as_millis();
-        }
-        let gap = last_read.elapsed().as_millis();
-        max_gap_ms = max_gap_ms.max(gap);
-        if gap > 100 {
-            slow_gaps += 1;
-        }
-        last_read = std::time::Instant::now();
-        max_read = max_read.max(read);
         writer.commit(read);
     }
 }

@@ -293,7 +293,6 @@ pub struct ArenaSet {
     high_water: Cell<usize>,
     alloc_failures: Cell<u64>,
     spool_cap_failures: Cell<u64>,
-    backoffs: Cell<u64>,
 }
 
 impl ArenaSet {
@@ -308,14 +307,12 @@ impl ArenaSet {
             high_water: Cell::new(0),
             alloc_failures: Cell::new(0),
             spool_cap_failures: Cell::new(0),
-            backoffs: Cell::new(0),
         }
     }
 
     /// Allocate a zeroed slot with a refcount of one.
     ///
-    /// Returns `None` when the system cannot give us another arena; callers are
-    /// expected to back off.
+    /// Returns `None` when the system cannot give us another arena.
     #[must_use]
     pub fn alloc(&self) -> Option<SlotId> {
         let arena = if let Some(arena) = self.pop_free() {
@@ -516,19 +513,9 @@ impl ArenaSet {
         self.spool_cap_failures.get()
     }
 
-    /// Downloader waits for a slot held by a lagging consumer.
-    #[must_use]
-    pub const fn backoffs(&self) -> u64 {
-        self.backoffs.get()
-    }
-
     pub fn note_spool_cap(&self) {
         self.spool_cap_failures
             .set(self.spool_cap_failures.get() + 1);
-    }
-
-    pub fn note_backoff(&self) {
-        self.backoffs.set(self.backoffs.get() + 1);
     }
 
     /// Debug-only consistency check: the two lists, the free bitmaps, the per-arena

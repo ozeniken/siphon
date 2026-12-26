@@ -50,10 +50,8 @@ a separate snapshot-only structure.
   `title`, `record` (the persisted
   preference, mirrored from config), `stopped: Option<NonZeroU64>` (the broadcast
   id the user stopped) and lazily fetched `data: Option<Rc<ChannelData>>`.
-- `streams: HashMap<StreamId, Rc<StreamRuntime>>` — `StreamId` is
-  `(channel id, quality)`. The wire `StreamKey` carries the same pair; the login
-  is a display field on the runtime, and `ChannelUri` (what an RTSP request
-  names) is the only place a channel is addressed by login.
+- `streams: Vec<Rc<StreamRuntime>>` — oldest first, looked up by `(channel id,
+  quality)` and, when the key names it, the broadcast.
 - Deleted: `monitors`, `once`, `suppressed`, `max_streams`, `ensure_capacity`,
   the capacity eviction, the `debug` flag.
 - `set_record(login, bool)` is the whole monitor concept: the bool is the intent.
@@ -62,16 +60,9 @@ a separate snapshot-only structure.
   writes the current broadcast id into `stopped`; a restream has a new id, so it
   is not suppressed.
 - The registry is a field of the loop's `App`, not an `Rc` it hands around, so
-  it cannot clone itself into a task. What has to happen after the call returns
-  — resolving a channel for `monitor_live`/`record_once`/`restart_pipeline`, and
-  a recorder that ended — is a `registry::Job` queued on the loop's existing job
-  channel; the loop applies it. There is no `watch_finished` task and no
-  finished-recordings channel any more: the disk watcher queues the job itself.
-- The gate (one async mutex per key) is keyed by the `(login, quality)` pair
-  itself: resolution is rare, so the owned key beats a hash that could collide
-  two resolutions into one another.
-- `StreamRuntime.recording` is `RefCell<Option<Recorder { disk, metrics }>>`, so
-  "recording but no metrics" is unrepresentable.
+  a task cannot hold it. What a task finds out (a resolved channel, a playlist or
+  a recorder that ended) is a `registry::Job` queued on the loop's existing job
+  channel; the loop applies it.
 
 ### Scheduler
 
