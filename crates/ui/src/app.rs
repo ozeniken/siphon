@@ -820,13 +820,11 @@ struct SentChat {
     text: String,
     reply: Option<ChatReplyDraft>,
     at: std::time::Instant,
-    /// The newest own message in the ring before it: the daemon echoes an
-    /// accepted one there.
-    last_own: Option<String>,
 }
 
-/// How long the answer to a sent message may take.
-const CHAT_ANSWER: Duration = Duration::from_secs(15);
+/// How long the refusal of a sent message may take. It is only a notice in the
+/// room, after the daemon has already shown the message there.
+const CHAT_ANSWER: Duration = Duration::from_secs(5);
 
 /// One rendered chat row's precomputed facts. The key carries a content
 /// fingerprint so an enrich or deletion (same id, new segments) rebuilds
@@ -5308,14 +5306,6 @@ impl ActiveRoom {
     }
 }
 
-/// The newest message in the ring this account sent from here.
-fn last_own_message(room: &ChatRoomView) -> Option<String> {
-    room.recent
-        .iter()
-        .rfind(|msg| msg.own)
-        .map(|msg| msg.id.clone())
-}
-
 /// `part` of `total` in whole percent.
 fn percent(part: u64, total: u64) -> u32 {
     part.checked_mul(100)
@@ -5388,7 +5378,6 @@ fn ChatDockBody(
                 text: text.to_owned(),
                 reply,
                 at: std::time::Instant::now(),
-                last_own: room.with_untracked(last_own_message).flatten(),
             });
             wall.chat_draft.set(String::new());
             wall.reply_draft.set(None);
@@ -5413,7 +5402,6 @@ fn ChatDockBody(
             if let Some(sent) = sent.take()
                 && sent.at.elapsed() < CHAT_ANSWER
                 && active.get_untracked() == Some(sent.channel)
-                && room.with_untracked(last_own_message).flatten() == sent.last_own
                 && wall.chat_draft.with_untracked(String::is_empty)
             {
                 wall.chat_draft.set(sent.text);
