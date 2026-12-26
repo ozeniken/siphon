@@ -35,7 +35,7 @@ let
     inherit pname version;
     src = cargoSrc;
 
-    # The tests read `captures/`, which is not in the store.
+    # Cross-built: there is no Windows here to run a test on.
     doCheck = false;
 
     # A PE file is not an ELF object: strip, patchelf and the fixup pass would
@@ -82,7 +82,7 @@ let
     };
   };
 
-  deps = cargoLib.mkDeps commonArgs;
+  deps = cargoLib.mkDeps { inherit commonArgs; };
 
   # The install is spelled out instead of crane's log-driven default: the PDB
   # has to be normalized beside the executable and then moved out of `bin/`.

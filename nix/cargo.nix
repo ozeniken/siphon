@@ -29,14 +29,21 @@ in
 
   # The dependency layer. Built from `depsSrc` at a fixed version, so it is
   # keyed on the dependency *set* rather than on the release version.
+  #
+  # `tests` adds the artifacts `mkTests` links. Cargo ignores the profile's
+  # `panic = "abort"` for a test harness, so its dependencies are a third
+  # compile of their own, next to the `check` and the `build` one.
   mkDeps =
-    commonArgs:
+    {
+      commonArgs,
+      tests ? false,
+    }:
     craneLib.buildDepsOnly (
       commonArgs
       // {
         version = "0";
         src = depsSrc;
-        doCheck = false;
+        doCheck = tests;
         # `buildDepsOnly` runs `cargo check` and then `cargo build`, and both
         # passes earn their place: Cargo keeps a dependency's `check` artifacts
         # apart from its `build` ones, and the lint can only reuse the former.
@@ -86,6 +93,37 @@ in
       // {
         inherit pname;
         cargoArtifacts = deps;
+      }
+    );
+
+  # The workspace's tests, on a layer built with `tests = true`. A test that
+  # needs `captures/`, which is not in the store, prints a skip line. The
+  # workspace's own crates get their debug assertions, which some tests expect
+  # to fire; setting it per package keeps the layer's dependencies valid.
+  mkTests =
+    {
+      commonArgs,
+      deps,
+      pname,
+      env ? { },
+    }:
+    craneLib.cargoTest (
+      commonArgs
+      // {
+        inherit pname;
+        env = (commonArgs.env or { }) // env;
+        cargoArtifacts = deps;
+        doCheck = true;
+        cargoTestExtraArgs = lib.concatStringsSep " " (
+          [ "--workspace --no-fail-fast" ]
+          ++ map (crate: "--config profile.release.package.${crate}.debug-assertions=true") [
+            "daemon"
+            "siphon-shared"
+            "siphon-ui"
+          ]
+        );
+        # Only the result is wanted, not another copy of the target directory.
+        doInstallCargoArtifacts = false;
       }
     );
 }

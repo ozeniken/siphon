@@ -262,12 +262,14 @@
             windows-deps = windows.deps;
             windows-zen4-deps = windows-zen4.deps;
 
-            # The full-workspace lints. They are here as well as in `checks`
-            # because `nix build .#foo` only inserts the system for `packages`
-            # and `legacyPackages`: `. #checks.x86_64-linux.linux-clippy` needs
-            # the system spelled out, `.#linux-clippy` does not.
+            # The full-workspace lints and the tests. They are here as well as
+            # in `checks` because `nix build .#foo` only inserts the system for
+            # `packages` and `legacyPackages`: `.#checks.x86_64-linux.linux-clippy`
+            # needs the system spelled out, `.#linux-clippy` does not.
             linux-clippy = linux.clippy;
+            linux-clippy-no-video = linux.clippyNoVideo;
             windows-clippy = windows.clippy;
+            linux-tests = linux.tests;
 
             # What the installer stages beside the executables; also buildable
             # on its own to inspect the text.
@@ -278,7 +280,9 @@
           # derivation under the name that resolves without the system.
           checks = {
             linux-clippy = linux.clippy;
+            linux-clippy-no-video = linux.clippyNoVideo;
             windows-clippy = windows.clippy;
+            linux-tests = linux.tests;
 
             # `notes/nix-build.md` says the tree is clean under nixfmt/statix/
             # deadnix; this is the one CI can enforce without another toolchain.
