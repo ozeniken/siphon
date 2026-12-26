@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use compio::io::AsyncRead as _;
 use compio::io::AsyncWriteExt as _;
-use siphon_shared::riffle::ConnStats;
 use siphon_shared::riffle::FrameDecoder;
 use siphon_shared::riffle::ReadHalf;
 use siphon_shared::riffle::ServerMessage;
@@ -418,14 +417,12 @@ impl Conn {
         self.producers.remove(key);
     }
 
-    /// This connection's counters: the lanes' drops plus the carrier's refusals.
+    /// How many media objects the carrier refused.
     #[must_use]
-    pub fn stats(&self, now: Instant) -> ConnStats {
-        let mut stats = self.lanes.stats(now);
-        if let Some(media) = &self.media {
-            stats.lost = media.stats().failed();
-        }
-        stats
+    pub fn media_failed(&self) -> u32 {
+        self.media
+            .as_ref()
+            .map_or(0, |media| media.stats().failed())
     }
 
     /// Takes the read half and its buffer to arm the next read. `None` while a
@@ -830,7 +827,6 @@ mod tests {
     use crate::bus::Bus;
     use crate::http::Client as HttpClient;
     use crate::media::SegmentMeta;
-    use crate::metrics::DownloaderMetrics;
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Registry;
     use crate::variant::debug_portrait_variant;
@@ -987,9 +983,6 @@ mod tests {
                 "closing the lane releases the claim"
             );
 
-            let response = client.request(Request::GetDisk(key.clone())).await.unwrap();
-            assert!(matches!(response, Response::Disk(_)));
-
             // Stopping the recording leaves the pipeline to the lane on it.
             let response = client
                 .request(Request::StreamOpen {
@@ -1023,12 +1016,6 @@ mod tests {
                 .unwrap();
             assert!(matches!(response, Response::Ack));
             next_pipeline(events, 7, false).await;
-
-            let response = client
-                .request(Request::DisconnectViewers(key.clone()))
-                .await
-                .unwrap();
-            assert!(matches!(response, Response::Ack));
 
             let response = client
                 .request(Request::PipelineStop { key, force: true })
@@ -1095,8 +1082,7 @@ mod tests {
     ) -> Option<FixtureSource> {
         let http = Rc::new(HttpClient::new());
         let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-        let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-        crate::downloader::spawn_downloaders::<1>(&http, &downloaders_rx, &downloader_metrics);
+        crate::downloader::spawn_downloaders::<1>(&http, &downloaders_rx);
 
         let fixed = output.is_none();
         let bus = Bus::new();
@@ -1105,7 +1091,6 @@ mod tests {
             Rc::clone(&http),
             Rc::new(ArenaSet::new()),
             downloaders_tx.to_async(),
-            downloader_metrics,
             RegistryOptions {
                 client_id: None,
                 device_id: None,
@@ -1414,12 +1399,6 @@ mod tests {
                 "what was pushed past the playhead is reported"
             );
             assert_eq!(snapshot.lanes[0].dropped_video, 0);
-            assert_eq!(snapshot.conn_stats.dropped_video, 0);
-            assert_eq!(
-                snapshot.conn_stats.lost, 0,
-                "every datagram was queued for the carrier"
-            );
-            assert!(!snapshot.conn_stats.recovering());
 
             // A second segment, then a seek into its first millisecond: the
             // answer is that segment's keyframe, and the producer restarts
@@ -1604,15 +1583,15 @@ mod tests {
                 .map(|frame| {
                     assert_eq!(frame.class(), FrameClass::Media);
                     assert!(
-                        frame.len() <= crate::media::lane::PIPE_BUDGET,
+                        frame.payload().len() <= crate::media::lane::PIPE_BUDGET,
                         "a frame carries {} bytes, past the pipe's budget",
-                        frame.len()
+                        frame.payload().len()
                     );
                     let object = siphon_shared::riffle::Object::decode_datagram(frame.payload())
                         .expect("a valid object header");
                     assert_eq!(
                         object.payload.len() + DATAGRAM_HEADER,
-                        frame.len(),
+                        frame.payload().len(),
                         "the header and the payload are the whole frame"
                     );
                     object
@@ -1656,10 +1635,6 @@ mod tests {
             };
             assert_eq!(snapshot.lanes.len(), 1, "this connection's lane");
             assert_eq!(snapshot.lanes[0].dropped_video, 0);
-            assert_eq!(
-                snapshot.conn_stats.lost, 0,
-                "every frame was queued for the writer"
-            );
 
             // Closing the lane releases the pipeline and unregisters the
             // consumer; a later segment reaches nobody.

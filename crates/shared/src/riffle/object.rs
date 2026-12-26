@@ -1,14 +1,14 @@
 //! The object header every carrier shares.
 //!
-//! A Riffle object is one access unit, one audio frame or one blob. On a QUIC
+//! A Riffle object is one access unit or one audio frame. On a QUIC
 //! datagram the object is the frame, header first. On the pipe and the QUIC
 //! control stream it is the payload of a class-1 frame (`riffle::codec`): a
 //! `u32` length and a class byte in front of exactly these bytes, so the object
 //! layer never learns which carrier it is on.
 //!
 //! `lane` is what a QUIC DATAGRAM frame has none of: the frame carries no stream
-//! association, so the header has to name the lane. Control objects use lane 0;
-//! a producer's lane number is the same one its `obj_id` range is seeded from.
+//! association, so the header has to name the lane.
+//! A producer's lane number is the same one its `obj_id` range is seeded from.
 //!
 //! `obj_id` is monotonic per lane for the life of a connection and is never
 //! reset, so a seek needs no epoch field and "drop if `obj_id <= last_delivered`"
@@ -31,14 +31,12 @@ pub const MAX_OBJECT: u32 = 4 * 1024 * 1024;
 /// big-endian `i64`. See the module docs.
 pub const TIMESTAMP_PREFIX: usize = 16;
 
-/// Which policy an object is subject to.
+/// Which track an object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Class {
-    Control = 0,
     Video = 1,
     Audio = 2,
-    Blob = 3,
 }
 
 impl Class {
@@ -50,40 +48,23 @@ impl Class {
     #[must_use]
     pub const fn from_u8(value: u8) -> Option<Self> {
         Some(match value {
-            0 => Self::Control,
             1 => Self::Video,
             2 => Self::Audio,
-            3 => Self::Blob,
             _ => return None,
-        })
-    }
-}
-
-impl fmt::Display for Class {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Control => "control",
-            Self::Video => "video",
-            Self::Audio => "audio",
-            Self::Blob => "blob",
         })
     }
 }
 
 /// Per-object policy bits.
 ///
-/// `SUPERSEDE` means a receiver may discard this object once it has delivered a
-/// newer one, and a sender may stop shipping it. `KEYFRAME` is the same fact
-/// `AV_PKT_FLAG_KEY` carries: an IRAP, including an HEVC CRA.
+/// `KEYFRAME` is the same fact `AV_PKT_FLAG_KEY` carries: an IRAP, including an
+/// HEVC CRA.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Flags(u8);
 
 impl Flags {
     pub const KEYFRAME: Self = Self(1 << 1);
-    const KNOWN: u8 = Self::SUPERSEDE.0 | Self::KEYFRAME.0 | Self::LAST_FRAGMENT.0;
-    pub const LAST_FRAGMENT: Self = Self(1 << 2);
     pub const NONE: Self = Self(0);
-    pub const SUPERSEDE: Self = Self(1);
 
     #[must_use]
     pub const fn bits(self) -> u8 {
@@ -94,28 +75,23 @@ impl Flags {
     /// older receiver misinterpret a flag.
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
-        Self(bits & Self::KNOWN)
+        Self(bits & Self::KEYFRAME.0)
     }
 
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
-
-    #[must_use]
-    pub const fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
 }
 
 /// A decoded header plus a borrowed payload.
 ///
-/// For [`Class::Video`] and [`Class::Audio`] the payload begins with the
-/// 16-byte timestamp prefix described in the module docs.
+/// An object's payload begins with the 16-byte timestamp prefix described in the
+/// module docs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Object<'a> {
     pub class: Class,
-    /// Which lane on the connection this object belongs to. Control is lane 0.
+    /// Which lane on the connection this object belongs to.
     pub lane: u16,
     pub flags: Flags,
     pub obj_id: u64,
@@ -160,12 +136,6 @@ impl<'a> Object<'a> {
     #[must_use]
     pub fn end(&self) -> u64 {
         u64::from(self.frag_offset) + self.payload.len() as u64
-    }
-
-    /// Whether this fragment completes the object.
-    #[must_use]
-    pub fn is_last(&self) -> bool {
-        self.end() == u64::from(self.total_len)
     }
 
     /// Parses the datagram form: header, then payload to the end of the slice.
@@ -247,7 +217,7 @@ mod tests {
         Object {
             class: Class::Video,
             lane: 3,
-            flags: Flags::SUPERSEDE.union(Flags::KEYFRAME),
+            flags: Flags::KEYFRAME,
             obj_id: 0x0102_0304_0506_0708,
             total_len: 1500,
             frag_offset: 1200,
@@ -264,9 +234,7 @@ mod tests {
         let decoded = Object::decode_datagram(&buf[..written]).unwrap();
         assert_eq!(decoded, object);
         assert_eq!(decoded.lane, 3);
-        assert!(decoded.is_last());
         assert!(decoded.flags.contains(Flags::KEYFRAME));
-        assert!(!decoded.flags.contains(Flags::LAST_FRAGMENT));
     }
 
     /// The datagram form is 20 bytes, so a full 1200-byte datagram carries 1180
@@ -303,7 +271,7 @@ mod tests {
         let mut buf = [0u8; 32];
         buf[0] = 9;
         assert_eq!(Object::decode_datagram(&buf), Err(ObjectError::Class(9)));
-        buf[0] = 0;
+        buf[0] = 1;
         buf[12..16].copy_from_slice(&0u32.to_be_bytes());
         assert_eq!(Object::decode_datagram(&buf), Err(ObjectError::TotalLen(0)));
         buf[12..16].copy_from_slice(&(MAX_OBJECT + 1).to_be_bytes());
@@ -333,7 +301,7 @@ mod tests {
 
     #[test]
     fn unknown_flag_bits_are_dropped() {
-        assert_eq!(Flags::from_bits(0xff).bits(), 0b111);
+        assert_eq!(Flags::from_bits(0xff), Flags::KEYFRAME);
     }
 
     #[test]

@@ -22,7 +22,6 @@ use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
-use siphon_shared::riffle::ConnStats;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
@@ -1019,7 +1018,7 @@ impl App {
                     info!(%app_version, "rpc: client connected");
                     // A fresh connection starts with no lanes; this only ever
                     // carries the snapshot's own (empty) set.
-                    let snapshot = self.snapshot(&conn.lanes, conn.stats(Instant::now()));
+                    let snapshot = self.snapshot(&conn.lanes);
                     let queued = conn.push(&ServerMessage::Welcome {
                         protocol: siphon_shared::riffle::PROTOCOL_VERSION,
                         server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1115,7 +1114,7 @@ impl App {
 
         conn.clear_provisional();
         conn.peer = Some(spki);
-        let snapshot = self.snapshot(&conn.lanes, conn.stats(Instant::now()));
+        let snapshot = self.snapshot(&conn.lanes);
         let queued = conn.push(&ServerMessage::Welcome {
             protocol: siphon_shared::riffle::PROTOCOL_VERSION,
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -1448,40 +1447,12 @@ impl App {
                 self.registry.stop_pipeline(&key, force);
                 Ok(Response::Ack)
             }
-            Request::PipelineRestart(key) => {
-                self.registry.restart_pipeline(&key);
-                Ok(Response::Ack)
-            }
-            Request::DisconnectViewers(key) => {
-                self.registry.disconnect_viewers(&key);
-                Ok(Response::Ack)
-            }
             Request::RecordOnce { login, quality } => self.apply_record_once(&login, quality),
             Request::StreamOpen { key, playback } => self.stream_open(conn, key, playback).await,
             Request::StreamUpdate { key, playback } => self.stream_update(conn, &key, playback),
             Request::StreamClose { key } => self.stream_close(conn, key),
             Request::StreamSeek { key, target } => self.stream_seek(conn, &key, target).await,
-            Request::GetSnapshot => Ok(Response::Snapshot(Box::new(
-                self.snapshot(&conn.lanes, conn.stats(Instant::now())),
-            ))),
-            Request::GetStreamDetail(key) => self
-                .registry
-                .detail(&key, 256)
-                .map_or(Err(RpcError::NotFound), |detail| {
-                    Ok(Response::StreamDetail(Box::new(detail)))
-                }),
-            Request::ListSegments { key, limit } => self
-                .registry
-                .segments(&key, usize::try_from(limit).unwrap_or(usize::MAX))
-                .map_or(Err(RpcError::NotFound), |segments| {
-                    Ok(Response::Segments(segments))
-                }),
-            Request::GetArena => Ok(Response::Arena(self.registry.arena_summary())),
-            Request::GetDownloader => Ok(Response::Downloader(self.registry.downloader_summary())),
-            Request::GetDisk(key) => self
-                .registry
-                .disk_view(&key)
-                .map_or(Err(RpcError::NotFound), |view| Ok(Response::Disk(view))),
+            Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetAvatar { id } => get_avatar(id).await,
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
             Request::ChatSetRooms(channels) => {
@@ -1582,14 +1553,8 @@ impl App {
         // The estimate starts where the daemon will actually serve, so a starved
         // check and the push rule agree with the first access unit.
         let position_ms = point.map_or(target_ms, |point| point.start_pts_ms);
-        conn.lanes.open(
-            key.clone(),
-            playback,
-            position_ms,
-            live_edge_ms,
-            now,
-            wall_ms(),
-        );
+        conn.lanes
+            .open(key.clone(), playback, position_ms, live_edge_ms, now);
         if let Some(point) = point {
             conn.lanes.begin_at(
                 &key,
@@ -1699,17 +1664,11 @@ impl App {
             dropped_audio,
             sent_ms,
             ahead_ms,
-            media_failed = conn.stats(now).lost,
+            media_failed = conn.media_failed(),
             "stream update"
         );
-        conn.lanes.open(
-            key.clone(),
-            playback,
-            position_ms,
-            live_edge_ms,
-            now,
-            wall_ms(),
-        );
+        conn.lanes
+            .open(key.clone(), playback, position_ms, live_edge_ms, now);
         if !Self::push_lane(conn, key, now, place) {
             return Err(RpcError::Disconnected);
         }
@@ -1833,7 +1792,7 @@ impl App {
     /// `lanes` is the asking connection's own set: lanes are per connection, so
     /// there is no global list to read here.
     #[must_use]
-    pub fn snapshot(&self, lanes: &Lanes, stats: ConnStats) -> Snapshot {
+    pub fn snapshot(&self, lanes: &Lanes) -> Snapshot {
         let mut channels = Vec::with_capacity(self.config.channels.len());
         for channel in &self.config.channels {
             let view = self.channels_state.by_id.get(&channel.id).map_or_else(
@@ -1849,7 +1808,6 @@ impl App {
                     live: false,
                     title: None,
                     game: None,
-                    game_id: None,
                     viewers: None,
                     collaboration_viewers: None,
                     stream_start_ms: None,
@@ -1866,13 +1824,10 @@ impl App {
         Snapshot {
             config: self.config.clone(),
             conn: self.conn,
-            conn_stats: stats,
             channels,
             pending: self.channels_state.pending.clone(),
             pipelines: self.registry.views(),
             lanes: lanes.views(Instant::now(), |key| self.registry.window_start_ms(key)),
-            arena: self.registry.arena_summary(),
-            downloader: self.registry.downloader_summary(),
             logs: self.bus.logs(),
             error: self.error.clone(),
             update: self.updates.offer.as_ref().map(update::update_view),
@@ -1963,16 +1918,6 @@ impl App {
     /// Publishes telemetry, so a UI showing live counters updates without polling.
     pub(crate) fn publish_telemetry(&mut self) {
         self.telemetry_at = Instant::now() + crate::constants::TELEMETRY_INTERVAL;
-        let arena = self.registry.arena_summary();
-        if arena != self.last_published.arena {
-            self.last_published.arena = arena;
-            self.bus.publish(Update::Arena(arena));
-        }
-        let downloader = self.registry.downloader_summary();
-        if downloader != self.last_published.downloader {
-            self.last_published.downloader = downloader;
-            self.bus.publish(Update::Downloader(downloader));
-        }
         let views = self.registry.views();
         let mut seen = Vec::with_capacity(views.len());
         for view in views {
@@ -2324,12 +2269,6 @@ fn position_of(
     }
 }
 
-/// Wall-clock milliseconds for [`siphon_shared::riffle::LaneView::started_ms`],
-/// which is unsigned while [`now_ms`] is signed for the channel rows.
-fn wall_ms() -> u64 {
-    u64::try_from(now_ms()).unwrap_or_default()
-}
-
 /// The refusal a QUIC connection that never negotiated DATAGRAM gets.
 fn quic_without_datagrams() -> RpcError {
     RpcError::NoMediaCarrier("this connection did not negotiate QUIC DATAGRAM".to_owned())
@@ -2342,7 +2281,6 @@ mod tests {
     use super::*;
     use crate::arena::ArenaSet;
     use crate::gql::ChannelDetail;
-    use crate::metrics::DownloaderMetrics;
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Recording;
 
@@ -2358,7 +2296,6 @@ mod tests {
                 Rc::new(Client::new()),
                 Rc::new(ArenaSet::new()),
                 downloaders.to_async(),
-                Rc::new(DownloaderMetrics::new(1)),
                 RegistryOptions {
                     client_id: None,
                     device_id: None,
@@ -2625,7 +2562,6 @@ mod tests {
             1_000,
             None,
             Instant::now(),
-            0,
         );
         let mut theirs = Lanes::default();
         theirs.open(
@@ -2634,23 +2570,17 @@ mod tests {
             1_000,
             None,
             Instant::now(),
-            0,
         );
 
-        let mine_view = app.snapshot(&mine, ConnStats::default()).lanes;
+        let mine_view = app.snapshot(&mine).lanes;
         assert_eq!(mine_view.len(), 1);
         assert_eq!(mine_view[0].key.channel, 1);
 
-        let theirs_view = app.snapshot(&theirs, ConnStats::default()).lanes;
+        let theirs_view = app.snapshot(&theirs).lanes;
         assert_eq!(theirs_view.len(), 1);
         assert_eq!(theirs_view[0].key.channel, 2);
 
-        assert_eq!(
-            app.snapshot(&Lanes::default(), ConnStats::default())
-                .lanes
-                .len(),
-            0
-        );
+        assert_eq!(app.snapshot(&Lanes::default()).lanes.len(), 0);
     }
 }
 

@@ -67,9 +67,7 @@ connection.
 **The pipe carries media on the same connection as the control plane.** Both
 carriers use one frame — `u32` payload length, a one-byte class, then the
 payload (`riffle::codec`) — where class 0 is a `postcard` control message and
-class 1 is one object in the datagram form. The frame prefix changed without a
-`PROTOCOL_VERSION` bump: it is framing, not a message, and both ends are one
-build. On the pipe the daemon's media sender appends class-1 frames to the
+class 1 is one object in the datagram form. On the pipe the daemon's media sender appends class-1 frames to the
 connection's own out buffer, the one `Conn::push` writes control frames into, so
 one writer carries both and there is no second ordering to keep. Media stops at
 half of `MAX_OUT`, so a lane can never be why a connection overflows and loses
@@ -127,8 +125,7 @@ segment. The AU is the atomic unit; within one, the transport fragments at
   removes the head-of-line blocking that argued for a second one.
 - **lane** — one per watched stream, unlimited. A lane is a reader position and a
   rate, not a queue.
-- **object** — one access unit, one audio frame, one blob. The unit the policy
-  bits apply to.
+- **object** — one access unit or one audio frame. The unit the flags apply to.
 
 ### One header
 
@@ -143,18 +140,17 @@ five bytes of framing, then the same object bytes as a datagram's payload
 (frame class 1) or a `postcard` message (class 0). So an object on the pipe is
 25 B of framing rather than 20. `lane` is
 what a QUIC DATAGRAM frame has none of: the frame carries no stream association,
-so the header names the lane. Control objects use lane 0, and a media lane's
-number is the same one its `obj_id` range is seeded from. `obj_id` is monotonic
+so the header names the lane. A lane's number is the same one its `obj_id` range is seeded from. `obj_id` is monotonic
 per lane for the life of the connection and **never reset**, so a seek needs no
-epoch field and "drop if `obj_id <= last_delivered`" survives one. `flags` is
-`supersede | keyframe | last_fragment`.
+epoch field and "drop if `obj_id <= last_delivered`" survives one. `flags` has
+one bit, `keyframe`; `total_len` tells which fragment is the last.
 
 The header carries no timestamp, so a media object's payload opens with one:
 `pts` then `dts`, two big-endian `i64`s in the track's own timescale (the one
 `StreamConfig` carries — 90 kHz for MPEG-TS, the `mdhd` timescale for fMP4).
 The 16 bytes count toward `total_len` and fragment like any other payload
-byte, so they arrive with the access unit they time and no extra field is paid
-for by control messages and blobs.
+byte, so they arrive with the access unit they time and the header needs no
+field for it.
 
 ### Policy, not delivery classes
 
@@ -162,15 +158,14 @@ Reliability and ordering are per object, not per connection.
 
 | class | retransmit incomplete | cross-object | note |
 |---|---|---|---|
-| video AU | no | supersede | datamosh on loss |
-| audio frame | no — sent twice | supersede | absolute priority in the lane |
+| video AU | no | newer replaces older | datamosh on loss |
+| audio frame | no — sent twice | newer replaces older | absolute priority in the lane |
 | control, acks | yes | ordered | bidi stream 0 |
-| blob | yes | independent | one unidirectional stream per object |
-| state update | no | supersede | versioned, coalesced |
+| state update | yes | newer replaces older | coalesced before it is sent |
 
 That is the whole taxonomy. Neither "reliable unordered" nor "unreliable ordered"
 needs to exist as a delivery class: order *inside* an object is free, and order
-*between* objects is the `supersede` bit.
+*between* objects follows from `obj_id`.
 
 ## Push, not pull
 
@@ -255,7 +250,7 @@ CRA; the transport does not model IDR vs CRA vs BLA.
 ### The supersede drop, as built
 
 An access unit more than a moment behind the playhead is skipped whole and
-counted: `dropped_video` in `LaneView`, summed per lane into `ConnStats`, and
+counted: `dropped_video` in `LaneView`, and
 `recovering` is true while a video drop is inside the last 4 s. The margin is one
 second — an AU that just went by is the one the client is about to present, so
 dropping it would stutter far more often than it saves a byte, and one second of
@@ -268,9 +263,8 @@ the playhead past unsent access units — measured at 540 video AUs dropped at
 the first heartbeat before this fix. The estimate is also seeded from the
 producer's own sent frontier (one buffer behind it) before that max, so a
 lagging window edge cannot balloon `ahead` and pause the producer for the
-whole lag (measured at 20–25 s on the mock; bounded by one buffer after). Datagram send failures are counted too, on
-`ConnStats::lost`, because a carrier that refuses a datagram is the local half of
-"lost" and has to be visible beside the network's half.
+whole lag (measured at 20–25 s on the mock; bounded by one buffer after). Datagram send
+failures are counted too, and the daemon logs them with every lane report.
 
 ### The receive half, as built
 
@@ -288,8 +282,7 @@ lane: object ids are lane-global but completion order across classes is not
 (the sender drains audio ahead of low-priority, behind-edge video), so a
 per-lane mark would silently doom in-flight video objects whenever an audio
 object completed first. Delivered and dropped counts and
-the last unit's lane/`pts` live in the UI; they are not the daemon's numbers,
-and `ConnStats` stays the send side. Completed units queue in the sink and
+the last unit's lane/`pts` live in the UI; they are not the daemon's numbers. Completed units queue in the sink and
 the receiver task awaits feed space before reading more, so a decoder-side
 backlog backpressures the carrier instead of dropping whole units (the
 drop-on-full behaviour it replaced lost ~560 packets to the lane-open
@@ -498,15 +491,14 @@ also carries the lane itself, so a client watching two lanes on one connection
 demultiplexes by `(lane, class)` and never has to infer the lane from the id
 range — a received object names its lane directly.
 
-## Blobs and avatars
+## Avatars
 
 `ChannelView` carries `avatar` where the id is a content hash, not a path.
 `GetAvatar { id }` on the control plane returns the bytes; the UI caches them by
 hash in its own directory and hands ZGUI a local file, because ZGUI's image
 element reads files and not URLs. There is no size hint yet: the daemon has no
 image encoder, so it serves the picture as Twitch did and the client scales it
-where it draws. A blob is an object with `retransmit + independent`, and nothing
-else.
+where it draws.
 
 ## Zero copy ends at the pipe
 
@@ -575,16 +567,15 @@ players of the next one.
 
 ## Telemetry
 
-`ConnHealth` gains `rtt_ms`, `cwnd_bytes`, `lost`, `dropped_video`, `dropped_audio`,
-`last_drop_age_ms`, and a derived `recovering`. Datamosh makes drops normal, so
-they have to be visible, or "smearing because lossy" is indistinguishable from
-"smearing because broken".
+Datamosh makes drops normal, so they have to be visible, or "smearing because
+lossy" is indistinguishable from "smearing because broken". The daemon reports
+what it skipped per lane; the UI counts what did not arrive.
 
 `Update::Lane(LaneView)` and `Update::LaneRemove(StreamKey)`, coalesced per key:
 
 ```
-LaneView { key, state, position_ms, playhead_ms, buffered_ahead_ms, rate,
-           dropped_video, dropped_audio, recovering, started_ms }
+LaneView { key, state, position_ms, playhead_ms, buffered_ahead_ms,
+           dropped_video, recovering }
 ```
 
 The snapshot carries `lanes: Vec<LaneView>` for this connection's lanes only.
@@ -686,8 +677,8 @@ Siphon UI (ZGUI)  ── typed RPC ──  Siphon backend (compio)
   workspace, and the only missing part is an envelope. No auth beyond the
   pipe/socket permissions.
 - Frame: `u32` big-endian payload length, then a one-byte class, then the
-  payload — `postcard` for class 0, one object's datagram form for class 1
-  (`PROTOCOL_VERSION` 6). Each class is capped (1 MiB for control,
+  payload — `postcard` for class 0, one object's datagram form for class 1.
+  Each class is capped (1 MiB for control,
   `object::MAX_OBJECT` for media) and rejected before the payload is read. The
   codec is one module, so the encoding can be swapped without touching the
   message types.
@@ -731,8 +722,6 @@ struct Snapshot {
     pipelines: Vec<PipelineView>,
     /// This connection's lanes only.
     lanes: Vec<LaneView>,
-    arena: ArenaSummary,
-    downloader: DownloaderSummary,
     logs: Vec<LogEntry>,
     error: Option<String>,
     update: Option<UpdateView>,
@@ -746,12 +735,9 @@ enum Update {
     Pending(Vec<String>),
     PipelineUpsert(PipelineView),
     PipelineRemove(StreamKey),
-    Segment { key: StreamKey, record: SegmentRecord },
     /// Per connection, written straight to its own queue, never broadcast.
     Lane(LaneView),
     LaneRemove(StreamKey),
-    Arena(ArenaSummary),
-    Downloader(DownloaderSummary),
     /// Append-only: never coalesced, because the transition is the value. The
     /// client decides whether it is worth a toast.
     StreamEvent(Box<StreamEvent>),
@@ -763,7 +749,7 @@ enum Update {
 
 `ChannelView` carries what the UI renders: id, login, display name, the resolved
 switch color (`chatColor`, or a generated `oklch(...)` fallback), the avatar's
-content id, live, title, game, the game id, viewers, stream start as
+content id, live, title, game, viewers, stream start as
 milliseconds, when it was last live
 (`last_live_ms`), Twitch's `BROADCAST-ID`, the last per-channel failure
 (`error`), and the per-channel `record` switch — the notification switches are
@@ -788,10 +774,9 @@ bytes with `GetAvatar` and caches them in its own directory, so a UI on another
 machine is served too. The workspace version (`0.5.0`) is shared by `daemon`,
 `siphon-shared` and `siphon-ui` because the Hello/Welcome carries it;
 `libplacebo-sys` and the
-`video` prototype keep their own `0.1.0`. `PipelineView` carries key, state (live/offline/stopped),
-pinned, recording, sessions, position, live edge, segment tail, window size,
-counters, last error and the attached recorder's `disk` counters. `SegmentRecord`
-is only scalars; the segment ring is queryable and updates append to it.
+`video` prototype keep their own `0.1.0`. `PipelineView` carries key, title, variant,
+state (starting/live/failed), recording, live edge, last error and the attached
+recorder's `disk` counters.
 
 Pins are the one ordering fact the daemon never sees: `ui.json`'s `channels`
 map holds a `pinned` flag per channel id (`siphon_shared::settings`), and a
@@ -809,12 +794,11 @@ Requests:
 
 - intents: `AddLogin { login }`, `RemoveChannel`, `SetRecordDir(Option<String>)`,
   `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`, `ClearError`,
-  `ApplyUpdate`, `PipelineStop { key, force }`, `PipelineRestart(StreamKey)`,
-  `DisconnectViewers(StreamKey)`, `RecordOnce { login, quality }`. The
+  `ApplyUpdate`, `PipelineStop { key, force }`,
+  `RecordOnce { login, quality }`. The
   notification switches and the word filter are not here: they are client
   settings, written to the client's own `ui.json`;
-- queries: `GetSnapshot`, `GetStreamDetail { key }`, `ListSegments { key,
-  limit }`, `GetArena`, `GetDownloader`, `GetDisk { key }`, `GetAvatar { id }`.
+- queries: `GetSnapshot`, `GetAvatar { id }`, `GetEmoteImage { id }`.
 
 An intent returns an ack or a typed `RpcError`; the resulting state change
 arrives as an `Update`. The UI may optimistically render a toggle, but the
@@ -942,8 +926,7 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
 - No capacity check and no eviction: a runtime goes away when the last viewer
   leaves and nothing is recording. A scheduler with no consumers parks, so an
   idle stream costs neither polls nor fetches.
-- Offline at activation: publish the error; the next Hermes event or
-  `PipelineRestart` retries. No polling loop.
+- Offline at activation: publish the error; the next Hermes event retries. No polling loop.
 
 ### Lifecycle
 
@@ -952,8 +935,7 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
 - `force` is the only thing that disconnects viewers. Add a per-session close
   signal and a cancel-safe `select` in the RTSP read loop; `Session::kill()`
   closes the outbound channel and wakes both halves.
-- `PipelineStop` stops the pipeline but keeps the monitor; `PipelineRestart`
-  stops and re-resolves.
+- `PipelineStop` stops the pipeline but keeps the monitor.
 - Per-monitor `record` starts/stops the disk output on a live runtime. Disk
   introspection (runs, canonical progress, release) is phase 2: `DiskOutput`
   currently exposes only `stop`/`wait`, so it needs a shared metrics handle and
@@ -961,16 +943,8 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
 
 ## Telemetry
 
-- `GlobalMetrics`: arena live slots, arena count, high-water mark, alloc
-  failures, spool-cap failures, arena backoffs; downloader queue depth,
-  capacity, in-flight count, retries.
-- `StreamMetrics`, one per runtime: scheduler counters (manifest polls,
-  failures, segment tail, prefetch tail, window size), segment ring (fixed
-  size, scalars only), fetch outcome/bytes/elapsed/retries, last error. Media
-  stats (sessions, position, live edge) are read from `Stream` accessors at
-  snapshot time.
-- `FetchRequest` has an optional stats handle; the worker updates it
-  on completion. `Writer` gains a published-byte accessor for the byte count.
+- `StreamMetrics`, one per runtime: the segment tail, the variant and the last
+  error. The live edge is read from the live window at snapshot time.
 - Never copy a `Segment` or a `Reader` into metrics: `Segment` contains a
   `Reader`, and cloning it pins arena slots. Copy scalars.
 - The snapshot is built on demand from app state + registry + metrics; the

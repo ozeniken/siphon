@@ -258,9 +258,6 @@ pub fn use_edge(base: &str) {
     let _ = TOKEN_ENDPOINT.set(format!("{base}/oauth2/token"));
 }
 
-/// Segments kept per pipeline for `ListSegments` and the UI ring.
-pub const SEGMENT_RING: usize = 64;
-
 /// Event-log lines a snapshot carries.
 pub const LOG_CAP: usize = 512;
 

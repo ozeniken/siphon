@@ -392,7 +392,6 @@ mod tests {
             live,
             title: Some("new title".to_owned()),
             game: Some("Some Game".to_owned()),
-            game_id: None,
             viewers: None,
             collaboration_viewers: None,
             stream_start_ms: None,

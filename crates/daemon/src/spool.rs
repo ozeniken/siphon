@@ -166,7 +166,6 @@ impl Writer {
     pub fn tail(&mut self) -> Result<&mut [u8], ArenaFull> {
         if self.tail.is_full() {
             if self.slots >= self.slots_max {
-                self.spool.arena.note_spool_cap();
                 return Err(ArenaFull);
             }
             let id = self.spool.arena.alloc().ok_or(ArenaFull)?;
@@ -190,12 +189,6 @@ impl Writer {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.spool.published.get() == 0
-    }
-
-    /// Bytes published so far, for the fetch telemetry.
-    #[must_use]
-    pub fn published(&self) -> usize {
-        self.spool.published.get()
     }
 
     /// The whole segment is in: readers see a clean end. A writer dropped

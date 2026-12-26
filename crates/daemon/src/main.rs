@@ -93,7 +93,6 @@ use crate::http::Client;
 use crate::http::timeout;
 use crate::http::ws::WsStream;
 use crate::metrics::DiskMetrics;
-use crate::metrics::DownloaderMetrics;
 use crate::registry::Options as RegistryOptions;
 use crate::registry::Recording as RegistryRecording;
 use crate::registry::Registry;
@@ -326,12 +325,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     let arena = Rc::new(ArenaSet::new());
     let wakes = WakeSet::new();
     let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-    let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(
-        &client,
-        &downloaders_rx,
-        &downloader_metrics,
-    );
+    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(&client, &downloaders_rx);
 
     let notifier = args
         .notify
@@ -612,12 +606,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
 
     // Global: one client, one slot pool, one downloader queue for every stream.
     let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-    let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(
-        &client,
-        &downloaders_rx,
-        &downloader_metrics,
-    );
+    downloader::spawn_downloaders::<{ constants::DOWNLOAD_TASKS }>(&client, &downloaders_rx);
 
     let notifier = args
         .notify
@@ -644,7 +633,6 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         Rc::clone(&client),
         arena,
         downloaders_tx.to_async(),
-        Rc::clone(&downloader_metrics),
         RegistryOptions {
             client_id: cfg.client_id.clone(),
             device_id: config.device_id,

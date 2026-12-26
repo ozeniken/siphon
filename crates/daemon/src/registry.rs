@@ -24,15 +24,12 @@ use std::time::Instant;
 
 use compio::buf::IoBuf as _;
 use kanal::AsyncSender;
-use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::DiskView;
-use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::RpcError;
-use siphon_shared::riffle::StreamDetail;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
@@ -61,7 +58,6 @@ use crate::media::lane::Vod;
 use crate::media::wire::Container;
 use crate::media::wire::SegmentSource;
 use crate::metrics::DiskMetrics;
-use crate::metrics::DownloaderMetrics;
 use crate::metrics::StreamMetrics;
 use crate::notify::Notifier;
 use crate::scheduler::ConsumerRegistration;
@@ -180,7 +176,6 @@ pub struct Registry {
     /// runs, so they are not part of the immutable options.
     recording: RefCell<Recording>,
     bus: Rc<Bus>,
-    downloader_metrics: Rc<DownloaderMetrics>,
     /// Every channel the registry serves: the followed ones from config, plus
     /// any a stream request pulled in on demand.
     channels: RefCell<Vec<Channel>>,
@@ -442,7 +437,6 @@ impl StreamRuntime {
             writer,
             span: debug_span!("vod seek", sequence = chunk.meta.sequence),
             done: None,
-            stats: None,
         };
         self.downloaders.send(fetch).await.ok()?;
         // `seek_point` only reads finished spools, so wait for the last byte.
@@ -605,7 +599,6 @@ impl Registry {
         client: Rc<Client>,
         arena: Rc<ArenaSet>,
         downloaders: AsyncSender<FetchRequest>,
-        downloader_metrics: Rc<DownloaderMetrics>,
         options: Options,
         bus: Rc<Bus>,
         jobs: kanal::Sender<Box<JobDone>>,
@@ -630,7 +623,6 @@ impl Registry {
             keep_runs,
             recording: RefCell::new(recording),
             bus,
-            downloader_metrics,
             channels: RefCell::new(Vec::new()),
             streams: RefCell::new(Vec::new()),
             writing: RefCell::new(Vec::new()),
@@ -968,11 +960,7 @@ impl Registry {
         let serial = self.next_serial.get();
         self.next_serial.set(serial + 1);
         let key = key.clone().with_stream(data.broadcast_id);
-        let metrics = StreamMetrics::new(
-            key.clone(),
-            Some(variant.id.to_string()),
-            Rc::clone(&self.bus),
-        );
+        let metrics = StreamMetrics::new(Some(variant.id.to_string()));
 
         let dvr = Dvr::new(variant, mock_dvr_url(variant));
 
@@ -1518,25 +1506,6 @@ impl Registry {
         }
     }
 
-    pub fn restart_pipeline(&self, key: &StreamKey) {
-        self.update_row_by_id(key.channel, |row| row.stopped = None);
-        if let Some(runtime) = self.runtime(key) {
-            self.remove_runtime(&runtime);
-        }
-        self.resolve_and_record(RecordRequest {
-            key: StreamKey::new(key.channel, key.quality.clone()),
-            once: false,
-            attempt: 0,
-        });
-    }
-
-    pub const fn disconnect_viewers(&self, key: &StreamKey) {
-        // Nothing can be watching until the Riffle media path exists, so there
-        // is no viewer to disconnect. The intent stays accepted rather than
-        // erroring on a surface the UI still offers.
-        let _ = (self, key);
-    }
-
     /// A playlist ended. The runtime stays while its recorder copies the end of
     /// the broadcast from the DVR, but the channel can go live again meanwhile.
     fn broadcast_ended(&self, serial: u64, channel: u64, broadcast_id: NonZeroU64) {
@@ -1644,10 +1613,10 @@ impl Registry {
 
     fn publish_pipeline(&self, runtime: &Rc<StreamRuntime>) {
         self.bus
-            .publish(Update::PipelineUpsert(self.pipeline_view(runtime)));
+            .publish(Update::PipelineUpsert(Self::pipeline_view(runtime)));
     }
 
-    fn pipeline_view(&self, runtime: &Rc<StreamRuntime>) -> PipelineView {
+    fn pipeline_view(runtime: &Rc<StreamRuntime>) -> PipelineView {
         let metrics = &runtime.metrics;
         let last_error = metrics.last_error.borrow().clone();
         let live_edge_ms = runtime
@@ -1670,16 +1639,8 @@ impl Registry {
             title: runtime.data.title.clone(),
             variant: metrics.variant(),
             state,
-            pinned: recording.is_some() || self.wanted(&runtime.data.login),
             recording: recording.is_some(),
-            sessions: consumers.viewers,
-            position_ms: live_edge_ms,
             live_edge_ms,
-            segment_tail: metrics.segment_tail.get(),
-            prefetch_tail: metrics.prefetch_tail.get(),
-            window: metrics.window.get(),
-            polls: metrics.polls.get(),
-            poll_failures: metrics.poll_failures.get(),
             last_error,
             disk,
         }
@@ -1691,55 +1652,8 @@ impl Registry {
         self.streams
             .borrow()
             .iter()
-            .map(|runtime| self.pipeline_view(runtime))
+            .map(Self::pipeline_view)
             .collect()
-    }
-
-    #[must_use]
-    pub fn detail(&self, key: &StreamKey, limit: usize) -> Option<StreamDetail> {
-        let runtime = self.runtime(key)?;
-        Some(StreamDetail {
-            pipeline: self.pipeline_view(&runtime),
-            segments: runtime.metrics.recent(limit),
-        })
-    }
-
-    #[must_use]
-    pub fn segments(
-        &self,
-        key: &StreamKey,
-        limit: usize,
-    ) -> Option<Vec<siphon_shared::riffle::SegmentRecord>> {
-        self.runtime(key)
-            .map(|runtime| runtime.metrics.recent(limit))
-    }
-
-    #[must_use]
-    pub fn disk_view(&self, key: &StreamKey) -> Option<DiskView> {
-        let runtime = self.runtime(key)?;
-        let consumers = runtime.consumers.borrow();
-        let metrics = consumers
-            .recording
-            .as_ref()
-            .map(|recording| &recording.metrics)?;
-        Some(DiskView::from(&**metrics))
-    }
-
-    #[must_use]
-    pub fn arena_summary(&self) -> ArenaSummary {
-        ArenaSummary {
-            live_slots: u32::try_from(self.arena.live_slots()).unwrap_or(u32::MAX),
-            arenas: u32::try_from(self.arena.arena_count()).unwrap_or(u32::MAX),
-            high_water: u32::try_from(self.arena.high_water()).unwrap_or(u32::MAX),
-            alloc_failures: self.arena.alloc_failures(),
-            spool_cap_failures: self.arena.spool_cap_failures(),
-            backoffs: 0,
-        }
-    }
-
-    #[must_use]
-    pub fn downloader_summary(&self) -> DownloaderSummary {
-        DownloaderSummary::from(&*self.downloader_metrics)
     }
 }
 
@@ -1936,7 +1850,6 @@ mod tests {
                 Rc::new(Client::new()),
                 Rc::new(ArenaSet::new()),
                 downloaders.to_async(),
-                Rc::new(DownloaderMetrics::new(4)),
                 Options {
                     client_id: None,
                     device_id: None,
