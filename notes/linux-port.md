@@ -76,8 +76,7 @@ and a second UI must be able to differ.
   every change. Linux has no such source and keeps the standing defaults.
 - **Tearing.** No longer a present-mode control. The Vulkan chain uses
   `VK_PRESENT_MODE_MAILBOX_KHR` (`chain/wsi.rs`, with FIFO/RELAXED fallbacks):
-  no queue, no tearing, latest-frame-wins. The setting stays in `ui.json` so
-  client files remain portable between platforms, but it has no effect.
+  no queue, no tearing, latest-frame-wins. `tearing` in `ui.json` is ignored.
 
 The SDR white point and HDR target color still want a real display to verify;
 nothing here has run on Windows hardware.

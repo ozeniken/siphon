@@ -356,9 +356,8 @@ fn open_url(url: &str) {
     }
 }
 
-/// Opens a page in the default browser: the login verification URI, shown
-/// on this machine even when the daemon enrolling it is remote. Best
-/// effort — the pending panel also shows the address to open by hand.
+/// Opens a page in the default browser of this machine, even when the daemon
+/// that named it is remote. Best effort.
 pub fn open_browser(url: &str) {
     #[cfg(windows)]
     open_url(url);
@@ -372,7 +371,7 @@ pub fn open_browser(url: &str) {
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let _ = url;
-    tracing::info!(target: "notify", "opening browser for sign-in");
+    tracing::info!(target: "notify", "opening {url} in the browser");
 }
 
 #[cfg(test)]

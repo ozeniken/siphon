@@ -1285,7 +1285,6 @@ impl Wall {
 #[derive(Clone)]
 struct ViewState {
     intents: Rc<IntentSender>,
-    display: Rc<Display>,
     mode: RwSignal<Mode, LocalStorage>,
     rail_tab: RwSignal<RailTab, LocalStorage>,
     narrow: Signal<bool, LocalStorage>,
@@ -1299,6 +1298,10 @@ struct ViewState {
     pair_key: RwSignal<String, LocalStorage>,
     pair_code: RwSignal<String, LocalStorage>,
     record_dir_edit: RwSignal<bool, LocalStorage>,
+    /// Channels an Undo is adding back that had recording on. The switch
+    /// lives in the daemon and goes with the channel, so it is sent again
+    /// once the row returns.
+    restore_record: RwSignal<Vec<u64>, LocalStorage>,
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
     wall: Wall,
@@ -1433,7 +1436,6 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
             let state = state.clone();
             let intents = intents.clone();
             let events = events.clone();
-            let display = Rc::clone(&display);
             let video_slot = Arc::clone(&video_slot);
             let video_rect = Arc::clone(&video_rect);
             let watch = Rc::clone(&watch);
@@ -1450,7 +1452,6 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
                                 state = state,
                                 intents = intents,
                                 events = events,
-                                display = display,
                                 logo_url = logo_url,
                                 video_slot = Arc::clone(&video_slot),
                                 video_rect = Arc::clone(&video_rect),
@@ -1541,7 +1542,6 @@ fn App(
     state: UiState,
     intents: IntentSender,
     events: kanal::Receiver<UiEvent>,
-    display: Rc<Display>,
     logo_url: String,
     video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
     video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
@@ -1641,6 +1641,29 @@ fn App(
     let pair_key = RwSignal::new_local(String::new());
     let pair_code = RwSignal::new_local(String::new());
     let record_dir_edit = RwSignal::new_local(false);
+    let restore_record = RwSignal::new_local(Vec::<u64>::new());
+    let restore_effect = RenderEffect::new({
+        let intents = Rc::clone(&intents);
+        let channels = state.channels;
+        move |_previous: Option<()>| {
+            let channels = channels.get();
+            let mut waiting = restore_record.get_untracked();
+            waiting.retain(|&id| {
+                let back = channels
+                    .iter()
+                    .any(|row| row.with_untracked(|c| c.id == id));
+                if back {
+                    intents.send(Request::SetRecord {
+                        channel: id,
+                        record: true,
+                    });
+                }
+                !back
+            });
+            restore_record.set(waiting);
+        }
+    });
+    let _restore_effect = StoredValue::new_local(restore_effect);
     let record_dir_draft = RwSignal::new_local(String::new());
     let wall = Wall::new();
 
@@ -1864,7 +1887,6 @@ fn App(
 
     let view_state = ViewState {
         intents: Rc::clone(&intents),
-        display: Rc::clone(&display),
         mode,
         rail_tab,
         narrow,
@@ -1878,6 +1900,7 @@ fn App(
         pair_key,
         pair_code,
         record_dir_edit,
+        restore_record,
         record_dir_draft,
         start_watch,
         wall: wall.clone(),
@@ -2019,12 +2042,7 @@ fn App(
                     control(
                         class = "btn",
                         tabindex = Focus::Sequential,
-                        on:click = {
-                            let dismiss = Rc::clone(&dismiss);
-                            move |_| {
-                                dismiss.send(Request::ClearError);
-                            }
-                        }
+                        on:click = send(&dismiss, Request::ClearError)
                     ) {"Dismiss"}
                 }
             }
@@ -2040,11 +2058,22 @@ fn App(
                         tabindex = Focus::Sequential,
                         on:click = {
                             let update = Rc::clone(&update);
-                            move |_| {
-                                update.send(Request::ApplyUpdate);
+                            move |_| match offer.get_untracked() {
+                                Some(offer) if !offer.installer => {
+                                    crate::notify::open_browser(&offer.page_url);
+                                }
+                                _ => {
+                                    update.send(Request::ApplyUpdate);
+                                }
                             }
                         }
-                    ) {"Install"}
+                    ) {
+                        {move || if offer.get().is_some_and(|offer| offer.installer) {
+                            "Install"
+                        } else {
+                            "Open release page"
+                        }}
+                    }
                 }
             }
 
@@ -2103,6 +2132,73 @@ const fn cursor_for(edge: ResizeEdge) -> CursorStyle {
     }
 }
 
+/// The Twitch account as the top bar and the Settings tab both show it.
+struct AccountSignals {
+    login: Signal<Option<String>, LocalStorage>,
+    signed_in: Signal<bool, LocalStorage>,
+    phase: Signal<LoginPhase, LocalStorage>,
+    pending: Signal<bool, LocalStorage>,
+    authorizing: Signal<bool, LocalStorage>,
+    login_again: Signal<bool, LocalStorage>,
+    login_label: Signal<&'static str, LocalStorage>,
+    avatar_path: Signal<Option<String>, LocalStorage>,
+    initial: Signal<String, LocalStorage>,
+}
+
+impl AccountSignals {
+    fn new(state: &UiState) -> Self {
+        let auth = state.auth;
+        let config = state.config;
+        let avatars = state.avatars;
+        // The auth view is authoritative (it follows the credential); the
+        // cached config account is the fallback name when a snapshot has not
+        // overtaken it yet, e.g. the identity behind "log in again".
+        let login = Signal::derive_local(move || {
+            auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+                .or_else(|| {
+                    config
+                        .with(|config| config.account.as_ref().map(|account| account.login.clone()))
+                })
+        });
+        let login_again = Signal::derive_local(move || auth.with(|auth| auth.login_again));
+        Self {
+            login,
+            signed_in: Signal::derive_local(move || auth.with(|auth| auth.account.is_some())),
+            phase: Signal::derive_local(move || auth.with(|auth| auth.phase.clone())),
+            pending: Signal::derive_local(move || {
+                auth.with(|auth| matches!(auth.phase, LoginPhase::Pending { .. }))
+            }),
+            authorizing: Signal::derive_local(move || {
+                auth.with(|auth| matches!(auth.phase, LoginPhase::Authorizing))
+            }),
+            login_again,
+            login_label: Signal::derive_local(move || {
+                if login_again.get() {
+                    "Log in again"
+                } else {
+                    "Log in"
+                }
+            }),
+            avatar_path: Signal::derive_local(move || {
+                let id = auth
+                    .with(|auth| auth.account.as_ref().and_then(|account| account.avatar))
+                    .or_else(|| {
+                        config.with(|config| {
+                            config.account.as_ref().and_then(|account| account.avatar)
+                        })
+                    })?;
+                avatars.with(|paths| paths.get(&id).cloned())
+            }),
+            initial: Signal::derive_local(move || {
+                login
+                    .get()
+                    .and_then(|login| login.chars().next())
+                    .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
+            }),
+        }
+    }
+}
+
 #[component]
 #[allow(
     clippy::needless_pass_by_value,
@@ -2115,7 +2211,6 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let no_drag = window.no_drag_handler();
     let conn = state.conn;
     let pipelines = state.pipelines;
-    let config = state.config;
     let mode = view.mode;
     let maximized = window.maximized();
 
@@ -2134,48 +2229,21 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let status_connected =
         Signal::derive_local(move || !matches!(conn.get(), ConnHealth::Connecting));
     let auth = state.auth;
-    let avatars = state.avatars;
-    // The auth view is authoritative (it follows the credential); the
-    // cached config account is the fallback name when a snapshot has not
-    // overtaken it yet, e.g. the identity behind "log in again".
-    let account = Signal::derive_local(move || {
-        auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
-            .or_else(|| {
-                config.with(|config| config.account.as_ref().map(|account| account.login.clone()))
-            })
-    });
-    let signed_in = Signal::derive_local(move || auth.with(|auth| auth.account.is_some()));
-    let login_phase = Signal::derive_local(move || auth.with(|auth| auth.phase.clone()));
-    let pending =
-        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Pending { .. }));
-    let authorizing =
-        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Authorizing));
-    let login_again = Signal::derive_local(move || auth.with(|auth| auth.login_again));
+    let AccountSignals {
+        login: account,
+        signed_in,
+        phase: login_phase,
+        pending,
+        authorizing,
+        login_label,
+        avatar_path: account_avatar_path,
+        initial: account_initial,
+        ..
+    } = AccountSignals::new(&state);
     let account_name = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Pending { user_code, .. } => user_code.clone(),
+        LoginPhase::Pending { user_code, .. } => user_code,
         LoginPhase::Authorizing => "Signing in…".to_owned(),
         _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
-    });
-    let login_label = Signal::derive_local(move || {
-        if login_again.get() {
-            "Log in again"
-        } else {
-            "Log in"
-        }
-    });
-    let account_avatar_path = Signal::derive_local(move || {
-        let id = auth
-            .with(|auth| auth.account.as_ref().and_then(|account| account.avatar))
-            .or_else(|| {
-                config.with(|config| config.account.as_ref().and_then(|account| account.avatar))
-            })?;
-        avatars.with(|paths| paths.get(&id).cloned())
-    });
-    let account_initial = Signal::derive_local(move || {
-        account
-            .get()
-            .and_then(|login| login.chars().next())
-            .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
     });
     // Open the verification page once per pending code, whichever surface
     // the user is looking at; the panels' "Open browser again" covers a
@@ -2294,12 +2362,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                             class = "btn",
                             tabindex = Focus::Sequential,
                             on:pointer_down = no_drag,
-                            on:click = {
-                                let intents = Rc::clone(&cancel_intents);
-                                move |_| {
-                                    intents.send(Request::LoginCancel);
-                                }
-                            }
+                            on:click = send(&cancel_intents, Request::LoginCancel)
                         ) {"Cancel"}
                     }
                     if move || !pending.get() && !authorizing.get() && !signed_in.get() {
@@ -2307,12 +2370,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                             class = "btn",
                             tabindex = Focus::Sequential,
                             on:pointer_down = no_drag,
-                            on:click = {
-                                let intents = Rc::clone(&login_intents);
-                                move |_| {
-                                    intents.send(Request::LoginStart);
-                                }
-                            }
+                            on:click = send(&login_intents, Request::LoginStart)
                         ) {{move || login_label.get()}}
                     }
 
@@ -2434,10 +2492,7 @@ fn ManageView(state: UiState, view: ViewState) -> impl IntoView {
     let pending = state.pending;
     let count_note = Signal::derive_local(move || {
         let list = channels.get();
-        let live = list
-            .iter()
-            .filter(|row| row.with_untracked(|c| c.live))
-            .count();
+        let live = list.iter().filter(|row| row.with(|c| c.live)).count();
         let total = list.len() + pending.get().len();
         format!("{live} live · {total} total")
     });
@@ -2505,18 +2560,12 @@ fn ManageView(state: UiState, view: ViewState) -> impl IntoView {
                                     placeholder = "Add channel login",
                                     class = "add-input",
                                     on_change = clamp_login,
-                                    on:key_down = {
-                                        let add_login = Rc::clone(&add_login);
-                                        move |ev| on_enter(ev, || add_login())
-                                    }
+                                    on:key_down = enter(&add_login)
                                 )
                                 control(
                                     class = "btn btn-dark",
                                     tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let add_login = Rc::clone(&add_login);
-                                        move |_| add_login()
-                                    }
+                                    on:click = click(&add_login)
                                 ) {"Add channel"}
                             }
                         }
@@ -2625,15 +2674,7 @@ fn ChannelRow(
     channel: RwSignal<ChannelView, LocalStorage>,
 ) -> impl IntoView {
     let id = channel.get_untracked().id;
-    let display_name = Signal::derive_local(move || {
-        channel.with(|c| {
-            if c.display_name.is_empty() {
-                c.login.clone()
-            } else {
-                c.display_name.clone()
-            }
-        })
-    });
+    let display_name = Signal::derive_local(move || channel.with(channel_display_name));
     let login = Signal::derive_local(move || channel.with(|c| c.login.clone()));
     let initials = Signal::derive_local(move || initials(&display_name.get()));
     let avatar_path = Signal::derive_local(move || {
@@ -2669,12 +2710,12 @@ fn ChannelRow(
         }
         let now = view.now.get();
         channel.with(|c| {
+            let game = c
+                .game
+                .clone()
+                .filter(|game| !game.is_empty())
+                .unwrap_or_else(|| "No game".to_owned());
             if c.live {
-                let game = c
-                    .game
-                    .clone()
-                    .filter(|game| !game.is_empty())
-                    .unwrap_or_else(|| "No game".to_owned());
                 let mut parts = vec![game];
                 if let Some(viewers) = c.viewers {
                     parts.push(format!("{} viewers", format_count(viewers)));
@@ -2695,11 +2736,6 @@ fn ChannelRow(
                 }
                 parts.join(" · ")
             } else {
-                let game = c
-                    .game
-                    .clone()
-                    .filter(|game| !game.is_empty())
-                    .unwrap_or_else(|| "No game".to_owned());
                 let last = c
                     .last_live_ms
                     .map_or_else(|| "unknown".to_owned(), |at| format_ago(at, now));
@@ -2748,24 +2784,14 @@ fn ChannelRow(
     });
 
     let narrow = view.narrow;
-    let pin_click = {
-        let state = state.clone();
-        move |_: &mut EventCx<'_, events::Click>| state.toggle_pin(id)
-    };
     let toasts = use_toaster();
-    let remove_click = {
-        let intents = Rc::clone(&view.intents);
-        move |_: &mut EventCx<'_, events::Click>| {
-            remove_channel(Rc::clone(&intents), &channel.get_untracked(), toasts);
-        }
-    };
     let pin_select = UnsyncCallback::new({
         let state = state.clone();
         move |()| state.toggle_pin(id)
     });
     let remove_select = UnsyncCallback::new({
-        let intents = Rc::clone(&view.intents);
-        move |()| remove_channel(Rc::clone(&intents), &channel.get_untracked(), toasts)
+        let view = view.clone();
+        move |()| remove_channel(&view, &channel.get_untracked(), toasts)
     });
     let start_watch = view.start_watch;
 
@@ -2804,7 +2830,7 @@ fn ChannelRow(
                                 class:is-pinned = move || pinned.get(),
                                 tabindex = Focus::Sequential,
                                 a11y:label = move || if pinned.get() { "Unpin" } else { "Pin" },
-                                on:click = pin_click
+                                on:click = move |_| pin_select.run(())
                             ) {
                                 if move || pinned.get() {
                                     vector(class = "icon", prop:svg = ICON_PIN_FILLED)
@@ -2863,7 +2889,7 @@ fn ChannelRow(
                         tabindex = Focus::Sequential,
                         a11y:role = Role::Button,
                         a11y:label = move || format!("Remove {}", display_name.get()),
-                        on:click = remove_click
+                        on:click = move |_| remove_select.run(())
                     ) {
                         text {"×"}
                     }
@@ -2885,22 +2911,23 @@ fn ChannelRow(
 }
 
 /// Removes a channel and offers the undo that makes it safe.
-fn remove_channel(intents: Rc<IntentSender>, view: &ChannelView, toasts: Option<ToastQueue>) {
-    let id = view.id;
-    let name = if view.display_name.is_empty() {
-        view.login.clone()
-    } else {
-        view.display_name.clone()
-    };
-    intents.send(Request::RemoveChannel(id));
+fn remove_channel(view: &ViewState, channel: &ChannelView, toasts: Option<ToastQueue>) {
+    let id = channel.id;
+    view.intents.send(Request::RemoveChannel(id));
     let Some(toasts) = toasts else {
         return;
     };
-    let login = view.login.clone();
+    let intents = Rc::clone(&view.intents);
+    let restore_record = view.restore_record;
+    let login = channel.login.clone();
+    let record = channel.record;
     toasts.push(
-        Toast::new(format!("Removed {name}"))
+        Toast::new(format!("Removed {}", channel_display_name(channel)))
             .duration(Duration::from_secs(8))
             .action("Undo", move || {
+                if record {
+                    restore_record.update(|waiting| waiting.push(id));
+                }
                 intents.send(Request::AddLogin {
                     login: login.clone(),
                 });
@@ -2981,19 +3008,13 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                     value = login_draft,
                     placeholder = "Record a channel once",
                     class = "adhoc-input",
-                    on:key_down = {
-                        let record_once = Rc::clone(&record_once);
-                        move |ev| on_enter(ev, || record_once())
-                    }
+                    on:key_down = enter(&record_once)
                 )
                 Input(
                     value = quality_draft,
                     placeholder = "Quality",
                     class = "adhoc-quality-input",
-                    on:key_down = {
-                        let record_once = Rc::clone(&record_once);
-                        move |ev| on_enter(ev, || record_once())
-                    }
+                    on:key_down = enter(&record_once)
                 )
                 row(class = "adhoc-portrait") {
                     Switch(size = SwitchSize::Sm, checked = portrait)
@@ -3022,7 +3043,6 @@ fn RecordingRow(
 ) -> impl IntoView {
     let key = pipeline.get_untracked().key;
     let channels = state.channels;
-    let config = state.config;
     let login = Signal::derive_local(move || {
         login_for(channels, pipeline.with(|pipeline| pipeline.key.channel))
     });
@@ -3119,16 +3139,6 @@ fn RecordingRow(
             None => quality,
         }
     });
-    let progress_width = Signal::derive_local(move || {
-        if active.get() {
-            "64%".to_owned()
-        } else if has_disk.get() && failed.get().is_none() {
-            "100%".to_owned()
-        } else {
-            "0%".to_owned()
-        }
-    });
-    let dual = Signal::derive_local(move || config.with(|config| config.record_dual_format));
     let initials_sig = Signal::derive_local(move || initials(&login.get()));
     let stop_key = key.clone();
     let stop = UnsyncCallback::new({
@@ -3163,13 +3173,6 @@ fn RecordingRow(
                     if move || failed.get().is_some() {
                         text(class = "rec-error") {{move || failed.get().unwrap_or_default()}}
                     }
-                    box(class = "rec-bar") {
-                        box(
-                            class = "rec-bar__fill",
-                            class:writing = move || active.get(),
-                            style:width = move || Some(progress_width.get())
-                        ) {}
-                    }
                 }
                 row(
                     class = "rec-status",
@@ -3179,10 +3182,6 @@ fn RecordingRow(
                     class:idle = move || !active.get() && !has_disk.get() && failed.get().is_none()
                 ) {
                     text {{move || status_text.get()}}
-                    text(class = "orient-tag") {"16:9"}
-                    if move || dual.get() {
-                        text(class = "orient-tag") {"9:16"}
-                    }
                 }
                 if move || active.get() {
                     control(
@@ -3249,7 +3248,7 @@ fn NotificationsPanel(state: UiState, view: ViewState) -> impl IntoView {
                         if move || logs.get().is_empty() {
                             text(class = "empty-row") {"No log lines yet."}
                         }
-                        for entry in move || (*logs.get()).clone().into_iter().rev().collect::<Vec<_>>(), key = |entry: &LogEntry| entry.seq {
+                        for entry in move || (*logs.get()).clone().into_iter().rev().collect::<Vec<_>>(), key = |entry: &LogEntry| (entry.seq, entry.at_ms) {
                             text(
                                 class = "log-line",
                                 class:warn = entry.level == LogLevel::Error
@@ -3302,7 +3301,6 @@ fn NotificationRow(note: crate::riffle::Notice, now: RwSignal<i64, LocalStorage>
 fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
     let settings = state.settings;
     let config = state.config;
-    let display = Rc::clone(&view.display);
 
     let add_word: Rc<dyn Fn()> = {
         let state = state.clone();
@@ -3363,17 +3361,10 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
     };
 
     let hdr_value = Binding::controlled(
-        Signal::derive_local({
-            let display = Rc::clone(&display);
-            move || display.get().hdr.label().to_owned()
-        }),
-        {
-            let display = Rc::clone(&display);
-            move |label: String| {
-                if let Some(mode) = HdrMode::from_label(&label) {
-                    let current = display.present();
-                    display.set(mode, current.tearing);
-                }
+        Signal::derive_local(move || settings.with(|settings| settings.hdr.label().to_owned())),
+        move |label: String| {
+            if let Some(mode) = HdrMode::from_label(&label) {
+                crate::settings::update(settings, |settings| settings.hdr = mode);
             }
         },
     );
@@ -3389,36 +3380,15 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
-    let vrr = Binding::controlled(
-        Signal::derive_local({
-            let display = Rc::clone(&display);
-            move || display.get().tearing
-        }),
-        {
-            let display = Rc::clone(&display);
-            move |on: bool| {
-                let current = display.present();
-                display.set(current.hdr, on);
-            }
-        },
+    let title_changes = settings_switch(
+        settings,
+        |settings| settings.notifications.title_changes,
+        |settings, on| settings.notifications.title_changes = on,
     );
-    let title_changes = Binding::controlled(
-        Signal::derive_local(move || {
-            settings.with(|settings| settings.notifications.title_changes)
-        }),
-        move |on: bool| {
-            crate::settings::update(settings, |settings| {
-                settings.notifications.title_changes = on;
-            });
-        },
-    );
-    let silent = Binding::controlled(
-        Signal::derive_local(move || settings.with(|settings| !settings.notifications.sound)),
-        move |on: bool| {
-            crate::settings::update(settings, |settings| {
-                settings.notifications.sound = !on;
-            });
-        },
+    let silent = settings_switch(
+        settings,
+        |settings| !settings.notifications.sound,
+        |settings, on| settings.notifications.sound = !on,
     );
     let portrait = Binding::controlled(
         Signal::derive_local(move || config.with(|config| config.record_dual_format)),
@@ -3447,53 +3417,40 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
-    let chat_timestamps = Binding::controlled(
-        Signal::derive_local(move || settings.with(|settings| settings.chat.show_timestamps)),
-        move |on: bool| {
-            crate::settings::update(settings, |settings| {
-                settings.chat.show_timestamps = on;
-            });
-        },
+    let chat_timestamps = settings_switch(
+        settings,
+        |settings| settings.chat.show_timestamps,
+        |settings, on| settings.chat.show_timestamps = on,
     );
-    let seven_tv_badges = Binding::controlled(
-        Signal::derive_local(move || settings.with(|settings| settings.chat.seven_tv_badges)),
-        move |on: bool| {
-            crate::settings::update(settings, |settings| {
-                settings.chat.seven_tv_badges = on;
-            });
-        },
+    let seven_tv_badges = settings_switch(
+        settings,
+        |settings| settings.chat.seven_tv_badges,
+        |settings, on| settings.chat.seven_tv_badges = on,
     );
-    let seven_tv_paints = Binding::controlled(
-        Signal::derive_local(move || settings.with(|settings| settings.chat.seven_tv_paints)),
-        move |on: bool| {
-            crate::settings::update(settings, |settings| {
-                settings.chat.seven_tv_paints = on;
-            });
-        },
+    let seven_tv_paints = settings_switch(
+        settings,
+        |settings| settings.chat.seven_tv_paints,
+        |settings, on| settings.chat.seven_tv_paints = on,
     );
-    let auth = state.auth;
-    let avatars = state.avatars;
-    let account = Signal::derive_local(move || {
-        auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
-            .or_else(|| {
-                config.with(|config| config.account.as_ref().map(|account| account.login.clone()))
-            })
-    });
-    let signed_in = Signal::derive_local(move || auth.with(|auth| auth.account.is_some()));
-    let login_phase = Signal::derive_local(move || auth.with(|auth| auth.phase.clone()));
-    let login_again = Signal::derive_local(move || auth.with(|auth| auth.login_again));
-    let pending =
-        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Pending { .. }));
-    let authorizing =
-        Signal::derive_local(move || matches!(login_phase.get(), LoginPhase::Authorizing));
+    let AccountSignals {
+        login: account,
+        signed_in,
+        phase: login_phase,
+        pending,
+        authorizing,
+        login_again,
+        login_label,
+        avatar_path: account_avatar_path,
+        initial: account_initial,
+    } = AccountSignals::new(&state);
     let account_name = Signal::derive_local(move || match login_phase.get() {
         LoginPhase::Pending { .. } => "Waiting for approval".to_owned(),
         LoginPhase::Authorizing => "Signing in…".to_owned(),
         _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
     });
     let account_sub = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Pending { user_code, .. } => user_code.clone(),
-        LoginPhase::Failed(message) => message.clone(),
+        LoginPhase::Pending { user_code, .. } => user_code,
+        LoginPhase::Failed(message) => message,
         LoginPhase::Authorizing | LoginPhase::Idle => {
             if login_again.get() {
                 "Session expired. Log in again.".to_owned()
@@ -3504,28 +3461,6 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             }
         }
     });
-    let login_label = Signal::derive_local(move || {
-        if login_again.get() {
-            "Log in again"
-        } else {
-            "Log in"
-        }
-    });
-    let account_avatar_path = Signal::derive_local(move || {
-        let id = auth
-            .with(|auth| auth.account.as_ref().and_then(|account| account.avatar))
-            .or_else(|| {
-                config.with(|config| config.account.as_ref().and_then(|account| account.avatar))
-            })?;
-        avatars.with(|paths| paths.get(&id).cloned())
-    });
-    let account_initial = Signal::derive_local(move || {
-        account
-            .get()
-            .and_then(|login| login.chars().next())
-            .map_or_else(|| "?".to_owned(), |first| first.to_uppercase().collect())
-    });
-
     let cancel_intents = Rc::clone(&view.intents);
     let login_intents = Rc::clone(&view.intents);
     let logout_intents = Rc::clone(&view.intents);
@@ -3547,16 +3482,18 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                     column(class = "utility-body") {
                         text(class = "filter-sub-inline") {"Notifications containing these words are hidden."}
                         row(class = "chips") {
-                            for word in move || settings.with(|settings| settings.notifications.filtered_words.clone()), key = |word: &String| word.clone() {
+                            for entry in move || settings.with(|settings| {
+                                settings.notifications.filtered_words.iter().cloned().enumerate().collect::<Vec<_>>()
+                            }), key = |entry: &(usize, String)| entry.clone() {
                                 row(class = "chip") {
-                                    text(class = "chip__text") {{word.clone()}}
+                                    text(class = "chip__text") {{entry.1.clone()}}
                                     control(
                                         class = "chip__x",
                                         tabindex = Focus::Sequential,
-                                        a11y:label = format!("Remove {word}"),
+                                        a11y:label = format!("Remove {}", entry.1),
                                         on:click = {
                                             let state = word_state.clone();
-                                            let word = word.clone();
+                                            let word = entry.1.clone();
                                             move |_| state.remove_word(&word)
                                         }
                                     ) {
@@ -3570,10 +3507,7 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 value = word_draft,
                                 placeholder = "Add word",
                                 class = "inline-add__input",
-                                on:key_down = {
-                                    let add_word = Rc::clone(&add_word);
-                                    move |ev| on_enter(ev, || add_word())
-                                }
+                                on:key_down = enter(&add_word)
                             )
                             control(
                                 class = "btn",
@@ -3604,26 +3538,17 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                     value = record_dir_draft,
                                     placeholder = "Path for recordings",
                                     class = "setting-edit__input",
-                                    on:key_down = {
-                                        let save_dir = Rc::clone(&save_dir);
-                                        move |ev| on_enter(ev, || save_dir())
-                                    }
+                                    on:key_down = enter(&save_dir)
                                 )
                                 control(
                                     class = "btn btn-dark",
                                     tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let save_dir = Rc::clone(&save_dir);
-                                        move |_| save_dir()
-                                    }
+                                    on:click = click(&save_dir)
                                 ) {"Save"}
                                 control(
                                     class = "btn",
                                     tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let clear_dir = Rc::clone(&clear_dir);
-                                        move |_| clear_dir()
-                                    }
+                                    on:click = click(&clear_dir)
                                 ) {"Disable"}
                             }
                         }
@@ -3638,7 +3563,7 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 }
                             }
                         }
-                        row(class = "setting-row") {
+                        row(class = "setting-row last") {
                             column(class = "s-label") {
                                 text(class = "s-label__name") {"HDR"}
                             }
@@ -3648,75 +3573,59 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 }
                             }
                         }
-                        row(class = "setting-row last") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"VRR"}
-                            }
-                            Switch(checked = vrr)
-                        }
                         text(class = "settings-subhead") {"Chat"}
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Third-party emotes"}
-                                text(class = "s-sub") {"Resolve 7TV, BTTV and FFZ codes in chat."}
-                            }
-                            Switch(checked = third_party_emotes)
-                        }
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"7TV badges"}
-                                text(class = "s-sub") {"Show the badge a chatter wears on 7TV."}
-                            }
-                            Switch(checked = seven_tv_badges)
-                        }
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"7TV name paints"}
-                                text(class = "s-sub") {"Paint names as their owners chose on 7TV."}
-                            }
-                            Switch(checked = seven_tv_paints)
-                        }
-                        row(class = "setting-row last") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Timestamps"}
-                                text(class = "s-sub") {"Show the time on each chat message."}
-                            }
-                            Switch(checked = chat_timestamps)
-                        }
+                        SettingSwitch(
+                            name = "Third-party emotes",
+                            sub = "Resolve 7TV, BTTV and FFZ codes in chat.",
+                            checked = third_party_emotes,
+                            last = false
+                        )
+                        SettingSwitch(
+                            name = "7TV badges",
+                            sub = "Show the badge a chatter wears on 7TV.",
+                            checked = seven_tv_badges,
+                            last = false
+                        )
+                        SettingSwitch(
+                            name = "7TV name paints",
+                            sub = "Paint names as their owners chose on 7TV.",
+                            checked = seven_tv_paints,
+                            last = false
+                        )
+                        SettingSwitch(
+                            name = "Timestamps",
+                            sub = "Show the time on each chat message.",
+                            checked = chat_timestamps,
+                            last = true
+                        )
 
                         text(class = "settings-subhead") {"Notifications"}
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Title and game changes"}
-                                text(class = "s-sub") {"Notify when a followed channel changes title or game."}
-                            }
-                            Switch(checked = title_changes)
-                        }
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Silent notifications"}
-                                text(class = "s-sub") {"No sound for notifications."}
-                            }
-                            Switch(checked = silent)
-                        }
-                        row(class = "setting-row last") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Capture portrait also"}
-                                text(class = "s-sub") {"Also save a 9:16 copy."}
-                            }
-                            Switch(checked = portrait)
-                        }
+                        SettingSwitch(
+                            name = "Title and game changes",
+                            sub = "Notify when a followed channel changes title or game.",
+                            checked = title_changes,
+                            last = false
+                        )
+                        SettingSwitch(
+                            name = "Silent notifications",
+                            sub = "No sound for notifications.",
+                            checked = silent,
+                            last = false
+                        )
+                        SettingSwitch(
+                            name = "Capture portrait also",
+                            sub = "Also save a 9:16 copy.",
+                            checked = portrait,
+                            last = true
+                        )
 
                         text(class = "settings-subhead") {"Twitch account"}
-                        row(class = "setting-row last") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Earn points and streaks"}
-                                text(class = "s-sub") {
-                                    "Send minute-watched heartbeats and claim bonus chests. Streaks and balance are still shown."
-                                }
-                            }
-                            Switch(checked = watchpoints_active)
-                        }
+                        SettingSwitch(
+                            name = "Earn points and streaks",
+                            sub = "Send minute-watched heartbeats and claim bonus chests. Streaks and balance are still shown.",
+                            checked = watchpoints_active,
+                            last = true
+                        )
                         RemoteDaemon(
                             intents = Rc::clone(&view.intents),
                             phase = state.pair,
@@ -3765,36 +3674,21 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 control(
                                     class = "btn",
                                     tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let intents = Rc::clone(&cancel_intents);
-                                        move |_| {
-                                            intents.send(Request::LoginCancel);
-                                        }
-                                    }
+                                    on:click = send(&cancel_intents, Request::LoginCancel)
                                 ) {"Cancel"}
                             }
                             if move || !pending.get() && !authorizing.get() && !signed_in.get() {
                                 control(
                                     class = "btn",
                                     tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let intents = Rc::clone(&login_intents);
-                                        move |_| {
-                                            intents.send(Request::LoginStart);
-                                        }
-                                    }
+                                    on:click = send(&login_intents, Request::LoginStart)
                                 ) {{move || login_label.get()}}
                             }
                             if move || signed_in.get() && !pending.get() && !authorizing.get() {
                                 control(
                                     class = "btn",
                                     tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let intents = Rc::clone(&logout_intents);
-                                        move |_| {
-                                            intents.send(Request::Logout);
-                                        }
-                                    }
+                                    on:click = send(&logout_intents, Request::Logout)
                                 ) {"Log out"}
                             }
                         }
@@ -3802,6 +3696,37 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                 }
                 ListThumb()
             }
+        }
+    }
+}
+
+/// A two-way binding for one of this client's own switches.
+fn settings_switch(
+    settings: RwSignal<ClientSettings, LocalStorage>,
+    get: fn(&ClientSettings) -> bool,
+    set: fn(&mut ClientSettings, bool),
+) -> Binding<bool> {
+    Binding::controlled(
+        Signal::derive_local(move || settings.with(get)),
+        move |on: bool| crate::settings::update(settings, |settings| set(settings, on)),
+    )
+}
+
+/// One switch on the Settings tab, with its name and what it does.
+#[component]
+fn SettingSwitch(
+    name: &'static str,
+    sub: &'static str,
+    checked: Binding<bool>,
+    last: bool,
+) -> impl IntoView {
+    view! {
+        row(class = "setting-row", class:last = last) {
+            column(class = "s-label") {
+                text(class = "s-label__name") {{name}}
+                text(class = "s-sub") {{sub}}
+            }
+            Switch(checked = checked)
         }
     }
 }
@@ -3821,6 +3746,9 @@ fn RemoteDaemon(
     key: RwSignal<String, LocalStorage>,
     code: RwSignal<String, LocalStorage>,
 ) -> impl IntoView {
+    // The code last typed that does not parse. The attempt stays open: the
+    // daemon still holds it, and a new one would show a different code.
+    let rejected = RwSignal::new_local(None::<String>);
     let run: Rc<dyn Fn()> = {
         let intents = Rc::clone(&intents);
         Rc::new(move || match phase.get_untracked() {
@@ -3836,7 +3764,7 @@ fn RemoteDaemon(
                         intents.pair_confirm(sas);
                     }
                     None => {
-                        phase.set(PairPhase::Failed("that is not a pairing code".to_owned()));
+                        rejected.set(Some(typed));
                     }
                 }
             }
@@ -3861,21 +3789,16 @@ fn RemoteDaemon(
         })
     };
 
-    let disabled = Signal::derive_local(move || {
-        let phase = phase.get();
-        if phase.busy() {
-            return true;
-        }
-        match phase {
-            PairPhase::Code(_) => code.get().trim().is_empty(),
-            PairPhase::Idle
-            | PairPhase::Paired(_)
-            | PairPhase::Failed(_)
-            | PairPhase::Connecting
-            | PairPhase::Confirming => {
-                endpoint.get().trim().is_empty() || key.get().trim().is_empty()
-            }
-        }
+    let mistyped = Signal::derive_local(move || {
+        matches!(phase.get(), PairPhase::Code(_))
+            && rejected
+                .get()
+                .is_some_and(|rejected| rejected == code.get().trim())
+    });
+    let disabled = Signal::derive_local(move || match phase.get() {
+        phase if phase.busy() => true,
+        PairPhase::Code(_) => code.get().trim().is_empty(),
+        _ => endpoint.get().trim().is_empty() || key.get().trim().is_empty(),
     });
     let button_label = Signal::derive_local(move || match phase.get() {
         PairPhase::Connecting => "Pairing…".to_owned(),
@@ -3892,6 +3815,9 @@ fn RemoteDaemon(
             }
         }),
         PairPhase::Connecting => "Connecting to the pairing window.".to_owned(),
+        PairPhase::Code(sas) if mistyped.get() => {
+            format!("That is not a pairing code. Type {sas} once the terminal approves it.")
+        }
         PairPhase::Code(sas) => format!(
             "Code {sas}. The daemon's terminal printed the same one. Approve it there, type it here, then Confirm."
         ),
@@ -3899,7 +3825,8 @@ fn RemoteDaemon(
         PairPhase::Paired(label) => format!("Paired with {label}."),
         PairPhase::Failed(message) => message,
     });
-    let bad = Signal::derive_local(move || matches!(phase.get(), PairPhase::Failed(_)));
+    let bad =
+        Signal::derive_local(move || matches!(phase.get(), PairPhase::Failed(_)) || mistyped.get());
     let good = Signal::derive_local(move || matches!(phase.get(), PairPhase::Paired(_)));
 
     view! {
@@ -6992,6 +6919,29 @@ fn on_enter(ev: &EventCx<'_, events::KeyDown>, run: impl Fn()) {
     if matches!(ev.key, Key::Named(NamedKey::Enter)) && !ev.modifiers.shift() {
         run();
         ev.prevent_default();
+    }
+}
+
+/// A key handler that runs `run` on Enter.
+fn enter(run: &Rc<dyn Fn()>) -> impl Fn(&mut EventCx<'_, events::KeyDown>) + use<> {
+    let run = Rc::clone(run);
+    move |ev| on_enter(ev, || run())
+}
+
+/// A click handler that runs `run`.
+fn click(run: &Rc<dyn Fn()>) -> impl Fn(&mut EventCx<'_, events::Click>) + use<> {
+    let run = Rc::clone(run);
+    move |_| run()
+}
+
+/// A click handler that sends one request.
+fn send(
+    intents: &Rc<IntentSender>,
+    request: Request,
+) -> impl Fn(&mut EventCx<'_, events::Click>) + use<> {
+    let intents = Rc::clone(intents);
+    move |_| {
+        intents.send(request.clone());
     }
 }
 

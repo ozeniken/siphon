@@ -1053,37 +1053,6 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     text-overflow: ellipsis;
 }
-.rec-bar {
-    height: 5px;
-    border-radius: 0;
-    background-color: var(--raised);
-    margin-top: 5px;
-    overflow: hidden;
-    position: relative;
-    width: 100%;
-}
-.rec-bar__fill {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    background-color: var(--ink-3);
-    border-radius: 0;
-}
-.rec-bar__fill.writing {
-    background-color: var(--amber);
-}
-.orient-tag {
-    display: inline-block;
-    font-size: 10px;
-    font-variation-settings: "wght" 700, "wdth" 92;
-    font-weight: 700;
-    color: var(--ink-3);
-    border: 1px solid var(--line);
-    border-radius: 4px;
-    padding: 1px 5px;
-    margin-left: 6px;
-}
 .rec-stop-btn {
     flex: none;
     border: 1px solid var(--line);
