@@ -45,8 +45,9 @@ on:
         required: false
         type: string
 
-# Read-only by default. Only the job that publishes a release elevates, so a
-# compromised step in `gate` cannot write to the repository.
+# Read-only by default. Only `publish` elevates, and it runs nothing but `gh` and
+# the artifact download, so no build step or third-party action holds a token
+# that can write to the repository. Actions are pinned by commit: a tag can move.
 permissions:
   contents: read
   actions: read
@@ -77,6 +78,9 @@ jobs:
     timeout-minutes: 5
     outputs:
       build: ${{ steps.tag.outputs.build }}
+      # Only a pushed tag releases. A manual run can also have a tag as its ref,
+      # but it may build another commit, so it only uploads artifacts.
+      release: ${{ github.event_name == 'push' && github.ref_type == 'tag' }}
     steps:
       - name: look for a `vX.Y.Z` tag on this commit
         id: tag
@@ -116,34 +120,33 @@ jobs:
       queue: max
     runs-on: ubuntu-26.04
     timeout-minutes: 90
-    # The one job that writes: publishing the draft release. Everything else
-    # stays at the workflow's read-only default.
-    permissions:
-      contents: write
-      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
+      RELEASE: ${{ needs.gate.outputs.release }}
       # One un-archived file per artifact, so a download is the setup, the
       # portable zip or the symbols zip itself rather than a wrapper around it.
       ARTIFACT_ARCHIVE: "false"
       ARTIFACT_RETENTION_DAYS: 14
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit || github.sha }}
           # Full history so a manual run can name a short SHA as well as a
           # branch or tag. `self.rev` also comes from the checkout, so the
           # binaries embed the commit they were built from.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: resolve the version
         id: version
         run: |
           set -euo pipefail
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          # A tag still has to be vX.Y.Z and agree with the tree. A push to a
+          # A release tag has to be vX.Y.Z and agree with the tree. A push to a
           # branch and a manual build are allowed to name any commit, so only
           # their Cargo.toml counts.
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          if [[ "$RELEASE" == true ]]; then
             tag="${GITHUB_REF_NAME}"
             if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::release tags must be vX.Y.Z, got $tag"
@@ -156,7 +159,7 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      - uses: cachix/install-nix-action@v32
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -199,7 +202,7 @@ jobs:
 
       - name: restore the dependency layer
         id: cache
-        uses: nix-community/cache-nix-action/restore@v7
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: ${{ steps.deps.outputs.key }}
           restore-prefixes-first-match: nix-deps-${{ env.CACHE_VERSION }}-
@@ -218,7 +221,7 @@ jobs:
       # does not throw the layer away.
       - name: save the dependency layer
         if: steps.cache.outputs.hit-primary-key != 'true'
-        uses: nix-community/cache-nix-action/save@v7
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: ${{ steps.deps.outputs.key }}
           gc-max-store-size-linux: 0
@@ -227,9 +230,9 @@ jobs:
         id: build
         run: |
           set -euo pipefail
-          # A tag ships the release names the updater expects; anything else
-          # carries the commit, so two builds of one version can be told apart.
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          # A release ships the names the updater expects; anything else carries
+          # the commit, so two builds of one version can be told apart.
+          if [[ "$RELEASE" == true ]]; then
             out="$(nix build .#windows-installer --print-out-paths)"
           else
             out="$(nix build .#windows-installer-sha --print-out-paths)"
@@ -238,45 +241,13 @@ jobs:
           # the uploads name the directory this step actually produced.
           echo "out=$out" >> "$GITHUB_OUTPUT"
 
-      - name: publish
-        # `act` sets ACT=true for local runs; there is no token there and no
-        # release to write. Only a tag publishes: a branch push uploads
-        # artifacts below instead, and `github.ref_name` on main would
-        # otherwise name a release "main".
-        if: ${{ !env.ACT && startsWith(github.ref, 'refs/tags/') }}
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          draft: true
-          fail_on_unmatched_files: true
-          body: |
-            **Installer (recommended):** `siphon-${{ steps.version.outputs.version }}-x64-setup.exe`
-            installs for the current user only, with an uninstaller and a Start
-            menu entry, and is what the in-app updater downloads.
-
-            **Portable:** `siphon-${{ steps.version.outputs.version }}-x64-portable.zip`
-            extracts to a `siphon-${{ steps.version.outputs.version }}/` folder;
-            run `siphon.exe` from it. No install, no updater.
-
-            **Symbols:** `siphon-${{ steps.version.outputs.version }}-x64-symbols.zip`
-            holds the release PDBs for both executables. Point a debugger's
-            symbol path at the extracted folder to resolve a minidump.
-
-            The installer and the portable build need the Microsoft Visual C++
-            2015-2022 Redistributable (x64); the installer adds it when it is
-            missing, the portable zip does not.
-          files: |
-            ${{ steps.build.outputs.out }}/*-setup.exe
-            ${{ steps.build.outputs.out }}/*-portable.zip
-            ${{ steps.build.outputs.out }}/*-symbols.zip
-
       # v7 can upload one file unzipped: each download is the setup, the
       # portable zip or the symbols zip itself, not a wrapper artifact. A single
       # file per artifact is what makes that three steps instead of one.
+      # `act` sets ACT=true for local runs, where there is nowhere to upload to.
       - name: upload the installer
-        if: ${{ !env.ACT && !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v7
+        if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.build.outputs.out }}/*-setup.exe
           if-no-files-found: error
@@ -287,8 +258,8 @@ jobs:
           overwrite: true
 
       - name: upload the portable zip
-        if: ${{ !env.ACT && !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v7
+        if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.build.outputs.out }}/*-portable.zip
           if-no-files-found: error
@@ -297,11 +268,66 @@ jobs:
           overwrite: true
 
       - name: upload the symbols
-        if: ${{ !env.ACT && !startsWith(github.ref, 'refs/tags/') }}
-        uses: actions/upload-artifact@v7
+        if: ${{ !env.ACT }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.build.outputs.out }}/*-symbols.zip
           if-no-files-found: error
           retention-days: ${{ env.ARTIFACT_RETENTION_DAYS }}
           archive: ${{ env.ARTIFACT_ARCHIVE }}
           overwrite: true
+
+  publish:
+    name: draft release
+    needs: [gate, windows]
+    if: needs.gate.outputs.release == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.windows.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+          # The two zips are release files, not wrappers to unpack.
+          skip-decompress: true
+
+      - name: publish
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          **Installer (recommended):** \`siphon-$VERSION-x64-setup.exe\`
+          installs for the current user only, with an uninstaller and a Start
+          menu entry, and is what the in-app updater downloads.
+
+          **Portable:** \`siphon-$VERSION-x64-portable.zip\`
+          extracts to a \`siphon-$VERSION/\` folder;
+          run \`siphon.exe\` from it. No install, no updater.
+
+          **Symbols:** \`siphon-$VERSION-x64-symbols.zip\`
+          holds the release PDBs for both executables. Point a debugger's
+          symbol path at the extracted folder to resolve a minidump.
+
+          The installer and the portable build need the Microsoft Visual C++
+          v14 Redistributable (x64); the installer adds it when it is
+          missing, the portable zip does not.
+          EOF
+          # A re-run finds the draft its first attempt left and replaces the
+          # files. A release that is already public is never touched.
+          draft="$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft || true)"
+          case "$draft" in
+            "") gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+                  --title "$GITHUB_REF_NAME" --notes-file notes.md ;;
+            true) ;;
+            *) echo "::error::$GITHUB_REF_NAME is already published"; exit 1 ;;
+          esac
+          gh release upload "$GITHUB_REF_NAME" --clobber \
+            "dist/siphon-$VERSION-x64-setup.exe" \
+            "dist/siphon-$VERSION-x64-portable.zip" \
+            "dist/siphon-$VERSION-x64-symbols.zip"

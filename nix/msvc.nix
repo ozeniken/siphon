@@ -22,8 +22,8 @@
   sources,
   # `-march=` for every C/C++ translation unit and `-C target-cpu=` for rustc,
   # e.g. `"znver4"`. The default payload passes `"x86-64-v3"` (the project
-  # baseline); `null` would keep generic x86-64 for a stranger's machine.
-  cpu ? null,
+  # baseline).
+  cpu,
 }:
 let
   # The MSVC STL in the pinned toolset refuses anything older than clang 22
@@ -49,7 +49,7 @@ let
 
   # The two cross-compiled libraries carry the tuning in their own name, so a
   # zen4 and a generic build are distinguishable in the store.
-  variant = lib.optionalString (cpu != null) "-${cpu}";
+  variant = "-${cpu}";
 
   sdk = sources.msvcSdk;
   crt = "${sdk}/crt";
@@ -79,7 +79,7 @@ let
   # `-C target-cpu`. A build that tuned only the Rust half would still call into
   # a generic libplacebo, and one that tuned only C would leave the pipeline on
   # the baseline ISA.
-  march = lib.optional (cpu != null) "-march=${cpu}";
+  march = [ "-march=${cpu}" ];
   target = "--target=x86_64-pc-windows-msvc";
 
   # clang-cl takes `/imsvc`; libclang in bindgen's GNU driver mode wants
@@ -100,8 +100,10 @@ let
   # spells differently.
   rustLinkFlags = lib.concatStringsSep " " (
     map (dir: "-Lnative=${dir}") libDirs
-    ++ [ "-Lnative=${shaderc}/lib" ]
-    ++ lib.optional (cpu != null) "-C target-cpu=${cpu}"
+    ++ [
+      "-Lnative=${shaderc}/lib"
+      "-C target-cpu=${cpu}"
+    ]
   );
 
   # The C/C++ build scripts (shaderc's CMake, libplacebo's meson) read the SDK
@@ -114,26 +116,22 @@ let
   # The CMake cross file: clang-cl and lld-link, with the SDK flags on the
   # compile line so CMake's compiler checks work without an environment.
   msvcCmake = writeText "msvc-cross.cmake" (
-    lib.concatLines (
-      [
-        "set(CMAKE_SYSTEM_NAME Windows)"
-        "set(CMAKE_SYSTEM_PROCESSOR x86_64)"
-        "set(CMAKE_C_COMPILER ${clangBin}/bin/clang-cl)"
-        "set(CMAKE_CXX_COMPILER ${clangBin}/bin/clang-cl)"
-        "set(CMAKE_LINKER ${lldBin}/bin/lld-link)"
-        "set(CMAKE_AR ${llvmBin}/bin/llvm-lib)"
-        "set(CMAKE_RC_COMPILER ${llvmBin}/bin/llvm-rc)"
-        "set(CMAKE_MT ${llvmBin}/bin/llvm-mt)"
-        "set(CMAKE_C_COMPILER_TARGET x86_64-pc-windows-msvc)"
-        "set(CMAKE_CXX_COMPILER_TARGET x86_64-pc-windows-msvc)"
-      ]
-      ++ lib.optionals (cpu != null) [
-        ""
-        "# shaderc is the only CMake build here; its flags come from this file."
-        "set(CMAKE_C_FLAGS_INIT \"-march=${cpu}\")"
-        "set(CMAKE_CXX_FLAGS_INIT \"-march=${cpu}\")"
-      ]
-    )
+    lib.concatLines ([
+      "set(CMAKE_SYSTEM_NAME Windows)"
+      "set(CMAKE_SYSTEM_PROCESSOR x86_64)"
+      "set(CMAKE_C_COMPILER ${clangBin}/bin/clang-cl)"
+      "set(CMAKE_CXX_COMPILER ${clangBin}/bin/clang-cl)"
+      "set(CMAKE_LINKER ${lldBin}/bin/lld-link)"
+      "set(CMAKE_AR ${llvmBin}/bin/llvm-lib)"
+      "set(CMAKE_RC_COMPILER ${llvmBin}/bin/llvm-rc)"
+      "set(CMAKE_MT ${llvmBin}/bin/llvm-mt)"
+      "set(CMAKE_C_COMPILER_TARGET x86_64-pc-windows-msvc)"
+      "set(CMAKE_CXX_COMPILER_TARGET x86_64-pc-windows-msvc)"
+      ""
+      "# shaderc is the only CMake build here; its flags come from this file."
+      "set(CMAKE_C_FLAGS_INIT \"-march=${cpu}\")"
+      "set(CMAKE_CXX_FLAGS_INIT \"-march=${cpu}\")"
+    ])
   );
 
   # The meson cross file. Meson arrays take single-quoted strings, which is all

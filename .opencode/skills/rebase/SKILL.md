@@ -90,15 +90,15 @@ reviewed or squashed later with `jj squash --from <id>`.
 
 ## 3. Rescue anything the worktree *created* that git ignores
 
-The startup step clones `captures/` from this repo *into* the worktree (reflink
+`scripts/worktree-setup.sh` clones `captures/` from this repo *into* the worktree (reflink
 on btrfs, hardlink on Windows), so those files already exist here. But anything
 the worktree **generated** —
-`servermock/segments/`, a fresh `captures/<name>/`, build output — exists only
+a fresh `captures/<name>/`, build output — exists only
 in that directory and dies with it. Copy it out first, hardlinked:
 
 ```bash
-[ -e <repo>/captures/servermock ] || cp -al <worktree>/servermock/segments <repo>/captures/servermock
-stat -c '%h %n' <repo>/captures/servermock/chunks/000.ts   # link count >= 2 means shared, no extra disk
+[ -e <repo>/captures/<name> ] || cp -al <worktree>/captures/<name> <repo>/captures/<name>
+stat -c '%h %n' <repo>/captures/<name>/*   # link count >= 2 means shared, no extra disk
 ```
 
 Repeat for every ignored path the task produced. Check with
