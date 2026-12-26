@@ -43,11 +43,9 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UNORM;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16_UNORM;
 use windows::core::Interface;
 
-use super::Capabilities;
+use super::ffmpeg::Decoder;
 use super::ffmpeg::Frame;
-use super::ffmpeg::VideoContext;
 use super::ffmpeg::av_error;
-use super::ffmpeg::codec_has_hw;
 use super::ffmpeg::pick_format;
 use super::sys;
 use crate::interop;
@@ -139,35 +137,6 @@ impl Drop for HwDevice {
     fn drop(&mut self) {
         // SAFETY: from `av_hwdevice_ctx_alloc`, unref'd once.
         unsafe { sys::av_buffer_unref(&mut self.ctx) };
-    }
-}
-
-/// Probes D3D12 decode: the device opens, and `FFmpeg` has a D3D12 config
-/// for each codec. Whether the driver takes a given profile and size is only
-/// known when the first packet is decoded.
-pub fn probe() -> Capabilities {
-    let has = |codec| {
-        codec_has_hw(
-            codec,
-            sys::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA,
-            sys::AVPixelFormat::AV_PIX_FMT_D3D12,
-        )
-    };
-    if let Err(error) = HwDevice::open() {
-        return Capabilities {
-            hardware: false,
-            h264: false,
-            hevc: false,
-            reason: Some(format!("{error}")),
-        };
-    }
-    let h264 = has(sys::AVCodecID::AV_CODEC_ID_H264);
-    let hevc = has(sys::AVCodecID::AV_CODEC_ID_HEVC);
-    Capabilities {
-        hardware: h264 || hevc,
-        h264,
-        hevc,
-        reason: (!h264 && !hevc).then(|| "FFmpeg was built without D3D12 decoders".to_owned()),
     }
 }
 
@@ -487,7 +456,7 @@ impl Drop for Copier {
 pub struct VideoDecoder {
     // Declared first: it drops before the decoder whose surfaces it reads.
     copier: Copier,
-    context: VideoContext,
+    context: Decoder,
     /// Track timescale (ticks per second), for the packet timestamps.
     pub timescale: u32,
 }
@@ -506,7 +475,7 @@ impl VideoDecoder {
         config: &siphon_shared::riffle::VideoConfig,
         device: &HwDevice,
     ) -> eros::Result<Self> {
-        let context = VideoContext::open(config, |ctx| {
+        let context = Decoder::video(config, |ctx| {
             // SAFETY: the device context is live.
             let device_ref = unsafe { sys::av_buffer_ref(device.ctx) };
             eros::ensure!(!device_ref.is_null(), "av_buffer_ref: out of memory");

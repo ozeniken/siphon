@@ -357,17 +357,19 @@ the callback, not by stopping the transport: a muted player still pops the
 ring and advances its audio clock and video pacer, with its effective target
 gain ramped to zero, so muting drops no frames and unmute resumes at the live
 point with no seek/resync. The `Wall` stores mute/solo/gain/pan per channel in
-`LocalStorage`, and `Player::set_gain`/`set_pan` dedupe against the last coarse
-value so the UI tick does not spam the bounded command channel.
+`LocalStorage`, and `Player::set_gain`/`set_pan` store them where the callback
+reads them.
 
 A sync group is a set of wall streams that carry shared audio (co-streams,
 watch-party feeds) and should play that audio together. **Sync** starts one
 listening pass at a time:
 
 1. Each member's output tap asks its audio callback to record a 5 s mono
-   downmix decimated to ~8 kHz. The tap is taken from the samples actually
+   downmix resampled to 8 kHz. The tap is taken from the samples actually
    handed to the device, before the strip's gain/pan, and reserves its capture
-   buffer up front so the real-time callback never allocates.
+   buffer up front so the real-time callback never allocates. Every capture
+   starts with what is heard at one shared instant, because each player has its
+   own output stream and callback phase.
 2. After 5.25 s the UI finds each member's lag against the first member
    (`decode/align.rs`) with GCC-PHAT over ±2 s: one real FFT per capture, the
    reference's shared by every member, and the cross-spectrum whitened over
@@ -375,9 +377,10 @@ listening pass at a time:
    is accepted only if the whitened peak reaches 0.04 (unrelated audio gives
    about 0.02) and the waveforms correlate by at least 0.15 at that lag;
    anything else is reported as unrelated audio instead of applying a bogus
-   offset. Captures shorter than the full 5 s (for example an underrun during
-   the pass) shrink the search range so that more than half of the capture
-   still overlaps. A positive lag `d` means `other[n + d] == reference[n]`, so
+   offset. An underrun during the pass voids that member's capture, since
+   what follows it plays later than before. Captures shorter than the full 5 s
+   shrink the search range so that more than half of the capture still
+   overlaps. A positive lag `d` means `other[n + d] == reference[n]`, so
    `other` is late.
 
    This runs on the window thread, once per pass: 2.6 ms for a pair and 8.4 ms
@@ -388,8 +391,8 @@ listening pass at a time:
    correlation over the full window is not a substitute: with this many lags to
    choose from, it found 0.15 somewhere in every unrelated pair tried.
 3. The group's latest stream is the anchor (largest lag); every earlier member
-   gets an output delay of `latest - lag`. The callback emits silence until a
-   shared deadline without popping the ring, which freezes that player's audio
+   gets an output delay of `latest - lag`. The callback emits exactly that
+   much silence without popping the ring, which freezes that player's audio
    clock and therefore its video pacer; the early stream resumes where it left
    off, aligned with the latest one. The UI records each member's applied
    delay in `shifts_ms` and reports it in the strip status.

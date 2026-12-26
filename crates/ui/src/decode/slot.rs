@@ -19,23 +19,18 @@ pub struct VideoSlot {
     presented: AtomicU64,
 }
 
-/// Most frames the slot queue holds before dropping the oldest.
-/// Sized with the player's pending bound (24) and the mapped frame
-/// against the 128-surface pool: 56 + 24 + 1 held frames leave the
-/// decoder's reorder/DPB share ample room, and the queue rides out
-/// the ~1 s decode-thread blocks measured at segment bursts under
-/// GPU contention (a 16-deep slot drained dry mid-block and froze
-/// the tile; the original 40 + 16 against a 64 pool starved the DPB
-/// and stalled in cycles — both measured on real 1080p60).
-const SLOT_BOUND: usize = 56;
+/// Most frames the queue holds before dropping the oldest: enough to ride out
+/// the ~1 s decode-thread blocks measured at segment bursts under GPU
+/// contention. Every one pins a decoder surface, so a backend sizes its pool to
+/// hold these, the player's pending frames and the mapped one besides what it
+/// decodes with (`HELD_FRAMES`).
+pub const SLOT_BOUND: usize = 56;
 
 /// One frame in the slot, with the presentation time the player stamps on
 /// it (broadcast milliseconds — see `player`).
 pub struct SlotFrame {
     pub frame: Frame,
     pub pts_ms: i64,
-    pub width: u32,
-    pub height: u32,
 }
 
 impl VideoSlot {
