@@ -165,8 +165,8 @@ let
     hash = "sha256-xoCdWrd9qS9CM3knMEZmBKbrBHGzAVBklpt1T5biWOU=";
   };
 
-  # Pinned to the same revision as `LIBPLACEBO_REV` in the workflows. The Windows
-  # prefix is cross-built from this checkout; the Linux build uses nixpkgs'.
+  # The Windows prefix is cross-built from this checkout; the Linux build uses
+  # nixpkgs'.
   libplaceboRev = "b785229836d6879249ecb21551ba098ed549b5f6";
 
   libplacebo = pkgs.fetchgit {
@@ -233,6 +233,7 @@ in
 {
   inherit
     chillax
+    crtVersion
     ffmpegWindows
     ffmpegWindowsTag
     ffmpegWindowsVersion
