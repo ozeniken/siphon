@@ -753,10 +753,11 @@ impl Worker {
                         _ => {}
                     }
                 }
-                // A lane configuration goes to the media task as well as to the
-                // window: the reassembler holds that lane's packets behind it,
-                // and on QUIC the control copy can land after the datagrams.
-                // The key rides along: packets name only the lane number.
+                // On QUIC a lane configuration goes to the media task as well as
+                // to the window: it can land after the lane's datagrams, and the
+                // reassembler holds those behind it. The key rides along:
+                // packets name only the lane number. The pipe's never get here,
+                // they arrive with its frames.
                 if let ClientEvent::Update(update) = &event
                     && let Update::StreamConfig { key, lane, config } = &**update
                 {

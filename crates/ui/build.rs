@@ -1,15 +1,4 @@
-//! Points the linker and the loader at a libplacebo built into this build's
-//! tree.
-//!
-//! A source-built libplacebo lives under `OUT_DIR` (or `LIBPLACEBO_BUILD_DIR`),
-//! which is not a default search path. `libplacebo-sys` passes the libdir as
-//! `links` metadata; the search path keeps another dependency's system `-L`
-//! directory from shadowing it at link time, and a shared build also gets an
-//! rpath so a binary started directly works without `LD_LIBRARY_PATH`. A system
-//! or prefix libplacebo sets nothing, and Windows copies the DLL next to the
-//! executable instead.
-//!
-//! It also fetches the UI's brand face, Chillax. The ITF Free Font License
+//! Fetches the UI's brand face, Chillax. The ITF Free Font License
 //! allows embedding the font in the application but forbids distributing the
 //! font file through a repository, so it is never committed: the build
 //! downloads Fontshare's archive and writes the variable TTF into the profile's
@@ -17,7 +6,7 @@
 //! `cargo clean` drops it and the next build fetches it again.
 //! `SIPHON_CHILLAX_TTF` points the build at a local copy instead.
 //!
-//! On the Windows target it also links the brand icon into the executable as a
+//! On the Windows target this also links the brand icon into the executable as a
 //! resource. The shell reads a program's icon from there and nowhere else:
 //! Explorer's file icon, the shortcut the installer writes, a pinned task-bar
 //! button and the Apps & features entry are all the image, not the window.
@@ -34,27 +23,6 @@ fn main() {
     icon();
     video_backend();
     libav();
-    println!("cargo:rerun-if-env-changed=DEP_PLACEBO_LIBDIR");
-    println!("cargo:rerun-if-env-changed=DEP_PLACEBO_RPATH");
-    if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() != Ok("unix") {
-        return;
-    }
-    if let Some(dir) = env::var_os("DEP_PLACEBO_LIBDIR")
-        && !dir.is_empty()
-    {
-        println!(
-            "cargo:rustc-link-search=native={}",
-            Path::new(&dir).display()
-        );
-    }
-    if let Some(dir) = env::var_os("DEP_PLACEBO_RPATH")
-        && !dir.is_empty()
-    {
-        println!(
-            "cargo:rustc-link-arg=-Wl,-rpath,{}",
-            Path::new(&dir).display()
-        );
-    }
 }
 
 /// Sets `video_backend` where the `video` feature has a decoder behind it:
@@ -142,29 +110,39 @@ const CHILLAX_ENTRY: &str = "Chillax_Complete/Fonts/TTF/Chillax-Variable.ttf";
 /// Puts `Chillax-Variable.ttf` in `OUT_DIR` so `include_bytes!` can reach it.
 fn font() {
     println!("cargo:rerun-if-env-changed=SIPHON_CHILLAX_TTF");
-    let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"))
-        .join("Chillax-Variable.ttf");
-    if out.is_file() {
-        // This profile already fetched the font; the script just reran because
-        // some crate source changed.
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let out = out_dir.join("Chillax-Variable.ttf");
+    // Read and written rather than copied: `fs::copy` would carry over the
+    // read-only mode of a file in the Nix store and fail on the next run.
+    let copy = |from: &Path| {
+        fs::read(from)
+            .and_then(|bytes| fs::write(&out, bytes))
+            .unwrap_or_else(|error| {
+                panic!("{} to {}: {error}", from.display(), out.display());
+            });
+    };
+    if let Some(path) = env::var_os("SIPHON_CHILLAX_TTF").map(PathBuf::from) {
+        println!("cargo:rerun-if-changed={}", path.display());
+        copy(&path);
         return;
     }
-    let bytes = env::var_os("SIPHON_CHILLAX_TTF").map_or_else(
-        || {
-            download().unwrap_or_else(|error| {
-                panic!(
-                    "could not fetch Chillax from {CHILLAX_URL}: {error}\n\
-                     set SIPHON_CHILLAX_TTF to a local Chillax-Variable.ttf to build offline"
-                )
-            })
-        },
-        |path| {
-            let path = PathBuf::from(path);
-            fs::read(&path)
-                .unwrap_or_else(|error| panic!("SIPHON_CHILLAX_TTF {}: {error}", path.display()))
-        },
-    );
-    fs::write(&out, bytes).unwrap_or_else(|error| panic!("{}: {error}", out.display()));
+    // This profile may already have fetched the font: the script also reruns when
+    // some crate source changed.
+    let downloaded = out_dir.join("Chillax-Variable.downloaded.ttf");
+    if !downloaded.is_file() {
+        let bytes = download().unwrap_or_else(|error| {
+            panic!(
+                "could not fetch Chillax from {CHILLAX_URL}: {error}\n\
+                 set SIPHON_CHILLAX_TTF to a local Chillax-Variable.ttf to build offline"
+            )
+        });
+        // Renamed into place, so an interrupted write is never taken for the font.
+        let partial = out_dir.join("Chillax-Variable.partial.ttf");
+        fs::write(&partial, bytes)
+            .and_then(|()| fs::rename(&partial, &downloaded))
+            .unwrap_or_else(|error| panic!("{}: {error}", downloaded.display()));
+    }
+    copy(&downloaded);
 }
 
 fn download() -> Result<Vec<u8>, String> {
@@ -293,10 +271,6 @@ fn libav() {
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()));
     for dir in &includes {
         builder = builder.clang_arg(format!("-I{}", dir.display()));
-        println!(
-            "cargo:rerun-if-changed={}",
-            dir.join("libavcodec/avcodec.h").display()
-        );
     }
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     builder

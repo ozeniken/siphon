@@ -1543,6 +1543,7 @@ mod tests {
     #[test]
     fn a_lane_pushes_media_frames_over_the_pipe() {
         use siphon_shared::riffle::FrameClass;
+        use siphon_shared::riffle::PipeMedia;
         use siphon_shared::riffle::object::DATAGRAM_HEADER;
 
         let dir = scratch_dir("pipe-media");
@@ -1591,7 +1592,12 @@ mod tests {
             // Collect until the lane goes quiet; the whole segment is inside the
             // client's buffer, so the producer sends all of it.
             let mut received = Vec::new();
-            while let Ok(Ok(frame)) =
+            let first = compio::time::timeout(Duration::from_secs(5), frames.recv()).await;
+            assert!(
+                matches!(first, Ok(Ok(PipeMedia::Config { .. }))),
+                "the config leads the frames"
+            );
+            while let Ok(Ok(PipeMedia::Object(frame))) =
                 compio::time::timeout(Duration::from_millis(300), frames.recv()).await
             {
                 received.push(frame);
