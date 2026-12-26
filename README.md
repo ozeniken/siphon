@@ -56,6 +56,7 @@ binaries, listed in `THIRD-PARTY-NOTICES.txt` and opened by the tray's
 | component | license | text |
 |---|---|---|
 | libplacebo | LGPL-2.1-or-later | `LICENSE-libplacebo.txt` |
+| FFmpeg (Windows: DLLs beside the executables) | LGPL-3.0-or-later | `LICENSE-FFmpeg.txt`, `LICENSE-GPL-3.0.txt` |
 | shaderc | Apache-2.0 | `LICENSE-shaderc.txt` |
 | glslang | BSD-style (see the text) | `LICENSE-glslang.txt` |
 | SPIRV-Tools | Apache-2.0 | `LICENSE-SPIRV-Tools.txt` |

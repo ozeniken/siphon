@@ -12,6 +12,7 @@
   python3,
   cargoLib,
   version,
+  sources,
 }:
 runCommandLocal "siphon-third-party-notices-${version}"
   {
@@ -22,5 +23,7 @@ runCommandLocal "siphon-third-party-notices-${version}"
     python3 ${./third-party-notices.py} \
       --vendor ${cargoLib.vendorDeps} \
       --version ${lib.escapeShellArg version} \
+      --ffmpeg-version ${lib.escapeShellArg sources.ffmpegWindowsVersion} \
+      --ffmpeg-tag ${lib.escapeShellArg sources.ffmpegWindowsTag} \
       --output $out/THIRD-PARTY-NOTICES.txt
   ''

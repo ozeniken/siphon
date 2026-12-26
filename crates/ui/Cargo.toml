@@ -35,15 +35,19 @@ raw-window-handle = "0.6"
 siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }
-zgui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
-zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "5c7399e33403460ce89ace421ec3c1af36cf7639" }
+zgui = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
+zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "215ed97b07da516ba38fa43122b6e60b48e99136" }
 
-# Audio output for the `video` feature (ALSA here; the crate carries the
-# Windows backend for when D3D12 Video lands).
-[target.'cfg(target_os = "linux")'.dependencies]
+# Audio output for the `video` feature (ALSA on Linux, WASAPI on Windows).
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 cpal = { version = "0.15", optional = true }
+
+# Local time and the locale's clock format.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 # The Win32 shell: the tray, the single-instance handover and the WSI surface.
 [target.'cfg(windows)'.dependencies]
@@ -56,6 +60,10 @@ windows = { version = "0.101.0", features = [
   "Foundation",
   "Graphics_Display",
   "System",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
   "Win32_Security",
@@ -68,10 +76,12 @@ windows = { version = "0.101.0", features = [
 windows-core = "0.101.0"
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
+  "Win32_Globalization",
   "Win32_Graphics_Gdi",
   "Win32_System_Com",
   "Win32_System_LibraryLoader",
   "Win32_System_Threading",
+  "Win32_System_Time",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }

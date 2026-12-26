@@ -130,8 +130,99 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month, day)
 }
 
+/// The time of day of a ms-epoch timestamp, without seconds, in the system's
+/// time zone and clock format (12 or 24 hour). Empty if the system cannot
+/// convert it.
+#[cfg(windows)]
+#[must_use]
+pub fn clock(ms: i64) -> String {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::Globalization::GetTimeFormatEx;
+    use windows_sys::Win32::Globalization::TIME_NOSECONDS;
+    use windows_sys::Win32::System::Time::FileTimeToSystemTime;
+    use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
+
+    /// 100 ns ticks from 1601, where `FILETIME` starts, to the unix epoch.
+    const EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+
+    let ticks = ms.saturating_mul(10_000).saturating_add(EPOCH_TICKS);
+    let Ok(ticks) = u64::try_from(ticks) else {
+        return String::new();
+    };
+    let file = FILETIME {
+        dwLowDateTime: (ticks & u64::from(u32::MAX)) as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    let mut text = [0u16; 32];
+    // SAFETY: every pointer is to a live local; a null zone and locale name
+    // the user's own.
+    let written = unsafe {
+        if FileTimeToSystemTime(&raw const file, &raw mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(core::ptr::null(), &raw const utc, &raw mut local)
+                == 0
+        {
+            return String::new();
+        }
+        GetTimeFormatEx(
+            core::ptr::null(),
+            TIME_NOSECONDS,
+            &raw const local,
+            core::ptr::null(),
+            text.as_mut_ptr(),
+            32,
+        )
+    };
+    // The count includes the terminator.
+    let length = usize::try_from(written).unwrap_or(0).saturating_sub(1);
+    String::from_utf16_lossy(&text[..length.min(text.len())])
+}
+
+/// As above. The clock is 12 hour when the locale's own time format is.
+#[cfg(not(windows))]
+#[must_use]
+pub fn clock(ms: i64) -> String {
+    static TWELVE_HOUR: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        // SAFETY: called once, before anything else reads `LC_TIME`.
+        unsafe { libc::setlocale(libc::LC_TIME, c"".as_ptr()) };
+        // SAFETY: `T_FMT` is a valid item.
+        let format = unsafe { libc::nl_langinfo(libc::T_FMT) };
+        // SAFETY: `nl_langinfo` returns a NUL-terminated string, and nothing
+        // changes the locale while it is read.
+        let format = unsafe { core::ffi::CStr::from_ptr(format) };
+        let format = format.to_bytes();
+        [b"%I", b"%l", b"%r"]
+            .iter()
+            .any(|code| format.windows(2).any(|pair| pair == code.as_slice()))
+    });
+
+    let seconds = ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `tm` is plain data that `localtime_r` fills.
+    let mut local: libc::tm = unsafe { core::mem::zeroed() };
+    // SAFETY: both pointers are to live locals.
+    if unsafe { libc::localtime_r(&raw const seconds, &raw mut local) }.is_null() {
+        return String::new();
+    }
+    if *TWELVE_HOUR {
+        let hour = (local.tm_hour + 11) % 12 + 1;
+        let half = if local.tm_hour < 12 { "AM" } else { "PM" };
+        format!("{hour}:{:02} {half}", local.tm_min)
+    } else {
+        format!("{:02}:{:02}", local.tm_hour, local.tm_min)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_clock_reads_in_the_systems_format() {
+        let text = clock(1_797_954_858_000);
+        assert!(text.contains(':'), "{text}");
+        println!("clock: {text}");
+    }
+
     use super::*;
 
     const MINUTE: i64 = 60_000;

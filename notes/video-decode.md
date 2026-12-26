@@ -6,9 +6,7 @@ per video frame into the swapchain (`notes/linux-port.md` for the Windows and
 Wayland chains).
 
 **Decision: VA-API on Linux, D3D12 Video on Windows. Vulkan Video and D3D11VA
-are not used.** The Windows half is deferred now that the DXGI chain (and the
-D3D12 device/queue it owned) is gone; the measurements and the Linux path below
-still stand.
+are not used.** Both backends are implemented.
 
 ## Vulkan Video is out
 
@@ -103,51 +101,79 @@ the binaries that do not play video.
 
 ## Windows: D3D12 Video
 
-**Historical proposal, not the current plan.** It assumed `dxgi.rs` owned the
-D3D12 device and the Vulkan import path; both were removed with DXGI. The
-hardware measurements below are still valid, but the Windows decode path has to
-be redesigned around the WSI chain.
+`decode/d3d12.rs`. The window presents through Vulkan WSI, so D3D12 only
+decodes, on a device opened on the Vulkan adapter's LUID, and each frame
+crosses into Vulkan:
 
-D3D11VA was the first draft of this section and it was the wrong instinct: it
-would make the Windows path *four* APIs (D3D11 decode, D3D12 swapchain, Vulkan
-render, DXGI present) with two different interop flavors.
+1. `FFmpeg` decodes into `AV_PIX_FMT_D3D12` textures (`AVD3D12VADeviceContext`
+   gets our `ID3D12Device`; the structs are spelled out by hand).
+2. A compute queue waits on the frame's decode fence and copies both planes into
+   a pooled pair of single-plane textures (`R8`/`R8G8`, or `R16`/`R16G16` for
+   P010), then signals its own shared fence.
+3. The renderer imports each pooled texture once by NT handle
+   (`VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT`), wraps it with
+   `pl_vulkan_wrap`, and releases it to libplacebo behind the fence, imported as
+   a timeline semaphore. `pl_frame_from_avframe` supplies color and layout.
 
-Measured on the Windows N97: the driver exposes D3D12 Video decode
-(`ffmpeg -hwaccel d3d12va -hwaccel_output_format d3d12` decodes cleanly), so the
-single backend we ship covers the hardware we have.
+libplacebo has no D3D12 handle type, hence the raw `ash` import.
 
-D3D12 Video is the coherent one, because `dxgi.rs` already owns everything it
-needs:
+### Why the planes are copied (measured 2026-12-25, RTX 3060 Ti + 7950X iGPU)
 
-- The D3D12 device is already created on the LUID-matched adapter
-  (`D3D12CreateDevice` after `vulkan_luid`), and D3D12 resources are already
-  imported into Vulkan by NT handle for the backbuffers
-  (`ID3D12Resource::CreateSharedHandle` → `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE_BIT`).
-  Decoding into D3D12 means decode, present and import are one API above Vulkan.
-- FFmpeg is built for exactly this: `AVD3D12VADeviceContext.device` accepts *our*
-  `ID3D12Device` (no second device), and `heap_flags`/`resource_flags` on the
-  device and frames context let the pool allocate with `D3D12_HEAP_FLAG_SHARED`,
-  which is the one thing an exported texture must have.
-- Frames arrive as `AVD3D12VAFrame { texture, subresource_index, sync_ctx }`,
-  and `AVD3D12VASyncContext` is an `ID3D12Fence` + event + value — a real
-  synchronization primitive, importable into Vulkan as a semaphore
-  (`VK_KHR_external_semaphore_win32`, `D3D12_FENCE`), rather than the keyed mutex
-  a shared D3D11 texture forces.
-- Import per plane is the same call as the dmabuf path: NV12/P010 is two planes,
-  two NT handles, `pl_tex_create(.import_handle = PL_HANDLE_WIN32, .shared_mem = {
-  .handle, .stride_w, .offset })`.
+- A shared NV12 texture imported as `G8_B8R8_2PLANE_420_UNORM` reads back
+  exactly on AMD. On NVIDIA luma is exact and **chroma is wrong at every size**
+  (640x368 to 3840x2160) and flag combination tried: the two APIs place the
+  second plane at different offsets.
+- Single-plane textures agree on both, but only when written by a direct or
+  compute queue. Written by the **copy** queue, AMD reads the chroma texture
+  back scrambled after its first row.
 
-**No fallback.** D3D12 Video decode has narrower driver coverage than D3D11VA —
-old GPUs and some IGP drivers expose VA/D3D11 decode with no usable
-`ID3D12VideoDevice`. That is reported at open time, not worked around: a second
-backend is only written when a machine we actually run on needs it, and it would
-be D3D12-only until then.
+So there is one path for every vendor: one GPU copy per frame. A side effect is
+that decoder surfaces return to `FFmpeg` at once, so queued frames pin pool
+textures (grown on demand, at most 96) and not the decoder's.
 
-Binding caveat: check whether `ffmpeg-the-third` exposes
-`AV_HWDEVICE_TYPE_D3D12VA` / `AVD3D12VADeviceContext`. If it does not, hand-roll
-the structs the way `hw.rs` already does for `AVVulkanDeviceContext` — the fields
-above are the whole contract, and `heap_flags` in particular is newer than some
-bindings.
+The decoder reuses surfaces as references on its own queue, so `push` waits for
+outstanding copies before sending the next packet. At live pace they are long
+done.
+
+`decode::d3d12::tests` decodes H.264 and HEVC Main10 clips, reads the imported
+planes back through libplacebo and compares them byte for byte with `FFmpeg`'s
+software decode. `VK_LOADER_DRIVERS_SELECT=*amd*` (or `*nv*`) picks the GPU.
+
+### Measured live (2026-12-25, RTX 3060 Ti, one 1080p60 channel, ~40 s)
+
+- Packet to decoded and copied, waited for on the CPU: 1.9 ms mean, 5.1 ms max.
+  The decode thread's wait before the next packet never passed 0.04 ms.
+- Queued for the renderer: 1.5 ms mean, 6 ms max, never more than one frame
+  behind. 60 presented/s, 0 late, 0 underruns.
+- A frame is drawn about 43 ms ahead of the audio clock: `flush_pending`
+  releases frames up to 50 ms early (shared with Linux).
+- Behind the daemon's newest live edge: roughly 1.6-2.6 s.
+
+Not measured: present-to-photon, and audio device latency.
+
+### Building it
+
+Off by default, as on Linux: `cargo build --workspace --features
+siphon-ui/video`, with `FFMPEG_DIR` naming a shared FFmpeg whose `bin` is on
+`PATH` at run time.
+
+The Nix payload and installer build with the feature on and ship FFmpeg:
+`nix/sources.nix` pins BtbN's `win64-lgpl-shared` 9.1 build, `nix/msvc.nix`
+exports it as `FFMPEG_DIR` (so `nix develop .#windows` has it too; the feature
+flag stays on the command line), and `siphon.exe` gets `avcodec-63.dll`,
+`avutil-61.dll` and `swresample-7.dll` beside it. That build is configured
+`--enable-version3`, so it is LGPL-**3.0**-or-later, and it links a long list of
+third-party codec libraries into `avcodec` that Siphon never calls (`avcodec` is
+about 91 MB uncompressed). BtbN ships no notices for those; a decode-only
+FFmpeg of our own would drop both the size and that gap.
+
+On a pin bump, take a month-end `autobuild-*` tag (the daily ones are deleted
+after two weeks) and re-check `AVD3D12VADeviceContext` and the leading fields of
+`AVD3D12VAFrame` in `hwcontext_d3d12va.h` against `decode/d3d12.rs`. Both match
+n9.1-7.
+
+**No fallback.** Old GPUs and some IGP drivers expose D3D11 decode with no
+usable D3D12 video device. That is reported at open time, not worked around.
 
 ## Software decode stays refused
 
@@ -163,9 +189,9 @@ Not in a separate crate: the spike is gone (`notes/linux-port.md`). It lands in
 
 | item | linux | windows |
 |---|---|---|
-| `HwDevice::open()` | VA-API on the render node | D3D12 Video on the swapchain's device |
-| `frame → pl_frame` | `pl_map_avframe_ex` (+ libplacebo's DRM derivation) | NT handle per plane → `pl_tex_create` |
-| `release()` | `pl_unmap_avframe` | signal/wait the D3D12 fence, unmap AVFrame |
+| `HwDevice::open()` | VA-API on the render node | D3D12 on the Vulkan adapter |
+| `Mapper::map` | `pl_map_avframe_ex` (+ libplacebo's DRM derivation) | NT handle per plane → `pl_vulkan_wrap` |
+| `Mapper::unmap` | `pl_unmap_avframe` | destroy the two wrapped textures |
 
 Above the seam: demuxer, decoder, the stream clock from `player.rs`, and the
 container-color fix-up (`player.rs` — HEVC overwrites `avctx->color_*` from a VUI
@@ -183,8 +209,7 @@ audio-master clock in `player.rs`).
    `PL_HANDLE_DMA_BUF` import cap, with the RPM Fusion hint on failure.
 3. Linux zero-copy path end to end: a captured TS file first, then a live channel
    off Riffle's media lane (`notes/riffle.md`).
-4. Windows D3D12 Video on the existing device and import path, verified on the
-   desktop against the Vulkan Video path it replaces.
+4. Windows D3D12 Video. (Done, a live channel plays.)
 5. Delete `crates/video`. (Done; the crate is gone.)
 
 ## Measured live (2026-12-14)

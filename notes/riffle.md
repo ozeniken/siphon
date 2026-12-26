@@ -339,6 +339,15 @@ and a 0.5 s target runs past the newest segment and waits for the next listing
 (measured: 22 put/frame gaps and underruns climbing to 173 at 0.5 s; 0 gaps,
 underruns unchanged, 60 fps at 1.5 s).
 
+That is the fallback. While the player holds video newer than the listed edge,
+segments are arriving as they download (the lane producer sends prefetch
+segments piece by piece), so "remaining" is measured to the newest video
+received and the target is a floor that starts at 0.15 s, rises 0.1 s each time
+the audio underruns (cap 1.5 s), and comes back 0.05 s after 20 s without one;
+the gain is 0.3. Measured on a co-located stream: ~0.65 s behind the OBS
+preview, no new underruns or late frames over four minutes, ahead of
+`twitch-hls-client` + mpv.
+
 ### Wall mixer and sync groups
 
 Every wall stream is its own mixer strip. Audibility is routed per channel:

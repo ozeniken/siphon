@@ -261,7 +261,7 @@ let
 
   # libplacebo against the cross-built shaderc. Vulkan on, no platform
   # GL/D3D11, no optional codecs or lcms, demos and tests off; the archive is
-  # what gets linked into `siphon.exe`, so there is no DLL beside it.
+  # what gets linked into `siphon.exe`, so libplacebo ships no DLL.
   libplacebo = stdenvNoCC.mkDerivation {
     pname = "libplacebo-msvc${variant}";
     version = "unstable-${lib.substring 0 8 sources.libplaceboRev}";
@@ -344,11 +344,14 @@ in
 
     # `libplacebo-sys` in prefix mode, rather than pkg-config (there is no
     # cross-aware pkg-config for the target). The archive is always linked in,
-    # so the payload is two executables.
+    # so there is no libplacebo DLL to ship.
     LIBPLACEBO_SOURCE = "prefix";
     LIBPLACEBO_PREFIX = "${libplacebo}";
     LIBPLACEBO_LINK = "static";
     VULKAN_SDK = "${sources.vulkanSdk}";
+    # The UI's `video` feature: `libplacebo-sys` and `crates/ui/build.rs` read
+    # the headers and import libraries from here.
+    FFMPEG_DIR = "${sources.ffmpegWindows}";
     LIBPLACEBO_SPLAT = "${sdk}";
 
     LIBCLANG_PATH = "${lib.getLib libclang}/lib";

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 14; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 22; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -32,7 +32,7 @@ pub const MAX_AVATAR: usize = 512 * 1024;
 /// Largest emote image [`Request::GetEmoteImage`] will return: an emote is a
 /// few kilobytes by design, so this cap only refuses a picture that was never
 /// an emote.
-pub const MAX_EMOTE_IMAGE: usize = 256 * 1024;
+pub const MAX_EMOTE_IMAGE: usize = 960 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///
@@ -775,6 +775,8 @@ pub struct PointsChannelView {
     pub credited: bool,
     /// A bonus chest is available to claim on this channel.
     pub claim_available: bool,
+    /// The account's points on this channel, when the daemon has read them.
+    pub balance: Option<u64>,
 }
 
 /// Lifecycle of a pipeline's scheduler.
@@ -937,13 +939,25 @@ pub struct UpdateView {
 }
 
 /// One badge on a chat sender, as `{set}-{version}` from the IRC `badges`
-/// tag (for example `subscriber/12`, `moderator/1`). Rendered as a text chip
-/// in v1; badge images are polish.
+/// tag (for example `subscriber/12`, `moderator/1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatBadge {
     pub set: String,
     pub version: String,
+    /// The badge's picture, once downloaded; fetched like an emote's.
+    pub image: Option<u128>,
+}
+
+/// A chatter's 7TV cosmetics. The paint and shadow are CSS values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SevenTvStyle {
+    pub badge: Option<u128>,
+    pub paint: Option<String>,
+    /// The picture of an image paint.
+    pub image: Option<u128>,
+    pub shadow: Option<String>,
 }
 
 /// A chat sender as the UI renders them: identity, chosen color, badges.
@@ -957,6 +971,8 @@ pub struct ChatUserView {
     /// never picked one (the UI falls back to a dim grey).
     pub color: Option<ChatColor>,
     pub badges: Vec<ChatBadge>,
+    /// The sender's 7TV cosmetics.
+    pub seven_tv: Option<Box<SevenTvStyle>>,
 }
 
 impl ChatUserView {
@@ -993,18 +1009,24 @@ pub enum ChatKind {
     Normal,
     /// An `/me` action (`PRIVMSG` with the `ACTION` wrapper).
     Action,
-    /// An announcement `USERNOTICE`.
-    Announcement,
-    /// Another `USERNOTICE`, named by its `msg-id` (`sub`, `raid`, ...).
+    /// An announcement, with its accent as a CSS colour.
+    Announcement { color: String },
+    /// An event Twitch words itself (a sub, a raid, a watch streak) or a
+    /// moderation action. The row's text is only what the chatter attached; a
+    /// row with no sender is moderation.
     Notice(String),
+    /// A message the chatter paid channel points to have stand out.
+    Highlighted,
+    /// A channel-points reward someone redeemed, from Hermes. One that takes
+    /// a message is followed by that message over IRC.
+    Redemption { reward: String, cost: u64 },
 }
 
 /// FFZ modifier-effect flags (`modifier_flags` in the FFZ API).
 ///
-/// Carried in [`ChatSegment::Emote`]'s `effects` after the daemon applies
-/// them to the target emote. `HIDDEN` is consumed by the daemon (the
-/// modifier's own icon is not emitted); the rest describe how the UI
-/// presents the target.
+/// Carried in [`ChatSegment::Modifier`]'s `effects`. `HIDDEN` means the
+/// modifier's own picture is not drawn over its target; the rest describe
+/// how the UI presents the target.
 pub const FFZ_EFFECT_HIDDEN: u32 = 1;
 pub const FFZ_EFFECT_FLIP_X: u32 = 2;
 pub const FFZ_EFFECT_FLIP_Y: u32 = 4;
@@ -1021,6 +1043,27 @@ pub const FFZ_EFFECT_SHAKE: u32 = 8192;
 pub const FFZ_EFFECT_CURSED: u32 = 16384;
 pub const FFZ_EFFECT_JAM: u32 = 32768;
 pub const FFZ_EFFECT_BOUNCE: u32 = 65536;
+// BTTV's effects that FFZ has no flag for, above FFZ's own bits. Its other
+// modifiers use the FFZ flag with the same meaning.
+pub const BTTV_EFFECT_ROTATE_LEFT: u32 = 1 << 20;
+pub const BTTV_EFFECT_ROTATE_RIGHT: u32 = 1 << 21;
+pub const BTTV_EFFECT_PARTY: u32 = 1 << 22;
+pub const BTTV_EFFECT_ZERO_SPACE: u32 = 1 << 23;
+
+/// One picture of an emote: what to fetch and how much room it takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmotePicture {
+    /// The content id the UI fetches like an avatar.
+    pub image: u128,
+    /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
+    pub code: String,
+    /// The picture's pixel size; both zero when the daemon could not read it.
+    pub width: u16,
+    pub height: u16,
+    /// The emote animates; v1 renders its first frame.
+    pub animated: bool,
+}
 
 /// One inline piece of a chat message, in display order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1032,19 +1075,27 @@ pub const FFZ_EFFECT_BOUNCE: u32 = 65536;
 pub enum ChatSegment {
     /// Plain text (also the fallback while an emote image is in flight).
     Text(String),
-    /// An emote image: the content id the UI fetches like an avatar.
+    /// An emote, from any provider.
     Emote {
-        image: u128,
-        /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
-        code: String,
-        /// The emote animates; v1 renders its first frame.
-        animated: bool,
-        /// A zero-width modifier stacked onto the previous emote.
+        picture: EmotePicture,
+        /// Meant to be drawn over the emote before it.
         zero_width: bool,
-        /// FFZ emote-effect bitmask (see `FFZ_EFFECT_*`), already applied to
-        /// the target emote; zero for ordinary emotes.
-        effects: u32,
     },
+    /// A modifier: FFZ's (`ffzW`, `ffzX`, …) act on the emote before them,
+    /// BTTV's (`w!`, `h!`, …) on the emote after.
+    Modifier {
+        code: String,
+        /// Bitmask (see `FFZ_EFFECT_*`), `HIDDEN` included.
+        effects: u32,
+        /// The modifier's own picture, once downloaded: drawn over the
+        /// target unless hidden, or alone when there is no target.
+        picture: Option<EmotePicture>,
+        /// Typed before its target.
+        before: bool,
+    },
+    /// A cheer token in a message that carried bits: its cheermote, then the
+    /// amount.
+    Cheer { picture: EmotePicture, bits: u32 },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
     /// A link, by its host (the text itself stays in the raw message).
@@ -1252,6 +1303,8 @@ pub struct ChatRoomView {
     pub own_mod: bool,
     /// The signed-in account is a VIP here (`USERSTATE`).
     pub own_vip: bool,
+    /// The channel's own points icon, fetched like an emote's picture.
+    pub points_icon: Option<u128>,
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
@@ -1281,11 +1334,6 @@ pub struct Snapshot {
     /// auth surface yet) still parses as signed out.
     #[serde(default)]
     pub auth: AuthView,
-    /// The account's channel-points balance, when the daemon has read
-    /// one (a context read, a claim, or a points push). `None` while
-    /// signed out or before the first read lands.
-    #[serde(default)]
-    pub points_balance: Option<u64>,
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
     #[serde(default)]
@@ -1345,8 +1393,6 @@ pub enum Update {
     /// The login state moved: enrollment started/progressed/finished, or
     /// the credential stopped working.
     Auth(AuthView),
-    /// The account points balance moved.
-    PointsBalance(Option<u64>),
     /// One chat message in one room, upserted by `(channel, id)`: an enrich
     /// republish or a deletion replaces the row in place.
     ChatMessage(Box<ChatMessageView>),
@@ -1372,6 +1418,7 @@ pub enum Update {
         room_state: RoomModes,
         own_mod: bool,
         own_vip: bool,
+        points_icon: Option<u128>,
     },
     /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
     /// Append-only, like a log line.
@@ -1787,11 +1834,13 @@ mod tests {
             channel: 7,
             id: "m1".to_owned(),
             sender: ChatUserView {
+                seven_tv: None,
                 id: 42,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
                 color: Some(ChatColor::Twitch(0xff_0000)),
                 badges: vec![ChatBadge {
+                    image: None,
                     set: "moderator".to_owned(),
                     version: "1".to_owned(),
                 }],
@@ -1802,11 +1851,20 @@ mod tests {
             segments: vec![
                 ChatSegment::Text("hi ".to_owned()),
                 ChatSegment::Emote {
-                    image: 9,
-                    code: "Kappa".to_owned(),
-                    animated: true,
+                    picture: EmotePicture {
+                        image: 9,
+                        code: "Kappa".to_owned(),
+                        width: 56,
+                        height: 56,
+                        animated: true,
+                    },
                     zero_width: false,
-                    effects: 0,
+                },
+                ChatSegment::Modifier {
+                    code: "ffzW".to_owned(),
+                    effects: FFZ_EFFECT_HIDDEN | FFZ_EFFECT_GROW_X,
+                    picture: None,
+                    before: false,
                 },
                 ChatSegment::Mention {
                     login: "bob".to_owned(),
@@ -1850,6 +1908,7 @@ mod tests {
             },
             own_mod: true,
             own_vip: false,
+            points_icon: None,
             pinned: Some(PinnedChatView {
                 pin_id: "pin".to_owned(),
                 message: message.clone(),

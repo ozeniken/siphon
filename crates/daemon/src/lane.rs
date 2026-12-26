@@ -216,15 +216,19 @@ impl LaneHandle {
     /// cannot pass the edge, because the data does not exist yet.
     #[must_use]
     pub fn may_send(&self, now: Instant) -> bool {
+        self.may_send_within(now, self.buffer_ms())
+    }
+
+    /// [`Self::may_send`] against a buffer other than the client's own: a
+    /// replay needs a cap even for a client that asks for none.
+    #[must_use]
+    pub fn may_send_within(&self, now: Instant, buffer_ms: u32) -> bool {
         // Zero buffer is forward-on-arrival: the client drains at 1x via
         // its own clock, so there is nothing to cap.
-        if self.buffer_ms() == 0 || !self.has_sent() {
+        if buffer_ms == 0 || !self.has_sent() {
             return true;
         }
-        self.sent_ms()
-            < self
-                .playhead_ms(now)
-                .saturating_add(u64::from(self.buffer_ms()))
+        self.sent_ms() < self.playhead_ms(now).saturating_add(u64::from(buffer_ms))
     }
 
     /// Whether any access unit has been handed to the sender yet.

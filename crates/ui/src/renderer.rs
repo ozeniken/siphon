@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
 use std::time::Instant;
 
 use libplacebo_sys as pl;
@@ -46,7 +46,7 @@ pub type VideoRect = (f32, f32, f32, f32);
 
 /// A decoded frame mapped into libplacebo textures for presenting.
 /// The frame reference is kept so the surfaces outlive the map.
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
 struct MappedVideo {
     frame: crate::decode::DecodedFrame,
     pl_frame: pl::pl_frame,
@@ -74,33 +74,36 @@ pub struct UiRenderer {
     /// Every watched lane's frame slot, by stream (set by the app when
     /// a lane's player starts, removed when it stops), when this
     /// platform has video at all.
-    #[cfg_attr(not(all(feature = "video", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(video_backend), allow(dead_code))]
     video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
     /// Where each wall tile sits, by channel id, re-read every present.
-    #[cfg_attr(not(all(feature = "video", target_os = "linux")), allow(dead_code))]
+    #[cfg_attr(not(video_backend), allow(dead_code))]
     video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
     /// The frame currently mapped for presenting, per stream.
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     mapped: HashMap<StreamKey, MappedVideo>,
     /// The slot each mapped frame came from: a swap replaces the slot,
     /// and the new stream's pts must not be filtered against the old
     /// stream's last mapped pts (measured: switching channels left
     /// the old frame frozen while the new player's every frame
     /// discarded as stale, presented stuck at 0).
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     mapped_slots: HashMap<StreamKey, Arc<VideoSlot>>,
+    /// The decoder backend's frame-to-libplacebo bridge.
+    #[cfg(video_backend)]
+    mapper: crate::decode::Mapper,
     /// Replaced mapped frames awaiting unmap: retired during
     /// `update_mapped_all`, unmapped after one batched GPU finish
     /// instead of a `pl_gpu_finish` (full pipeline drain) per tile
     /// per frame.
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     retired: Vec<MappedVideo>,
     /// When the last frame-import refusal was logged. Refusals are
     /// transient at a low rate (measured: a few per minute, the next
     /// frame maps fine), so they retry every frame and warn at most
     /// this often — never latch: a latched refusal froze the picture
     /// for good while the decoder kept putting frames.
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     last_import_warn: Option<Instant>,
 }
 
@@ -148,14 +151,16 @@ impl UiRenderer {
             nits_mask,
             video,
             video_rect,
-            #[cfg(all(feature = "video", target_os = "linux"))]
+            #[cfg(video_backend)]
             mapped: HashMap::new(),
-            #[cfg(all(feature = "video", target_os = "linux"))]
+            #[cfg(video_backend)]
             mapped_slots: HashMap::new(),
-            #[cfg(all(feature = "video", target_os = "linux"))]
+            #[cfg(video_backend)]
+            mapper: crate::decode::Mapper::new(),
+            #[cfg(video_backend)]
             retired: Vec::new(),
-            #[cfg(all(feature = "video", target_os = "linux"))]
-            #[cfg(all(feature = "video", target_os = "linux"))]
+            #[cfg(video_backend)]
+            #[cfg(video_backend)]
             last_import_warn: None,
         })
     }
@@ -477,7 +482,7 @@ impl UiRenderer {
     /// textures alias the frame's surfaces). A failed import retries on
     /// the next frame (refusals are transient at a low rate; the warning
     /// is rate-limited instead of latching the picture off).
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     fn update_mapped_all(&mut self) {
         // Snapshot the slot map and visible channels first: the guards
         // borrow `self` immutably, and the per-key work below needs
@@ -541,7 +546,7 @@ impl UiRenderer {
             };
             self.retire_key(key);
             let current_pts = current.pts_ms;
-            match self.map_frame(&current.frame) {
+            match self.mapper.map(&self.placebo, &current.frame) {
                 Ok(pl_frame) => {
                     self.mapped.insert(
                         key.clone(),
@@ -576,40 +581,14 @@ impl UiRenderer {
             for plane in &mapped.pl_frame.planes[..mapped.pl_frame.num_planes.max(0) as usize] {
                 self.placebo.poll_texture(plane.texture);
             }
-            // SAFETY: `mapped.pl_frame` came from `pl_map_avframe_ex`
-            // on this GPU, the polls above drained its last use, and
-            // it is unmapped exactly once, here.
-            unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
+            self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
         }
-    }
-
-    /// Maps one decoded (VA-API) frame into a libplacebo frame:
-    /// libplacebo derives a dmabuf texture per plane from the frame's
-    /// DRM-format-modifier surface itself (see `notes/video-decode.md`).
-    #[cfg(all(feature = "video", target_os = "linux"))]
-    fn map_frame(&self, frame: &crate::decode::DecodedFrame) -> eros::Result<pl::pl_frame> {
-        let mut out = pl::pl_frame::default();
-        let params = pl::libav::pl_avframe_params {
-            frame: frame.ptr().cast::<std::ffi::c_void>(),
-            // Hardware frames create their textures from the surface; the
-            // reusable slots are for software frames.
-            tex: std::ptr::null_mut(),
-            map_dovi: false,
-            map_dovi_force: false,
-        };
-        // SAFETY: `frame` is alive for the call (the slot clone is held by
-        // the caller); `out` is a valid target frame.
-        let ok = unsafe { pl::libav::pl_map_avframe_ex(self.placebo.gpu(), &mut out, &params) };
-        eros::ensure!(
-            ok,
-            "libplacebo refused the decoded frame (its surface tiling may be unsupported)"
-        );
-        Ok(out)
+        self.mapper.trim(&self.placebo);
     }
 
     /// Retires the key's mapped frame for the batched unmap at the end
     /// of `update_mapped_all` (see the `retired` field).
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     fn retire_key(&mut self, key: &StreamKey) {
         if let Some(old) = self.mapped.remove(key) {
             self.retired.push(old);
@@ -618,12 +597,10 @@ impl UiRenderer {
 
     /// Unmaps one mapped frame now. The caller finishes the GPU first:
     /// the mapped textures alias the frame's surfaces until then.
-    #[cfg(all(feature = "video", target_os = "linux"))]
+    #[cfg(video_backend)]
     fn unmap_key(&mut self, key: &StreamKey) {
         if let Some(mut mapped) = self.mapped.remove(key) {
-            // SAFETY: `mapped.pl_frame` came from `pl_map_avframe_ex` on
-            // this GPU and is unmapped exactly once, here.
-            unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
+            self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
         }
     }
 
@@ -631,14 +608,11 @@ impl UiRenderer {
         clippy::cast_precision_loss,
         reason = "window and video sizes are well inside f32's exact integer range"
     )]
-    #[cfg_attr(
-        not(all(feature = "video", target_os = "linux")),
-        allow(clippy::needless_pass_by_ref_mut)
-    )]
+    #[cfg_attr(not(video_backend), allow(clippy::needless_pass_by_ref_mut))]
     fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
         // Before the chain borrow below: replacing the mapped frame
         // finishes the GPU and unmaps, which needs `&mut self`.
-        #[cfg(all(feature = "video", target_os = "linux"))]
+        #[cfg(video_backend)]
         self.update_mapped_all();
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
@@ -664,7 +638,7 @@ impl UiRenderer {
         // Per-tile video passes: each mapped frame letterboxed into its
         // tile's rect. Collected here because both the hole-punch below
         // and the render passes need the crops.
-        #[cfg(all(feature = "video", target_os = "linux"))]
+        #[cfg(video_backend)]
         let (passes, pass_count) = {
             let rects = self
                 .video_rect
@@ -692,7 +666,7 @@ impl UiRenderer {
             }
             (passes, n)
         };
-        #[cfg(not(all(feature = "video", target_os = "linux")))]
+        #[cfg(not(video_backend))]
         let (passes, pass_count): ([(pl::pl_rect2df, pl::pl_frame); 0], usize) = ([], 0);
 
         // The canvas is larger than the UI whenever a drag is growing the
@@ -799,7 +773,7 @@ impl UiRenderer {
         // Function-scoped like `parts`/`flat` above: the overlay struct
         // only borrows these, and `placebo.render` reads them later in
         // this same call — a block-scoped strips array would dangle.
-        #[cfg(all(feature = "video", target_os = "linux"))]
+        #[cfg(video_backend)]
         let mut hole_parts = [full; 40];
         let overlay = if std::env::var_os("SIPHON_UI_CONST").is_some()
             && let Some(mask) = self.nits_mask
@@ -825,7 +799,7 @@ impl UiRenderer {
             // split the one full-window part into strips around the
             // letterboxed crop instead (the drag-extension parts above
             // keep the plain overlay — no hole while resizing).
-            #[cfg(all(feature = "video", target_os = "linux"))]
+            #[cfg(video_backend)]
             {
                 if count == 1 && pass_count > 0 {
                     // Subtract every tile's crop from the full-window
@@ -904,7 +878,7 @@ impl UiRenderer {
                     self.ui_overlay(&parts[..count])
                 }
             }
-            #[cfg(not(all(feature = "video", target_os = "linux")))]
+            #[cfg(not(video_backend))]
             {
                 self.ui_overlay(&parts[..count])
             }
@@ -1152,7 +1126,7 @@ fn write_bmp(
 
 /// Letterboxes a `video_width`×`video_height` image into `area`
 /// (physical px), centered, preserving aspect.
-#[cfg(all(feature = "video", target_os = "linux"))]
+#[cfg(video_backend)]
 #[allow(
     clippy::cast_precision_loss,
     reason = "video sizes are well inside f32's exact integer range"
@@ -1173,7 +1147,7 @@ fn fit_rect(area: VideoRect, video_width: u32, video_height: u32) -> pl::pl_rect
 
 impl Drop for UiRenderer {
     fn drop(&mut self) {
-        #[cfg(all(feature = "video", target_os = "linux"))]
+        #[cfg(video_backend)]
         {
             self.placebo.finish();
             let keys: Vec<StreamKey> = self.mapped.keys().cloned().collect();
@@ -1181,9 +1155,9 @@ impl Drop for UiRenderer {
                 self.unmap_key(&key);
             }
             for mut mapped in self.retired.drain(..) {
-                // SAFETY: as in `update_mapped_all`'s batched unmap.
-                unsafe { pl::libav::pl_unmap_avframe(self.placebo.gpu(), &mut mapped.pl_frame) };
+                self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
             }
+            self.mapper.destroy(&self.placebo);
         }
         if let Some(mask) = self.nits_mask.take() {
             let mut mask = mask;
@@ -1299,7 +1273,7 @@ impl Renderer for UiRenderer {
     }
 }
 
-#[cfg(all(test, feature = "video", target_os = "linux"))]
+#[cfg(all(test, video_backend))]
 mod tests {
     use super::fit_rect;
 

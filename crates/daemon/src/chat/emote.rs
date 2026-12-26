@@ -2,8 +2,8 @@
 //! positional; the text between them is tokenized for third-party codes
 //! (7TV/BTTV/FFZ, in that fixed priority after the channel sets), then
 //! mentions and links. A token that resolves to an emote image becomes an
-//! `Emote` segment instead of text, and a zero-width emote stacks onto the
-//! previous one by carrying `zero_width` (the renderer overlays it).
+//! segment instead of text. Segments keep the order typed: stacking and
+//! modifier effects are the client's to apply.
 //!
 //! Set loading lives here too: provider parsers (pure, fixture-tested),
 //! the fetch+disk-cache jobs, and the resolution order. Failures never
@@ -19,11 +19,21 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
-use siphon_shared::riffle::protocol::FFZ_EFFECT_HIDDEN;
+use siphon_shared::riffle::EmotePicture;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ZERO_SPACE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_Y;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_GROW_X;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 
+use crate::chat::twitch_art::TwitchArt;
 use crate::http::Client;
 
 /// The global emote sets, loaded once for every room.
@@ -35,6 +45,10 @@ pub struct GlobalEmotes {
     pub seven_tv_loaded: bool,
     pub bttv_loaded: bool,
     pub ffz_loaded: bool,
+    /// Twitch's global badges and cheermotes.
+    pub twitch: TwitchArt,
+    /// FFZ's supporter effect sets, by the login that may use them.
+    pub ffz_supporters: HashMap<String, HashMap<String, EmoteDef>>,
     /// Priority-resolved lookup table (FFZ > BTTV > 7TV); one hash lookup
     /// per token instead of probing each provider. Rebuilt when a set lands.
     resolved: HashMap<String, EmoteDef>,
@@ -62,6 +76,8 @@ impl GlobalEmotes {
 /// One room's third-party emote sets, by provider, plus which have landed.
 #[derive(Debug, Default)]
 pub struct RoomEmotes {
+    /// The channel's own badges and cheermotes.
+    pub twitch: TwitchArt,
     pub seven_tv_channel: HashMap<String, EmoteDef>,
     /// The 7TV emote-set id behind `seven_tv_channel`, for `EventAPI`
     /// subscriptions (`emote_set.update` by object id).
@@ -105,6 +121,8 @@ pub struct LoadedSets {
     pub seven_tv_set_id: Option<String>,
     pub bttv: Option<HashMap<String, EmoteDef>>,
     pub ffz: Option<HashMap<String, EmoteDef>>,
+    /// Global loads only.
+    pub ffz_supporters: HashMap<String, HashMap<String, EmoteDef>>,
 }
 
 /// Resolves one code against the sender's 7TV personal emotes (only on that
@@ -152,6 +170,8 @@ pub struct PersonalEmotes {
     /// BTTV personal emotes per Twitch user (from `lookup_user` events);
     /// 7TV personal entries take precedence when both define a code.
     pub bttv_personal: HashMap<u64, HashMap<String, EmoteDef>>,
+    /// FFZ supporter effects per chatter, bounded by FFZ's supporter list.
+    ffz_personal: HashMap<u64, HashMap<String, EmoteDef>>,
     /// Insertion order for FIFO eviction.
     order: VecDeque<String>,
 }
@@ -272,8 +292,22 @@ impl PersonalEmotes {
         changed
     }
 
+    #[must_use]
+    pub fn has_ffz_personal(&self, owner: u64) -> bool {
+        self.ffz_personal.contains_key(&owner)
+    }
+
+    /// Stores the FFZ supporter effects one chatter may use.
+    pub fn set_ffz_personal(&mut self, owner: u64, map: HashMap<String, EmoteDef>) {
+        self.ffz_personal.insert(owner, map);
+        self.rebuild_owner(owner);
+    }
+
     fn rebuild_owner(&mut self, owner: u64) {
         let mut merged = HashMap::new();
+        if let Some(map) = self.ffz_personal.get(&owner) {
+            merged.extend(map.iter().map(|(code, def)| (code.clone(), def.clone())));
+        }
         if let Some(map) = self.bttv_personal.get(&owner) {
             merged.extend(map.iter().map(|(code, def)| (code.clone(), def.clone())));
         }
@@ -315,13 +349,53 @@ impl PersonalEmotes {
         }
         self.merged.remove(&owner);
         self.bttv_personal.remove(&owner);
+        self.ffz_personal.remove(&owner);
     }
 }
 
-/// The image URL for a Twitch emote id: the static (first-frame) rendition.
+/// The image URL for a Twitch emote id: `default` is the animation when the
+/// emote has one and the still otherwise.
 #[must_use]
 pub fn twitch_image_url(id: &str) -> String {
-    format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/static/light/2.0")
+    format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/2.0")
+}
+
+/// The first-frame rendition of an animated picture's URL, for one that is
+/// over the size cap. `None` when the URL names no other rendition.
+#[must_use]
+pub fn still_url(url: &str) -> Option<String> {
+    let (from, to) = if url.starts_with("https://static-cdn.jtvnw.net/") {
+        ("/default/", "/static/")
+    } else if url.starts_with("https://cdn.7tv.app/") {
+        ("/2x.webp", "/2x_static.webp")
+    } else if url.starts_with("https://cdn.betterttv.net/") {
+        ("/2x.webp", "/static/2x.webp")
+    } else if url.starts_with("https://cdn.frankerfacez.com/") {
+        ("/animated/", "/")
+    } else {
+        return None;
+    };
+    url.contains(from).then(|| url.replacen(from, to, 1))
+}
+
+/// A downloaded emote picture: its content id and pixel size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachedImage {
+    pub id: u128,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl CachedImage {
+    pub(super) fn picture(self, code: &str, animated: bool) -> EmotePicture {
+        EmotePicture {
+            image: self.id,
+            code: code.to_owned(),
+            width: self.width,
+            height: self.height,
+            animated,
+        }
+    }
 }
 
 /// Builds the display segments for one message.
@@ -339,7 +413,7 @@ pub fn build_segments(
     text: &str,
     twitch: &[(usize, usize, String)],
     reply_display_name: Option<&str>,
-    images: &HashMap<String, u128>,
+    images: &HashMap<String, CachedImage>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
     personal: Option<&HashMap<String, EmoteDef>>,
@@ -370,11 +444,8 @@ pub fn build_segments(
         let url = twitch_image_url(id);
         match images.get(&url) {
             Some(image) => segments.push(ChatSegment::Emote {
-                image: *image,
-                code: code.to_owned(),
-                animated: false,
+                picture: image.picture(code, false),
                 zero_width: false,
-                effects: 0,
             }),
             None => push_text(&mut segments, code),
         }
@@ -398,53 +469,6 @@ pub fn build_segments(
     segments
 }
 
-/// Drops a whitespace-only trailing text segment when an emote directly
-/// precedes it: the gap a zero-width or FFZ modifier emote was typed across
-/// so it can attach to that emote. Returns whether a target emote remains
-/// last.
-fn take_modifier_gap(segments: &mut Vec<ChatSegment>) -> bool {
-    let Some(ChatSegment::Text(tail)) = segments.last() else {
-        return false;
-    };
-    if !tail.trim().is_empty()
-        || segments.len() < 2
-        || !matches!(segments[segments.len() - 2], ChatSegment::Emote { .. })
-    {
-        return false;
-    }
-    segments.pop();
-    true
-}
-
-/// ORs FFZ modifier flags (minus the consumed `Hidden` bit) into the base
-/// emote of the trailing stack.
-const fn apply_emote_effects(segments: &mut [ChatSegment], flags: u32) -> bool {
-    let Some(mut index) = segments.len().checked_sub(1) else {
-        return false;
-    };
-    if !matches!(segments[index], ChatSegment::Emote { .. }) {
-        return false;
-    }
-    while index > 0
-        && matches!(
-            segments[index],
-            ChatSegment::Emote {
-                zero_width: true,
-                ..
-            }
-        )
-        && matches!(segments[index - 1], ChatSegment::Emote { .. })
-    {
-        index -= 1;
-    }
-    if let ChatSegment::Emote { effects, .. } = &mut segments[index] {
-        *effects |= flags & !FFZ_EFFECT_HIDDEN;
-        true
-    } else {
-        false
-    }
-}
-
 /// Appends plain text, coalescing into a trailing text segment.
 fn push_text(segments: &mut Vec<ChatSegment>, text: &str) {
     if text.is_empty() {
@@ -465,7 +489,7 @@ fn push_text_run(
     segments: &mut Vec<ChatSegment>,
     run: &str,
     strip_mention: Option<&str>,
-    images: &HashMap<String, u128>,
+    images: &HashMap<String, CachedImage>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
     personal: Option<&HashMap<String, EmoteDef>>,
@@ -487,56 +511,39 @@ fn push_text_run(
         let token_len = rest.find(char::is_whitespace).unwrap_or(rest.len());
         let token = &rest[..token_len];
         rest = &rest[token_len..];
+        if third_party_on && let Some(effects) = bttv_modifier(token) {
+            segments.push(ChatSegment::Modifier {
+                code: token.to_owned(),
+                effects,
+                picture: None,
+                before: true,
+            });
+            continue;
+        }
         let third_party = third_party_on
             .then(|| resolve_third_party(token, room, global, personal))
             .flatten();
         if let Some(def) = third_party {
+            let picture = images
+                .get(&def.url)
+                .map(|image| image.picture(token, def.animated));
             // FFZ effect modifiers (`ffzX`, `ffzY`, `ffzW`, `ffzCursed`, …)
-            // attach to the preceding emote as flags instead of rendering
-            // their own icon; a hidden one produces no segment at all. With
-            // no target they render as ordinary emotes, per the FFZ docs.
+            // are told apart from emotes, and kept even before their picture
+            // lands.
             if def.zero_width && def.modifier_flags != 0 {
-                if take_modifier_gap(segments) && apply_emote_effects(segments, def.modifier_flags)
-                {
-                    if def.modifier_flags & FFZ_EFFECT_HIDDEN == 0
-                        && let Some(image) = images.get(&def.url)
-                    {
-                        segments.push(ChatSegment::Emote {
-                            image: *image,
-                            code: token.to_owned(),
-                            animated: def.animated,
-                            zero_width: true,
-                            effects: 0,
-                        });
-                    }
-                } else if let Some(image) = images.get(&def.url) {
-                    segments.push(ChatSegment::Emote {
-                        image: *image,
-                        code: token.to_owned(),
-                        animated: def.animated,
-                        zero_width: false,
-                        effects: 0,
-                    });
-                } else {
-                    push_text(segments, token);
-                }
+                segments.push(ChatSegment::Modifier {
+                    code: token.to_owned(),
+                    effects: def.modifier_flags,
+                    picture,
+                    before: false,
+                });
+            } else if let Some(picture) = picture {
+                segments.push(ChatSegment::Emote {
+                    picture,
+                    zero_width: def.zero_width,
+                });
             } else {
-                match images.get(&def.url) {
-                    Some(image) => {
-                        // A zero-width emote stacks onto the emote before it
-                        // (`base WIDEALERT`), so the whitespace tokenizer
-                        // emitted between the two must not split them.
-                        let attached = def.zero_width && take_modifier_gap(segments);
-                        segments.push(ChatSegment::Emote {
-                            image: *image,
-                            code: token.to_owned(),
-                            animated: def.animated,
-                            zero_width: attached,
-                            effects: 0,
-                        });
-                    }
-                    None => push_text(segments, token),
-                }
+                push_text(segments, token);
             }
         } else if let Some(host) = link_host(token) {
             segments.push(ChatSegment::Link { host });
@@ -549,6 +556,23 @@ fn push_text_run(
             push_text(segments, token);
         }
     }
+}
+
+/// The effect of one of BTTV's prefix modifiers, which its client reads from
+/// the message itself (`src/modules/chat/index.js`).
+fn bttv_modifier(token: &str) -> Option<u32> {
+    Some(match token {
+        "w!" => FFZ_EFFECT_GROW_X,
+        "h!" => FFZ_EFFECT_FLIP_X,
+        "v!" => FFZ_EFFECT_FLIP_Y,
+        "c!" => FFZ_EFFECT_CURSED,
+        "s!" => FFZ_EFFECT_SHAKE,
+        "l!" => BTTV_EFFECT_ROTATE_LEFT,
+        "r!" => BTTV_EFFECT_ROTATE_RIGHT,
+        "p!" => BTTV_EFFECT_PARTY,
+        "z!" => BTTV_EFFECT_ZERO_SPACE,
+        _ => return None,
+    })
 }
 
 /// The host of a link-looking token, trimmed of trailing sentence
@@ -687,7 +711,7 @@ async fn fetch_json(client: &Client, url: &str) -> Option<Value> {
 /// One provider set's load: a still-fresh disk cache wins; otherwise fetch,
 /// cache, and fall back to whatever the disk holds when the fetch fails.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn load_provider_set<Fut>(key: &str, provider: &str, fetch: Fut) -> Option<Value>
+pub(super) async fn load_provider_set<Fut>(key: &str, provider: &str, fetch: Fut) -> Option<Value>
 where
     Fut: Future<Output = Option<Value>>,
 {
@@ -711,7 +735,11 @@ where
 
 /// One POST to 7TV's v4 GraphQL endpoint, returning the `data` payload.
 #[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch_seven_tv_gql(client: &Client, query: &str, variables: Value) -> Option<Value> {
+pub(super) async fn fetch_seven_tv_gql(
+    client: &Client,
+    query: &str,
+    variables: Value,
+) -> Option<Value> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "query": query,
         "variables": variables,
@@ -761,7 +789,7 @@ async fn fetch_seven_tv_gql(client: &Client, query: &str, variables: Value) -> O
 
 /// Parses one raw v4 `EmoteSetEmote` item into its chat emote definition.
 /// The set alias (or the emote's default name) is the chat code; the 2x
-/// static WebP is preferred since the UI draws a static frame.
+/// WebP is preferred, which is animated when the emote is.
 fn parse_seven_tv_v4_item(item: &Value) -> Option<(String, EmoteDef)> {
     let emote = &item["emote"];
     let code = item["alias"]
@@ -775,14 +803,14 @@ fn parse_seven_tv_v4_item(item: &Value) -> Option<(String, EmoteDef)> {
             img["scale"].as_u64() == Some(2)
                 && img["url"]
                     .as_str()
-                    .is_some_and(|url| url.ends_with("2x_static.webp"))
+                    .is_some_and(|url| url.ends_with("2x.webp"))
         })
         .or_else(|| {
             images.iter().find(|img| {
                 img["scale"].as_u64() == Some(2)
                     && img["url"]
                         .as_str()
-                        .is_some_and(|url| url.ends_with("2x.webp"))
+                        .is_some_and(|url| url.ends_with("2x_static.webp"))
             })
         })
         .or_else(|| {
@@ -910,7 +938,7 @@ async fn fetch_seven_tv_channel_set(client: &Client, channel_id: u64) -> Option<
     reason = "a cold set-loading job; boxing every provider future would churn the loader for no hot-path gain"
 )]
 pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
-    let seven = load_provider_set("7tv4-global", "7TV", fetch_seven_tv_global_set(client))
+    let seven = load_provider_set("7tv5-global", "7TV", fetch_seven_tv_global_set(client))
         .await
         .map(|body| parse_seven_tv_set(&body));
     let bttv = load_provider_set(
@@ -920,14 +948,18 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
     )
     .await
     .map(|body| parse_bttv_list(&body));
-    let ffz = load_provider_set(
+    let ffz_body = load_provider_set(
         "ffz-global",
         "FFZ",
         fetch_json(client, "https://api.frankerfacez.com/v1/set/global"),
     )
-    .await
-    .map(|body| parse_ffz_global(&body));
+    .await;
+    let ffz_supporters = ffz_body
+        .as_ref()
+        .map_or_else(HashMap::new, parse_ffz_supporters);
+    let ffz = ffz_body.map(|body| parse_ffz_global(&body));
     LoadedSets {
+        ffz_supporters,
         seven_tv: seven,
         seven_tv_set_id: None,
         bttv,
@@ -943,7 +975,7 @@ pub async fn load_global_sets(client: &Rc<Client>) -> LoadedSets {
 )]
 pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets {
     let seven_body = load_provider_set(
-        &format!("7tv4-{channel_id}"),
+        &format!("7tv5-{channel_id}"),
         "7TV",
         fetch_seven_tv_channel_set(client, channel_id),
     )
@@ -981,6 +1013,7 @@ pub async fn load_room_sets(client: &Rc<Client>, channel_id: u64) -> LoadedSets 
         seven_tv_set_id,
         bttv,
         ffz,
+        ffz_supporters: HashMap::new(),
     }
 }
 
@@ -1030,7 +1063,7 @@ pub async fn refresh_seven_tv_set(
         return None;
     }
     if let Some(channel_id) = channel_id {
-        write_cached_set(&format!("7tv4-{channel_id}"), &body).await;
+        write_cached_set(&format!("7tv5-{channel_id}"), &body).await;
     }
     Some(parse_seven_tv_set(&body))
 }
@@ -1103,15 +1136,6 @@ pub fn parse_bttv_list(value: &Value) -> HashMap<String, EmoteDef> {
             continue;
         };
         let animated = entry["animated"].as_bool().unwrap_or(false);
-        // An animated BTTV emote has both a live `/2x.webp` and a
-        // `/static/2x.webp` first-frame rendition (the latter is what v1
-        // draws); a static emote only has `/2x.webp` — `/static/2x.webp`
-        // 404s for it. Verified against the CDN live.
-        let size = if animated {
-            "static/2x.webp"
-        } else {
-            "2x.webp"
-        };
         let zero_width = entry["modifier"].as_bool() == Some(true)
             || entry["modifiers"]
                 .as_array()
@@ -1120,7 +1144,7 @@ pub fn parse_bttv_list(value: &Value) -> HashMap<String, EmoteDef> {
             code.to_owned(),
             EmoteDef {
                 code: code.to_owned(),
-                url: format!("https://cdn.betterttv.net/emote/{id}/{size}"),
+                url: format!("https://cdn.betterttv.net/emote/{id}/2x.webp"),
                 animated,
                 zero_width,
                 modifier_flags: 0,
@@ -1140,6 +1164,11 @@ fn parse_ffz_list(value: &Value) -> HashMap<String, EmoteDef> {
         let Some(code) = entry["name"].as_str() else {
             continue;
         };
+        // `animated` is an object of URLs by scale, present only for an
+        // animation; `urls` are its stills.
+        let animation = entry["animated"]["2"]
+            .as_str()
+            .or_else(|| entry["animated"]["1"].as_str());
         let urls = &entry["urls"];
         let Some(url) = urls["2"].as_str().or_else(|| urls["1"].as_str()) else {
             continue;
@@ -1154,8 +1183,8 @@ fn parse_ffz_list(value: &Value) -> HashMap<String, EmoteDef> {
             code.to_owned(),
             EmoteDef {
                 code: code.to_owned(),
-                url: absolute_url(url),
-                animated: entry["animated"].as_bool().unwrap_or(false),
+                url: absolute_url(animation.unwrap_or(url)),
+                animated: animation.is_some(),
                 zero_width,
                 modifier_flags,
             },
@@ -1195,6 +1224,33 @@ pub fn parse_ffz_global(value: &Value) -> HashMap<String, EmoteDef> {
     out
 }
 
+/// The sets the global payload's `users` map (`{set id: [logins]}`) restricts
+/// to FFZ supporters, merged per login.
+#[must_use]
+pub fn parse_ffz_supporters(value: &Value) -> HashMap<String, HashMap<String, EmoteDef>> {
+    let mut out: HashMap<String, HashMap<String, EmoteDef>> = HashMap::new();
+    let Some(users) = value["users"].as_object() else {
+        return out;
+    };
+    for (set_id, logins) in users {
+        let (Some(set), Some(logins)) = (
+            value["sets"]
+                .as_object()
+                .and_then(|sets| sets.iter().find(|(id, _)| *id == set_id)),
+            logins.as_array(),
+        ) else {
+            continue;
+        };
+        let emotes = parse_ffz_list(&set.1["emoticons"]);
+        for login in logins.iter().filter_map(|login| login.as_str()) {
+            out.entry(login.to_owned())
+                .or_default()
+                .extend(emotes.iter().map(|(code, def)| (code.clone(), def.clone())));
+        }
+    }
+    out
+}
+
 /// Parses an FFZ room payload (`{sets: {<id>: {emoticons: […]}}}`): every
 /// set the room lists, merged by code.
 #[must_use]
@@ -1216,12 +1272,74 @@ mod tests {
 
     use super::*;
 
+    const fn cached(id: u128) -> CachedImage {
+        CachedImage {
+            id,
+            width: 56,
+            height: 28,
+        }
+    }
+
+    #[test]
+    fn an_animation_over_the_cap_falls_back_to_each_providers_still() {
+        for (animated, still) in [
+            (
+                twitch_image_url("25"),
+                "https://static-cdn.jtvnw.net/emoticons/v2/25/static/light/2.0",
+            ),
+            (
+                "https://cdn.7tv.app/emote/A/2x.webp".to_owned(),
+                "https://cdn.7tv.app/emote/A/2x_static.webp",
+            ),
+            (
+                "https://cdn.betterttv.net/emote/a/2x.webp".to_owned(),
+                "https://cdn.betterttv.net/emote/a/static/2x.webp",
+            ),
+            (
+                "https://cdn.frankerfacez.com/emote/9/animated/2".to_owned(),
+                "https://cdn.frankerfacez.com/emote/9/2",
+            ),
+        ] {
+            assert_eq!(still_url(&animated).as_deref(), Some(still));
+        }
+        assert_eq!(still_url("https://cdn.frankerfacez.com/emote/9/2"), None);
+    }
+
+    #[test]
+    fn ffz_supporter_sets_are_merged_per_login() {
+        let body: Value = sonic_rs::from_str(
+            r#"{"default_sets":[1],"users":{"2":["ann"],"3":["ann","bo"]},"sets":{
+                "2":{"emoticons":[{"name":"a","urls":{"2":"u/2"}}]},
+                "3":{"emoticons":[{"name":"b","urls":{"2":"u/3"}}]}}}"#,
+        )
+        .expect("the fixture is JSON");
+        let supporters = parse_ffz_supporters(&body);
+        assert_eq!(supporters["ann"].len(), 2);
+        assert!(supporters["bo"].contains_key("b"));
+        assert!(parse_ffz_global(&body).is_empty());
+    }
+
+    #[test]
+    fn an_ffz_animation_is_read_from_its_url_object() {
+        let list: Value = sonic_rs::from_str(
+            r#"[{"name":"wave","urls":{"2":"https://cdn.frankerfacez.com/emote/9/2"},
+                "animated":{"2":"https://cdn.frankerfacez.com/emote/9/animated/2"}}]"#,
+        )
+        .expect("the fixture is JSON");
+        let emote = &parse_ffz_list(&list)["wave"];
+        assert!(emote.animated);
+        assert_eq!(emote.url, "https://cdn.frankerfacez.com/emote/9/animated/2");
+    }
+
     fn text_of(segments: &[ChatSegment]) -> String {
         segments
             .iter()
             .map(|segment| match segment {
                 ChatSegment::Text(text) => text.clone(),
-                ChatSegment::Emote { code, .. } => code.clone(),
+                ChatSegment::Emote { picture, .. } | ChatSegment::Cheer { picture, .. } => {
+                    picture.code.clone()
+                }
+                ChatSegment::Modifier { code, .. } => code.clone(),
                 ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
                 ChatSegment::Link { host } => host.clone(),
             })
@@ -1246,7 +1364,7 @@ mod tests {
         assert_eq!(text_of(&early), text);
         // After: the image segment carries the code for fallback/tips.
         let mut images = HashMap::new();
-        images.insert(twitch_image_url("25"), 42u128);
+        images.insert(twitch_image_url("25"), cached(42));
         let late = build_segments(
             text,
             &ranges,
@@ -1259,7 +1377,7 @@ mod tests {
         );
         assert!(matches!(
             &late[1],
-            ChatSegment::Emote { image: 42, code, .. } if code == "Kappa"
+            ChatSegment::Emote { picture, .. } if picture.image == 42 && picture.code == "Kappa"
         ));
     }
 
@@ -1399,7 +1517,7 @@ mod tests {
         .expect("json");
         let (code, def) = parse_seven_tv_v4_item(&animated).expect("animated item");
         assert_eq!(code, "wide");
-        assert_eq!(def.url, "https://cdn.7tv.app/emote/E1/2x_static.webp");
+        assert_eq!(def.url, "https://cdn.7tv.app/emote/E1/2x.webp");
         assert!(def.animated);
         assert!(def.zero_width);
 
@@ -1492,9 +1610,9 @@ mod tests {
         zw.zero_width = true;
         room.seven_tv_channel.insert("zw".to_owned(), zw);
         room.rebuild();
-        let images: HashMap<String, u128> = [
-            ("https://cdn/wide.webp".to_owned(), 1u128),
-            ("https://cdn/zw.webp".to_owned(), 2u128),
+        let images: HashMap<String, CachedImage> = [
+            ("https://cdn/wide.webp".to_owned(), cached(1)),
+            ("https://cdn/zw.webp".to_owned(), cached(2)),
         ]
         .into_iter()
         .collect();
@@ -1508,25 +1626,16 @@ mod tests {
             None,
             true,
         );
+        // Kept in the order typed, the zero-width one only marked.
         assert!(matches!(
             &segments[0],
-            ChatSegment::Emote {
-                image: 1,
-                zero_width: false,
-                ..
-            }
+            ChatSegment::Emote { picture, zero_width: false } if picture.image == 1
         ));
-        // The zero-width emote is adjacent to its base emote (the space
-        // between them was consumed), flagged for overlay by the renderer.
         assert!(matches!(
-            &segments[1],
-            ChatSegment::Emote {
-                image: 2,
-                zero_width: true,
-                ..
-            }
+            &segments[2],
+            ChatSegment::Emote { picture, zero_width: true } if picture.image == 2
         ));
-        assert_eq!(text_of(&segments), "widezw done");
+        assert_eq!(text_of(&segments), "wide zw done");
         // Off means no third-party segments at all (Twitch ranges unaffected).
         let off = build_segments(
             "wide zw done",
@@ -1569,10 +1678,11 @@ mod tests {
         room.ffz_channel.insert("ffzW".to_owned(), grow);
         room.rebuild();
 
-        // Hidden modifiers apply even without their own image downloaded,
-        // consume the separating whitespace, and emit no extra segment.
-        let mut images: HashMap<String, u128> = HashMap::new();
-        images.insert("https://cdn/cat.webp".to_owned(), 1);
+        // Modifiers are reported as typed, with their flags, whether or not
+        // their own picture has landed.
+        let mut images: HashMap<String, CachedImage> = HashMap::new();
+        images.insert("https://cdn/cat.webp".to_owned(), cached(1));
+        images.insert("https://cdn/ffzx.webp".to_owned(), cached(2));
         let segments = build_segments(
             "Cat ffzX ffzY ffzW",
             &[],
@@ -1583,41 +1693,27 @@ mod tests {
             None,
             true,
         );
-        assert_eq!(segments.len(), 1);
-        match &segments[0] {
-            ChatSegment::Emote {
-                image,
-                effects,
-                zero_width: false,
-                ..
-            } => {
-                assert_eq!(*image, 1);
-                assert_eq!(*effects, 2 | 4 | 8);
-            }
-            other => panic!("expected one effected emote, got {other:?}"),
-        }
-
-        // A modifier with no target emote renders as an ordinary emote.
-        images.insert("https://cdn/ffzx.webp".to_owned(), 2);
-        let standalone = build_segments(
-            "ffzX",
-            &[],
-            None,
-            &images,
-            &room,
-            &GlobalEmotes::default(),
-            None,
-            true,
+        let modifiers: Vec<(&str, u32, Option<u128>)> = segments
+            .iter()
+            .filter_map(|segment| match segment {
+                ChatSegment::Modifier {
+                    code,
+                    effects,
+                    picture,
+                    ..
+                } => Some((
+                    code.as_str(),
+                    *effects,
+                    picture.as_ref().map(|picture| picture.image),
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            modifiers,
+            [("ffzX", 3, Some(2)), ("ffzY", 5, None), ("ffzW", 9, None)]
         );
-        assert!(matches!(
-            &standalone[0],
-            ChatSegment::Emote {
-                image: 2,
-                zero_width: false,
-                effects: 0,
-                ..
-            }
-        ));
+        assert_eq!(text_of(&segments), "Cat ffzX ffzY ffzW");
     }
 
     #[test]
@@ -1741,10 +1837,7 @@ mod tests {
             "https://cdn.betterttv.net/emote/e1/2x.webp"
         );
         let spin = parsed.get("spin").expect("spin");
-        assert_eq!(
-            spin.url,
-            "https://cdn.betterttv.net/emote/e2/static/2x.webp"
-        );
+        assert_eq!(spin.url, "https://cdn.betterttv.net/emote/e2/2x.webp");
         assert!(spin.zero_width);
 
         // Real FFZ shapes (2026-12-15): `emoticons`, not `emotes`; global is

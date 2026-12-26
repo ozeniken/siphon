@@ -68,9 +68,9 @@ let
 
     cargoVendorDir = cargoLib.vendorDeps;
     # `video` is the UI's decode path, on for this derivation (and the
-    # clippy check on the same artifacts) and off everywhere else: the
-    # Windows build has no FFmpeg yet, and a plain `cargo` build on a box
-    # without the headers compiles the stub instead of failing.
+    # clippy check on the same artifacts), as in `windows.nix`. A plain
+    # `cargo` build leaves it off, so a box without the headers compiles the
+    # stub instead of failing.
     cargoExtraArgs = "--locked --features siphon-ui/video";
 
     env = {

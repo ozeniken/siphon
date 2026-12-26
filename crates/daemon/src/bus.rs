@@ -163,7 +163,6 @@ enum Key {
     Downloader,
     Error,
     Update,
-    PointsBalance,
     ChatMessage(u64, String),
     ChatPin(u64),
     ChatPrediction(u64),
@@ -189,7 +188,6 @@ impl Key {
             Update::Downloader(_) => Some(Self::Downloader),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
-            Update::PointsBalance(_) => Some(Self::PointsBalance),
             Update::ChatMessage(message) => {
                 Some(Self::ChatMessage(message.channel, message.id.clone()))
             }
@@ -267,6 +265,7 @@ mod tests {
             channel: 7,
             id: id.to_owned(),
             sender: ChatUserView {
+                seven_tv: None,
                 id: 1,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
@@ -310,6 +309,7 @@ mod tests {
             room_state: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            points_icon: None,
         });
         bus.publish(Update::ChatNotice {
             channel: 7,

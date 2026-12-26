@@ -206,7 +206,7 @@ fn live_yugi2x_chat_flows() {
                 .join(APP_ID)
                 .join("emotes")
                 .join("sets")
-                .join(format!("7tv4-{YUGI2X}.json"));
+                .join(format!("7tv5-{YUGI2X}.json"));
             let set_codes: HashSet<String> = std::fs::read(&set_path)
                 .ok()
                 .and_then(|bytes| sonic_rs::from_slice::<sonic_rs::Value>(&bytes).ok())
@@ -225,13 +225,14 @@ fn live_yugi2x_chat_flows() {
             for message in by_id.values() {
                 for segment in &message.segments {
                     if let ChatSegment::Emote {
-                        code, zero_width: zw, ..
+                        picture,
+                        zero_width: zw,
                     } = segment
                     {
                         any_emote = true;
                         zero_width |= *zw;
-                        if set_codes.contains(code) {
-                            seven_tv_hits.insert(code.clone());
+                        if set_codes.contains(&picture.code) {
+                            seven_tv_hits.insert(picture.code.clone());
                         }
                     }
                 }

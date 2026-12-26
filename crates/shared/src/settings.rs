@@ -341,12 +341,16 @@ impl Default for Connection {
 pub struct ChatClientPrefs {
     /// Show a timestamp on each chat message.
     pub show_timestamps: bool,
+    pub seven_tv_badges: bool,
+    pub seven_tv_paints: bool,
 }
 
 impl Default for ChatClientPrefs {
     fn default() -> Self {
         Self {
             show_timestamps: true,
+            seven_tv_badges: true,
+            seven_tv_paints: true,
         }
     }
 }

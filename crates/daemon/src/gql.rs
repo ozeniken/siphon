@@ -135,6 +135,7 @@ pub struct ChannelDetail {
     pub points_due: bool,
     pub points_credited: bool,
     pub points_claim: bool,
+    pub points_balance: Option<u64>,
 }
 
 /// The game a broadcast is categorized under.
@@ -204,13 +205,15 @@ impl ChannelDetail {
             points: (self.points_streak.is_some()
                 || self.points_due
                 || self.points_credited
-                || self.points_claim)
-                .then_some(siphon_shared::riffle::PointsChannelView {
-                    streak_value: self.points_streak,
-                    due: self.points_due,
-                    credited: self.points_credited,
-                    claim_available: self.points_claim,
-                }),
+                || self.points_claim
+                || self.points_balance.is_some())
+            .then_some(siphon_shared::riffle::PointsChannelView {
+                streak_value: self.points_streak,
+                due: self.points_due,
+                credited: self.points_credited,
+                claim_available: self.points_claim,
+                balance: self.points_balance,
+            }),
         }
     }
 }
@@ -491,10 +494,17 @@ impl GqlUser {
                 points_due: false,
                 points_credited: false,
                 points_claim: false,
+                points_balance: None,
             }),
             None,
         )
     }
+}
+
+/// One signed-out query as the web client.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+pub async fn post_anonymous(client: &Client, body: &[u8]) -> Result<Vec<u8>, GqlError> {
+    post(client, DEFAULT_CLIENT_ID, body).await
 }
 
 fn configured_client_id(configured: Option<&str>) -> &str {

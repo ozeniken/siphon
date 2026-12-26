@@ -27,6 +27,7 @@ mod avatar;
 mod chain;
 mod css;
 mod decode;
+mod emote;
 mod format;
 mod gpu;
 mod hdr;

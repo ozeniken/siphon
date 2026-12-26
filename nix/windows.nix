@@ -1,6 +1,7 @@
 # The Windows payload: `siphon.exe`, `siphon-daemon.exe` and the release PDBs
 # -- cross-built on Linux with clang-cl and lld-link. libplacebo's archive is
-# linked into the UI, so the payload is two files and there is no DLL.
+# linked into the UI; the only DLLs beside the two executables are FFmpeg's,
+# which the LGPL build has to stay (`notes/video-decode.md`).
 #
 # Three derivations, so that editing one crate does not redo the others:
 #
@@ -53,7 +54,8 @@ let
     # either. The dependency set is identical, only the members' version lines
     # are rewritten (see `depsSrc` in flake.nix).
     cargoVendorDir = cargoLib.vendorDeps;
-    cargoExtraArgs = "--locked --target x86_64-pc-windows-msvc";
+    # `video` is the UI's decode path; `msvc.env` points it at FFmpeg.
+    cargoExtraArgs = "--locked --target x86_64-pc-windows-msvc --features siphon-ui/video";
 
     nativeBuildInputs = msvc.nativeBuildInputs ++ [
       # `stylo`'s build script regenerates its property tables with Python; the
@@ -118,6 +120,7 @@ let
     {
       name,
       exe,
+      postInstall ? "",
     }:
     cargoLib.mkBin {
       inherit commonArgs deps;
@@ -126,12 +129,17 @@ let
       env = {
         SIPHON_COMMIT = commit;
       };
-      installPhaseCommand = installExe exe;
+      installPhaseCommand = installExe exe + postInstall;
     };
 
   ui = mkBin {
     name = "ui";
     exe = "siphon.exe";
+    # The three libraries `siphon.exe` imports; they import nothing else from
+    # the FFmpeg build.
+    postInstall = ''
+      cp ${sources.ffmpegWindows}/bin/{avcodec,avutil,swresample}-*.dll $out/bin/
+    '';
   };
 
   daemon = mkBin {

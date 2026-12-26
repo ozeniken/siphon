@@ -84,9 +84,13 @@ pub fn renderer(
         Rc::new(Placebo::import(gpu).map_err(|error| gpu_error(format!("libplacebo: {error}")))?);
     let chain = Chain::new(gpu, &placebo, surface, &gpu_surface, width, height, display)
         .map_err(|error| gpu_error(format!("{error}")))?;
-    let inner = graphics
+    let size = target.size;
+    let mut inner = graphics
         .renderer_supplied(target, vec![ui.clone()])
         .map_err(AppError::from)?;
+    // Outlined text (a painted name) and icons are drawn by this, and are
+    // silently blank without it.
+    zgui_render_vector_vello::attach(&mut inner, size);
     let renderer = UiRenderer::new(
         inner,
         chain,

@@ -17,6 +17,7 @@ use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::EmotePicture;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
@@ -26,6 +27,11 @@ use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
+use siphon_shared::riffle::protocol::BTTV_EFFECT_ZERO_SPACE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_APPEAR;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_BOUNCE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
@@ -34,9 +40,12 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_GREYSCALE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_GROW_X;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_HYPER_RED;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_JAM;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_LEAVE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_RAINBOW;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
+use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
 use siphon_shared::settings::PreferredQuality;
@@ -60,6 +69,8 @@ use crate::css::SHEET;
 use crate::css::THEME_CSS;
 use crate::decode::AudioTap;
 use crate::decode::align;
+use crate::emote::Piece;
+use crate::emote::compose;
 use crate::format::format_ago;
 use crate::format::format_bytes;
 use crate::format::format_count;
@@ -128,6 +139,12 @@ struct CatchUp {
     current_speed: f32,
     last_decision: Option<std::time::Instant>,
     samples: std::collections::VecDeque<(std::time::Instant, f64)>,
+    /// The streaming target in seconds behind the newest media.
+    floor: f64,
+    /// The player's underrun count when last seen.
+    underruns: Option<u64>,
+    /// When the floor last moved.
+    floor_moved: Option<std::time::Instant>,
 }
 
 // The prototype's 0.5 s target assumes a continuously available edge.
@@ -135,6 +152,16 @@ struct CatchUp {
 // the newest segment would run past its end and wait for the next listing;
 // 1.5 s keeps at least ~0.5 s of available media at the bottom of the step.
 const CATCH_UP_TARGET_REMAINING: f64 = 1.5;
+// Media past the listed edge means segments are arriving as they download,
+// without the steps: catch-up then plays as close behind the newest of it as
+// it can. The floor starts low and rises each time the audio runs dry.
+const CATCH_UP_FLOOR_START: f64 = 0.15;
+const CATCH_UP_FLOOR_STEP: f64 = 0.1;
+const CATCH_UP_FLOOR_MAX: f64 = 1.5;
+/// A floor raised by a network hiccup comes back down after this long without
+/// another.
+const CATCH_UP_FLOOR_DECAY: Duration = Duration::from_secs(20);
+const CATCH_UP_STREAMING_RESPONSE_K: f64 = 0.3;
 const CATCH_UP_MIN_SPEED: f32 = 0.9;
 const CATCH_UP_MAX_SPEED: f32 = 2.0;
 const CATCH_UP_DEADZONE_OUTER: f64 = 0.03;
@@ -151,6 +178,9 @@ impl Default for CatchUp {
             current_speed: 1.0,
             last_decision: None,
             samples: std::collections::VecDeque::new(),
+            floor: CATCH_UP_FLOOR_START,
+            underruns: None,
+            floor_moved: None,
         }
     }
 }
@@ -163,7 +193,26 @@ impl CatchUp {
             self.correction_active = true;
             self.last_decision = None;
             self.samples.clear();
+            self.underruns = None;
         }
+    }
+
+    /// Moves the streaming floor by whether the audio ran dry since the last
+    /// look, and returns it.
+    fn floor(&mut self, now: std::time::Instant, underruns: u64) -> f64 {
+        let moved = *self.floor_moved.get_or_insert(now);
+        if self.underruns.is_some_and(|seen| underruns > seen) {
+            // One raise per dry spell, however many callbacks it spans.
+            if now.saturating_duration_since(moved) >= CATCH_UP_SAMPLE_WINDOW {
+                self.floor = (self.floor + CATCH_UP_FLOOR_STEP).min(CATCH_UP_FLOOR_MAX);
+                self.floor_moved = Some(now);
+            }
+        } else if now.saturating_duration_since(moved) >= CATCH_UP_FLOOR_DECAY {
+            self.floor = (self.floor - CATCH_UP_FLOOR_STEP / 2.0).max(CATCH_UP_FLOOR_START);
+            self.floor_moved = Some(now);
+        }
+        self.underruns = Some(underruns);
+        self.floor
     }
 
     /// Disables the servo; returns `true` when the caller must send 1.0x.
@@ -179,10 +228,21 @@ impl CatchUp {
 
     /// One observation of remaining seconds to the live edge. Returns the
     /// new speed when it changed by more than the prototype's 0.01 step.
-    fn update(&mut self, now: std::time::Instant, remaining: f64) -> Option<f32> {
+    fn update(
+        &mut self,
+        now: std::time::Instant,
+        remaining: f64,
+        streaming: bool,
+        underruns: u64,
+    ) -> Option<f32> {
         if !self.enabled {
             return None;
         }
+        let (target, response) = if streaming {
+            (self.floor(now, underruns), CATCH_UP_STREAMING_RESPONSE_K)
+        } else {
+            (CATCH_UP_TARGET_REMAINING, CATCH_UP_RESPONSE_K)
+        };
         self.samples.push_back((now, remaining));
         while self
             .samples
@@ -202,7 +262,7 @@ impl CatchUp {
         } else {
             self.samples.iter().map(|(_, value)| *value).sum::<f64>() / self.samples.len() as f64
         };
-        let error = average - CATCH_UP_TARGET_REMAINING;
+        let error = average - target;
         let abs_error = error.abs();
         let speed = if self.correction_active {
             if abs_error <= CATCH_UP_DEADZONE_INNER {
@@ -213,12 +273,12 @@ impl CatchUp {
                 }
                 return None;
             }
-            (CATCH_UP_RESPONSE_K * error)
+            (response * error)
                 .exp()
                 .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
         } else if abs_error >= CATCH_UP_DEADZONE_OUTER {
             self.correction_active = true;
-            (CATCH_UP_RESPONSE_K * error)
+            (response * error)
                 .exp()
                 .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
         } else {
@@ -405,7 +465,7 @@ fn watch_tick(
         let opened = {
             let mut cell = device.borrow_mut();
             if cell.is_none()
-                && let Ok(opened) = crate::decode::HwDevice::open_vaapi()
+                && let Ok(opened) = crate::decode::HwDevice::open()
             {
                 *cell = Some(Arc::new(opened));
             }
@@ -521,12 +581,21 @@ fn watch_tick(
         && let Some((key, started)) = state.started.get_untracked()
         && key == anchor_key
     {
-        let target = match current.pending_seek.take() {
-            Some(PendingSeek::Precise(target)) => target,
-            _ => started.start_pts_ms,
-        };
-        if let Some(player) = current.players.get(&anchor_key) {
-            player.seek(target, started.start_pts_ms);
+        // A start past the target answers an earlier seek, unless the daemon
+        // says it had to clamp.
+        let earlier_answer = matches!(
+            current.pending_seek,
+            Some(PendingSeek::Precise(target))
+                if !started.trimmed && started.start_pts_ms > target
+        );
+        if !earlier_answer {
+            let target = match current.pending_seek.take() {
+                Some(PendingSeek::Precise(target)) => target,
+                _ => started.start_pts_ms,
+            };
+            if let Some(player) = current.players.get(&anchor_key) {
+                player.seek(target, started.start_pts_ms);
+            }
         }
     }
 
@@ -558,8 +627,14 @@ fn watch_tick(
             // media and runs the ring dry.
             let edge_now = current.live_edge.map(|(edge, _)| edge);
             if let (Some(edge_ms), Some(position_ms)) = (edge_now, player.last_put_pts()) {
-                let remaining = (edge_ms as f64 - position_ms as f64) / 1000.0;
-                if let Some(speed) = current.catch_up.update(catch_now, remaining) {
+                let newest_ms = player.newest_pts().unwrap_or(0);
+                let remaining = (edge_ms.max(newest_ms) as f64 - position_ms as f64) / 1000.0;
+                if let Some(speed) = current.catch_up.update(
+                    catch_now,
+                    remaining,
+                    newest_ms > edge_ms,
+                    player.stats().underruns,
+                ) {
                     player.set_speed(speed);
                     wall.catch_up_speed.set(speed);
                     tracing::debug!(
@@ -746,12 +821,12 @@ struct ChatReplyDraft {
     reason = "four independent row facts; each already travels in the key"
 )]
 struct ChatRowItem {
-    key: (String, u64, bool, bool, bool, bool),
+    key: (String, u64, bool, bool, &'static str, bool),
     msg: ChatMessageView,
     has_thread: bool,
     can_pin: bool,
     is_pinned: bool,
-    highlight: bool,
+    highlight: &'static str,
 }
 
 #[derive(Clone)]
@@ -1321,7 +1396,8 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
 
     let window = {
         let (gpu, dmabuf) = crate::gpu::create()?;
-        if !dmabuf.supported() {
+        // VA-API frames arrive as dmabufs; Windows imports D3D12 textures.
+        if cfg!(target_os = "linux") && !dmabuf.supported() {
             // The window still works; only decoded video cannot reach it.
             // The player reports the same pair again, with the remedy, when
             // a lane is actually opened.
@@ -1625,7 +1701,7 @@ fn App(
             let device = {
                 let mut cell = watch_device.borrow_mut();
                 if cell.is_none() {
-                    match crate::decode::HwDevice::open_vaapi() {
+                    match crate::decode::HwDevice::open() {
                         Ok(opened) => *cell = Some(Arc::new(opened)),
                         Err(failure) => {
                             watch_status.set(format!("{failure}"));
@@ -1730,7 +1806,12 @@ fn App(
             if let Some(current) = guard.as_mut()
                 && let Some(key) = current.anchor.clone()
             {
+                // The last seek's answer must not be taken for this one's.
+                state.started.set(None);
                 current.pending_seek = Some(PendingSeek::LiveEdge);
+                if let Some(player) = current.players.get(&key) {
+                    player.seek_sent(None);
+                }
                 intents.send(Request::StreamSeek {
                     key,
                     target: PlaybackPosition::Live,
@@ -1753,7 +1834,11 @@ fn App(
             let basis = current
                 .players
                 .get(&key)
-                .and_then(crate::decode::Player::position)
+                .and_then(|player| {
+                    player
+                        .position()
+                        .or_else(|| player.last_put_pts().and_then(|ms| i64::try_from(ms).ok()))
+                })
                 .or_else(|| {
                     state
                         .lanes
@@ -1765,7 +1850,11 @@ fn App(
                         })
                 });
             let target = u64::try_from((basis.unwrap_or(0) + delta).max(0)).unwrap_or(0);
+            state.started.set(None);
             current.pending_seek = Some(PendingSeek::Precise(target));
+            if let Some(player) = current.players.get(&key) {
+                player.seek_sent(Some(target));
+            }
             intents.send(Request::StreamSeek {
                 key,
                 target: PlaybackPosition::Absolute { pts_ms: target },
@@ -2169,6 +2258,8 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                     class = "seg-btn",
                     class:on = move || mode.get() == Mode::Manage,
                     tabindex = Focus::Sequential,
+                    a11y:role = Role::Tab,
+                    a11y:label = "Manage",
                     on:pointer_down = no_drag,
                     on:click = move |_| mode.set(Mode::Manage)
                 ) {"Manage"}
@@ -2176,6 +2267,8 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                     class = "seg-btn",
                     class:on = move || mode.get() == Mode::Watch,
                     tabindex = Focus::Sequential,
+                    a11y:role = Role::Tab,
+                    a11y:label = "Watch",
                     on:pointer_down = no_drag,
                     on:click = move |_| mode.set(Mode::Watch)
                 ) {"Watch"}
@@ -2257,6 +2350,47 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                 }
             }
         }
+    }
+}
+
+/// Keeps its scroll area at the newest line, until the reader scrolls up; back
+/// at the bottom, or in another room, it follows again.
+fn follow_newest(room: Signal<Option<ChatRoomView>, LocalStorage>) -> impl IntoView {
+    /// How far off the end still counts as at it, in device pixels.
+    const SLACK: f32 = 40.0;
+    let context = ScrollAreaContext::current();
+    let effect = RenderEffect::new(move |previous: Option<(Option<u64>, f32, bool)>| {
+        let channel = room.with(|room| room.as_ref().map(|room| room.channel));
+        let Some(context) = context else {
+            return (channel, 0.0, true);
+        };
+        let position = context.position();
+        let end = (position.content_size.height.0 - position.scrollport.height.0).max(0.0);
+        let offset = position.offset.y.0;
+        let (last_channel, last_end, followed) = previous.unwrap_or((None, 0.0, true));
+        // A scroll leaves the end where it was; new lines move it.
+        let moved = (end - last_end).abs() > 0.5;
+        let following = if channel != last_channel {
+            true
+        } else if moved {
+            followed
+        } else {
+            offset >= end - SLACK
+        };
+        if following && (moved || channel != last_channel) && offset < end {
+            context.viewport().scroll_to(
+                ScrollTarget::Offset(zgui::geom::Point::new(
+                    position.offset.x,
+                    zgui::geom::DevicePx(end),
+                )),
+                ScrollBehavior::Instant,
+            );
+        }
+        (channel, end, following)
+    });
+    let _effect = StoredValue::new_local(effect);
+    view! {
+        box(a11y:hidden = true)
     }
 }
 
@@ -2529,7 +2663,6 @@ fn ChannelRow(
             .filter(|title| !title.is_empty())
             .unwrap_or_else(|| "No title".to_owned())
     });
-    let points_balance = state.points_balance;
     let meta = Signal::derive_local(move || {
         if let Some(error) = error.get() {
             return error;
@@ -2546,8 +2679,8 @@ fn ChannelRow(
                 if let Some(viewers) = c.viewers {
                     parts.push(format!("{} viewers", format_count(viewers)));
                 }
-                if let Some(balance) = points_balance.get() {
-                    parts.push(format!("◆ {} pts", format_balance(balance)));
+                if let Some(balance) = c.points.and_then(|points| points.balance) {
+                    parts.push(format!("{} pts", format_balance(balance)));
                 }
                 if let Some(points) = c.points
                     && let Some(streak) = points.streak_value
@@ -2713,6 +2846,7 @@ fn ChannelRow(
                         control(
                             class = "watch-row-btn",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
                             a11y:label = move || format!("Watch {}", display_name.get()),
                             on:click = move |_| start_watch.run(id)
                         ) {
@@ -2727,6 +2861,7 @@ fn ChannelRow(
                     control(
                         class = "row-remove-btn",
                         tabindex = Focus::Sequential,
+                        a11y:role = Role::Button,
                         a11y:label = move || format!("Remove {}", display_name.get()),
                         on:click = remove_click
                     ) {
@@ -3320,6 +3455,22 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             });
         },
     );
+    let seven_tv_badges = Binding::controlled(
+        Signal::derive_local(move || settings.with(|settings| settings.chat.seven_tv_badges)),
+        move |on: bool| {
+            crate::settings::update(settings, |settings| {
+                settings.chat.seven_tv_badges = on;
+            });
+        },
+    );
+    let seven_tv_paints = Binding::controlled(
+        Signal::derive_local(move || settings.with(|settings| settings.chat.seven_tv_paints)),
+        move |on: bool| {
+            crate::settings::update(settings, |settings| {
+                settings.chat.seven_tv_paints = on;
+            });
+        },
+    );
     let auth = state.auth;
     let avatars = state.avatars;
     let account = Signal::derive_local(move || {
@@ -3510,6 +3661,20 @@ fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                                 text(class = "s-sub") {"Resolve 7TV, BTTV and FFZ codes in chat."}
                             }
                             Switch(checked = third_party_emotes)
+                        }
+                        row(class = "setting-row") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"7TV badges"}
+                                text(class = "s-sub") {"Show the badge a chatter wears on 7TV."}
+                            }
+                            Switch(checked = seven_tv_badges)
+                        }
+                        row(class = "setting-row") {
+                            column(class = "s-label") {
+                                text(class = "s-label__name") {"7TV name paints"}
+                                text(class = "s-sub") {"Paint names as their owners chose on 7TV."}
+                            }
+                            Switch(checked = seven_tv_paints)
                         }
                         row(class = "setting-row last") {
                             column(class = "s-label") {
@@ -3821,7 +3986,6 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             .filter(|id| members.contains(id))
             .or_else(|| members.first().copied())
     });
-    let points_balance = state.points_balance;
     let active_points = Signal::derive_local(move || {
         let id = active_chat.get()?;
         channels
@@ -3832,10 +3996,14 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
     let active_streak =
         Signal::derive_local(move || active_points.get().and_then(|points| points.streak_value));
-    let balance_label = Signal::derive_local(move || {
-        points_balance
-            .get()
-            .map(|balance| format!("◆ {}", format_balance(balance)))
+    let balance =
+        Signal::derive_local(move || active_points.get().and_then(|points| points.balance));
+    let balance_label = Signal::derive_local(move || balance.get().map(format_balance));
+    let images = state.emote_images;
+    let room = active_room_signal(state.chat_rooms, active_chat);
+    let points_icon = Signal::derive_local(move || {
+        let id = room.get()?.points_icon?;
+        images.with(|map| map.get(&id).cloned())
     });
     let claimable = Signal::derive_local(move || {
         if !state.config.with(|config| config.watchpoints_active) {
@@ -4143,17 +4311,22 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         control(
                             class = "btn",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Stop",
                             on:click = move |_| stop_player.run(())
                         ) {"Stop"}
                         control(
                             class = "btn",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Go live",
                             on:click = move |_| seek_live.run(())
                         ) {"Go live"}
                         control(
                             class = "btn",
                             class:on = move || catch_up_state.get(),
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
                             a11y:label = "Catch up to live edge",
                             on:click = toggle_catch_up
                         ) {
@@ -4166,11 +4339,15 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         control(
                             class = "btn-ghost-dark",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Back 30 seconds",
                             on:click = move |_| seek_rel.run(-30_000)
                         ) {"-30s"}
                         control(
                             class = "btn-ghost-dark",
                             tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = "Forward 30 seconds",
                             on:click = move |_| seek_rel.run(30_000)
                         ) {"+30s"}
                         text(class = "watch-status") {{move || watch_status.get()}}
@@ -4271,16 +4448,21 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         }
                     }
                     row(class = "points-bar") {
-                        if move || points_balance.get().is_none() {
+                        if move || balance.get().is_none() {
                             text(class = "pb-guest") {"Points are not tracked yet."}
                         }
-                        if move || points_balance.get().is_some() {
+                        if move || balance.get().is_some() {
+                            image(
+                                class = "pb-icon",
+                                class:hidden = move || points_icon.get().is_none(),
+                                src = move || points_icon.get()
+                            )
                             text(class = "pb-balance") {{move || balance_label.get().unwrap_or_default()}}
                         }
                         if move || active_streak.get().is_some() {
                             text(class = "pb-streak") {{move || format!("🔥 {}", active_streak.get().unwrap_or_default())}}
                         }
-                        if move || points_balance.get().is_some() {
+                        if move || balance.get().is_some() {
                             text(class = "pb-earning") {
                                 {move || if active_points.get().is_some_and(|points| points.credited) { "Earning" } else { "Not earning" }}
                             }
@@ -4916,6 +5098,14 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     };
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    for badge in &msg.sender.badges {
+        mix(&badge.image.unwrap_or(0).to_le_bytes());
+    }
+    if let Some(style) = &msg.sender.seven_tv {
+        mix(&style.badge.unwrap_or(0).to_le_bytes());
+        mix(style.paint.as_deref().unwrap_or_default().as_bytes());
+        mix(&style.image.unwrap_or(0).to_le_bytes());
+    }
     for segment in &msg.segments {
         match segment {
             ChatSegment::Text(text) => {
@@ -4923,17 +5113,33 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                 mix(text.as_bytes());
             }
             ChatSegment::Emote {
-                image,
-                code,
+                picture,
                 zero_width,
-                effects,
-                ..
             } => {
                 mix(b"e");
-                mix(&image.to_le_bytes());
+                mix(&picture.image.to_le_bytes());
+                mix(picture.code.as_bytes());
+                mix(&[u8::from(*zero_width)]);
+            }
+            ChatSegment::Modifier {
+                code,
+                effects,
+                picture,
+                before,
+            } => {
+                mix(b"x");
+                mix(&[u8::from(*before)]);
                 mix(code.as_bytes());
                 mix(&effects.to_le_bytes());
-                mix(&[u8::from(*zero_width)]);
+                mix(&picture
+                    .as_ref()
+                    .map_or(0, |picture| picture.image)
+                    .to_le_bytes());
+            }
+            ChatSegment::Cheer { picture, bits } => {
+                mix(b"c");
+                mix(&picture.image.to_le_bytes());
+                mix(&bits.to_le_bytes());
             }
             ChatSegment::Mention { login, .. } => {
                 mix(b"m");
@@ -4966,12 +5172,6 @@ fn badge_chip(set: &str) -> Option<&'static str> {
     }
 }
 
-/// `HH:MM` (UTC) for a ms-epoch timestamp.
-fn fmt_clock(ms: i64) -> String {
-    let secs = ms.div_euclid(1000).rem_euclid(86_400);
-    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
-}
-
 /// Truncates to `n` chars with an ellipsis.
 fn truncate(text: &str, n: usize) -> String {
     if text.chars().count() <= n {
@@ -4980,6 +5180,32 @@ fn truncate(text: &str, n: usize) -> String {
         let mut out: String = text.chars().take(n).collect();
         out.push('…');
         out
+    }
+}
+
+/// The class that marks a row out, or none.
+fn highlight_class(msg: &ChatMessageView, account_login: Option<&str>) -> &'static str {
+    let mentioned = account_login.is_some_and(|login| {
+        !login.is_empty()
+            && !msg.sender.login.eq_ignore_ascii_case(login)
+            && (msg
+                .text
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .any(|word| word.eq_ignore_ascii_case(login))
+                || msg
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| reply.sender_login.eq_ignore_ascii_case(login)))
+    });
+    if mentioned {
+        return "hl-mention";
+    }
+    match msg.kind {
+        ChatKind::Announcement { .. } => "hl-announcement",
+        ChatKind::Notice(_) if msg.sender.id != 0 => "hl-event",
+        ChatKind::Redemption { .. } | ChatKind::Highlighted => "hl-points",
+        _ if msg.first_msg => "hl-first",
+        _ => "",
     }
 }
 
@@ -5005,15 +5231,7 @@ fn chat_row_items(
                             || reply.thread_root_id.as_deref() == Some(msg.id.as_str())
                     })
                 });
-            let mention = account_login.is_some_and(|login| {
-                !login.is_empty()
-                    && (msg.text.to_lowercase().contains(&format!("@{login}"))
-                        || msg
-                            .reply
-                            .as_ref()
-                            .is_some_and(|reply| reply.sender_login.eq_ignore_ascii_case(login)))
-            });
-            let highlight = mention || msg.first_msg;
+            let highlight = highlight_class(msg, account_login);
             ChatRowItem {
                 key: (
                     msg.id.clone(),
@@ -5177,6 +5395,7 @@ fn ChatDockBody(
             ChatThreadPanel(state = thread_state, view = thread_view, room = room)
             ScrollArea(class = "chat-messages") {
                 column(class = "chat-msg-list") {
+                    { follow_newest(room) }
                     if move || room.get().is_none() {
                         text(class = "chat-empty") {"Open a stream on the wall to join its chat."}
                     }
@@ -5389,7 +5608,7 @@ fn ChatPinCardBody(
             }
             if move || pinned.get().is_some_and(|pinned| pinned.ends_at_ms.is_some()) {
                 text(class = "pin-expiry") {{move || pinned.get().and_then(|pinned| pinned.ends_at_ms).map_or_else(String::new, |ends| {
-                    format!("until {}", fmt_clock(ends))
+                    format!("until {}", crate::format::clock(ends))
                 })}}
             }
         }
@@ -5522,7 +5741,16 @@ fn ChatBetForm(
 ) -> impl IntoView {
     let wall = view.wall.clone();
     let intents = Rc::clone(&view.intents);
-    let balance = state.points_balance;
+    // The points of the channel whose prediction this is.
+    let channels = state.channels;
+    let balance = Signal::derive_local(move || {
+        let id = room.get()?.channel;
+        channels
+            .get()
+            .iter()
+            .find(|row| row.with(|channel| channel.id) == id)?
+            .with(|channel| channel.points?.balance)
+    });
     let bet_amount_sig = wall.bet_amount;
     let place: Rc<dyn Fn()> = {
         let wall = wall.clone();
@@ -5858,12 +6086,21 @@ fn ChatMessageRow(
     let msg = item.msg.clone();
     let deleted = msg.deleted;
     let is_local = msg.id.starts_with("local:");
-    let kind_text = match &msg.kind {
-        ChatKind::Normal | ChatKind::Action => None,
-        ChatKind::Announcement => Some("Announcement".to_owned()),
-        ChatKind::Notice(id) => Some(id.clone()),
+    // The line above the message: what happened, in Twitch's words.
+    let (headline, accent) = match &msg.kind {
+        ChatKind::Announcement { color } => (Some("Announcement".to_owned()), Some(color.clone())),
+        ChatKind::Notice(text) => (Some(text.clone()), None),
+        _ => (None, None),
     };
+    // A notice with nothing attached is its headline alone.
+    let has_message = headline.is_none() || !msg.text.is_empty();
     let is_action = msg.kind == ChatKind::Action;
+    // A redemption reads as a sentence after the name, and takes no reply.
+    let redeemed = match &msg.kind {
+        ChatKind::Redemption { reward, cost } => Some(format!("redeemed {reward} · {cost}")),
+        _ => None,
+    };
+    let is_redemption = redeemed.is_some();
     let sender_name = msg.sender.display_name.clone();
     let sender_color = msg.sender.color.map(|color| color.to_string());
     let badges = msg.sender.badges.clone();
@@ -5871,6 +6108,34 @@ fn ChatMessageRow(
     let segments_sig = Signal::derive_local(move || segments.clone());
     let bits = msg.bits;
     let sent = msg.sent_at_ms;
+    let style = msg.sender.seven_tv.clone().unwrap_or_default();
+    let seven_tv_badge = style.badge;
+    let settings = state.settings;
+    // Plain closures: a signal made per row can be read after its row is gone.
+    let show_badges = move || settings.with(|s| s.chat.seven_tv_badges);
+    let paint_value = style.paint.clone();
+    let paint = move || {
+        settings
+            .with(|s| s.chat.seven_tv_paints)
+            .then(|| paint_value.clone())
+            .flatten()
+    };
+    let picture_id = style.image;
+    let picture = move || {
+        settings
+            .with(|s| s.chat.seven_tv_paints)
+            .then(|| picture_id.and_then(|id| images.with(|map| map.get(&id).cloned())))
+            .flatten()
+    };
+    let painted = {
+        let paint = paint.clone();
+        move || paint().is_some() || picture().is_some()
+    };
+    let shadow_value = style.shadow;
+    let shadow = {
+        let painted = painted.clone();
+        move || painted().then(|| shadow_value.clone()).flatten()
+    };
     let source_login = msg
         .source
         .as_ref()
@@ -5882,13 +6147,19 @@ fn ChatMessageRow(
             truncate(&reply.body, 64)
         )
     });
-    let chips: Vec<(usize, String)> = badges
+    // A badge draws its picture, or its text chip until that arrives.
+    let chips: Vec<(usize, Option<u128>, String)> = badges
         .iter()
-        .filter_map(|badge| badge_chip(&badge.set).map(str::to_owned))
+        .filter_map(|badge| {
+            let label = badge_chip(&badge.set);
+            (label.is_some() || badge.image.is_some())
+                .then(|| (badge.image, label.unwrap_or_default().to_owned()))
+        })
         .enumerate()
+        .map(|(index, (image, label))| (index, image, label))
         .collect();
     let reply_cond = reply_text.clone();
-    let kind_cond = kind_text.clone();
+    let headline_cond = headline.is_some();
     let source_cond = source_login.clone();
     let source_text = source_login.map_or_else(String::new, |source| format!("({source})"));
     let thread_root = msg
@@ -5937,43 +6208,60 @@ fn ChatMessageRow(
         column(
             class = "chat-msg",
             class:deleted = move || deleted,
-            class:highlight = move || item.highlight,
+            class:hl-mention = move || item.highlight == "hl-mention",
+            class:hl-announcement = move || item.highlight == "hl-announcement",
+            class:hl-event = move || item.highlight == "hl-event",
+            class:hl-points = move || item.highlight == "hl-points",
+            class:hl-first = move || item.highlight == "hl-first",
+            style:border-left-color = move || accent.clone(),
             class:action = move || is_action
         ) {
             if move || reply_cond.is_some() {
                 text(class = "chat-reply-quote") {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
             }
-            row(class = "chat-msg-line") {
+            if move || headline_cond {
+                row(class = "chat-notice") {
+                    if move || show_ts.get() && !has_message {
+                        text(class = "chat-time") {{crate::format::clock(sent)}}
+                    }
+                    text(class = "chat-notice-text") {{headline.clone().unwrap_or_default()}}
+                }
+            }
+            row(class = "chat-msg-line", class:hidden = move || !has_message) {
                 if move || show_ts.get() {
-                    text(class = "chat-time") {{fmt_clock(sent)}}
+                    text(class = "chat-time") {{crate::format::clock(sent)}}
                 }
-                if move || kind_cond.is_some() {
-                    text(class = "chat-kind") {{kind_text.as_ref().map_or_else(String::new, Clone::clone)}}
+                for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String)| chip.0 {
+                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), images = images)
                 }
-                for chip in move || chips.clone(), key = |chip: &(usize, String)| chip.0 {
-                    text(class = "chat-badge") {{chip.1.clone()}}
+                if move || seven_tv_badge.is_some() && show_badges() {
+                    ChatBadgeView(picture = seven_tv_badge, label = String::new(), images = images)
                 }
                 text(
                     class = "chat-sender",
-                    style:color = move || sender_color.clone()
+                    class:painted = painted,
+                    attr:text-fill-src = picture,
+                    style:color = move || sender_color.clone(),
+                    style:background-image = paint.clone(),
+                    style:text-shadow = shadow
                 ) {{sender_name}}
                 if move || source_cond.is_some() {
                     text(class = "chat-source") {{source_text.clone()}}
                 }
-                text(class = "chat-colon") {":"}
-                if move || deleted {
-                    text(class = "chat-deleted") {"message deleted"}
-                } else {
-                    ChatSegments(segments = segments_sig, images = images)
+                text(class = "chat-colon", class:hidden = move || is_redemption) {":"}
+                if move || is_redemption {
+                    text(class = "chat-redeemed") {{redeemed.clone().unwrap_or_default()}}
                 }
+                ChatSegments(segments = segments_sig, images = images)
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
             }
-            if move || !deleted && !is_local {
+            if move || !deleted && !is_local && has_message {
                 row(class = "chat-msg-actions") {
                     control(
                         class = "msg-action",
+                        class:hidden = move || is_redemption,
                         tabindex = Focus::Sequential,
                         a11y:label = "Reply",
                         on:click = {
@@ -6017,52 +6305,20 @@ fn ChatMessageRow(
     }
 }
 
-/// One render unit of a message body: a lone segment, or an emote stack —
-/// a base emote plus the zero-width emotes that overlay it (WideAlert and
-/// kin, which 7TV renders centered on top of the previous emote).
-#[derive(Clone)]
-enum SegmentGroup {
-    Single(ChatSegment),
-    Stack(Vec<ChatSegment>),
-}
-
-/// Groups zero-width emote segments onto the emote before them. A
-/// zero-width emote with nothing to stack on (message start, after text)
-/// stays a lone segment and renders at its natural wide size.
-fn group_segments(segments: &[ChatSegment]) -> Vec<SegmentGroup> {
-    let mut out: Vec<SegmentGroup> = Vec::new();
-    let mut stack: Option<Vec<ChatSegment>> = None;
-    for segment in segments {
-        let zero_width = matches!(
-            segment,
-            ChatSegment::Emote {
-                zero_width: true,
-                ..
-            }
-        );
-        if zero_width && let Some(stack) = stack.as_mut() {
-            stack.push(segment.clone());
-            continue;
-        }
-        if let Some(stack) = stack.take() {
-            out.push(SegmentGroup::Stack(stack));
-        }
-        if matches!(
-            segment,
-            ChatSegment::Emote {
-                zero_width: false,
-                ..
-            }
-        ) {
-            stack = Some(vec![segment.clone()]);
-        } else {
-            out.push(SegmentGroup::Single(segment.clone()));
-        }
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatBadgeView(
+    picture: Option<u128>,
+    label: String,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    let source = move || picture.and_then(|id| images.with(|map| map.get(&id).cloned()));
+    let loaded = move || picture.is_some_and(|id| images.with(|map| map.contains_key(&id)));
+    let unlabelled = label.is_empty();
+    view! {
+        image(class = "chat-badge-image", class:hidden = move || !loaded(), src = source)
+        text(class = "chat-badge", class:hidden = move || unlabelled || loaded()) {{label}}
     }
-    if let Some(stack) = stack.take() {
-        out.push(SegmentGroup::Stack(stack));
-    }
-    out
 }
 
 #[component]
@@ -6072,41 +6328,25 @@ fn ChatSegments(
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
     view! {
-        row(class = "chat-segments") {
-            for item in move || group_segments(&segments.get()).into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, SegmentGroup)| item.0 {
-                ChatSegmentGroupView(group = item.1.clone(), images = images)
+        box(class = "chat-segments") {
+            for item in move || compose(segments.get()).into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, Piece)| item.0 {
+                ChatPieceView(piece = item.1.clone(), images = images)
             }
         }
     }
 }
 
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatSegmentGroupView(
-    group: SegmentGroup,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-) -> impl IntoView {
-    view! {
-        { match group {
-            SegmentGroup::Single(segment) => view! {
-                box(class = "chat-seg") {
-                    ChatSegmentView(segment = segment, images = images)
-                }
-            },
-            SegmentGroup::Stack(segments) => view! {
-                box(class = "emote-stack") {
-                    for item in move || segments.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, ChatSegment)| item.0 {
-                        ChatStackSegmentView(segment = item.1.clone(), images = images)
-                    }
-                }
-            },
-        } }
-    }
-}
-
-/// FFZ effect transforms: horizontal/vertical flips and doubled width
-/// (`ffzX`, `ffzY`, `ffzW`) as one scale so combined modifiers compose.
+/// FFZ effect transforms: horizontal/vertical flips (`ffzX`, `ffzY`) as one
+/// scale so they compose. `ffzW` is a layout width (`emote_size`).
 fn emote_effects_transform(effects: u32) -> Option<String> {
+    // BTTV's quarter turns, outside the flips.
+    let turn = if effects & BTTV_EFFECT_ROTATE_LEFT != 0 {
+        "rotate(-90deg) "
+    } else if effects & BTTV_EFFECT_ROTATE_RIGHT != 0 {
+        "rotate(90deg) "
+    } else {
+        ""
+    };
     let mut sx = 1.0f32;
     let mut sy = 1.0f32;
     if effects & FFZ_EFFECT_FLIP_X != 0 {
@@ -6115,13 +6355,10 @@ fn emote_effects_transform(effects: u32) -> Option<String> {
     if effects & FFZ_EFFECT_FLIP_Y != 0 {
         sy = -sy;
     }
-    if effects & FFZ_EFFECT_GROW_X != 0 {
-        sx *= 2.0;
-    }
     if (sx - 1.0).abs() < f32::EPSILON && (sy - 1.0).abs() < f32::EPSILON {
-        None
+        (!turn.is_empty()).then(|| turn.trim_end().to_owned())
     } else {
-        Some(format!("scale({sx}, {sy})"))
+        Some(format!("{turn}scale({sx}, {sy})"))
     }
 }
 
@@ -6140,85 +6377,199 @@ fn emote_effects_filter(effects: u32) -> Option<String> {
     }
 }
 
-/// One emote inside a stack: the base renders in flow; zero-width ones
-/// overlay it centered (see `.emote-stack .chat-emote.zw` in css.rs).
+/// The base picture of an emote, with its effects. The wrappers are what keeps a
+/// flip, a motion and a filter from replacing one another (see css.rs).
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatStackSegmentView(
-    segment: ChatSegment,
+fn ChatEmoteView(
+    picture: EmotePicture,
+    effects: u32,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
+    let EmotePicture {
+        image,
+        code,
+        width,
+        height,
+        ..
+    } = picture;
+    let wide = effects & FFZ_EFFECT_GROW_X != 0;
+    let slide = effects & FFZ_EFFECT_SLIDE != 0;
+    let size = emote_size(width, height, effects);
+    // All `Copy`, so that every binding below can take them.
+    let px = |length: Option<f32>| length.map(|length| format!("{length}px"));
+    let width = size.map(|size| size.0);
+    let height = size.map(|size| size.1);
+    // A picture's own proportions beat an explicit width and height in ZGUI's
+    // layout, so a stretched one has to state its ratio.
+    let ratio = move || size.map(|size| format!("{} / {}", size.0, size.1));
+    // FFZ slides a 32px-wide emote once in half a second.
+    let slide_time = width.map(|width| 0.5 * width / 32.0);
+    let motion = motion_class(effects);
+    let source = move || images.with(|map| map.get(&image).cloned());
+    let missing = move || !images.with(|map| map.contains_key(&image));
     view! {
-        { match segment {
-            ChatSegment::Emote { image, code, zero_width, effects, .. } => view! {
-                box(class = "chat-seg") {
+        box(
+            class = "fx-outer",
+            class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
+            class:fx-party = move || effects & BTTV_EFFECT_PARTY != 0,
+            class:hidden = missing,
+            style:transform = move || emote_effects_transform(effects)
+        ) {
+            box(class = format!("fx-body {motion}"), style:filter = move || emote_effects_filter(effects)) {
+                if move || slide {
+                    box(class = "fx-slide", style:width = move || px(width)) {
+                        box(class = "fx-track", style:animation-duration = move || slide_time.map(|seconds| format!("{seconds}s"))) {
+                            image(class = "chat-emote fx-wide", style:width = move || px(width), style:aspect-ratio = ratio, src = source)
+                            image(class = "chat-emote fx-wide", style:width = move || px(width), style:aspect-ratio = ratio, src = source)
+                        }
+                    }
+                } else {
                     image(
                         class = "chat-emote",
-                        class:zw = move || zero_width,
-                        class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
-                        class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
-                        class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
-                        class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
-                        class:hidden = move || !images.with(|map| map.contains_key(&image)),
-                        style:transform = move || emote_effects_transform(effects),
-                        style:filter = move || emote_effects_filter(effects),
-                        src = move || images.with(|map| map.get(&image).cloned())
+                        class:fx-wide = move || wide,
+                        style:width = move || px(width),
+                        style:height = move || px(height),
+                        style:aspect-ratio = ratio,
+                        src = source
                     )
-                    text(
-                        class = "chat-emote-fallback",
-                        class:hidden = move || images.with(|map| map.contains_key(&image))
-                    ) {{code}}
                 }
-            },
-            other => view! {
-                box(class = "chat-seg") {
-                    ChatSegmentView(segment = other, images = images)
-                }
-            },
-        } }
+            }
+        }
+        text(class = "chat-emote-fallback", class:hidden = move || !missing()) {{code}}
     }
+}
+
+/// A zero-width picture, centred over the base emote. Effects leave it alone, as
+/// in FFZ.
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatOverlayView(
+    picture: EmotePicture,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    let image = picture.image;
+    let width = emote_size(picture.width, picture.height, 0).map(|(width, _)| format!("{width}px"));
+    view! {
+        image(
+            class = "chat-emote zw",
+            class:hidden = move || !images.with(|map| map.contains_key(&image)),
+            style:width = move || width.clone(),
+            src = move || images.with(|map| map.get(&image).cloned())
+        )
+    }
+}
+
+/// The one motion an emote's effects ask for. FFZ applies them in this order and
+/// a later one replaces an earlier one; a sliding emote does not also rotate.
+const fn motion_class(effects: u32) -> &'static str {
+    const fn has(effects: u32, flag: u32) -> bool {
+        effects & flag != 0
+    }
+    if has(effects, FFZ_EFFECT_BOUNCE) {
+        "fx-bounce"
+    } else if has(effects, FFZ_EFFECT_JAM) {
+        "fx-jam"
+    } else if has(effects, FFZ_EFFECT_SHAKE) {
+        "fx-shake"
+    } else if has(effects, FFZ_EFFECT_ROTATE) && !has(effects, FFZ_EFFECT_SLIDE) {
+        "fx-rotate"
+    } else if has(effects, FFZ_EFFECT_APPEAR) && has(effects, FFZ_EFFECT_LEAVE) {
+        "fx-inout"
+    } else if has(effects, FFZ_EFFECT_APPEAR) {
+        "fx-appear"
+    } else if has(effects, FFZ_EFFECT_LEAVE) {
+        "fx-leave"
+    } else {
+        ""
+    }
+}
+
+/// The height every chat emote is drawn at (`.chat-emote` in css.rs).
+const CHAT_EMOTE_HEIGHT: f32 = 26.0;
+/// The widest a stretched emote gets, as FFZ limits it.
+const CHAT_EMOTE_MAX_WIDTH: f32 = 128.0;
+/// The widest a rotating emote gets, so that turning it stays on its line.
+const CHAT_EMOTE_ROTATE_WIDTH: f32 = 30.0;
+
+/// The layout size of an emote at chat height: doubled in width for `ffzW`,
+/// shrunk when it rotates. `None` when the daemon could not measure it.
+fn emote_size(width: u16, height: u16, effects: u32) -> Option<(f32, f32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut size = (
+        CHAT_EMOTE_HEIGHT * f32::from(width) / f32::from(height),
+        CHAT_EMOTE_HEIGHT,
+    );
+    if effects & FFZ_EFFECT_GROW_X != 0 {
+        size.0 = (size.0 * 2.0).min(CHAT_EMOTE_MAX_WIDTH);
+    }
+    let turning = FFZ_EFFECT_ROTATE | BTTV_EFFECT_ROTATE_LEFT | BTTV_EFFECT_ROTATE_RIGHT;
+    if effects & turning != 0 && size.0 > CHAT_EMOTE_ROTATE_WIDTH {
+        let shrink = CHAT_EMOTE_ROTATE_WIDTH / size.0;
+        size = (CHAT_EMOTE_ROTATE_WIDTH, size.1 * shrink);
+    }
+    Some(size)
 }
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatSegmentView(
-    segment: ChatSegment,
+fn ChatPieceView(
+    piece: Piece,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
     view! {
-        { match segment {
-            ChatSegment::Text(text) => view! { box(class = "chat-seg") { text {{text}} } },
-            ChatSegment::Mention { display_name, .. } => view! {
+        { match piece {
+            Piece::Plain(segment) => view! {
                 box(class = "chat-seg") {
-                    text(class = "chat-mention") {{format!("@{display_name}")}}
+                    text(class = plain_class(&segment)) {{plain_text(&segment)}}
                 }
             },
-            ChatSegment::Link { host } => view! {
-                box(class = "chat-seg") {
-                    text(class = "chat-link") {{host}}
+            Piece::Emote { base, effects, overlays } => {
+                let stack_width = emote_size(base.width, base.height, effects)
+                    .map(|(width, _)| format!("{width}px"));
+                view! {
+                    box(
+                        class = "emote-stack",
+                        class:zero-space = move || effects & BTTV_EFFECT_ZERO_SPACE != 0,
+                        style:width = move || stack_width.clone()
+                    ) {
+                        ChatEmoteView(picture = base, effects = effects, images = images)
+                        for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
+                            ChatOverlayView(picture = item.1.clone(), images = images)
+                        }
+                    }
                 }
-            },
-            ChatSegment::Emote { image, code, zero_width, effects, .. } => view! {
-                box(class = "chat-seg") {
-                    image(
-                        class = "chat-emote",
-                        class:zw = move || zero_width,
-                        class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
-                        class:fx-rotate = move || effects & FFZ_EFFECT_ROTATE != 0,
-                        class:fx-jam = move || effects & FFZ_EFFECT_JAM != 0,
-                        class:fx-bounce = move || effects & FFZ_EFFECT_BOUNCE != 0,
-                        class:hidden = move || !images.with(|map| map.contains_key(&image)),
-                        style:transform = move || emote_effects_transform(effects),
-                        style:filter = move || emote_effects_filter(effects),
-                        src = move || images.with(|map| map.get(&image).cloned())
-                    )
-                    text(
-                        class = "chat-emote-fallback",
-                        class:hidden = move || images.with(|map| map.contains_key(&image))
-                    ) {{code}}
-                }
-            },
+            }
         } }
+    }
+}
+
+const fn plain_class(segment: &ChatSegment) -> &'static str {
+    match segment {
+        ChatSegment::Mention { .. } => "chat-mention",
+        ChatSegment::Link { .. } => "chat-link",
+        ChatSegment::Cheer { bits, .. } => match *bits {
+            10_000.. => "chat-cheer red",
+            5000.. => "chat-cheer blue",
+            1000.. => "chat-cheer green",
+            100.. => "chat-cheer purple",
+            _ => "chat-cheer",
+        },
+        _ => "",
+    }
+}
+
+/// What a segment reads as; [`compose`] leaves no emotes among the plain ones.
+fn plain_text(segment: &ChatSegment) -> String {
+    match segment {
+        ChatSegment::Text(text) => text.clone(),
+        ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
+        ChatSegment::Link { host } => host.clone(),
+        ChatSegment::Emote { picture, .. } => picture.code.clone(),
+        ChatSegment::Modifier { code, .. } => code.clone(),
+        ChatSegment::Cheer { bits, .. } => bits.to_string(),
     }
 }
 
@@ -6675,71 +7026,45 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_catch_up_floor_rises_when_audio_runs_dry_and_settles_back() {
+        let start = std::time::Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut catch_up = CatchUp::default();
+        let first = catch_up.floor(at(0), 1);
+        let raised = catch_up.floor(at(2), 4);
+        assert!(raised > first, "a dry spell raises it");
+        assert!((catch_up.floor(at(3), 4) - raised).abs() < 1e-9);
+        assert!(catch_up.floor(at(30), 4) < raised, "and quiet lowers it");
+    }
+
     use super::*;
 
     #[test]
-    fn zero_width_emotes_group_onto_their_base() {
-        let emote = |image: u128, zero_width: bool| ChatSegment::Emote {
-            image,
-            code: format!("e{image}"),
-            animated: false,
-            zero_width,
-            effects: 0,
-        };
-        // Base + overlay stack into one group; a zero-width with no base
-        // stays a lone segment (rendered wide); text breaks a stack.
-        let groups = group_segments(&[
-            ChatSegment::Text("hi ".to_owned()),
-            emote(1, false),
-            emote(2, true),
-            emote(3, true),
-            ChatSegment::Text(" ".to_owned()),
-            emote(4, true),
-            ChatSegment::Text(" tail".to_owned()),
-        ]);
-        assert_eq!(groups.len(), 5);
-        assert!(matches!(
-            &groups[0],
-            SegmentGroup::Single(ChatSegment::Text(_))
-        ));
-        match &groups[1] {
-            SegmentGroup::Stack(stack) => {
-                assert_eq!(stack.len(), 3);
-                assert!(matches!(
-                    &stack[0],
-                    ChatSegment::Emote {
-                        image: 1,
-                        zero_width: false,
-                        ..
-                    }
-                ));
-                assert!(matches!(
-                    &stack[2],
-                    ChatSegment::Emote {
-                        image: 3,
-                        zero_width: true,
-                        ..
-                    }
-                ));
-            }
-            SegmentGroup::Single(_) => panic!("expected a stack"),
-        }
-        assert!(matches!(
-            &groups[2],
-            SegmentGroup::Single(ChatSegment::Text(_))
-        ));
-        assert!(matches!(
-            &groups[3],
-            SegmentGroup::Single(ChatSegment::Emote {
-                image: 4,
-                zero_width: true,
-                ..
-            })
-        ));
-        assert!(matches!(
-            &groups[4],
-            SegmentGroup::Single(ChatSegment::Text(_))
-        ));
+    fn ffz_wide_doubles_the_layout_width_up_to_the_cap() {
+        let width = |width, height, effects| emote_size(width, height, effects).map(|size| size.0);
+        assert_eq!(width(56, 56, 0), Some(26.0));
+        assert_eq!(width(56, 56, FFZ_EFFECT_GROW_X), Some(52.0));
+        assert_eq!(
+            width(600, 56, FFZ_EFFECT_GROW_X),
+            Some(CHAT_EMOTE_MAX_WIDTH)
+        );
+        assert_eq!(width(56, 0, FFZ_EFFECT_GROW_X), None);
+        assert_eq!(
+            emote_size(112, 56, FFZ_EFFECT_ROTATE),
+            Some((CHAT_EMOTE_ROTATE_WIDTH, 15.0))
+        );
+        assert_eq!(emote_effects_transform(FFZ_EFFECT_GROW_X), None);
+    }
+
+    #[test]
+    fn ffz_motions_exclude_each_other_as_ffz_does() {
+        assert_eq!(
+            motion_class(FFZ_EFFECT_APPEAR | FFZ_EFFECT_LEAVE),
+            "fx-inout"
+        );
+        assert_eq!(motion_class(FFZ_EFFECT_ROTATE | FFZ_EFFECT_SLIDE), "");
+        assert_eq!(motion_class(FFZ_EFFECT_SHAKE | FFZ_EFFECT_JAM), "fx-jam");
     }
 
     #[test]
@@ -6750,7 +7075,7 @@ mod tests {
         );
         assert_eq!(
             emote_effects_transform(FFZ_EFFECT_FLIP_X | FFZ_EFFECT_GROW_X),
-            Some("scale(-2, 1)".to_owned())
+            Some("scale(-1, 1)".to_owned())
         );
         assert_eq!(emote_effects_transform(0), None);
         assert!(

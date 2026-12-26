@@ -284,6 +284,33 @@ impl SegmentSource {
         Ok(())
     }
 
+    /// Starts an MPEG-TS segment that arrives in pieces: [`Self::push`] each
+    /// one, then [`Self::finish`]. The access units accumulate as they
+    /// complete. `false` for a container that is only demuxed whole.
+    pub fn begin(&mut self) -> bool {
+        match &mut self.inner {
+            Inner::Ts { demuxer } => {
+                demuxer.reset(&mut self.store);
+                true
+            }
+            Inner::Fmp4 { .. } => false,
+        }
+    }
+
+    /// The next piece of the segment [`Self::begin`] started.
+    pub fn push(&mut self, bytes: &[u8]) {
+        if let Inner::Ts { demuxer } = &mut self.inner {
+            demuxer.feed(bytes, &mut self.store);
+        }
+    }
+
+    /// Closes what the segment [`Self::begin`] started left open.
+    pub fn finish(&mut self) {
+        if let Inner::Ts { demuxer } = &mut self.inner {
+            demuxer.finish_segment(&mut self.store);
+        }
+    }
+
     /// The codec configurations this source currently knows, in the Riffle
     /// shape a sink is configured with. Either track may still be `None`:
     /// MPEG-TS knows its video only once SPS/PPS have been parsed and its
@@ -339,9 +366,15 @@ impl SegmentSource {
     /// The access units of the last fed segment, in demux order.
     #[must_use]
     pub const fn access_units(&self) -> AccessUnits<'_> {
+        self.access_units_from(0)
+    }
+
+    /// [`Self::access_units`] without the first `index`.
+    #[must_use]
+    pub const fn access_units_from(&self, index: usize) -> AccessUnits<'_> {
         AccessUnits {
             store: &self.store,
-            index: 0,
+            index,
         }
     }
 }
@@ -463,8 +496,12 @@ impl Packer {
         self.lane
     }
 
+    /// Continues the ids of a lane's earlier packer.
+    pub const fn set_next_id(&mut self, next_id: u64) {
+        self.next_id = next_id;
+    }
+
     /// The id the next object will carry.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[must_use]
     pub const fn next_id(&self) -> u64 {
         self.next_id

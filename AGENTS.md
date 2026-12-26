@@ -44,6 +44,8 @@ through `recordDir`; nothing records until a directory is configured.
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ
   emotes, 7TV personal emotes and 7TV/BTTV live emote updates. Implemented;
   the Watch dock is in `crates/ui`.
+- `emote-rendering.md` — animated, provider-agnostic emote rendering,
+  modifiers, badges and cheermotes; what is left to check on screen.
 - `audio-sync.md` — `crates/syncprobe`: cross-correlating co-located
   broadcasts (PDT acquisition + continuous GCC-PHAT/Kalman offset/skew
   tracking + warp), the capture layout, and the live-ring constraints.
@@ -53,8 +55,8 @@ through `recordDir`; nothing records until a directory is configured.
 - Nix (both platforms from one host): `nix build .#linux` / `nix build
   .#windows` / `nix build .#windows-installer` / `nix develop` — hermetic Linux
   binaries, the cross-compiled Windows payload, and the setup + portable zip +
-  symbols zip. libplacebo is linked into `siphon.exe` statically, so there is no
-  DLL; `.#windows-zen4` is the same payload with `-march=znver4`: one machine's
+  symbols zip. libplacebo is linked into `siphon.exe` statically; the only DLLs are
+  the LGPL FFmpeg ones beside it; `.#windows-zen4` is the same payload with `-march=znver4`: one machine's
   build, not a shippable one.
   The flake is the only build system for Windows: the release
   workflow installs Nix and calls it, so there are no xwin/shaderc/libplacebo
@@ -85,7 +87,7 @@ through `recordDir`; nothing records until a directory is configured.
 - Tests: `cargo test --workspace` (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace
-  --all-targets` (or `nix build .#windows` for the payload). The shell exports
+  --all-targets --features siphon-ui/video` (or `nix build .#windows` for the payload). The shell exports
   the pinned MSVC CRT/SDK, `clang-cl`/`llvm-lib`/`lld-link`, libplacebo's prefix
   and `CARGO_BUILD_TARGET`, so no `--target` or hand-set environment is needed.
   A plain `cargo check --workspace --all-targets --target x86_64-pc-windows-msvc`
@@ -108,7 +110,7 @@ through `recordDir`; nothing records until a directory is configured.
   contract; there is no packaging script any more.
 - UI check (native): `cargo clippy --workspace --all-targets` — the Linux present path builds against the system libplacebo through pkg-config (`LIBPLACEBO_SOURCE=system` is the default there). Run it for any UI change; it does not need Windows.
 - UI check (Windows target): `nix develop .#windows -c cargo clippy --workspace
-  --all-targets`. The shell's libplacebo prefix is the one `nix/msvc.nix`
+  --all-targets --features siphon-ui/video`. The shell's libplacebo prefix is the one `nix/msvc.nix`
   builds, so there is no `win-prefix` under `~/Projects/Code/Libs` to rebuild
   when libplacebo or the Vulkan headers move: bump the pin in
   `nix/sources.nix` and Nix rebuilds it.

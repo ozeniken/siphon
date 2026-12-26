@@ -539,41 +539,7 @@ pub const SHEET: &str = css!(
     background-color: var(--line);
     pointer-events: none;
 }
-.list-thumb.chat-emote.fx-rainbow {
-    animation: chatEmoteRainbow 2s linear infinite;
-}
-@keyframes chatEmoteRainbow {
-    0% { filter: hue-rotate(0deg); }
-    100% { filter: hue-rotate(360deg); }
-}
-.chat-emote.fx-rotate {
-    animation: chatEmoteRotate 1.5s linear infinite;
-}
-@keyframes chatEmoteRotate {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
-}
-.chat-emote.fx-jam {
-    animation: chatEmoteJam 0.6s linear infinite;
-}
-@keyframes chatEmoteJam {
-    0% { transform: translate(-2px, -2px) rotate(-6deg); }
-    30% { transform: translate(3px, 2px) rotate(-6deg); }
-    50% { transform: translate(2px, 4px) rotate(3deg); }
-    100% { transform: translate(-2px, -2px) rotate(-5deg); }
-}
-.chat-emote.fx-bounce {
-    transform-origin: bottom center;
-    animation: chatEmoteBounce 0.5s linear infinite;
-}
-@keyframes chatEmoteBounce {
-    0% { transform: scale(0.8, 1); }
-    20% { transform: scale(1, 0.4); }
-    50% { transform: scale(-0.8, 1); }
-    80% { transform: scale(1, 0.4); }
-    100% { transform: scale(0.8, 1); }
-}
-.hidden {
+.list-thumb.hidden {
     display: none;
 }
 
@@ -2195,6 +2161,11 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
     font-size: 12.5px;
 }
+.pb-icon {
+    width: 18px;
+    height: 18px;
+    align-self: center;
+}
 .pb-balance {
     font-weight: 700;
 }
@@ -2274,8 +2245,45 @@ pub const SHEET: &str = css!(
     border-radius: 4px;
     padding: 1px 2px;
 }
-.chat-msg.highlight {
-    background-color: oklch(0.42 0.09 80 / 0.35);
+.chat-msg.hl-mention,
+.chat-msg.hl-announcement,
+.chat-msg.hl-event,
+.chat-msg.hl-points,
+.chat-msg.hl-first {
+    border-left: 3px solid;
+    padding-left: 5px;
+}
+.chat-msg.hl-mention {
+    border-left-color: #f0484e;
+    background-color: oklch(0.45 0.16 25 / 0.3);
+}
+.chat-msg.hl-announcement {
+    border-left-color: #9146ff;
+    background-color: oklch(0.5 0.05 290 / 0.18);
+}
+.chat-msg.hl-event {
+    border-left-color: #9146ff;
+    background-color: oklch(0.45 0.14 295 / 0.22);
+}
+.chat-msg.hl-points {
+    border-left-color: #3fa9f5;
+    background-color: oklch(0.5 0.1 240 / 0.22);
+}
+.chat-msg.hl-first {
+    border-left-color: #2fd19a;
+    background-color: oklch(0.55 0.11 165 / 0.2);
+}
+.chat-notice {
+    display: block;
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--ink-2);
+}
+.chat-sender.painted {
+    --zgui-text-fill: background;
+    display: inline-block;
+    /* ZGUI sits an inline-block high of the baseline its text should share. */
+    vertical-align: -1px;
 }
 .chat-msg.deleted {
     opacity: 0.45;
@@ -2283,20 +2291,19 @@ pub const SHEET: &str = css!(
 .chat-msg.action .chat-sender {
     font-style: italic;
 }
+/* One inline flow: the name, badges, words and emotes wrap as a paragraph. */
 .chat-msg-line {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px;
+    display: block;
     font-size: 12.5px;
     line-height: 1.35;
 }
 .chat-time {
     color: var(--ink-3);
     font-size: 10.5px;
-    margin-right: 2px;
+    margin-right: 4px;
 }
 .chat-kind {
+    margin-right: 4px;
     color: var(--ink-3);
     font-size: 10px;
     font-weight: 700;
@@ -2310,39 +2317,49 @@ pub const SHEET: &str = css!(
     background-color: var(--ink-3);
     border-radius: 3px;
     padding: 1px 4px;
+    margin-right: 4px;
 }
 .chat-sender {
     font-weight: 700;
 }
 .chat-source {
+    margin-left: 4px;
     color: var(--ink-3);
     font-size: 11px;
 }
 .chat-colon {
     color: var(--ink-3);
-    margin-right: 2px;
+    margin-right: 4px;
 }
 .chat-segments {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 1px;
+    display: inline;
 }
 .chat-seg {
-    display: inline-flex;
-    align-items: center;
+    display: inline;
 }
 .chat-emote {
+    display: block;
     height: 26px;
     width: auto;
     object-fit: contain;
-    vertical-align: middle;
 }
+.chat-emote.fx-wide {
+    object-fit: fill;
+}
+/* The emote's box has its final size before the picture arrives. */
 .emote-stack {
     position: relative;
-    display: inline-flex;
-    align-items: center;
+    display: inline-block;
+    vertical-align: middle;
     height: 26px;
+}
+.chat-emote-fallback {
+    font-size: 10px;
+    white-space: nowrap;
+    color: var(--ink-3);
+}
+.emote-stack .chat-emote.zw + .chat-emote-fallback {
+    display: none;
 }
 .emote-stack .chat-emote {
     height: 26px;
@@ -2359,81 +2376,208 @@ pub const SHEET: &str = css!(
     width: auto;
     pointer-events: none;
 }
-.chat-emote.fx-rainbow {
+/* FFZ's effects, ported from its `emotes.js`. The wrapper carries the flips
+   and the rainbow, the body one motion and the still filter, so none of them
+   replaces another. */
+.fx-outer,
+.fx-body {
+    display: block;
+}
+.fx-outer.fx-rainbow {
     animation: chatEmoteRainbow 2s linear infinite;
 }
 @keyframes chatEmoteRainbow {
     0% { filter: hue-rotate(0deg); }
     100% { filter: hue-rotate(360deg); }
 }
-.chat-emote.fx-rotate {
+.fx-appear {
+    animation: chatEmoteAppear 3s linear infinite;
+}
+@keyframes chatEmoteAppear {
+    0% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    19.99% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    20% { transform: translateX(-18px) scale(0.1, 0.1) translateY(0px); }
+    25% { transform: translateX(-16px) scale(0.2, 0.2) translateY(0.6px); }
+    30% { transform: translateX(-14px) scale(0.3, 0.3) translateY(-4px); }
+    35% { transform: translateX(-12px) scale(0.4, 0.4) translateY(0.6px); }
+    40% { transform: translateX(-10px) scale(0.5, 0.5) translateY(-4px); }
+    45% { transform: translateX(-8px) scale(0.6, 0.6) translateY(2px); }
+    50% { transform: translateX(-6px) scale(0.7, 0.7) translateY(-3px); }
+    55% { transform: translateX(-4px) scale(0.8, 0.8) translateY(2px); }
+    60% { transform: translateX(-2px) scale(0.9, 0.9) translateY(-3px); }
+    65% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    100% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+}
+.fx-leave {
+    animation: chatEmoteLeave 3s linear infinite;
+}
+@keyframes chatEmoteLeave {
+    0% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    39.99% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    40% { transform: translateX(0px) scale(-0.9, 0.9) translateY(-3px); }
+    45% { transform: translateX(-2px) scale(-0.8, 0.8) translateY(2px); }
+    50% { transform: translateX(-4px) scale(-0.7, 0.7) translateY(-3px); }
+    55% { transform: translateX(-6px) scale(-0.6, 0.6) translateY(2px); }
+    60% { transform: translateX(-8px) scale(-0.5, 0.5) translateY(-4px); }
+    65% { transform: translateX(-10px) scale(-0.4, 0.4) translateY(0.6px); }
+    70% { transform: translateX(-12px) scale(-0.3, 0.3) translateY(-4px); }
+    75% { transform: translateX(-14px) scale(-0.2, 0.2) translateY(0.6px); }
+    80% { transform: translateX(-16px) scale(-0.1, 0.1) translateY(0px); }
+    85% { transform: translateX(-18px) scale(-0.01, 0) translateY(0px); }
+    100% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+}
+.fx-inout {
+    animation: chatEmoteInOut 6s linear infinite;
+}
+@keyframes chatEmoteInOut {
+    0% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    9.995% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+    10% { transform: translateX(-18px) scale(0.1, 0.1) translateY(0px); }
+    12.5% { transform: translateX(-16px) scale(0.2, 0.2) translateY(0.6px); }
+    15% { transform: translateX(-14px) scale(0.3, 0.3) translateY(-4px); }
+    17.5% { transform: translateX(-12px) scale(0.4, 0.4) translateY(0.6px); }
+    20% { transform: translateX(-10px) scale(0.5, 0.5) translateY(-4px); }
+    22.5% { transform: translateX(-8px) scale(0.6, 0.6) translateY(2px); }
+    25% { transform: translateX(-6px) scale(0.7, 0.7) translateY(-3px); }
+    27.5% { transform: translateX(-4px) scale(0.8, 0.8) translateY(2px); }
+    30% { transform: translateX(-2px) scale(0.9, 0.9) translateY(-3px); }
+    32.5% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    50% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    50% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    69.995% { transform: translateX(0px) scale(1, 1) translateY(0px); }
+    70% { transform: translateX(0px) scale(-0.9, 0.9) translateY(-3px); }
+    72.5% { transform: translateX(-2px) scale(-0.8, 0.8) translateY(2px); }
+    75% { transform: translateX(-4px) scale(-0.7, 0.7) translateY(-3px); }
+    77.5% { transform: translateX(-6px) scale(-0.6, 0.6) translateY(2px); }
+    80% { transform: translateX(-8px) scale(-0.5, 0.5) translateY(-4px); }
+    82.5% { transform: translateX(-10px) scale(-0.4, 0.4) translateY(0.6px); }
+    85% { transform: translateX(-12px) scale(-0.3, 0.3) translateY(-4px); }
+    87.5% { transform: translateX(-14px) scale(-0.2, 0.2) translateY(0.6px); }
+    90% { transform: translateX(-16px) scale(-0.1, 0.1) translateY(0px); }
+    92.5% { transform: translateX(-18px) scale(-0.01, 0) translateY(0px); }
+    100% { transform: translateX(-18px) scale(0, 0) translateY(0px); }
+}
+.fx-rotate {
     animation: chatEmoteRotate 1.5s linear infinite;
 }
 @keyframes chatEmoteRotate {
     0% { transform: rotate(0deg); }
     100% { transform: rotate(360deg); }
 }
-.chat-emote.fx-jam {
+.fx-shake {
+    animation: chatEmoteShake 0.1s linear infinite;
+}
+@keyframes chatEmoteShake {
+    0% { transform: translate(1px, 1px); }
+    10% { transform: translate(-1px, -2px); }
+    20% { transform: translate(-3px, 0px); }
+    30% { transform: translate(3px, 2px); }
+    40% { transform: translate(1px, -1px); }
+    50% { transform: translate(-1px, 2px); }
+    60% { transform: translate(-3px, 1px); }
+    70% { transform: translate(3px, 1px); }
+    80% { transform: translate(-1px, -1px); }
+    90% { transform: translate(1px, 2px); }
+    100% { transform: translate(1px, -2px); }
+}
+.fx-jam {
     animation: chatEmoteJam 0.6s linear infinite;
 }
 @keyframes chatEmoteJam {
     0% { transform: translate(-2px, -2px) rotate(-6deg); }
-    30% { transform: translate(3px, 2px) rotate(-6deg); }
+    10% { transform: translate(-1.5px, -2px) rotate(-8deg); }
+    20% { transform: translate(1px, -1.5px) rotate(-8deg); }
+    30% { transform: translate(3px, 2.5px) rotate(-6deg); }
+    40% { transform: translate(3px, 4px) rotate(-2deg); }
     50% { transform: translate(2px, 4px) rotate(3deg); }
+    60% { transform: translate(1px, 4px) rotate(3deg); }
+    70% { transform: translate(-0.5px, 3px) rotate(2deg); }
+    80% { transform: translate(-1.25px, 1px) rotate(0deg); }
+    90% { transform: translate(-1.75px, -0.5px) rotate(-2deg); }
     100% { transform: translate(-2px, -2px) rotate(-5deg); }
 }
-.chat-emote.fx-bounce {
+.fx-bounce {
     transform-origin: bottom center;
     animation: chatEmoteBounce 0.5s linear infinite;
 }
 @keyframes chatEmoteBounce {
     0% { transform: scale(0.8, 1); }
+    10% { transform: scale(0.9, 0.8); }
     20% { transform: scale(1, 0.4); }
+    25% { transform: scale(1.2, 0.3); }
+    25.001% { transform: scale(-1.2, 0.3); }
+    30% { transform: scale(-1, 0.4); }
+    40% { transform: scale(-0.9, 0.8); }
     50% { transform: scale(-0.8, 1); }
+    60% { transform: scale(-0.9, 0.8); }
+    70% { transform: scale(-1, 0.4); }
+    75% { transform: scale(-1.2, 0.3); }
+    75.001% { transform: scale(1.2, 0.3); }
     80% { transform: scale(1, 0.4); }
+    90% { transform: scale(0.9, 0.8); }
     100% { transform: scale(0.8, 1); }
+}
+.fx-outer.fx-party {
+    animation: chatEmoteParty 1.5s linear infinite;
+}
+@keyframes chatEmoteParty {
+    0% { filter: sepia(0.5) hue-rotate(0deg) saturate(2.5); }
+    100% { filter: sepia(0.5) hue-rotate(360deg) saturate(2.5); }
+}
+.emote-stack.zero-space {
+    margin-left: -4px;
+}
+/* Slide scrolls the picture through its own box: two copies, moved by one. */
+.fx-slide {
+    display: block;
+    overflow: hidden;
+    height: 26px;
+}
+.fx-track {
+    display: flex;
+    width: 200%;
+    animation: chatEmoteSlide 0.5s linear infinite;
+}
+.fx-track .chat-emote {
+    flex: none;
+}
+@keyframes chatEmoteSlide {
+    0% { transform: translateX(0%); }
+    100% { transform: translateX(-50%); }
 }
 .hidden {
     display: none;
 }
 .msg-action.hidden,
 .chat-emote.hidden,
-.chat-emote-fallback.chat-emote.fx-rainbow {
-    animation: chatEmoteRainbow 2s linear infinite;
-}
-@keyframes chatEmoteRainbow {
-    0% { filter: hue-rotate(0deg); }
-    100% { filter: hue-rotate(360deg); }
-}
-.chat-emote.fx-rotate {
-    animation: chatEmoteRotate 1.5s linear infinite;
-}
-@keyframes chatEmoteRotate {
-    0% { transform: rotate(0deg); }
-    100% { transform: rotate(360deg); }
-}
-.chat-emote.fx-jam {
-    animation: chatEmoteJam 0.6s linear infinite;
-}
-@keyframes chatEmoteJam {
-    0% { transform: translate(-2px, -2px) rotate(-6deg); }
-    30% { transform: translate(3px, 2px) rotate(-6deg); }
-    50% { transform: translate(2px, 4px) rotate(3deg); }
-    100% { transform: translate(-2px, -2px) rotate(-5deg); }
-}
-.chat-emote.fx-bounce {
-    transform-origin: bottom center;
-    animation: chatEmoteBounce 0.5s linear infinite;
-}
-@keyframes chatEmoteBounce {
-    0% { transform: scale(0.8, 1); }
-    20% { transform: scale(1, 0.4); }
-    50% { transform: scale(-0.8, 1); }
-    80% { transform: scale(1, 0.4); }
-    100% { transform: scale(0.8, 1); }
-}
-.hidden {
+.chat-emote-fallback.hidden {
     display: none;
+}
+.chat-cheer {
+    color: #979797;
+    font-weight: 700;
+}
+.chat-cheer.purple {
+    color: #9c3ee8;
+}
+.chat-cheer.green {
+    color: #1db2a5;
+}
+.chat-cheer.blue {
+    color: #0099fe;
+}
+.chat-cheer.red {
+    color: #f43021;
+}
+.chat-badge-image {
+    width: 16px;
+    height: 16px;
+    margin-right: 3px;
+    vertical-align: middle;
+}
+.chat-redeemed {
+    margin-left: 4px;
+    color: var(--ink-2);
 }
 .chat-mention {
     color: var(--ink);
@@ -2519,13 +2663,11 @@ pub const SHEET: &str = css!(
     background-color: var(--dark-3);
 }
 .pin-body {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 3px;
+    display: block;
     font-size: 12.5px;
 }
 .pin-sender {
+    margin-right: 4px;
     font-weight: 700;
 }
 .pin-expiry {

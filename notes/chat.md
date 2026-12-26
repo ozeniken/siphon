@@ -17,11 +17,7 @@ composer. Deviations from the plan as written:
   BTTV set on channel events. Both refetch whole on dispatch and
   republish the ring (incremental ChangeMap application is a later
   optimization). Sets still load on join with the 1 h disk cache.
-- Badge images are not done: badges render as text chips (v1 as planned).
-- Animated emotes render their first frame (static renditions are what
-  the providers are asked for where they offer one).
-- Polls are display-only and have no join snapshot (the accepted gap
-  below); a running poll surfaces on its next Hermes update.
+- Polls are display-only.
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
   "needs a fresh sign-in" composer notice, never a silent no-op. The
   composer is disabled when `AuthView.chat_edit` is false.
@@ -48,7 +44,8 @@ signed-in TV credential:
 - show the live prediction (and, later, poll) card with totals, countdown,
   top predictors, result — and the signed-in user's own bet when known;
 - render Twitch emotes (from IRC tag ranges), cheers as plain text for now,
-  and third-party emotes from 7TV, BTTV and FFZ, static first-frame in v1.
+  and third-party emotes from 7TV, BTTV and FFZ, animated where the provider
+  offers an animation.
 
 ## Transport decisions
 
@@ -364,12 +361,11 @@ exactly like a channel row:
   (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
   `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
   scope; the card reserves the action area but renders no create form.
-- Polls: same card treatment from the Hermes `polls` topic. Snapshot is
-  the one gap: `Channel`/`Stream` expose no active-poll field (probed);
-  `Query.poll(id)` exists and requires auth (TV token accepted), so a poll
-  seen on Hermes can be refetched by id, but a poll already running at join
-  only surfaces on its next Hermes update. Voting is the GQL `voteInPoll`
-  mutation; display-only in v1, voting rides the same probe as betting.
+- Polls: same card treatment from the Hermes `polls` topic. A poll already
+  running at join comes from `user(id) { viewablePoll }`, which answers
+  anonymously (probed 2026-12-22 with no poll running, so the populated shape
+  has not been seen live). Voting is the GQL `voteInPoll` mutation;
+  display-only in v1, voting rides the same probe as betting.
 
 ### Emotes
 
@@ -385,13 +381,13 @@ Message → segments (`ChatMsg::view`):
    BTTV personal emotes → FFZ channel → BTTV channel → 7TV channel → FFZ
    global → BTTV global → 7TV global.
 3. Zero-width/modifier emotes (7TV `ZeroWidth` flag, BTTV `modifier`, FFZ
-   modifiers) stack onto the previous emote segment instead of standing
-   alone. FFZ modifier effects (`modifier_flags`: `ffzX`, `ffzY`, `ffzW`,
-   `ffzCursed`, …) attach their bitmask to the previous base emote's
-   `effects` field and hidden ones (`Hidden` bit) emit no segment; with no
-   target emote they render as ordinary emotes, matching the FFZ docs. The
-   UI maps flips/grow to an initial `transform`, filters to `filter`, and
-   animation flags to CSS animations.
+   modifiers) are sent in the order typed: `Emote { zero_width }` and
+   `Modifier { effects, picture }`. The UI composes them (`ui/src/emote.rs`):
+   each lands on the emote before it, hidden modifiers (`Hidden` bit) draw no
+   picture, and one with no target draws as an ordinary emote, matching the
+   FFZ docs. The UI maps flips to an initial `transform`, grow to a doubled
+   layout width (capped), filters to `filter`, and animation flags to CSS
+   animations.
 
 The channel provider sets are merged into one dense priority table per room
 (FFZ > BTTV > 7TV), and the globals into one table with the same order;
@@ -402,17 +398,16 @@ per token.
 Providers (concrete structs, no trait — the established chat design):
 
 - **Twitch**: no fetch for ranges; images at
-  `static-cdn.jtvnw.net/emoticons/v2/{id}/static/light/2.0` (static format
-  = first frame for animated emotes). Cheermotes (`bits` tag + `cheer100`
-  tokens) render as text in v1.
+  `static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/2.0` (`default` is
+  the animation when the emote has one). Cheermotes are drawn from the pictures below.
 - **7TV**: all REST reads use the current v4 GraphQL API
   (`POST https://api.7tv.app/v4/gql`, no auth; the v3 REST API is
   maintenance mode). `emoteSets.global` for the global set;
   `users.userByConnection(platform:TWITCH, platformId:<twitch id>)
   .style.activeEmoteSetId` for a channel; `emoteSets.emoteSet(id)` for a
   set (all pages, normalized to `{id, emotes:[{name,url,animated,
-  zero_width}]}`, cached under `7tv4-*` keys). Images select the 2x static
-  WebP (falling back to 2x WebP / 1x / any WebP); zero-width is the OR of
+  zero_width}]}`, cached under `7tv5-*` keys). Images select the 2x
+  WebP (falling back to 2x static / 1x / any WebP); zero-width is the OR of
   `EmoteSetEmote.flags.zeroWidth` and `Emote.flags.defaultZeroWidth`;
   the chat code is `alias` or `emote.defaultName`. Own personal set ids
   come from `userByConnection.emoteSets[] {id kind}` filtered to
@@ -429,7 +424,7 @@ Providers (concrete structs, no trait — the established chat design):
   ring messages.
 - **BTTV**: `GET api.betterttv.net/3/cached/emotes/global` and
   `…/cached/users/twitch/{id}` (channel + shared). Images
-  `cdn.betterttv.net/emote/{id}/2x.webp` (animated) or `/static/2x.webp`.
+  `cdn.betterttv.net/emote/{id}/2x.webp`.
   Live updates: `wss://sockets.betterttv.net/ws` with `join_channel` /
   `part_channel` per room (`twitch:<channel id>`); `emote_create` /
   `emote_update` / `emote_delete` for a room refetch that channel's BTTV
@@ -455,20 +450,60 @@ just renders fewer emotes, and one info log line says which provider failed.
 Images go through a picture cache mirroring avatars: daemon downloads once
 into `emotes/img/` named by xxh3-128 of the bytes (URL marker beside it),
 protocol carries the `u128` id, UI fetches with `Request::GetEmoteImage`
-(cap 256 KiB, `Response::EmoteImage`) and caches locally like avatars.
+(cap 960 KiB, `Response::EmoteImage`) and caches locally like avatars.
 Extract the shared cache core from `avatar.rs` into `picture.rs` rather
-than copying it. ZGUI's image decoder takes the first frame of GIF/WebP, so
-v1 emotes are static by construction — the segmented model carries an
-`animated` flag so a future animation-capable renderer needs no protocol
-change.
+than copying it. The daemon asks for each provider's animated rendition; one
+over the cap falls back to the first-frame rendition (`emote::still_url`).
+ZGUI plays the frames (see `emote-rendering.md`).
 
-Badges: v1 parses the `badges` tag into typed `{set, version}` pairs and the
-UI renders known sets as small text chips (broadcaster/moderator/vip/
-subscriber/…), unknown sets omitted. Badge *images* (the web client's GQL
-badge queries — `ChatList_Badges`/`GlobalBadges` in the public persisted-query
-catalog — cached like emote images) are phase 7 polish.
+Join: a new room makes one GQL query (`chat/join.rs`) for its badges,
+cheermotes, points icon, poll, pin, predictions and history. Signed out, or
+when the token is refused, it leaves history out and asks anonymously. The
+points balance stays on its own persisted query (`watchpoints.rs`), and the
+global badges and cheermotes are loaded once and cached on disk.
 
-### 7TV Paints (investigated 2026-12-15; not implemented)
+History: IRC replays nothing, so on creating a room the daemon asks GQL for
+`channel.recentChatMessages` under the signed-in token (it refuses anonymous
+callers) and puts the reply behind whatever arrived live. A signed-out daemon
+has no history. Replies, `/me` and bits are not carried over.
+
+Redemptions: the public `community-points-channel-v1.<channel>` Hermes topic
+(`reward-redeemed`) makes a row per redemption. A reward that takes a message
+is followed by that message over IRC. History has no redemptions.
+
+Points icon: `communityPointsSettings.image`, loaded with the channel's badges
+and sent on the room as `points_icon`.
+
+Badges: the `badges` tag parses into `{set, version}` pairs. The daemon adds
+each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
+the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
+`user.cheer`) become `Cheer` segments in messages that carried bits.
+
+### 7TV paints and badges
+
+`chat/cosmetics.rs` asks v4 GQL what each chatter wears, 25 to a request, one
+request at a time, and remembers the answer until the cache passes 4096
+chatters. A change made while we run is therefore not seen; live updates need
+the presence post below. Each is a UI setting (`sevenTvBadges`,
+`sevenTvPaints`), and neither is looked up with third-party emotes off.
+
+Every listed paint has one layer: a linear or radial gradient, or a picture
+(mostly animated). A gradient becomes CSS on the name
+(`--zgui-text-fill: background`); a picture is fetched like an emote and named
+on the name as `text-fill-src`, which the ZGUI fork stretches over the letters
+on top of their chat colour. Both need the name to be an inline-block, so that
+it has its own line box, and ZGUI's vector rasteriser attached to our renderer:
+without it, filled text is blank.
+
+#### Notices and highlights
+
+`USERNOTICE` keeps Twitch's `system-msg` as a line above what the chatter
+attached. `CLEARCHAT` grays the messages and adds a row saying what happened.
+A shared chat's mirrored notices are dropped, except announcements. One
+highlight per row, in this order: mention, announcement, event, channel
+points, first message.
+
+#### What a paint is (investigated 2026-12-15)
 
 A 7TV **Paint** is a *user nametag cosmetic* — it recolors a chatter's
 **username**, never an emote image or message body. Assignment is a
@@ -503,7 +538,7 @@ unauthenticated):
 - v3 flat fields use signed int32 RGBA colors and are deprecated in favor
   of `layers`; the v3 docs' `paints` query no longer exists (use v4).
 
-## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13)
+## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 16 for emote shape)
 
 New types in `protocol.rs`, all ids typed (channel `u64`, message UUID
 `String`, image ids `u128`):
@@ -513,7 +548,10 @@ pub struct ChatBadge { pub set: String, pub version: String }
 pub struct ChatUserView { id, login, display_name, color: Option<ChatColor>,
                           badges: Vec<ChatBadge>, is_mod/vip/subscriber derived }
 pub enum ChatSegment { Text(String),
-                       Emote { image: u128, code: String, animated: bool, zero_width: bool },
+                       Emote { picture: EmotePicture, zero_width: bool },
+                       Modifier { code: String, effects: u32,
+                                  picture: Option<EmotePicture> },
+                       // EmotePicture { image, code, width, height, animated }
                        Mention { login: String, display_name: String },
                        Link { host: String } }   // link/mention detection from text runs
 pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,
@@ -676,13 +714,6 @@ in the same panel.
   under the TV identity, but bogus ids only earn generic service errors.
   Confirming pin/unpin/re-time needs a channel the user moderates (or
   their own) — same Phase 0 consent probe.
-- Poll snapshot for a late joiner: no `Channel`/`Stream` field exists;
-  `Query.poll(id)` (authed) refetches by id once Hermes has named one. A
-  poll already running at join surfaces on its next Hermes update
-  (votes drive `POLL_UPDATE`s, so usually soon; a voteless poll may not
-  surface until someone votes). Accepted for v1.
-- Animated emotes need renderer support ZGUI doesn't have (first frame
-  only today); protocol already carries `animated` for when it lands.
 - EventSub migration trigger: if Twitch deprecates IRC login for
   third-party clients, the message model swaps transport behind
   `chat/irc.rs`'s seam — the protocol and UI do not change.

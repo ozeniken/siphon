@@ -214,14 +214,16 @@ pub enum JobDone {
     Registry(Job),
     /// A chat socket connect attempt finished (or failed, `socket: None`).
     ChatConnectFinished(Generation, Box<crate::chat::ChatConnectOutcome>),
-    /// One emote image download finished: its URL and content id, if any.
-    EmoteImageCached(String, Option<u128>),
+    /// One emote image download finished: its URL and picture, if any.
+    EmoteImageCached(String, Option<crate::chat::emote::CachedImage>),
     /// One room's third-party emote set load finished.
     ChatEmotesLoaded(u64, Generation, Box<crate::chat::emote::LoadedSets>),
     /// The global third-party emote set load finished.
     ChatGlobalEmotesLoaded(Box<crate::chat::emote::LoadedSets>),
+    ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
+    ChatCosmetics(Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>),
+    ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A room's pin snapshot fetch finished.
-    ChatPinSnapshot(u64, Option<Box<siphon_shared::riffle::PinnedChatView>>),
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
     /// A prediction snapshot fetch finished.
@@ -1272,11 +1274,11 @@ impl App {
             JobDone::ChatEmotesLoaded(channel, generation, sets) => {
                 self.on_chat_emotes_loaded(channel, generation, *sets);
             }
+            JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
+            JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
+            JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
             JobDone::ChatGlobalEmotesLoaded(sets) => {
                 self.on_chat_global_emotes_loaded(*sets);
-            }
-            JobDone::ChatPinSnapshot(channel, pinned) => {
-                self.on_chat_pin_snapshot(channel, pinned);
             }
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
@@ -1810,7 +1812,6 @@ impl App {
             error: self.error.clone(),
             update: self.updates.offer.as_ref().map(update::update_view),
             auth: self.login_state.view.clone(),
-            points_balance: self.watchpoints.balance(),
             chat_rooms: self.chat_snapshot_rooms(),
         }
     }
@@ -2341,6 +2342,7 @@ mod tests {
             points_due: false,
             points_credited: false,
             points_claim: false,
+            points_balance: None,
         }
     }
 

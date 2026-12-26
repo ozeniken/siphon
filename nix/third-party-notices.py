@@ -434,7 +434,26 @@ def generic_texts(crates) -> dict[str, str]:
     return generic
 
 
-def render(crates, generic, version: str) -> str:
+def ffmpeg_section(version: str, tag: str) -> list[str]:
+    """The shipped DLLs are not crates, so their notice is spelled out here."""
+    commit = version.rsplit("-g", 1)[-1]
+    return [
+        "FFmpeg",
+        "------",
+        "The avcodec, avutil and swresample DLLs beside siphon.exe are FFmpeg",
+        f"{version} <https://ffmpeg.org>, unmodified, dynamically linked, and used",
+        "under LGPL-3.0-or-later; see LICENSE-FFmpeg.txt and LICENSE-GPL-3.0.txt.",
+        "They may be replaced with a compatible build of your own.",
+        "",
+        "Corresponding source:",
+        f"  FFmpeg: https://github.com/FFmpeg/FFmpeg/tree/{commit}",
+        "  build scripts, including the libraries linked into the DLLs:",
+        f"  https://github.com/BtbN/FFmpeg-Builds/tree/{tag}",
+        "",
+    ]
+
+
+def render(crates, generic, version: str, ffmpeg: list[str]) -> str:
     out: list[str] = []
     add = out.append
     add("THIRD-PARTY NOTICES")
@@ -454,6 +473,8 @@ def render(crates, generic, version: str) -> str:
         add(f"  {entry['license']} — {entry['copyright']}")
         add(f"  used in {entry['where']}")
     add("")
+
+    out.extend(ffmpeg)
 
     add("Rust crates")
     add("-----------")
@@ -535,6 +556,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--vendor", required=True, help="crane vendor directory")
     parser.add_argument("--output", required=True, help="file to write")
     parser.add_argument("--version", default="", help="Siphon version for the header")
+    parser.add_argument("--ffmpeg-version", required=True, help="shipped FFmpeg version")
+    parser.add_argument("--ffmpeg-tag", required=True, help="BtbN release tag it came from")
     parser.add_argument(
         "--check",
         action="store_true",
@@ -552,7 +575,8 @@ def main(argv: list[str]) -> int:
     if args.check:
         return 0
 
-    document = render(crates, generic, args.version)
+    ffmpeg = ffmpeg_section(args.ffmpeg_version, args.ffmpeg_tag)
+    document = render(crates, generic, args.version, ffmpeg)
     with open(args.output, "w", encoding="utf-8") as handle:
         handle.write(document)
     return 0

@@ -19,6 +19,12 @@ pub struct Placebo {
     vulkan: pl::pl_vulkan,
     gpu: pl::pl_gpu,
     renderer: pl::pl_renderer,
+    /// The imported device's function tables, for what libplacebo cannot do
+    /// itself (importing D3D12 textures).
+    #[cfg(windows)]
+    device: ash::Device,
+    #[cfg(windows)]
+    instance: ash::Instance,
     /// Keeps the Vulkan loader alive for the `get_proc_addr` pointer below.
     _entry: ash::Entry,
 }
@@ -124,6 +130,10 @@ impl Placebo {
         }
 
         Ok(Self {
+            #[cfg(windows)]
+            device: hal_device.raw_device().clone(),
+            #[cfg(windows)]
+            instance: instance.clone(),
             log,
             vulkan,
             gpu,
@@ -143,6 +153,34 @@ impl Placebo {
 
     pub const fn renderer(&self) -> pl::pl_renderer {
         self.renderer
+    }
+
+    #[cfg(windows)]
+    pub const fn device(&self) -> &ash::Device {
+        &self.device
+    }
+
+    #[cfg(windows)]
+    pub const fn instance(&self) -> &ash::Instance {
+        &self.instance
+    }
+
+    /// Releases a wrapped image another API wrote: libplacebo acquires it
+    /// from the external queue family once `semaphore` reaches `value`.
+    #[cfg(windows)]
+    pub fn release_external(&self, texture: pl::pl_tex, semaphore: u64, value: u64) {
+        let params = pl::pl_vulkan_release_params {
+            tex: texture,
+            layout: pl::VkImageLayout::VK_IMAGE_LAYOUT_GENERAL,
+            qf: vk::QUEUE_FAMILY_EXTERNAL,
+            semaphore: pl::pl_vulkan_sem {
+                sem: semaphore as usize as *mut pl::VkSemaphore_T,
+                value,
+            },
+        };
+        // SAFETY: the texture is held by us, the semaphore is a live timeline
+        // semaphore, and the writer leaves the image in the general layout.
+        unsafe { pl::pl_vulkan_release_ex(self.gpu, &params) };
     }
 
     /// Wraps a `VkImage` someone else owns into a libplacebo texture.

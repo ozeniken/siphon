@@ -874,17 +874,19 @@ pub async fn run(
     let mut receiver = MediaReceiver::new(FeedSink::new(feed));
     let mut last_report = Instant::now();
     loop {
-        match arrive(&source).await {
+        let arrival = arrive(&source).await;
+        // Checked every pass, not only on idle: a config that lands a
+        // segment behind its packets is the normal QUIC case, and the tick
+        // alone would hold a whole segment for up to 100 ms. Before the
+        // object, so a restarted lane's config stays ahead of its packets.
+        while let Ok(Some((lane, key, config))) = configs.try_recv() {
+            receiver.sink_mut().set_config(lane, &key, config);
+        }
+        match arrival {
             Arrival::Datagram(datagram) => receiver.push(&datagram, Instant::now()),
             Arrival::Frame(frame) => receiver.push(frame.payload(), Instant::now()),
             Arrival::Closed => break,
             Arrival::Idle => receiver.expire(Instant::now()),
-        }
-        // Checked every pass, not only on idle: a config that lands a
-        // segment behind its packets is the normal QUIC case, and the tick
-        // alone would hold a whole segment for up to 100 ms.
-        while let Ok(Some((lane, key, config))) = configs.try_recv() {
-            receiver.sink_mut().set_config(lane, &key, config);
         }
         // Backpressure point: wait for feed space before reading more,
         // so a decoder-side backlog queues here (bounded by the

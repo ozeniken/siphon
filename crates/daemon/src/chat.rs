@@ -41,9 +41,13 @@ use crate::picture::PictureCache;
 use crate::utils::Generation;
 
 pub mod bttv;
+pub mod cosmetics;
 pub mod emote;
 pub mod events;
 pub mod irc;
+mod join;
+pub use join::Joined;
+pub mod twitch_art;
 
 /// The emote image cache: downloaded once under `emotes/img/`, served by
 /// content id like avatars.
@@ -57,6 +61,9 @@ pub fn url() -> String {
 
 /// The chat subsystem's state, owned by `App` as one field.
 pub struct ChatState {
+    /// Whether the global badges and cheermotes are loaded or loading.
+    art_requested: bool,
+    cosmetics: cosmetics::Cosmetics,
     pub socket: ChatSocket,
     /// Superseded connect jobs are ignored by epoch.
     pub epoch: Generation,
@@ -66,8 +73,8 @@ pub struct ChatState {
     pub conn_rooms: HashMap<usize, HashSet<u64>>,
     /// Rooms that lost their last watcher: `PART` them on the live socket.
     pub pending_parts: Vec<u64>,
-    /// Emote image URL -> content id, once downloaded.
-    pub images: HashMap<String, u128>,
+    /// Emote image URL -> content id and size, once downloaded.
+    pub images: HashMap<String, emote::CachedImage>,
     /// Image downloads in flight, by URL.
     pub images_pending: HashSet<String>,
     /// The global third-party sets, loaded once for every room.
@@ -140,6 +147,8 @@ impl SendGate {
 impl ChatState {
     pub fn new(account_login: Option<String>, account_id: u64) -> Self {
         Self {
+            art_requested: false,
+            cosmetics: cosmetics::Cosmetics::default(),
             socket: ChatSocket::Down {
                 retry_at: Instant::now(),
                 attempt: 0,
@@ -265,37 +274,65 @@ pub struct ChatMsg {
 }
 
 impl ChatMsg {
+    /// The badge and cheermote pictures this message draws.
+    fn art_urls(&self, room: &emote::RoomEmotes, global: &emote::GlobalEmotes) -> Vec<String> {
+        let badges = self.sender.badges.iter().filter_map(|badge| {
+            twitch_art::badge_url(&room.twitch, &global.twitch, &badge.set, &badge.version).cloned()
+        });
+        let cheers = self
+            .bits
+            .is_some()
+            .then(|| self.text.split_whitespace())
+            .into_iter()
+            .flatten()
+            .filter_map(|token| {
+                twitch_art::cheer(&room.twitch, &global.twitch, token).map(|(url, _)| url)
+            });
+        badges.chain(cheers).collect()
+    }
+
     /// The protocol view, segments resolved against the image ids that have
     /// landed so far.
     #[must_use]
     pub fn view(
         &self,
         channel: u64,
-        images: &HashMap<String, u128>,
+        images: &HashMap<String, emote::CachedImage>,
         room: &emote::RoomEmotes,
         global: &emote::GlobalEmotes,
         personal: Option<&HashMap<String, emote::EmoteDef>>,
         third_party_on: bool,
     ) -> ChatMessageView {
+        let mut sender = self.sender.clone();
+        for badge in &mut sender.badges {
+            badge.image =
+                twitch_art::badge_url(&room.twitch, &global.twitch, &badge.set, &badge.version)
+                    .and_then(|url| images.get(url))
+                    .map(|image| image.id);
+        }
+        let mut segments = emote::build_segments(
+            &self.text,
+            &self.twitch,
+            self.reply
+                .as_ref()
+                .map(|reply| reply.sender_display_name.as_str()),
+            images,
+            room,
+            global,
+            personal,
+            third_party_on,
+        );
+        if self.bits.is_some() {
+            segments = twitch_art::apply_cheers(segments, &room.twitch, &global.twitch, images);
+        }
         ChatMessageView {
             channel,
             id: self.id.clone(),
-            sender: self.sender.clone(),
+            sender,
             sent_at_ms: self.sent_at_ms,
             kind: self.kind.clone(),
             text: self.text.clone(),
-            segments: emote::build_segments(
-                &self.text,
-                &self.twitch,
-                self.reply
-                    .as_ref()
-                    .map(|reply| reply.sender_display_name.as_str()),
-                images,
-                room,
-                global,
-                personal,
-                third_party_on,
-            ),
+            segments,
             reply: self.reply.clone(),
             bits: self.bits,
             first_msg: self.first_msg,
@@ -304,6 +341,21 @@ impl ChatMsg {
             source: self.source.clone(),
         }
     }
+}
+
+/// Reads a cached emote picture's size from its header; zero when the file
+/// or its format cannot be read.
+#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
+async fn measure_emote(id: u128) -> emote::CachedImage {
+    let bytes = match EMOTE_CACHE.path_for(id) {
+        Some(path) => compio::fs::read(path).await.ok(),
+        None => None,
+    };
+    let (width, height) = bytes
+        .as_deref()
+        .and_then(crate::picture::dimensions)
+        .unwrap_or_default();
+    emote::CachedImage { id, width, height }
 }
 
 /// The outcome of one chat socket connect attempt.
@@ -373,6 +425,10 @@ impl App {
                 .collect::<Vec<_>>()
                 .into_iter()
                 .rev()
+                .map(|mut view| {
+                    self.dress(&mut view);
+                    view
+                })
                 .collect();
             rooms.push(ChatRoomView {
                 channel,
@@ -380,6 +436,7 @@ impl App {
                 room_state: room.modes,
                 own_mod: room.own_mod,
                 own_vip: room.own_vip,
+                points_icon: self.points_icon(room),
                 pinned: room.pinned.clone(),
                 prediction: room.prediction.clone(),
                 poll: room.poll.clone(),
@@ -397,7 +454,7 @@ impl App {
         let Some(msg) = room.messages.get(id) else {
             return;
         };
-        let view = msg.view(
+        let mut view = msg.view(
             channel,
             &self.chat.images,
             &room.emotes,
@@ -405,7 +462,14 @@ impl App {
             self.chat.personal.for_owner(msg.sender.id),
             self.config.chat_third_party_emotes,
         );
+        self.dress(&mut view);
         self.bus.publish(Update::ChatMessage(Box::new(view)));
+    }
+
+    /// The channel's own points icon, once downloaded.
+    fn points_icon(&self, room: &Room) -> Option<u128> {
+        let url = room.emotes.twitch.points_icon.as_ref()?;
+        self.chat.images.get(url).map(|image| image.id)
     }
 
     fn publish_room_state(&self, channel: u64) {
@@ -418,6 +482,7 @@ impl App {
             room_state: room.modes,
             own_mod: room.own_mod,
             own_vip: room.own_vip,
+            points_icon: self.points_icon(room),
         });
     }
 
@@ -454,6 +519,9 @@ impl App {
             };
             self.chat.rooms.insert(*channel, Room::new(status));
             self.publish_room_state(*channel);
+            if !over_limit {
+                self.load_global_art();
+            }
             if self.config.chat_third_party_emotes && !over_limit {
                 self.start_room_emote_loads(*channel);
             }
@@ -464,8 +532,10 @@ impl App {
                     .await;
                 self.register_topic(crate::hermes::Topic::Polls(*channel))
                     .await;
-                self.start_pin_snapshot(*channel);
-                self.start_prediction_snapshot(*channel);
+                self.register_topic(crate::hermes::Topic::PointsChannel(*channel))
+                    .await;
+                self.start_join_query(*channel);
+                self.spawn_points_context(*channel);
             }
         }
         let mut lost: Vec<u64> = before.difference(&after).copied().collect();
@@ -495,6 +565,7 @@ impl App {
             self.unregister_topic(crate::hermes::Topic::PinnedChatUpdates(channel));
             self.unregister_topic(crate::hermes::Topic::PredictionsChannel(channel));
             self.unregister_topic(crate::hermes::Topic::Polls(channel));
+            self.unregister_topic(crate::hermes::Topic::PointsChannel(channel));
         }
     }
 
@@ -738,11 +809,10 @@ impl App {
             self.publish_room_state(channel);
         }
         // Rooms that existed while signed out had no token to fetch their
-        // pin/prediction snapshots with; fetch them now.
+        // history with; ask again now.
         if self.login_state.access.is_some() {
             for channel in rooms {
-                self.start_pin_snapshot(channel);
-                self.start_prediction_snapshot(channel);
+                self.start_join_query(channel);
             }
         }
         // Own-bet live events ride the OAuth-gated user topic.
@@ -829,44 +899,71 @@ impl App {
         let client = Rc::clone(&self.client);
         let image_url = image_url.to_owned();
         self.spawn_job(async move {
-            let cached = EMOTE_CACHE
-                .ensure(&client, &image_url, siphon_shared::riffle::MAX_EMOTE_IMAGE)
-                .await;
-            JobDone::EmoteImageCached(image_url, cached)
+            let cap = siphon_shared::riffle::MAX_EMOTE_IMAGE;
+            let mut cached = EMOTE_CACHE.ensure(&client, &image_url, cap).await;
+            if cached.is_none()
+                && let Some(still) = emote::still_url(&image_url)
+            {
+                cached = EMOTE_CACHE.ensure(&client, &still, cap).await;
+            }
+            let image = match cached {
+                Some(id) => Some(measure_emote(id).await),
+                None => None,
+            };
+            JobDone::EmoteImageCached(image_url, image)
         });
     }
 
     /// An emote image landed: record it and republish every ring message
     /// that references it, so the text fallback becomes the image segment.
-    pub(crate) fn on_emote_image_cached(&mut self, image_url: &str, cached: Option<u128>) {
+    pub(crate) fn on_emote_image_cached(
+        &mut self,
+        image_url: &str,
+        cached: Option<emote::CachedImage>,
+    ) {
         self.chat.images_pending.remove(image_url);
-        let Some(id) = cached else {
+        let Some(image) = cached else {
             return;
         };
-        self.chat.images.insert(image_url.to_owned(), id);
+        self.chat.images.insert(image_url.to_owned(), image);
         let globals = &self.chat.globals;
         let personal = &self.chat.personal;
         let third_party_on = self.config.chat_third_party_emotes;
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
+            if self
+                .chat
+                .rooms
+                .get(&channel)
+                .is_some_and(|room| room.emotes.twitch.points_icon.as_deref() == Some(image_url))
+            {
+                self.publish_room_state(channel);
+            }
             let ids: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
                 room.ring
                     .iter()
                     .filter(|message_id| {
                         room.messages.get(*message_id).is_some_and(|msg| {
                             let sender_personal = personal.for_owner(msg.sender.id);
+                            if self.chat.cosmetics.wears(msg.sender.id, image_url) {
+                                return true;
+                            }
                             msg.twitch.iter().any(|(_, _, emote_id)| {
                                 emote::twitch_image_url(emote_id) == image_url
-                            }) || (third_party_on
-                                && msg.text.split_whitespace().any(|token| {
-                                    emote::resolve_third_party(
-                                        token,
-                                        &room.emotes,
-                                        globals,
-                                        sender_personal,
-                                    )
-                                    .is_some_and(|def| def.url == image_url)
-                                }))
+                            }) || msg
+                                .art_urls(&room.emotes, globals)
+                                .iter()
+                                .any(|url| url == image_url)
+                                || (third_party_on
+                                    && msg.text.split_whitespace().any(|token| {
+                                        emote::resolve_third_party(
+                                            token,
+                                            &room.emotes,
+                                            globals,
+                                            sender_personal,
+                                        )
+                                        .is_some_and(|def| def.url == image_url)
+                                    }))
                         })
                     })
                     .cloned()
@@ -897,6 +994,57 @@ impl App {
             let sets = emote::load_global_sets(&client).await;
             JobDone::ChatGlobalEmotesLoaded(Box::new(sets))
         });
+    }
+
+    /// Loads Twitch's global badges and cheermotes once; a room's own come
+    /// with its join query. The third-party switch leaves them alone.
+    #[allow(
+        clippy::large_futures,
+        reason = "a cold set-loading job; the future is awaited once in a detached job"
+    )]
+    fn load_global_art(&mut self) {
+        if !self.chat.art_requested {
+            self.chat.art_requested = true;
+            let client = Rc::clone(&self.client);
+            self.spawn_job(async move {
+                JobDone::ChatGlobalArtLoaded(twitch_art::load_global(&client).await.map(Box::new))
+            });
+        }
+    }
+
+    /// The global badges and cheermotes landed. Failing, the next room to join
+    /// asks again.
+    pub(crate) fn on_global_art_loaded(&mut self, art: Option<Box<twitch_art::TwitchArt>>) {
+        match art {
+            Some(art) => self.on_chat_art_loaded(None, *art),
+            None => self.chat.art_requested = false,
+        }
+    }
+
+    /// Badges and cheermotes landed, global (`None`) or one room's.
+    pub(crate) fn on_chat_art_loaded(&mut self, channel: Option<u64>, art: twitch_art::TwitchArt) {
+        let channels: Vec<u64> = if let Some(channel) = channel {
+            let Some(room) = self.chat.rooms.get_mut(&channel) else {
+                return;
+            };
+            room.emotes.twitch = art;
+            vec![channel]
+        } else {
+            self.chat.globals.twitch = art;
+            self.chat.rooms.keys().copied().collect()
+        };
+        for channel in channels {
+            let icon = self
+                .chat
+                .rooms
+                .get(&channel)
+                .and_then(|room| room.emotes.twitch.points_icon.clone());
+            if let Some(url) = icon {
+                self.kick_emote_image(&url);
+                self.publish_room_state(channel);
+            }
+            self.republish_room_ring(channel);
+        }
     }
 
     /// Starts one room's set loads, generation-tagged so a parted room's
@@ -963,6 +1111,13 @@ impl App {
                 }
             }
         }
+        if let Some(room) = self.chat.rooms.get(&channel) {
+            for msg in room.messages.values() {
+                if only_sender.is_none_or(|owner| msg.sender.id == owner) {
+                    urls.extend(msg.art_urls(&room.emotes, &self.chat.globals));
+                }
+            }
+        }
         for url in urls {
             self.kick_emote_image(&url);
         }
@@ -996,6 +1151,7 @@ impl App {
             seven_tv_set_id,
             bttv,
             ffz,
+            ffz_supporters: _,
         } = sets;
         {
             let Some(room) = self.chat.rooms.get_mut(&channel) else {
@@ -1032,6 +1188,7 @@ impl App {
             seven_tv_set_id: _,
             bttv,
             ffz,
+            ffz_supporters,
         } = sets;
         if let Some(map) = seven_tv {
             self.chat.globals.seven_tv = map;
@@ -1044,8 +1201,20 @@ impl App {
         if let Some(map) = ffz {
             self.chat.globals.ffz = map;
             self.chat.globals.ffz_loaded = true;
+            self.chat.globals.ffz_supporters = ffz_supporters;
         }
         self.chat.globals.rebuild();
+        // Messages that arrived before the list did.
+        let senders: Vec<(u64, String)> = self
+            .chat
+            .rooms
+            .values()
+            .flat_map(|room| room.messages.values())
+            .map(|msg| (msg.sender.id, msg.sender.login.clone()))
+            .collect();
+        for (owner, login) in senders {
+            self.note_ffz_supporter(owner, &login);
+        }
         let channels: Vec<u64> = self.chat.rooms.keys().copied().collect();
         for channel in channels {
             self.republish_room_ring(channel);
@@ -1069,8 +1238,27 @@ impl App {
         }
     }
 
+    /// Gives a chatter the effects FFZ grants their login, if it grants any.
+    fn note_ffz_supporter(&mut self, owner: u64, login: &str) {
+        if owner == 0 || self.chat.personal.has_ffz_personal(owner) {
+            return;
+        }
+        let Some(map) = self.chat.globals.ffz_supporters.get(login) else {
+            return;
+        };
+        let map = map.clone();
+        if self.config.chat_third_party_emotes {
+            for def in map.values() {
+                self.kick_emote_image(&def.url);
+            }
+        }
+        self.chat.personal.set_ffz_personal(owner, map);
+    }
+
     /// Inserts one message into a room ring (evicting past the cap).
     fn insert_chat_msg(&mut self, channel: u64, msg: ChatMsg) {
+        self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+        self.want_cosmetic(msg.sender.id);
         let id = msg.id.clone();
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             if !room.messages.contains_key(&id) {
@@ -1206,6 +1394,7 @@ impl App {
         let own = ChatMsg {
             id: format!("local:{nonce}"),
             sender: ChatUserView {
+                seven_tv: None,
                 id: self.chat.account_id,
                 login: self.chat.account_login.clone().unwrap_or_default(),
                 display_name: self.chat.account_login.clone().unwrap_or_default(),
@@ -1399,14 +1588,34 @@ impl App {
         })
     }
 
-    /// Starts the `GetPinnedChat` snapshot fetch for a newly gained room.
-    fn start_pin_snapshot(&mut self, channel: u64) {
-        let auth = self.chat_gql_auth();
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            let pinned = fetch_pinned_snapshot(&client, auth.as_ref(), channel).await;
-            JobDone::ChatPinSnapshot(channel, pinned)
-        });
+    /// History landed: it goes behind what has arrived live.
+    pub(crate) fn on_chat_history(&mut self, channel: u64, history: Result<Vec<ChatMsg>, String>) {
+        let history = match history {
+            Ok(history) => history,
+            Err(error) => {
+                tracing::info!(target: "chat", "no chat history for {channel}: {error}");
+                return;
+            }
+        };
+        for msg in &history {
+            self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+            self.want_cosmetic(msg.sender.id);
+        }
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        tracing::info!(target: "chat", "{} history messages for {channel}", history.len());
+        // Newest first, so each lands in front of the one after it.
+        for msg in history.into_iter().rev() {
+            if room.ring.len() >= CHAT_RING_CAP {
+                break;
+            }
+            if !room.messages.contains_key(&msg.id) {
+                room.ring.push_front(msg.id.clone());
+                room.messages.insert(msg.id.clone(), msg);
+            }
+        }
+        self.republish_room_ring(channel);
     }
 
     /// A pin snapshot landed: adopt it (ring-enriched) unless Hermes has
@@ -1648,6 +1857,16 @@ impl App {
         }
     }
 
+    /// One Hermes channel-points payload; only redemptions make a chat row.
+    pub(crate) fn on_redemption(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let Some(msg) = redemption_msg(pubsub) else {
+            return;
+        };
+        let id = msg.id.clone();
+        self.insert_chat_msg(channel, msg);
+        self.publish_chat_message(channel, &id);
+    }
+
     /// One Hermes poll payload: whole-object upsert (display-only in v1).
     pub(crate) fn on_poll_event(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
         let view = poll_from_value(&pubsub["poll"])
@@ -1660,6 +1879,20 @@ impl App {
             room.poll = Some(view);
         }
         self.publish_poll(channel);
+    }
+
+    /// A poll snapshot landed: adopt it unless Hermes got there first.
+    pub(crate) fn on_chat_poll_snapshot(&mut self, channel: u64, poll: Option<Box<PollView>>) {
+        let Some(poll) = poll else {
+            return;
+        };
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        if room.poll.is_none() {
+            room.poll = Some(*poll);
+            self.publish_poll(channel);
+        }
     }
 
     /// Starts the prediction snapshot fetch for a newly gained room (or a
@@ -2556,6 +2789,7 @@ impl App {
             .unwrap_or(&login)
             .to_owned();
         ChatUserView {
+            seven_tv: None,
             id: line
                 .tag("user-id")
                 .and_then(|raw| raw.parse().ok())
@@ -2580,21 +2814,17 @@ impl App {
         }
         let raw_text = line.trailing.clone().unwrap_or_default();
         let (text, kind, shift) = if notice {
-            let msg_id = line.tag("msg-id").unwrap_or_default().to_owned();
-            let kind = if msg_id == "announcement" {
-                ChatKind::Announcement
-            } else {
-                ChatKind::Notice(msg_id)
+            let Some(kind) = notice_kind(line) else {
+                return;
             };
-            let text = if raw_text.is_empty() {
-                line.tag("system-msg").unwrap_or_default().to_owned()
-            } else {
-                raw_text.clone()
-            };
-            (text, kind, 0usize)
+            (raw_text.clone(), kind, 0usize)
         } else if raw_text.starts_with("\u{1}ACTION ") && raw_text.ends_with('\u{1}') {
             let inner = raw_text[8..raw_text.len() - 1].to_owned();
             (inner, ChatKind::Action, 8usize)
+        } else if line.tag("msg-id") == Some("highlighted-message")
+            || line.tag("custom-reward-id").is_some()
+        {
+            (raw_text.clone(), ChatKind::Highlighted, 0usize)
         } else {
             (raw_text.clone(), ChatKind::Normal, 0usize)
         };
@@ -2682,6 +2912,14 @@ impl App {
             let image_url = emote::twitch_image_url(emote_id);
             self.kick_emote_image(&image_url);
         }
+        let art: Vec<String> = self.chat.rooms.get(&channel).map_or_else(Vec::new, |room| {
+            msg.art_urls(&room.emotes, &self.chat.globals)
+        });
+        for image_url in art {
+            self.kick_emote_image(&image_url);
+        }
+        self.note_ffz_supporter(msg.sender.id, &msg.sender.login);
+        self.want_cosmetic(msg.sender.id);
         if self.config.chat_third_party_emotes {
             let sender_personal = self.chat.personal.for_owner(msg.sender.id);
             let third_party_urls: Vec<String> =
@@ -2784,6 +3022,54 @@ impl App {
         for id in ids {
             self.publish_chat_message(channel, &id);
         }
+        self.note_clearchat(channel, line);
+    }
+
+    /// The row saying what a `CLEARCHAT` did.
+    fn note_clearchat(&mut self, channel: u64, line: &irc::IrcLine) {
+        let Some(room) = self.chat.rooms.get(&channel) else {
+            return;
+        };
+        let target = line
+            .tag("target-user-id")
+            .and_then(|raw| raw.parse::<u64>().ok());
+        let name = target.map(|user| {
+            room.messages
+                .values()
+                .find(|msg| msg.sender.id == user)
+                .map(|msg| msg.sender.display_name.clone())
+                .or_else(|| line.trailing.clone())
+                .unwrap_or_default()
+        });
+        let seconds = line.tag("ban-duration").and_then(|raw| raw.parse().ok());
+        let sent_at_ms = line
+            .tag("tmi-sent-ts")
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or_else(crate::time::now_ms);
+        let msg = ChatMsg {
+            id: format!("clear:{sent_at_ms}:{}", target.unwrap_or(0)),
+            sender: ChatUserView {
+                seven_tv: None,
+                id: 0,
+                login: String::new(),
+                display_name: String::new(),
+                color: None,
+                badges: Vec::new(),
+            },
+            sent_at_ms,
+            kind: ChatKind::Notice(clear_sentence(name.as_deref(), seconds)),
+            text: String::new(),
+            twitch: Vec::new(),
+            reply: None,
+            bits: None,
+            first_msg: false,
+            deleted: false,
+            own: false,
+            source: None,
+        };
+        let id = msg.id.clone();
+        self.insert_chat_msg(channel, msg);
+        self.publish_chat_message(channel, &id);
     }
 
     fn on_roomstate(&mut self, line: &irc::IrcLine) {
@@ -2843,11 +3129,6 @@ impl App {
     }
 }
 
-/// The `GetPinnedChat` snapshot query (raw text; the persisted hash works
-/// too, but a raw query needs no catalog lookup). Answered unauthenticated
-/// by Twitch, and under our TV identity when signed in.
-const PIN_SNAPSHOT_QUERY: &str = "query GetPinnedChat($channelID: ID!, $count: Int!) { channel(id: $channelID) { pinnedChatMessages(first: $count) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } } }";
-
 /// Quotes one GraphQL string literal (mutations here use inline literals,
 /// so no input-type names are needed).
 fn gql_quote(value: &str) -> String {
@@ -2881,6 +3162,7 @@ fn pin_duration_ok(duration: Option<u32>) -> bool {
 fn pinned_user(value: &sonic_rs::Value, badges: Vec<ChatBadge>) -> ChatUserView {
     let login = value["login"].as_str().unwrap_or_default().to_owned();
     ChatUserView {
+        seven_tv: None,
         id: value["id"]
             .as_str()
             .and_then(|text| text.parse().ok())
@@ -2899,6 +3181,7 @@ fn hermes_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
         list.iter()
             .filter_map(|badge| {
                 badge["id"].as_str().map(|set| ChatBadge {
+                    image: None,
                     set: set.to_owned(),
                     version: badge["version"].as_str().unwrap_or_default().to_owned(),
                 })
@@ -2924,8 +3207,13 @@ fn snapshot_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
                         let version = parts.next().unwrap_or_default();
                         Some((set.to_owned(), version.to_owned()))
                     }) {
-                        Some((set, version)) => ChatBadge { set, version },
+                        Some((set, version)) => ChatBadge {
+                            set,
+                            version,
+                            image: None,
+                        },
                         None => ChatBadge {
+                            image: None,
                             set: raw.to_owned(),
                             version: badge["version"].as_str().unwrap_or_default().to_owned(),
                         },
@@ -3088,24 +3376,28 @@ async fn post_chat_gql(
     ))
 }
 
-/// Fetches the channel's current pin (the join snapshot).
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn fetch_pinned_snapshot(
-    client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
-    channel: u64,
-) -> Option<Box<PinnedChatView>> {
-    let body = sonic_rs::json!({
-        "operationName": "GetPinnedChat",
-        "variables": { "channelID": channel.to_string(), "count": 1 },
-        "query": PIN_SNAPSHOT_QUERY,
-    });
-    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
-    if status != 200 {
-        tracing::info!(target: "chat", "pin snapshot for {channel} returned {status}");
-        return None;
-    }
-    let edges = value["data"]["channel"]["pinnedChatMessages"]["edges"].as_array()?;
+fn history_msg(message: &sonic_rs::Value) -> Option<ChatMsg> {
+    let content = &message["content"];
+    let sender = &message["sender"];
+    Some(ChatMsg {
+        id: message["id"].as_str()?.to_owned(),
+        sender: pinned_user(sender, snapshot_badges(&sender["displayBadges"])),
+        sent_at_ms: iso_ms(&message["sentAt"])?,
+        kind: ChatKind::Normal,
+        text: content["text"].as_str()?.to_owned(),
+        twitch: fragment_twitch_ranges(content),
+        reply: None,
+        bits: None,
+        first_msg: false,
+        deleted: false,
+        own: false,
+        source: None,
+    })
+}
+
+/// The current pin, from the join query's `channel`.
+fn pin_from_gql(channel: u64, channel_value: &sonic_rs::Value) -> Option<Box<PinnedChatView>> {
+    let edges = channel_value["pinnedChatMessages"]["edges"].as_array()?;
     let node = &edges.first()?["node"];
     if node.is_null() {
         return None;
@@ -3376,8 +3668,93 @@ fn prediction_from_gql(node: &sonic_rs::Value) -> Option<PredictionView> {
     })
 }
 
-/// Builds a poll view from any of the spellings the polls topic uses.
-/// Display-only in v1 (no join snapshot exists for polls).
+/// How a `USERNOTICE` reads, or `None` for one not to show: a shared chat
+/// mirrors other rooms' subs and raids, and only announcements carry over.
+fn notice_kind(line: &irc::IrcLine) -> Option<ChatKind> {
+    let mut msg_id = line.tag("msg-id").unwrap_or_default();
+    if msg_id == "sharedchatnotice" {
+        msg_id = line.tag("source-msg-id").unwrap_or_default();
+        if line.tag("source-room-id") != line.tag("room-id") && msg_id != "announcement" {
+            return None;
+        }
+    }
+    if msg_id == "announcement" {
+        let color = match line.tag("msg-param-color") {
+            Some("BLUE") => "#00d6d6",
+            Some("GREEN") => "#00db84",
+            Some("ORANGE") => "#ffb31a",
+            _ => "#9146ff",
+        };
+        return Some(ChatKind::Announcement {
+            color: color.to_owned(),
+        });
+    }
+    let headline = line
+        .tag("system-msg")
+        .filter(|text| !text.is_empty())
+        .unwrap_or(msg_id);
+    Some(ChatKind::Notice(headline.to_owned()))
+}
+
+/// What a timeout (`seconds`), a ban or a cleared chat (no `name`) reads as.
+fn clear_sentence(name: Option<&str>, seconds: Option<u64>) -> String {
+    let Some(name) = name else {
+        return "Chat was cleared by a moderator.".to_owned();
+    };
+    let Some(seconds) = seconds else {
+        return format!("{name} was banned.");
+    };
+    let parts: Vec<String> = [
+        (seconds / 86_400, "day"),
+        (seconds / 3600 % 24, "hour"),
+        (seconds / 60 % 60, "minute"),
+        (seconds % 60, "second"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, unit)| format!("{count} {unit}{}", if count == 1 { "" } else { "s" }))
+    .collect();
+    format!("{name} was timed out for {}.", parts.join(" "))
+}
+
+/// The chat row for a `reward-redeemed` push.
+fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
+    if pubsub["type"].as_str() != Some("reward-redeemed") {
+        return None;
+    }
+    let redemption = &pubsub["data"]["redemption"];
+    let user = &redemption["user"];
+    let login = user["login"].as_str()?.to_owned();
+    Some(ChatMsg {
+        id: format!("redeem:{}", redemption["id"].as_str()?),
+        sender: ChatUserView {
+            seven_tv: None,
+            id: user["id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+                .unwrap_or(0),
+            display_name: user["display_name"].as_str().unwrap_or(&login).to_owned(),
+            login,
+            color: None,
+            badges: Vec::new(),
+        },
+        sent_at_ms: iso_ms(&redemption["redeemed_at"]).unwrap_or_else(crate::time::now_ms),
+        kind: ChatKind::Redemption {
+            reward: redemption["reward"]["title"].as_str()?.to_owned(),
+            cost: redemption["reward"]["cost"].as_u64().unwrap_or(0),
+        },
+        text: String::new(),
+        twitch: Vec::new(),
+        reply: None,
+        bits: None,
+        first_msg: false,
+        deleted: false,
+        own: false,
+        source: None,
+    })
+}
+
+/// Builds a poll view from any of the spellings the polls topic and GQL use.
 fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
     use siphon_shared::riffle::PollChoiceView;
     use siphon_shared::riffle::PollView;
@@ -3390,10 +3767,13 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| choice["id"].as_i64().map(|n| n.to_string()))?;
+            // GQL nests the counts under `votes`.
+            let votes = &choice["votes"];
             Some(PollChoiceView {
                 id,
                 title: choice["title"].as_str().unwrap_or_default().to_owned(),
-                votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"]),
+                votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"])
+                    .max(num_any(votes, &["total"])),
                 votes_bits: num_any(choice, &["votes_bits", "votesBits", "bit_votes"]),
                 votes_channel_points: num_any(
                     choice,
@@ -3402,13 +3782,15 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
                         "votesChannelPoints",
                         "channel_points_votes",
                     ],
-                ),
+                )
+                .max(num_any(votes, &["communityPoints"])),
                 voters: num_any(choice, &["voters", "total_voters", "totalVoters"]),
             })
         })
         .collect();
     let summed: u64 = choices.iter().map(|choice| choice.votes_total).sum();
-    let total = num_any(value, &["total_votes", "totalVotes"]);
+    let total =
+        num_any(value, &["total_votes", "totalVotes"]).max(num_any(&value["votes"], &["total"]));
     Some(PollView {
         id: value["id"].as_str()?.to_owned(),
         title: value["title"].as_str().unwrap_or_default().to_owned(),
@@ -3429,7 +3811,10 @@ fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
         ))
         .unwrap_or(u32::MAX),
         multi_choice: value["multi_choice"].as_bool().unwrap_or(false)
-            || value["multiChoice"].as_bool().unwrap_or(false),
+            || value["multiChoice"].as_bool().unwrap_or(false)
+            || value["settings"]["multichoice"]["isEnabled"]
+                .as_bool()
+                .unwrap_or(false),
     })
 }
 
@@ -3457,7 +3842,11 @@ async fn fetch_prediction_snapshot(
         tracing::info!(target: "chat", "prediction snapshot for {channel} returned {status}");
         return None;
     }
-    let channel_value = &value["data"]["channel"];
+    prediction_from_channel(&value["data"]["channel"])
+}
+
+/// The active (else locked) prediction of a GQL `channel`.
+fn prediction_from_channel(channel_value: &sonic_rs::Value) -> Option<Box<PredictionView>> {
     let node = channel_value["activePredictionEvents"]
         .as_array()
         .and_then(|list| list.first())
@@ -3605,6 +3994,57 @@ mod tests {
     }
 
     #[test]
+    fn a_timeout_says_how_long() {
+        assert_eq!(
+            clear_sentence(Some("x"), Some(1800)),
+            "x was timed out for 30 minutes."
+        );
+        assert_eq!(
+            clear_sentence(Some("x"), Some(3601)),
+            "x was timed out for 1 hour 1 second."
+        );
+        assert_eq!(clear_sentence(Some("x"), None), "x was banned.");
+    }
+
+    #[test]
+    fn a_redemption_becomes_a_chat_row() {
+        let value: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"type":"reward-redeemed","data":{"redemption":{"id":"r1",
+                "user":{"id":"7","login":"someone","display_name":"Someone"},
+                "reward":{"title":"chopped","cost":10},
+                "redeemed_at":"2026-12-22T16:00:00.000Z"}}}"#,
+        )
+        .expect("the fixture is JSON");
+        let msg = redemption_msg(&value).expect("the redemption parses");
+        assert_eq!(msg.id, "redeem:r1");
+        assert_eq!(msg.sender.id, 7);
+        assert_eq!(
+            msg.kind,
+            ChatKind::Redemption {
+                reward: "chopped".to_owned(),
+                cost: 10
+            }
+        );
+    }
+
+    #[test]
+    fn a_gql_poll_reads_its_nested_counts() {
+        let value: sonic_rs::Value = sonic_rs::from_str(
+            r#"{"id":"p","title":"t","status":"ACTIVE","durationSeconds":60,
+                "choices":[{"id":"a","title":"x","totalVoters":2,
+                            "votes":{"total":5,"communityPoints":3}}],
+                "votes":{"total":5},"settings":{"multichoice":{"isEnabled":true}}}"#,
+        )
+        .expect("the fixture is JSON");
+        let poll = poll_from_value(&value).expect("the poll parses");
+        assert_eq!(poll.total_votes, 5);
+        assert!(poll.multi_choice);
+        assert_eq!(poll.choices[0].votes_total, 5);
+        assert_eq!(poll.choices[0].votes_channel_points, 3);
+        assert_eq!(poll.choices[0].voters, 2);
+    }
+
+    #[test]
     fn snapshot_badges_decode_their_base64_set() {
         let value: sonic_rs::Value =
             sonic_rs::from_str(r#"[{"id":"cGFydG5lcjsxOw==","version":"1"}]"#).expect("fixture");
@@ -3612,6 +4052,7 @@ mod tests {
         assert_eq!(
             badges,
             [ChatBadge {
+                image: None,
                 set: "partner".to_owned(),
                 version: "1".to_owned()
             }]

@@ -35,9 +35,10 @@ Linux, so that is the one host that can produce both.
 | shaderc's third-party checkouts | `nix/sources.nix`: a fixed-output derivation that runs `utils/git-sync-deps` once and records the tree |
 | Visual Studio 18 channel manifest | `nix/sources.nix`: `nix/vs-channel.json`, a copy of `aka.ms/vs/18/stable/channel`, which moves with each release |
 | MSVC CRT + Windows SDK payloads | `nix/sources.nix`: a fixed-output derivation around `xwin download`, pinned to SDK `10.0.28000` and toolset `14.52` |
+| FFmpeg for Windows | `nix/sources.nix`: `fetchzip` of a month-end BtbN `lgpl-shared` release asset |
 | Vulkan headers | nixpkgs' `vulkan-headers`, staged into the SDK's `Include/` layout |
 
-Nothing downloads during a build. The four fixed-output derivations are the only
+Nothing downloads during a build. The fixed-output derivations are the only
 place network access is allowed, and each one fails loudly if the bytes moved.
 
 ## The Windows build in pieces
@@ -49,7 +50,7 @@ the payload alone. In order:
 1. **shaderc**, CMake with the `msvc-cross.cmake` toolchain file, target
    `shaderc_combined`, installed as a static archive plus a `.pc` that names it.
    libplacebo needs a GLSL compiler at run time, and linking it in keeps the
-   payload to two exes and no DLL.
+   payload free of a libplacebo DLL.
 2. **libplacebo**, meson with `msvc-cross.ini`, the cross file carrying the
    `/imsvc` SDK includes and the `/libpath` import libraries (Vulkan on, GL/D3D11/glslang off, shaderc on, codecs and lcms off).
 3. **Rust**, for `x86_64-pc-windows-msvc` with
@@ -117,7 +118,7 @@ Four pieces are Nix-only plumbing worth knowing about:
 ## A CPU-tuned, statically linked payload
 
 Every Windows payload links libplacebo statically: `nix/msvc.nix` always builds
-the archive, so the executable carries it and the payload is two files.
+the archive, so the executable carries it and libplacebo ships no DLL.
 The default payloads target the project baseline **x86-64-v3** (AVX2/FMA
 era): `flake.nix` passes `cpu = "x86-64-v3"` to `msvc.nix`, `linux.nix`
 sets the equivalent `RUSTFLAGS`/`-march` flags, and the repo's
@@ -421,6 +422,13 @@ needed: it is green too, but the same payload job takes 15m44s. The PDBs ship in
 derivation zips them into `siphon-<version>-x64-symbols.zip` beside the setup. `llvm-pdbutil dump
 -summary` and `llvm-readobj --coff-debug-directory` are the structural check that
 the two GUIDs agree.
+
+## Memory for a local release build
+
+With `video` on, the fat-LTO link of `siphon.exe` is one `rustc` process that
+passes 14.8 GB resident: it was OOM-killed on a WSL VM with 15 GB of RAM and
+4 GB of swap, even with `--max-jobs 1`. Give the builder more swap than that
+(CI tops its runner up to 8 GB on 15 GB of RAM, above).
 
 ## Not wired up
 

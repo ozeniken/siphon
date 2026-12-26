@@ -24,6 +24,7 @@ use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
@@ -794,8 +795,6 @@ pub struct UiState {
     /// enrollment stands. Authoritative over `config.account` for the
     /// account rows, because it follows the credential, not the file.
     pub auth: RwSignal<AuthView, LocalStorage>,
-    /// The account points balance, when the daemon has read one.
-    pub points_balance: RwSignal<Option<u64>, LocalStorage>,
     /// The daemon's own configuration as last published: recording directory,
     /// dual-format capture, the cached account and the network surface.
     pub config: RwSignal<Config, LocalStorage>,
@@ -1043,7 +1042,6 @@ impl UiState {
             error: RwSignal::new_local(state.error),
             update: RwSignal::new_local(state.update),
             auth: RwSignal::new_local(state.auth),
-            points_balance: RwSignal::new_local(state.points_balance),
             config: RwSignal::new_local(state.config),
             channels: RwSignal::new_local(Rc::new(Vec::new())),
             settings,
@@ -1093,7 +1091,6 @@ impl UiState {
         self.error.set(state.error);
         self.update.set(state.update);
         self.auth.set(state.auth);
-        self.points_balance.set(state.points_balance);
         self.config.set(state.config);
         // A snapshot is a new connection, and its receiver starts its counters
         // from zero. The old numbers described a connection that is gone.
@@ -1124,11 +1121,16 @@ impl UiState {
         // Chat rooms resync whole: the snapshot's ring is authoritative, and
         // racing append-only updates dedupe by id as they land.
         for room in &state.chat_rooms {
+            if let Some(icon) = room.points_icon {
+                self.ensure_emote(icon);
+            }
             for message in &room.recent {
                 self.ensure_emotes_in(&message.segments);
+                self.ensure_badges(&message.sender);
             }
             if let Some(pinned) = &room.pinned {
                 self.ensure_emotes_in(&pinned.message.segments);
+                self.ensure_badges(&pinned.message.sender);
             }
         }
         sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
@@ -1229,13 +1231,36 @@ impl UiState {
         self.avatars.set(Rc::new(avatars));
     }
 
+    /// As [`Self::ensure_emotes_in`], for a sender's badge pictures.
+    fn ensure_badges(&self, sender: &ChatUserView) {
+        let seven_tv = sender
+            .seven_tv
+            .iter()
+            .flat_map(|style| [style.badge, style.image])
+            .flatten();
+        for image in sender
+            .badges
+            .iter()
+            .filter_map(|badge| badge.image)
+            .chain(seven_tv)
+        {
+            self.ensure_emote(image);
+        }
+    }
+
     /// Makes sure every emote image in these segments is cached or asked
     /// for, once per id (the avatar self-heal semantics: a failed fetch is
     /// forgotten, so the next publish carrying the id asks again).
     fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
         for segment in segments {
-            if let ChatSegment::Emote { image, .. } = segment {
-                self.ensure_emote(*image);
+            if let ChatSegment::Emote { picture, .. }
+            | ChatSegment::Cheer { picture, .. }
+            | ChatSegment::Modifier {
+                picture: Some(picture),
+                ..
+            } = segment
+            {
+                self.ensure_emote(picture.image);
             }
         }
     }
@@ -1292,6 +1317,7 @@ impl UiState {
             room_state: siphon_shared::riffle::RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            points_icon: None,
             pinned: None,
             prediction: None,
             poll: None,
@@ -1309,12 +1335,16 @@ impl UiState {
         const RING_CAP: usize = 200;
 
         self.ensure_emotes_in(&message.segments);
+        self.ensure_badges(&message.sender);
         let channel = message.channel;
         self.upsert_chat_room(channel, |room| {
             if let Some(existing) = room.recent.iter_mut().find(|m| m.id == message.id) {
                 *existing = message;
             } else {
-                room.recent.push(message);
+                let at = room
+                    .recent
+                    .partition_point(|m| m.sent_at_ms <= message.sent_at_ms);
+                room.recent.insert(at, message);
                 if room.recent.len() > RING_CAP {
                     let drop = room.recent.len() - RING_CAP;
                     room.recent.drain(..drop);
@@ -1489,13 +1519,13 @@ impl UiState {
                 self.ensure_account_avatar(account_avatar);
                 self.auth.set(auth);
             }
-            Update::PointsBalance(balance) => self.points_balance.set(balance),
             // The segment ring is queried on demand by the detail view.
             Update::Segment { .. } => {}
             Update::ChatMessage(message) => self.apply_chat_message(*message),
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
                     self.ensure_emotes_in(&pinned.message.segments);
+                    self.ensure_badges(&pinned.message.sender);
                 }
                 self.upsert_chat_room(channel, |room| room.pinned = pinned);
             }
@@ -1514,12 +1544,17 @@ impl UiState {
                 room_state,
                 own_mod,
                 own_vip,
+                points_icon,
             } => {
+                if let Some(icon) = points_icon {
+                    self.ensure_emote(icon);
+                }
                 self.upsert_chat_room(channel, |room| {
                     room.status = status;
                     room.room_state = room_state;
                     room.own_mod = own_mod;
                     room.own_vip = own_vip;
+                    room.points_icon = points_icon;
                 });
             }
             Update::ChatNotice { channel, message } => {
@@ -1912,7 +1947,8 @@ mod tests {
         ChatMessageView {
             channel,
             id: id.to_owned(),
-            sender: siphon_shared::riffle::ChatUserView {
+            sender: ChatUserView {
+                seven_tv: None,
                 id: 1,
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
@@ -2005,6 +2041,7 @@ mod tests {
                     room_state: siphon_shared::riffle::RoomModes::default(),
                     own_mod: false,
                     own_vip: false,
+                    points_icon: None,
                     pinned: None,
                     prediction: None,
                     poll: None,
@@ -2029,11 +2066,14 @@ mod tests {
             let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
             let mut msg = chat_msg("m1", "hi", 7);
             msg.segments = vec![ChatSegment::Emote {
-                image: 9,
-                code: "Kappa".to_owned(),
-                animated: false,
+                picture: siphon_shared::riffle::EmotePicture {
+                    image: 9,
+                    code: "Kappa".to_owned(),
+                    width: 56,
+                    height: 56,
+                    animated: false,
+                },
                 zero_width: false,
-                effects: 0,
             }];
             state.apply(Update::ChatMessage(Box::new(msg.clone())));
             let asked = intent_rx.try_recv().unwrap().expect("a request");
