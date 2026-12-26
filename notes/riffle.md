@@ -969,7 +969,7 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
   size, scalars only), fetch outcome/bytes/elapsed/retries, last error. Media
   stats (sessions, position, live edge) are read from `Stream` accessors at
   snapshot time.
-- `ToDownloader::FetchURL` gains an optional stats handle; the worker updates it
+- `FetchRequest` has an optional stats handle; the worker updates it
   on completion. `Writer` gains a published-byte accessor for the byte count.
 - Never copy a `Segment` or a `Reader` into metrics: `Segment` contains a
   `Reader`, and cloning it pins arena slots. Copy scalars.

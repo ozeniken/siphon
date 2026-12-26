@@ -107,26 +107,21 @@ pub const ARENA_BYTES: usize = SLOTS_PER_ARENA * SLOT_SIZE;
 /// Slots one spool — one segment — may hold.
 ///
 /// Twitch caps a source at 8 Mbps, so a 10 s DVR segment is ~10.6 MB and these 64
-/// slots are 12.3 MB: room for a spike, but small enough that one lagging consumer
-/// cannot pin the pool. Arenas themselves are allocated on demand with no cap, so
-/// this is the only way a spool write fails.
+/// slots are 12.3 MB: room for a spike, but small enough that one segment cannot
+/// pin the pool. It is a size limit, not a window: a segment past it fails.
+/// Arenas themselves are allocated on demand with no cap.
 pub const SEGMENT_SLOTS_MAX: usize = 64;
 
 /// Slots one DVR chunk spool may hold.
 ///
-/// A 12 Mbps source makes a 10 s DVR chunk ~15 MB, which does not fit the live
-/// cap. The disk output gives these spools their own arena, so this cap only
-/// bounds one chunk and never competes with live segments.
-pub const DVR_SLOTS_MAX: usize = 96;
+/// A chunk is up to ~12 s, so 192 slots (37 MB) hold a 24 Mbps source, twice the
+/// highest bitrate Twitch serves; a chunk that does not fit is a hole in the
+/// archive. These spools have their own arena, so this never competes with live
+/// segments.
+pub const DVR_SLOTS_MAX: usize = 192;
 
 /// Attempts per segment before giving up.
 pub const DOWNLOAD_RETRIES: u32 = 4;
-
-/// How long a downloader waits for a lagging consumer to release slots.
-pub const ARENA_BACKOFF: Duration = Duration::from_millis(50);
-
-/// Consecutive slot-arena waits before the segment is abandoned.
-pub const ARENA_RETRIES: u32 = 40;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(15);
@@ -277,6 +272,17 @@ pub const EDGE_CATCHUP_POLL: Duration = Duration::from_millis(100);
 /// Scheduler restart backoff after a failed poll.
 pub const SCHEDULER_BACKOFF_MIN: Duration = Duration::from_millis(200);
 pub const SCHEDULER_BACKOFF_MAX: Duration = Duration::from_secs(5);
+/// How long a playlist may keep answering 403/404/410 before the broadcast
+/// counts as over. Long enough to ride out an edge that briefly lost it.
+pub const PLAYLIST_GONE_AFTER: Duration = Duration::from_secs(30);
+
+/// How long after its playlist ended a broadcast that the master still names is
+/// taken for the old one. Longer than a recording goes on asking.
+pub const BROADCAST_ENDED_FOR: Duration = Duration::from_secs(90);
+/// How often, and how many times, a recording asks again for a channel whose
+/// master is not ready: it names the broadcast that ended, or has no video yet.
+pub const RESOLVE_RETRY: Duration = Duration::from_secs(5);
+pub const RESOLVE_ATTEMPTS: u32 = 12;
 
 /// How long a Hermes connection may take to say `welcome`.
 pub const HERMES_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);

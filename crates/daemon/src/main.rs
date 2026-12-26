@@ -61,6 +61,8 @@ mod playlist;
 mod scheduler;
 #[allow(clippy::future_not_send)]
 mod sha1;
+#[cfg(test)]
+mod testing;
 #[allow(clippy::future_not_send)]
 mod utils;
 #[allow(clippy::future_not_send)]
@@ -100,9 +102,7 @@ use crate::spool::WakeSet;
 use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
-use crate::variant::VariantPlaylistError;
 use crate::variant::resolve_variants;
-use crate::variant::withheld_above;
 
 // Miri cannot execute a foreign allocator, so it runs on the system allocator.
 #[cfg(not(miri))]
@@ -275,27 +275,6 @@ const fn debug_channel(_: &Config) -> Option<(String, Vec<Variant>)> {
     None
 }
 
-/// The mock's DVR playlist for a variant group. `NO_DVR` turns it off so the
-/// no-URL promotion path can be tested.
-#[cfg(debug_assertions)]
-fn debug_dvr_url(cfg: &Config, variant: &Variant) -> Option<String> {
-    let base = cfg.debug.as_deref()?.trim_end_matches('/');
-    if std::env::var_os("NO_DVR").is_some() {
-        return None;
-    }
-    let file = if variant.kind == VariantKind::Portrait {
-        "portrait-dvr.m3u8"
-    } else {
-        "index-dvr.m3u8"
-    };
-    Some(format!("{base}/{file}"))
-}
-
-#[cfg(not(debug_assertions))]
-const fn debug_dvr_url(_: &Config, _: &Variant) -> Option<String> {
-    None
-}
-
 /// One channel, recorded to disk with no control plane and no viewer.
 #[allow(clippy::future_not_send)]
 async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::Error>> {
@@ -324,16 +303,16 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
             .iter()
             .find(|variant| variant.id.as_ref() == id.as_str())
             .ok_or_else(|| format!("no variant {id}; --list shows the live master's"))?,
-        None => variant::best_variant(&variants).ok_or("the live master has no variants")?,
+        None => variants.first().ok_or("the live master has no variants")?,
     };
 
     let want_live = !matches!(args.mode, RecordMode::Dvr);
     let want_dvr = !matches!(args.mode, RecordMode::Live);
 
-    // The DVR side: discovery when recording one, otherwise no URL at all (the
+    // The DVR side: discovery when recording one, otherwise known to be absent (the
     // disk then promotes the live recording straight into the canonical file).
     let dvr = if want_dvr {
-        let dvr = media::dvr::Dvr::new(debug_dvr_url(cfg, variant));
+        let dvr = media::dvr::Dvr::new(variant, variant::mock_dvr_url(variant));
         media::dvr::spawn(
             Rc::clone(&client),
             (!debug).then(|| login.clone()),
@@ -341,9 +320,8 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         );
         dvr
     } else {
-        media::dvr::Dvr::new(None)
+        media::dvr::Dvr::absent(variant)
     };
-    dvr.set_live_variant(variant);
 
     let arena = Rc::new(ArenaSet::new());
     let wakes = WakeSet::new();
@@ -363,25 +341,10 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     // worth saying out loud at recording start, on stdout and the webhook:
     // logging in with the TV credential is the fix, and silence reads as
     // "this is all there is".
-    let withheld = withheld_above(&unavailable, variant);
-    if !withheld.is_empty() {
-        let listed = withheld
-            .iter()
-            .map(|entry| {
-                format!(
-                    "{} ({} [{}])",
-                    entry.id,
-                    entry.resolution_label(),
-                    entry.reasons
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let message = format!(
-            "record: {login}: recording {} but the master withheld {listed}; \
-             anonymous playback is capped — log in with the TV credential for full quality",
-            variant.id
-        );
+    if let Some(message) =
+        variant::withheld_message(&login, &unavailable, variant, auth_token.is_some())
+    {
+        let message = format!("record: {message}");
         println!("{message}");
         if let Some(notify) = &notifier {
             notify.notify(message);
@@ -487,14 +450,7 @@ async fn resolve_record_variants(
     .await
     {
         Ok(resolved) => Ok(Some(resolved)),
-        // Offline is two answers depending on the edge: an empty master
-        // (`NoVariants`) or an usher 404 (`Status`). Both mean wait for
-        // `stream-up`; treating only the first as "not live" made arming a
-        // recorder for an offline channel exit before it could wait.
-        Err(error)
-            if matches!(error, VariantPlaylistError::NoVariants(_))
-                || matches!(&error, VariantPlaylistError::Status(status) if *status == http::StatusCode::NOT_FOUND) =>
-        {
+        Err(error) if error.is_offline() => {
             if args.list {
                 return Err(format!("{login} is not live").into());
             }
@@ -524,11 +480,7 @@ async fn resolve_record_variants(
                 )
                 .await
                 {
-                    if resolved
-                        .0
-                        .iter()
-                        .any(|variant| variant.kind != VariantKind::Audio)
-                    {
+                    if variant::has_video(&resolved.0) {
                         return Ok(Some(resolved));
                     }
                     audio_only = Some(resolved);
@@ -605,7 +557,7 @@ async fn wait_for_stream_up(login: &str, id: u64) -> Result<(), Box<dyn std::err
 
 /// One line per variant: id, what it is, and the score a recording ranks by.
 fn list_variants(login: &str, variants: &[Variant]) {
-    let best = variant::best_variant(variants).map(|variant| variant.id.as_ref());
+    let best = variants.first().map(|variant| variant.id.as_ref());
     println!("{login}: {} variant(s)", variants.len());
     for variant in variants {
         let resolution = variant
@@ -878,39 +830,6 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
-    use crate::variant::Variant;
-    use crate::variant::choose_variant;
-    use crate::variant::debug_variant;
-
-    #[test]
-    fn quality_defaults_to_the_first_variant() {
-        let variants = vec![
-            debug_variant("mock"),
-            Variant {
-                id: "audio_only".into(),
-                ..debug_variant("mock")
-            },
-        ];
-        assert_eq!(
-            choose_variant(&variants, None).map(|variant| variant.id.as_ref()),
-            Some("1080p")
-        );
-        assert_eq!(
-            choose_variant(
-                &variants,
-                Some(&siphon_shared::riffle::QualityRef::exact("audio_only"))
-            )
-            .map(|variant| variant.id.as_ref()),
-            Some("audio_only")
-        );
-        assert!(
-            choose_variant(
-                &variants,
-                Some(&siphon_shared::riffle::QualityRef::exact("720p60"))
-            )
-            .is_none()
-        );
-    }
 
     #[test]
     fn cli_parses_the_modes() {
