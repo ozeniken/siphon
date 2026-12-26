@@ -330,10 +330,10 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     let want_live = !matches!(args.mode, RecordMode::Dvr);
     let want_dvr = !matches!(args.mode, RecordMode::Live);
 
-    // The DVR side: discovery when recording one, otherwise no URL at all (the
+    // The DVR side: discovery when recording one, otherwise known to be absent (the
     // disk then promotes the live recording straight into the canonical file).
     let dvr = if want_dvr {
-        let dvr = media::dvr::Dvr::new(debug_dvr_url(cfg, variant));
+        let dvr = media::dvr::Dvr::new(variant, debug_dvr_url(cfg, variant));
         media::dvr::spawn(
             Rc::clone(&client),
             (!debug).then(|| login.clone()),
@@ -341,9 +341,8 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         );
         dvr
     } else {
-        media::dvr::Dvr::new(None)
+        media::dvr::Dvr::absent(variant)
     };
-    dvr.set_live_variant(variant);
 
     let arena = Rc::new(ArenaSet::new());
     let wakes = WakeSet::new();

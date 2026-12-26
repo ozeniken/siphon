@@ -40,7 +40,6 @@ use siphon_shared::riffle::Update;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
-use tracing::error;
 use tracing::info;
 use tracing::info_span;
 use tracing::warn;
@@ -907,8 +906,7 @@ impl Registry {
             Rc::clone(&self.bus),
         );
 
-        let dvr = Dvr::new(mock_dvr_url(variant));
-        dvr.set_live_variant(variant);
+        let dvr = Dvr::new(variant, mock_dvr_url(variant));
 
         let wakes = WakeSet::new();
         let live_window = Rc::new(RefCell::new(Vec::new()));
@@ -1036,10 +1034,8 @@ impl Registry {
         let key = runtime.key.clone();
         let watcher = Rc::clone(&disk);
         compio::runtime::spawn(async move {
-            if let Some(error) = watcher.wait().await {
-                error!(%error, "daemon: fatal disk output error");
-                std::process::exit(1);
-            }
+            // The recorder reported its own error; the daemon has others to run.
+            let _ = watcher.wait().await;
             enqueue(&jobs, Job::Finished(key));
         })
         .detach();

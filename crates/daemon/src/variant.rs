@@ -31,7 +31,7 @@ pub struct Unavailable {
     pub reasons: String,
 }
 
-fn parse_resolution(text: &str) -> Option<(NonZeroU16, NonZeroU16)> {
+pub fn parse_resolution(text: &str) -> Option<(NonZeroU16, NonZeroU16)> {
     let (width, height) = text.split_once('x')?;
     Some((
         NonZeroU16::new(width.parse().ok()?)?,
@@ -327,14 +327,6 @@ pub enum VariantKind {
     Audio,
     ERmtp, // ertmpaudio1, don't know how to access it as it's always unavailable
 }
-#[derive(Clone)]
-pub enum Codec {
-    H265,
-    H264,
-    Av1,
-    Aac,
-}
-
 fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> VariantKind {
     // `RESOLUTION` is the only stable signal: Twitch names a portrait source by
     // its long edge in the live master ("1920p" at 1080x1920) and by its short
@@ -358,8 +350,7 @@ fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> Varian
 fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
     let mut variant_id = None;
     let mut score = None;
-    let mut frame_rate = None;
-    let mut codec = None;
+    let mut source = false;
     let mut res = None;
 
     let attrs = line.split_once(':').map_or("", |(_, attrs)| attrs);
@@ -367,21 +358,8 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
         match key {
             "STABLE-VARIANT-ID" => variant_id = Some(value),
             "SCORE" => score = float_string_to_centis(value),
-            "FRAME-RATE" => frame_rate = float_string_to_centis(value),
-            "CODECS" => {
-                codec = match value.get(..4)? {
-                    "avc1" => Some(Codec::H264),
-                    "mp4a" => Some(Codec::Aac),
-                    "av01" => Some(Codec::Av1),
-                    "hvc1" | "hev1" => Some(Codec::H265),
-                    _ => None,
-                }
-            }
-            "RESOLUTION" => {
-                if let Some((w, h)) = value.split_once('x') {
-                    res = w.parse().ok().zip(h.parse().ok());
-                }
-            }
+            "RESOLUTION" => res = parse_resolution(value),
+            "IVS-VARIANT-SOURCE" => source = value == "source",
             _ => {}
         }
     }
@@ -392,21 +370,20 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
         url: url.into(),
         id: variant_id.into(),
         kind: parse_kind(variant_id, res),
-        codec,
         res,
-        frame_rate,
+        source,
     })
 }
-#[allow(dead_code)]
+
 #[derive(Clone)]
 pub struct Variant {
     pub score: Option<NonZeroU16>,
     pub url: Box<str>,
     pub id: Box<str>,
     pub kind: VariantKind,
-    pub codec: Option<Codec>,
     pub res: Option<(NonZeroU16, NonZeroU16)>,
-    pub frame_rate: Option<NonZeroU16>,
+    /// The broadcaster's own encode, not a transcode of it.
+    pub source: bool,
 }
 
 /// The highest-`SCORE` variant, which is what a recording takes when no id is
@@ -489,9 +466,8 @@ pub fn debug_variant(base: &str) -> Variant {
         url: format!("{base}/index.m3u8").into(),
         id: crate::constants::DEBUG_VARIANT_ID.into(),
         kind: VariantKind::Landscape,
-        codec: None,
         res: NonZeroU16::new(1920).zip(NonZeroU16::new(1080)),
-        frame_rate: None,
+        source: true,
     }
 }
 
@@ -507,9 +483,8 @@ pub fn debug_portrait_variant(base: &str) -> Variant {
         url: format!("{base}/portrait.m3u8").into(),
         id: crate::constants::DEBUG_PORTRAIT_VARIANT_ID.into(),
         kind: VariantKind::Portrait,
-        codec: None,
         res: NonZeroU16::new(1080).zip(NonZeroU16::new(1920)),
-        frame_rate: None,
+        source: true,
     }
 }
 
@@ -638,9 +613,8 @@ mod tests {
                 .map(|(width, height)| (width.get(), height.get())),
             Some((1920, 1080))
         );
-        assert_eq!(variant.frame_rate.map(NonZeroU16::get), Some(6000));
         assert_eq!(variant.score.map(NonZeroU16::get), Some(950));
-        assert!(matches!(variant.codec, Some(Codec::H264)));
+        assert!(!variant.source);
     }
 
     #[test]
