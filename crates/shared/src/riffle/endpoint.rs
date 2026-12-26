@@ -6,12 +6,25 @@
 
 use std::path::PathBuf;
 
+/// Names this program's directories, endpoint and window. Debug builds use a
+/// separate id, so a debug daemon runs beside the installed app without sharing
+/// its channels.
+#[cfg(debug_assertions)]
+pub const APP_ID: &str = "com.iken.siphon.debug";
+#[cfg(not(debug_assertions))]
+pub const APP_ID: &str = "com.iken.siphon";
+
 /// The endpoint for one app id: a pipe name on Windows, a socket path on Unix.
+///
+/// Fixed for one user, so there is one daemon to find and only one can have it.
+/// Pipe names are shared by everybody logged in to a Windows machine, so that
+/// name carries a hash of the user's own data directory.
 #[must_use]
 pub fn admin_endpoint(app_id: &str) -> String {
     #[cfg(windows)]
     {
-        format!(r"\\.\pipe\siphon-{app_id}")
+        let user = crate::fnv1a(data_dir(app_id).to_string_lossy().as_bytes());
+        format!(r"\\.\pipe\siphon-{app_id}-{user:016x}")
     }
     #[cfg(unix)]
     {
@@ -60,6 +73,13 @@ pub fn data_dir(app_id: &str) -> PathBuf {
 #[must_use]
 pub fn log_path(app_id: &str) -> PathBuf {
     state_dir(app_id).join("daemon.log")
+}
+
+/// Where the daemon records its process id: a frozen daemon answers no RPC, so
+/// the UI restarts it by terminating the process.
+#[must_use]
+pub fn pid_path(app_id: &str) -> PathBuf {
+    data_dir(app_id).join("daemon.pid")
 }
 
 /// Whether a daemon is listening on `endpoint`, without blocking.

@@ -6,14 +6,10 @@
 //! Video (`d3d12`), with libavcodec doing the bitstream orchestration. Each
 //! backend has a `Mapper` that hands its frames to libplacebo. There is no
 //! software fallback by design — a codec the GPU
-//! cannot decode means no video, reported at open time.
+//! cannot decode means no video, and the player says why.
 //!
-//! Above the backend: the packet feed from `media`, the player clock and
-//! audio (the later milestones). This module's first job is the capability
-//! probe ([`probe`]): whether this machine can decode at all, and if not,
-//! why — naming the remedy, not just the failure.
-
-#![allow(dead_code)]
+//! Above the backend: the player (`player`), which paces frames from the
+//! packet feed in `media` to the audio it plays.
 
 pub mod align;
 #[cfg(all(video_backend, target_os = "windows"))]
@@ -28,6 +24,7 @@ mod player;
 mod slot;
 #[cfg(video_backend)]
 mod sys;
+#[cfg_attr(not(video_backend), allow(dead_code))]
 mod tap;
 #[cfg(video_backend)]
 mod tempo;
@@ -54,8 +51,10 @@ pub use stub::Player;
 #[cfg(not(video_backend))]
 pub use stub::VideoSlot;
 pub use tap::AudioTap;
+pub use tap::CAPTURE_RATE;
 
 /// Commands from the UI thread to a lane's decode thread.
+#[cfg(video_backend)]
 #[derive(Debug)]
 #[allow(variant_size_differences)]
 pub enum PlayerCmd {
@@ -68,24 +67,11 @@ pub enum PlayerCmd {
     /// `start_pts_ms` is where the daemon actually started (the GOP
     /// keyframe, from its `StreamStarted` reply); the first frame after
     /// the seek anchors the broadcast offset against it.
-    Seek {
-        target_ms: u64,
-        start_pts_ms: u64,
-    },
-    /// Per-stream mixer routing (Mute/Solo): the output callback ramps
-    /// gain to zero while continuing to consume the ring, so the audio
-    /// clock, video pacer and sync-group tap keep running in real time.
-    Audible(bool),
-    /// Per-stream mixer gain/pan: applied in the output callback with a
-    /// per-buffer ramp so fader moves do not click.
-    Gain(f32),
-    Pan(f32),
+    Seek { target_ms: u64, start_pts_ms: u64 },
     /// Sets the playback tempo (catch-up). 1.0 is normal speed; WSOLA
     /// stretches audio without shifting pitch while video is paced off
     /// the same accelerated clock.
     SetSpeed(f32),
-    /// Stop the decode thread (the lane closed, or the window went away).
-    Close,
 }
 
 /// What a lane's decode thread has done, for the Watch tab (and for
@@ -113,24 +99,12 @@ pub struct Stats {
     pub resyncs: u64,
 }
 
-#[cfg(video_backend)]
-use backend::probe as probe_impl;
-
 #[cfg(not(video_backend))]
 mod stub {
-    use super::AudioTap;
-    use super::Capabilities;
+    //! No backend is linked on this build: the `video` feature is off, or the
+    //! platform has none.
 
-    /// No backend is linked on this build: the `video` feature is off, or
-    /// the platform has none.
-    pub fn probe() -> Capabilities {
-        Capabilities {
-            hardware: false,
-            h264: false,
-            hevc: false,
-            reason: Some("video decoding is not available in this build".to_owned()),
-        }
-    }
+    use super::AudioTap;
 
     /// The stub's device handle: unconstructible, because there is no
     /// device to open. Kept so callers are written once against the real
@@ -159,7 +133,7 @@ mod stub {
         }
     }
 
-    /// The stub's player: starting one is the error `probe` predicts.
+    /// The stub's player: starting one is an error.
     pub struct Player {
         slot: std::sync::Arc<VideoSlot>,
     }
@@ -225,17 +199,8 @@ mod stub {
         }
 
         #[must_use]
-        pub const fn stats(&self) -> super::Stats {
-            super::Stats {
-                video_frames: 0,
-                video_presented: 0,
-                video_dropped_late: 0,
-                video_dropped_seek: 0,
-                audio_packets: 0,
-                audio_samples_dropped: 0,
-                underruns: 0,
-                resyncs: 0,
-            }
+        pub fn stats(&self) -> super::Stats {
+            super::Stats::default()
         }
 
         pub fn slot(&self) -> &std::sync::Arc<VideoSlot> {
@@ -243,33 +208,3 @@ mod stub {
         }
     }
 }
-
-#[cfg(not(video_backend))]
-use stub::probe as probe_impl;
-
-/// What this machine can decode, probed once: hardware decode at all, and the two codecs Twitch actually sends.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Capabilities {
-    /// A hardware device opened and a hardware pixel format negotiated.
-    pub hardware: bool,
-    /// H.264 hardware decode is among the device's profiles.
-    pub h264: bool,
-    /// H.265 hardware decode is among the device's profiles.
-    pub hevc: bool,
-    /// Why not, when something above is false: the failure and its remedy
-    /// in one string, for the Watch tab to show verbatim.
-    pub reason: Option<String>,
-}
-
-/// Probes hardware decode on this machine. Cheap enough to call when a
-/// lane opens; the answer is the same until the GPU or driver changes.
-#[must_use]
-pub fn probe() -> Capabilities {
-    probe_impl()
-}
-
-// `HwDevice` is imported above under both cfg arms so the player —
-// written against the one spelling — compiles unchanged on the stub
-// platforms, where opening one is an error rather than a handle.
-#[allow(dead_code)]
-type Device = HwDevice;

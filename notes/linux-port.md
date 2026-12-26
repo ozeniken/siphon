@@ -108,20 +108,12 @@ headers) and, behind the `libav` feature, the FFmpeg libraries. Both platforms
 use pkg-config; the Windows install prefix's `.pc` lives in the machine's
 pkgconf path (this checkout's is in
 `scoop/persist/pkgconf/lib/pkgconfig`), and `LIBPLACEBO_PREFIX` names a prefix
-explicitly instead. The checkout itself is
-`~/Projects/Code/Libs/libplacebo`, named to a source build through
-`LIBPLACEBO_SRC`. The checkout's Windows `.venv` holds meson, ninja and
-jinja2; the build script puts its `Scripts` on `PATH` for the meson run,
-because the uv-managed Python on this machine has no jinja2.
+explicitly instead.
 
-`LIBPLACEBO_SOURCE` picks the origin on either platform: `system` (the default),
-`prefix` (a `LIBPLACEBO_PREFIX`), `build` (meson compiles
-`LIBPLACEBO_SRC` into `OUT_DIR` or `LIBPLACEBO_BUILD_DIR`) or `auto` (system,
-then build). `LIBPLACEBO_LINK=static` links the source build statically;
-dynamic is the default. A source build forwards its libdir to the UI's build
-script: that adds the link search path (a dependency's `/usr/lib64 -L` can
-otherwise shadow it) and, for a shared build, an rpath, so
-`./target/debug/siphon` runs without `LD_LIBRARY_PATH`.
+`LIBPLACEBO_SOURCE` picks the origin on either platform: `system` (the default)
+or `prefix` (a `LIBPLACEBO_PREFIX`). `LIBPLACEBO_LINK=static` links it
+statically; dynamic is the default. The build script never compiles libplacebo:
+only the flake does (`nix/msvc.nix`), and it hands over a prefix.
 
 Fedora's libclang derives its resource dir from `libclang.so.22.1` and misses
 `clang/22`, so the build script asks `clang -print-resource-dir` for
@@ -140,13 +132,12 @@ the static shaderc it links, so the prefix can compile shaders rather than only
 type-check) against the pinned CRT/SDK, and the shell exports
 `LIBPLACEBO_PREFIX`/`VULKAN_SDK`/`CARGO_BUILD_TARGET`:
 
-    nix develop .#windows -c cargo clippy -p siphon-ui --all-targets
+    nix develop .#windows -c cargo clippy --workspace --all-targets --features siphon-ui/video
 
 Cargo has no per-target `env` table and exporting `LIBPLACEBO_PREFIX` globally
 would send native builds at a Windows library, which is why that environment
-lives in a separate shell rather than the default one. `libav` stays off, so no
-Windows FFmpeg is needed; the build script only asks for `FFMPEG_DIR` when the
-feature is on.
+lives in a separate shell rather than the default one. The shell also names the
+pinned FFmpeg in `FFMPEG_DIR`, which `libav` needs.
 
 ## Video
 

@@ -30,10 +30,8 @@ mod decode;
 mod emote;
 mod format;
 mod gpu;
-mod hdr;
 #[cfg(windows)]
 mod interop;
-mod logging;
 mod media;
 mod notify;
 mod placebo;
@@ -50,7 +48,7 @@ fn main() {
     use crate::riffle::intent_channel;
     use crate::riffle::run;
 
-    logging::init();
+    siphon_shared::logging::init(&siphon_shared::riffle::state_dir(service::APP_ID).join("ui.log"));
 
     // A scriptable process-level restart, used by tests.
     if std::env::args().any(|argument| argument == "--restart-service") {
