@@ -142,10 +142,7 @@ pub enum Job {
     /// The channel a recording waits for was resolved.
     Resolved {
         request: RecordRequest,
-        resolved: Result<Rc<ChannelData>, ResolveError>,
-        /// The credential it was resolved with. Data learned with another one
-        /// may miss renditions, so it is used but not kept.
-        token: Option<String>,
+        resolved: Resolved,
     },
     /// The playlist behind this runtime ended, so its broadcast is over.
     Ended {
@@ -156,6 +153,14 @@ pub enum Job {
     /// A disk recorder ended. The recorder itself is its identity: the runtime
     /// it belonged to may be recording again, or be gone.
     Finished(Rc<DiskOutput>),
+}
+
+/// What asking Twitch about a channel found out.
+pub struct Resolved {
+    data: Result<Rc<ChannelData>, ResolveError>,
+    /// The credential it was resolved with. Data learned with another one may
+    /// miss renditions, so it is used but not kept.
+    token: Option<String>,
 }
 
 /// Everything the registry shares between streams.
@@ -515,7 +520,7 @@ impl StreamRuntime {
 ///
 /// The newest segment in the window is usually still being written, so only a
 /// closed spool is demuxed: reading an open one would wait for the rest of the
-/// download inside a request handler. The last keyframe before a segment that
+/// download. The last keyframe before a segment that
 /// is still arriving is a GOP-aligned start too, and the client's discard
 /// covers the difference.
 ///
@@ -752,20 +757,32 @@ impl Registry {
         });
     }
 
+    /// Seeds a followed channel nothing is known about yet.
+    #[cfg(test)]
+    pub fn seed_unresolved(&self, login: &str, id: u64) {
+        self.ensure_row(login);
+        self.update_row(login, |row| {
+            row.id = Some(id);
+            row.followed = true;
+        });
+    }
+
+    /// The answer to a resolve of a channel that [`Self::seed_channel`] seeded.
+    #[cfg(test)]
+    pub fn seeded(&self, login: &str) -> Resolved {
+        let data = self.channel_row(login).and_then(|row| row.data);
+        Resolved {
+            data: Ok(data.expect("seeded")),
+            token: None,
+        }
+    }
+
     /// Performs one queued job. The app loop is the only caller.
     pub fn apply(&self, job: Job) {
         match job {
             Job::Record(request) => self.resolve_and_record(request),
-            Job::Resolved {
-                request,
-                resolved,
-                token,
-            } => {
-                if let Ok(data) = &resolved
-                    && *self.playback_token.borrow() == token
-                {
-                    self.keep_data(data);
-                }
+            Job::Resolved { request, resolved } => {
+                let resolved = self.learn(resolved);
                 self.record_resolved(request, resolved);
             }
             Job::Ended {
@@ -886,29 +903,15 @@ impl Registry {
             .collect()
     }
 
-    /// Where a seek to `target_ms` begins behind `key`, GOP-aligned.
-    ///
-    /// `None` when the pipeline is gone or has retained nothing to aim at.
-    pub(crate) async fn seek_point(
-        &self,
-        key: &StreamKey,
-        target_ms: u64,
-    ) -> Option<StreamStarted> {
-        self.runtime(key)?.seek_point(target_ms).await
-    }
-
     /// Asks Twitch what a channel is broadcasting. The future borrows nothing,
     /// so it can run in its own task.
-    fn resolve(
-        &self,
-        channel: u64,
-        row: &Channel,
-    ) -> impl Future<Output = Result<Rc<ChannelData>, ResolveError>> + use<> {
+    fn resolve(&self, channel: u64, row: &Channel) -> impl Future<Output = Resolved> + use<> {
         let client = Rc::clone(&self.client);
         let login = row.login.clone();
         let title = row.title.clone().unwrap_or_else(|| login.clone());
         let (client_id, auth_token, device_id) = self.playback_auth();
         let low_latency = self.low_latency;
+        let token = self.playback_token.borrow().clone();
         async move {
             let resolved = resolve_variants(
                 &client,
@@ -919,7 +922,7 @@ impl Registry {
                 low_latency,
             )
             .await;
-            match resolved {
+            let data = match resolved {
                 Ok((variants, broadcast_id, unavailable)) => Ok(Rc::new(ChannelData {
                     id: channel,
                     login,
@@ -937,8 +940,20 @@ impl Registry {
                     warn!(%error, login, "daemon: channel resolution failed");
                     Err(ResolveError::Unavailable)
                 }
-            }
+            };
+            Resolved { data, token }
         }
+    }
+
+    /// Takes in what a resolve found out.
+    fn learn(&self, resolved: Resolved) -> Result<Rc<ChannelData>, ResolveError> {
+        let Resolved { data, token } = resolved;
+        if let Ok(data) = &data
+            && *self.playback_token.borrow() == token
+        {
+            self.keep_data(data);
+        }
+        data
     }
 
     /// Keeps what a resolve learned for the channel's other qualities. A master
@@ -1305,19 +1320,11 @@ impl Registry {
             self.record_resolved(request, Ok(Rc::clone(data)));
             return;
         }
-        let token = self.playback_token.borrow().clone();
         let resolve = self.resolve(channel, &row);
         let jobs = self.jobs.clone();
         compio::runtime::spawn(async move {
             let resolved = resolve.await;
-            enqueue(
-                &jobs,
-                Job::Resolved {
-                    request,
-                    resolved,
-                    token,
-                },
-            );
+            enqueue(&jobs, Job::Resolved { request, resolved });
         })
         .detach();
     }
@@ -1400,23 +1407,54 @@ impl Registry {
     /// A pipeline that is already running takes another claim; the lane set
     /// itself is per connection and the app only calls this for a lane it does
     /// not already hold.
-    pub async fn attach(&self, key: &StreamKey) -> Result<Rc<StreamRuntime>, RpcError> {
+    ///
+    /// `None` when Twitch has to be asked about the channel first. That is a GQL
+    /// and usher round trip the loop must not wait for: the app runs
+    /// [`Self::resolve_channel`] in a task and gives the answer to
+    /// [`Self::attach_resolved`].
+    pub fn attach(&self, key: &StreamKey) -> Result<Option<Rc<StreamRuntime>>, RpcError> {
+        if let Some(runtime) = self.joinable(key) {
+            runtime.consumers.borrow_mut().attach();
+            return Ok(Some(runtime));
+        }
+        let row = self.row_by_id(key.channel).ok_or(RpcError::NotFound)?;
+        row.data
+            .as_ref()
+            .map(|data| self.attach_new(key, &row, data))
+            .transpose()
+    }
+
+    /// Asks Twitch about `channel`, for a lane. `None` when there is no such
+    /// channel.
+    pub fn resolve_channel(&self, channel: u64) -> Option<impl Future<Output = Resolved> + use<>> {
+        self.row_by_id(channel)
+            .map(|row| self.resolve(channel, &row))
+    }
+
+    /// The second half of [`Self::attach`]. The channel may be gone by now, or
+    /// something else may have started the pipeline.
+    pub fn attach_resolved(
+        &self,
+        key: &StreamKey,
+        resolved: Resolved,
+    ) -> Result<Rc<StreamRuntime>, RpcError> {
+        let data = self.learn(resolved);
         if let Some(runtime) = self.joinable(key) {
             runtime.consumers.borrow_mut().attach();
             return Ok(runtime);
         }
         let row = self.row_by_id(key.channel).ok_or(RpcError::NotFound)?;
+        let data = data.map_err(|error| RpcError::Failed(error.describe(&row.login)))?;
+        self.attach_new(key, &row, &data)
+    }
+
+    fn attach_new(
+        &self,
+        key: &StreamKey,
+        row: &Channel,
+        data: &Rc<ChannelData>,
+    ) -> Result<Rc<StreamRuntime>, RpcError> {
         let login = &row.login;
-        let data = if let Some(data) = &row.data {
-            Rc::clone(data)
-        } else {
-            let data = self
-                .resolve(key.channel, &row)
-                .await
-                .map_err(|error| RpcError::Failed(error.describe(login)))?;
-            self.keep_data(&data);
-            data
-        };
         if row.just_ended(data.broadcast_id) {
             return Err(RpcError::Failed(ResolveError::Offline.describe(login)));
         }
@@ -1426,7 +1464,7 @@ impl Registry {
                 quality_label(key)
             )));
         };
-        let runtime = self.spawn_runtime(key, &data, variant);
+        let runtime = self.spawn_runtime(key, data, variant);
         runtime.consumers.borrow_mut().attach();
         self.publish_pipeline(&runtime);
         info!(
@@ -1864,11 +1902,7 @@ mod tests {
                 Rc::clone(&bus),
                 jobs_tx,
             );
-            registry.ensure_row("sunnys");
-            registry.update_row("sunnys", |row| {
-                row.id = Some(7);
-                row.followed = true;
-            });
+            registry.seed_unresolved("sunnys", 7);
             Self {
                 registry,
                 bus,
@@ -1900,8 +1934,10 @@ mod tests {
                     once,
                     attempt: 0,
                 },
-                resolved,
-                token: None,
+                resolved: Resolved {
+                    data: resolved,
+                    token: None,
+                },
             });
         }
 
@@ -2027,6 +2063,31 @@ mod tests {
         }
     }
 
+    fn attached(registry: &Registry, key: &StreamKey) -> Rc<StreamRuntime> {
+        registry
+            .attach(key)
+            .expect("attach")
+            .expect("the channel is resolved")
+    }
+
+    /// Two tiles can open the same channel while Twitch is asked about it.
+    #[test]
+    fn a_pipeline_started_during_the_resolve_is_shared() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            let key = StreamKey::new(7, None);
+            assert!(matches!(registry.attach(&key), Ok(None)), "not resolved");
+
+            harness.live(OLD);
+            let (one, two) = (registry.seeded("sunnys"), registry.seeded("sunnys"));
+            let first = registry.attach_resolved(&key, one).expect("attach");
+            let second = registry.attach_resolved(&key, two).expect("attach");
+            assert!(Rc::ptr_eq(&first, &second));
+            assert_eq!(second.consumers.borrow().viewers, 2);
+        });
+    }
+
     #[test]
     fn attach_is_shared_and_the_last_detach_releases_the_pipeline() {
         run(async {
@@ -2035,8 +2096,8 @@ mod tests {
             harness.live(OLD);
 
             let key = StreamKey::new(7, None);
-            let first = registry.attach(&key).await.expect("attach");
-            let second = registry.attach(&key).await.expect("attach");
+            let first = attached(registry, &key);
+            let second = attached(registry, &key);
             assert!(Rc::ptr_eq(&first, &second));
             assert_eq!(second.consumers.borrow().viewers, 2);
 
@@ -2048,7 +2109,7 @@ mod tests {
             registry.detach(&key);
 
             assert!(matches!(
-                registry.attach(&StreamKey::new(8, None)).await,
+                registry.attach(&StreamKey::new(8, None)),
                 Err(RpcError::NotFound)
             ));
         });
@@ -2064,7 +2125,7 @@ mod tests {
             harness.live(OLD);
             registry.set_record("sunnys", true);
             let key = StreamKey::new(7, None);
-            registry.attach(&key).await.expect("attach");
+            attached(registry, &key);
 
             registry.stop_pipeline(&key, false);
             assert_eq!(registry.views().len(), 1, "the viewer keeps it");
@@ -2167,8 +2228,10 @@ mod tests {
                     once: false,
                     attempt,
                 },
-                resolved: Ok(Rc::clone(&data)),
-                token: None,
+                resolved: Resolved {
+                    data: Ok(Rc::clone(&data)),
+                    token: None,
+                },
             };
             registry.apply(answer(0));
             assert_eq!(registry.views().len(), 0);
@@ -2205,12 +2268,12 @@ mod tests {
             assert!(known(), "the same token again changes nothing");
 
             let key = StreamKey::new(7, None);
-            registry.attach(&key).await.expect("attach");
+            attached(registry, &key);
             registry.detach(&key);
             assert!(!known(), "the last pipeline");
 
             harness.live(OLD);
-            let runtime = registry.attach(&key).await.expect("attach");
+            let runtime = attached(registry, &key);
             harness.end(&runtime);
             assert!(!known(), "the end of the broadcast");
         });

@@ -11,6 +11,7 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
 use std::time::Duration;
@@ -19,9 +20,11 @@ use std::time::Instant;
 use compio::io::AsyncRead as _;
 use compio::io::AsyncWriteExt as _;
 use siphon_shared::riffle::FrameDecoder;
+use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::ReadHalf;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::StreamPlayback;
 use siphon_shared::riffle::WriteHalf;
 use siphon_shared::riffle::codec;
 use siphon_shared::riffle::quic;
@@ -133,7 +136,7 @@ pub struct Provisional {
 
 impl AdminStream {
     /// The local pipe/socket. Both halves are the same handle.
-    fn pipe(stream: PlatformStream) -> Self {
+    pub fn pipe(stream: PlatformStream) -> Self {
         let stream = Rc::new(stream);
         Self {
             reader: AdminReader::Pipe(Rc::clone(&stream)),
@@ -216,6 +219,26 @@ impl Writer {
     }
 }
 
+/// What a client asks of one lane, besides closing it.
+pub enum LaneRequest {
+    Open(StreamPlayback),
+    Update(StreamPlayback),
+    Seek(PlaybackPosition),
+}
+
+/// A lane request whose answer needs the network, and what the client asked of
+/// the same lane since. Those wait, because a lane's requests build on each
+/// other; only a close goes ahead, and it ends the work.
+pub struct LaneWork {
+    /// The id of the request that is answered when the work is done.
+    pub request: u64,
+    /// Whether the lane that is being opened already claims its pipeline.
+    pub claimed: bool,
+    pub waiting: VecDeque<(u64, LaneRequest)>,
+    /// Dropping the handle cancels the task.
+    pub _task: compio::runtime::JoinHandle<()>,
+}
+
 /// One admin connection's protocol state. Owned by the daemon loop.
 pub struct Conn {
     /// The read half, absent only while a read future owns it.
@@ -239,6 +262,9 @@ pub struct Conn {
     /// reader position on one UI: it is not daemon state, and one UI cannot see
     /// or close another's.
     pub lanes: Lanes,
+    /// The lanes with a request that waits for the network. Dropping one ends
+    /// its task.
+    pub lane_work: HashMap<StreamKey, LaneWork>,
     carrier: Carrier,
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
@@ -267,6 +293,7 @@ impl Conn {
                 provisional: stream.provisional,
             },
             lanes: Lanes::default(),
+            lane_work: HashMap::new(),
             carrier: stream.carrier,
             media: None,
             producers: HashMap::new(),
@@ -812,11 +839,9 @@ mod tests {
     use siphon_shared::riffle::ClientEvent;
     use siphon_shared::riffle::Config;
     use siphon_shared::riffle::ConnectError;
-    use siphon_shared::riffle::PlaybackPosition;
     use siphon_shared::riffle::Request;
     use siphon_shared::riffle::Response;
     use siphon_shared::riffle::Snapshot;
-    use siphon_shared::riffle::StreamPlayback;
     use siphon_shared::riffle::Update;
     use siphon_shared::riffle::quic;
 

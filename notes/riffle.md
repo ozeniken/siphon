@@ -431,7 +431,7 @@ As built:
   fMP4 segments carry several IRAPs, so a segment boundary is not a GOP boundary
   and the answer must come from the access units.
 - Only a **closed** spool is demuxed. The newest window segment is usually still
-  arriving, and reading it would wait inside a request handler; the last keyframe
+  arriving, and reading it would wait for the download; the last keyframe
   before it is a GOP-aligned start the client's discard covers.
 - The reply's `start_pts_ms` is the keyframe on the broadcast timeline (the same
   anchor rule the producer uses, so the first unit it sends agrees exactly) and
