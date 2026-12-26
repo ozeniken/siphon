@@ -99,15 +99,7 @@ never for the network.
 
 ## Listeners
 
-- `play` binds `127.0.0.1` and `::1` on the **same** port: v4 first (it resolves
-  the port when `0` asks for an ephemeral one), then v6 on that number. Both go
-  through `socket2` (`TcpListener::from_std`) rather than compio's binder, which
-  sets `SO_REUSEADDR` unconditionally — on Windows that lets a second process
-  share a port instead of failing, so the ephemeral fallback would never
-  trigger. Unix still sets it, to rebind over `TIME_WAIT`. `AddrInUse` on
-  either family moves the whole pair to an ephemeral port; a family that cannot
-  bind at all (IPv6 switched off) is skipped.
-- Never bind `[::]`: the wildcard is LAN-reachable, and loopback-only is the
-  point.
-- `daemon` binds exactly `--bind`, so the dual-family fallback is a `play`
-  feature.
+- The admin endpoint is a named pipe on Windows and a Unix socket elsewhere, so it
+  is never reachable from the network.
+- QUIC binds exactly the addresses in `network.listen`. It is empty by default, so
+  a local install has no network listener.

@@ -79,11 +79,11 @@ impl fmt::Display for Class {
 pub struct Flags(u8);
 
 impl Flags {
+    pub const KEYFRAME: Self = Self(1 << 1);
+    const KNOWN: u8 = Self::SUPERSEDE.0 | Self::KEYFRAME.0 | Self::LAST_FRAGMENT.0;
+    pub const LAST_FRAGMENT: Self = Self(1 << 2);
     pub const NONE: Self = Self(0);
     pub const SUPERSEDE: Self = Self(1);
-    pub const KEYFRAME: Self = Self(1 << 1);
-    pub const LAST_FRAGMENT: Self = Self(1 << 2);
-    const KNOWN: u8 = Self::SUPERSEDE.0 | Self::KEYFRAME.0 | Self::LAST_FRAGMENT.0;
 
     #[must_use]
     pub const fn bits(self) -> u8 {

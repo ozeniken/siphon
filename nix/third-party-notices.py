@@ -121,7 +121,14 @@ PORTED = [
 
 LICENSE_FILE = re.compile(r"^(LICEN[CS]E|COPYING|COPYRIGHT|UNLICENSE)", re.IGNORECASE)
 NOTICE_FILE = re.compile(r"^NOTICE", re.IGNORECASE)
-COPYRIGHT_LINE = re.compile(r"(?i)^\s*(copyright|\(c\)|©).*?\d{4}")
+# A year makes any such line a statement. Without one it has to name a holder:
+# license prose ("(c) You must retain", "Copyright and Related Rights") and
+# templates ("Copyright [yyyy] [name of copyright owner]") start the same way.
+COPYRIGHT_LINE = re.compile(
+    r"^\s*(?:(?i:copyright|\(c\)|©).*?\d{4}"
+    r"|Copyright:?\s+(?:(?:\([cC]\)|©)\s*)?"
+    r"(?!(?i:and|holders?|law|licen[cs]e|notices?|owners?|statement)\b)\w)"
+)
 TOKEN = re.compile(r"\s*(\(|\)|[A-Za-z0-9.+\-:]+)")
 
 # Filename fragments that name a license. Used before content sniffing.
@@ -287,10 +294,6 @@ def read(path: str) -> str:
         return handle.read()
 
 
-def sniff(path: str) -> str | None:
-    return sniff_text(read(path))
-
-
 def sniff_text(text: str) -> str | None:
     for identifier, needle in SNIFF:
         if needle in text:
@@ -315,7 +318,7 @@ def pick_file(files: list[str], identifier: str, sole: bool) -> str | None:
             if hint.lower() in os.path.basename(path).lower():
                 return path
     for path in files:
-        if sniff(path) == identifier:
+        if sniff_text(read(path)) == identifier:
             return path
     # A lone file belongs to a lone license. A crate that is dual-licensed and
     # ships one file has only licensed one of the two, so the other text comes
@@ -558,11 +561,6 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--version", default="", help="Siphon version for the header")
     parser.add_argument("--ffmpeg-version", required=True, help="shipped FFmpeg version")
     parser.add_argument("--ffmpeg-tag", required=True, help="BtbN release tag it came from")
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="only verify that every license can be resolved",
-    )
     args = parser.parse_args(argv)
 
     try:
@@ -571,9 +569,6 @@ def main(argv: list[str]) -> int:
     except ManifestError as error:
         print(f"third-party-notices: {error}", file=sys.stderr)
         return 1
-
-    if args.check:
-        return 0
 
     ffmpeg = ffmpeg_section(args.ffmpeg_version, args.ffmpeg_tag)
     document = render(crates, generic, args.version, ffmpeg)
