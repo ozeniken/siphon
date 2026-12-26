@@ -75,7 +75,7 @@ through `recordDir`; nothing records until a directory is configured.
   misses on all of them. This is the same reason the Nix derivations build
   `--workspace --bin …` rather than `-p …` (`nix/linux.nix`). Repeat
   invocations must keep the identical shape to hit the cache.
-- Format: `cargo +nightly fmt` — `crates/daemon/rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
+- Format: `cargo +nightly fmt` — `rustfmt.toml` uses unstable options (import grouping/granularity, `reorder_impl_items`, LF) that stable `cargo fmt` silently ignores.
 - One-channel recorder: `siphon-daemon record <login> [variant] [--mode live|dvr|both]
   [--list] --output <dir>` — one variant, no config, no control plane. Without
   `[variant]` it takes the highest-scoring one; `--list` prints the live master's
