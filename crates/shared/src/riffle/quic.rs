@@ -1992,6 +1992,20 @@ mod tests {
         assert_ne!(first, Sas::derive(&[8u8; 32], &daemon, &client));
     }
 
+    /// The typed code is the daemon's, as a person reads it: case, the hyphen
+    /// and stray spaces are not part of the comparison.
+    #[test]
+    fn a_typed_code_is_compared_without_its_formatting() {
+        let derived = code("7K4Q-2M");
+        for typed in ["7k4q-2m", " 7K4Q2M ", "7K4-Q2M"] {
+            assert_eq!(Sas::parse(typed), Some(derived));
+        }
+        assert_ne!(code("7K4Q-2N"), derived);
+        assert_eq!(Sas::parse(""), None);
+        assert_eq!(Sas::parse("7K4Q-2"), None);
+        assert_eq!(Sas::parse("7K4Q-2MM"), None);
+    }
+
     #[test]
     fn the_allowlist_round_trips_and_revokes_by_deleting_an_entry() {
         let dir = scratch("peers");
