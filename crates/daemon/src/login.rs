@@ -236,6 +236,7 @@ impl App {
         self.config.account = None;
         self.chat_on_logout().await;
         self.drop_oauth_subs();
+        self.reset_watchpoints();
         if let Err(error) = auth::clear().await {
             self.set_error(format!(
                 "Signed out, but the stored login could not be deleted ({error}). \
@@ -417,6 +418,7 @@ impl App {
                 self.publish_auth();
                 self.publish_config();
                 self.queue_save();
+                self.reset_watchpoints();
                 self.bus
                     .log(LogLevel::Info, "auth", format!("signed in as {login}"));
                 self.chat_on_login().await;
@@ -693,6 +695,7 @@ impl App {
         self.login_state.scopes.clear();
         self.chat_on_logout().await;
         self.drop_oauth_subs();
+        self.reset_watchpoints();
         self.publish_auth();
         let message = format!("TV login no longer works ({reason}); log in again");
         tracing::error!(target: "auth", "{message}");
