@@ -126,9 +126,7 @@ jobs:
         uses: nix-community/cache-nix-action/restore@v7
         with:
           primary-key: ${{ steps.deps.outputs.key }}
-          restore-prefixes-first-match: |
-            nix-deps-${{ env.CACHE_VERSION }}-
-            nix-deps-v1-
+          restore-prefixes-first-match: nix-deps-${{ env.CACHE_VERSION }}-
 
       # `inputDerivation` is the layer's build inputs as one store path: the
       # toolchain, the vendored crates and the C libraries nothing at run time
@@ -153,13 +151,11 @@ jobs:
       - name: clippy
         run: nix build .#windows-clippy
 
-  temp-channel:
+  temp-sdk:
     runs-on: ubuntu-26.04
     steps:
+      - uses: actions/checkout@v7
       - uses: cachix/install-nix-action@v32
-      - uses: nix-community/cache-nix-action/restore@v7
-        with:
-          primary-key: nix-deps-v1-none
-          restore-prefixes-first-match: nix-deps-v1-
       - run: |
-          echo "BEGIN"; xz -9c /nix/store/i6s80h3yqigf2rzfzl9ld6masg05fh0z-channel | base64 -w 200; echo "END"
+          drv=$(nix eval --raw .#windows-deps.drvPath)
+          nix-store -r $(nix-store -qR "$drv" | grep -E 'win-sdk-10.*\.drv$')

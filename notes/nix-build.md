@@ -33,7 +33,7 @@ Linux, so that is the one host that can produce both.
 | Chillax (the UI's brand face) | `nix/sources.nix`: `fetchzip` of Fontshare's endpoint, hashed over the unpacked tree because the zip is generated per request |
 | libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `LIBPLACEBO_REV` |
 | shaderc's third-party checkouts | `nix/sources.nix`: a fixed-output derivation that runs `utils/git-sync-deps` once and records the tree |
-| Visual Studio 18 channel manifest | `nix/sources.nix`: `fetchurl` of `aka.ms/vs/18/stable/channel` |
+| Visual Studio 18 channel manifest | `nix/sources.nix`: `nix/vs-channel.json`, a copy of `aka.ms/vs/18/stable/channel`, which moves with each release |
 | MSVC CRT + Windows SDK payloads | `nix/sources.nix`: a fixed-output derivation around `xwin download`, pinned to SDK `10.0.28000` and toolset `14.52` |
 | Vulkan headers | nixpkgs' `vulkan-headers`, staged into the SDK's `Include/` layout |
 
