@@ -16,7 +16,6 @@
   lib,
   cargoLib,
   python3,
-  self,
   version,
   symlinkJoin,
   sources,
@@ -29,13 +28,6 @@
 let
   # The debug normalizer needs xxhash: lld derives the CodeView GUID with it.
   python = python3.withPackages (ps: [ ps.xxhash ]);
-
-  # Baked in by `siphon-shared`, so `--version` names the commit the binary came
-  # from. It goes on the binaries, not on `commonArgs`, because the dependency
-  # layer must not change with the commit -- CI caches that layer under a key
-  # made of its derivation hash, and it would never hit if every commit produced
-  # a new dependency derivation. A modified tree says so.
-  commit = self.dirtyRev or self.rev or "local";
 
   # Shared by the dependency layer and by each binary: the cross environment,
   # the shipped profile, and the vendored sources.
@@ -126,9 +118,6 @@ let
       inherit commonArgs deps;
       pname = "${pname}-${name}";
       cargoExtraArgs = "--workspace --bin ${lib.removeSuffix ".exe" exe}";
-      env = {
-        SIPHON_COMMIT = commit;
-      };
       installPhaseCommand = installExe exe + postInstall;
     };
 
