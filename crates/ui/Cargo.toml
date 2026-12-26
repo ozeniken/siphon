@@ -32,6 +32,7 @@ kanal = { workspace = true }
 libplacebo-sys = { path = "../libplacebo-sys" }
 pollster = "0.4"
 raw-window-handle = "0.6"
+realfft = "3.5"
 siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["json"] }

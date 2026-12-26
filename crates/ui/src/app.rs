@@ -6678,12 +6678,16 @@ fn begin_listening(
             let mut delays: Vec<(u64, u64)> = Vec::new();
             if failures.is_empty() && captures.len() >= 2 {
                 let reference_name = display_name_for(&list, captures[0].0);
-                let reference = &captures[0].1;
                 let rate = captures[0].2;
+                let others: Vec<&[f32]> = captures[1..]
+                    .iter()
+                    .map(|(_, samples, _)| samples.as_slice())
+                    .collect();
+                let found = align::find_lags(&captures[0].1, &others, rate);
                 let mut lags: Vec<(u64, i64)> = vec![(captures[0].0, 0)];
-                for (member, samples, _) in captures.iter().skip(1) {
+                for ((member, ..), found) in captures[1..].iter().zip(found) {
                     let name = display_name_for(&list, *member);
-                    let Some((lag, _peak)) = align::find_lag(reference, samples, rate) else {
+                    let Some((lag, _corr)) = found else {
                         failures.push(format!(
                             "no shared audio between {reference_name} and {name}"
                         ));
