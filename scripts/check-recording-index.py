@@ -5,8 +5,10 @@ Usage: check-recording-index.py <index-file> [--expect-start-ms N] [--min-span-m
 
 Exits 0 when the index parses, its segment records start at (or before) the
 expected broadcast-relative elapsed time, form a contiguous timeline (a gap is
-allowed only where a Discontinuity record sits), and cover at least the
-expected span. Prints one summary line; failures go to stderr. Stdlib only.
+allowed only where a Discontinuity record sits), cover at least the expected
+span, and no live run is still waiting to be copied in. A record cut off at the
+end of the file is an error. Prints one summary line; failures go to stderr.
+Stdlib only.
 """
 
 import argparse
@@ -14,7 +16,11 @@ import struct
 import sys
 
 HEADER = struct.Struct("<8sIQ")
-SEGMENT_HEAD = struct.Struct("<BQIQIQI")  # + u128 hash + u8 flags = 54 bytes
+SEGMENT_HEAD = struct.Struct("<BQIQIQI")  # + u128 hash + u8 flags
+RUN = struct.Struct("<IQQQQIB")
+
+# Body length by record type, without the type byte.
+BODY = {0: 54, 1: 37, 2: 8, 3: RUN.size}
 
 
 def fail(message: str) -> int:
@@ -30,29 +36,37 @@ def parse(data: bytes):
         raise ValueError(f"bad header: magic={magic!r} version={version}")
 
     segments = []  # (source, sequence, elapsed_ms, duration_ms, byte_length, after_discontinuity)
-    counts = {"init": 0, "discontinuity": 0, "run": 0}
+    counts = {"init": 0, "discontinuity": 0, "run": 0, "pending": 0}
     after_discontinuity = False
     offset = HEADER.size
     while offset < len(data):
         kind = data[offset]
+        if kind not in BODY:
+            raise ValueError(f"unknown record type {kind} at {offset}")
         offset += 1
+        if offset + BODY[kind] > len(data):
+            raise ValueError(f"the record at {offset - 1} is cut off by the end of the file")
         if kind == 0:  # Segment
             source, sequence, elapsed, _pdt, duration, _off, length = SEGMENT_HEAD.unpack_from(data, offset)
-            offset += 54
             segments.append((source, sequence, elapsed, duration, length, after_discontinuity))
             after_discontinuity = False
         elif kind == 1:  # Init
-            offset += 37
             counts["init"] += 1
         elif kind == 2:  # Discontinuity
-            offset += 8
             counts["discontinuity"] += 1
             after_discontinuity = True
-        elif kind == 3:  # Run
-            offset += 41
+        else:  # Run
+            *_, record_len, complete = RUN.unpack_from(data, offset)
             counts["run"] += 1
-        else:
-            raise ValueError(f"unknown record type {kind} at {offset - 1}")
+            # A finished run's records follow the marker and are read like any
+            # other. The space is still zeros while the copy is pending, and
+            # stays zeros when the run was abandoned.
+            start = offset + RUN.size
+            if not complete:
+                counts["pending"] += 1
+            if not complete or not any(data[start:start + record_len]):
+                offset += record_len
+        offset += BODY[kind]
     return broadcast_id, segments, counts
 
 
@@ -89,6 +103,8 @@ def main() -> int:
         f"holes={len(holes)} {counts}"
     )
 
+    if counts["pending"]:
+        return fail(f"{counts['pending']} live run(s) not copied into the recording yet")
     if segments[0][2] > args.expect_start_ms:
         return fail(
             f"first segment starts at {segments[0][2]}ms, expected <= {args.expect_start_ms}ms "

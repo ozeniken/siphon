@@ -16,7 +16,6 @@
   lib,
   cargoLib,
   python3,
-  self,
   version,
   symlinkJoin,
   sources,
@@ -30,20 +29,13 @@ let
   # The debug normalizer needs xxhash: lld derives the CodeView GUID with it.
   python = python3.withPackages (ps: [ ps.xxhash ]);
 
-  # Baked in by `siphon-shared`, so `--version` names the commit the binary came
-  # from. It goes on the binaries, not on `commonArgs`, because the dependency
-  # layer must not change with the commit -- CI caches that layer under a key
-  # made of its derivation hash, and it would never hit if every commit produced
-  # a new dependency derivation. A modified tree says so.
-  commit = self.dirtyRev or self.rev or "local";
-
   # Shared by the dependency layer and by each binary: the cross environment,
   # the shipped profile, and the vendored sources.
   commonArgs = {
     inherit pname version;
     src = cargoSrc;
 
-    # The tests read `captures/`, which is not in the store.
+    # Cross-built: there is no Windows here to run a test on.
     doCheck = false;
 
     # A PE file is not an ELF object: strip, patchelf and the fixup pass would
@@ -90,7 +82,7 @@ let
     };
   };
 
-  deps = cargoLib.mkDeps commonArgs;
+  deps = cargoLib.mkDeps { inherit commonArgs; };
 
   # The install is spelled out instead of crane's log-driven default: the PDB
   # has to be normalized beside the executable and then moved out of `bin/`.
@@ -126,9 +118,6 @@ let
       inherit commonArgs deps;
       pname = "${pname}-${name}";
       cargoExtraArgs = "--workspace --bin ${lib.removeSuffix ".exe" exe}";
-      env = {
-        SIPHON_COMMIT = commit;
-      };
       installPhaseCommand = installExe exe + postInstall;
     };
 

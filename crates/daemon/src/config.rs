@@ -8,6 +8,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+pub use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::Account;
 use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::Config;
@@ -16,13 +17,6 @@ use siphon_shared::riffle::WatchpointsState;
 use siphon_shared::store;
 use siphon_shared::store::StoreError;
 use thiserror::Error;
-
-/// Config directory name. Debug builds use a separate id so a debug daemon
-/// runs alongside the installed app without sharing channels.
-#[cfg(debug_assertions)]
-pub const APP_ID: &str = "com.iken.siphon.debug";
-#[cfg(not(debug_assertions))]
-pub const APP_ID: &str = "com.iken.siphon";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {

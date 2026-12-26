@@ -42,6 +42,8 @@ use crate::riffle::protocol::Response;
 use crate::riffle::protocol::RpcError;
 use crate::riffle::protocol::ServerMessage;
 use crate::riffle::protocol::Snapshot;
+use crate::riffle::protocol::StreamConfig;
+use crate::riffle::protocol::StreamKey;
 use crate::riffle::protocol::Update;
 use crate::riffle::quic;
 use crate::wake::CellWake as Wake;
@@ -146,6 +148,20 @@ impl Outbox {
     }
 }
 
+/// What a pipe connection carries for its lanes, in the order the daemon sent it.
+#[derive(Debug)]
+pub enum PipeMedia {
+    /// A lane's configuration. It shares the frames' channel so that no frame
+    /// can overtake it.
+    Config {
+        lane: u16,
+        key: StreamKey,
+        config: StreamConfig,
+    },
+    /// One object, in the datagram form.
+    Object(RiffleFrame),
+}
+
 /// A connected RPC client. Requests are correlated by id; updates arrive on the
 /// channel returned by [`Self::events`]. Dropping it closes the connection.
 pub struct Client {
@@ -154,8 +170,8 @@ pub struct Client {
     pending: Pending,
     next_id: Cell<u64>,
     datagrams: Option<quic::Datagrams>,
-    /// Class-1 media frames of a pipe connection, for [`Self::frames`].
-    frames: Option<AsyncReceiver<RiffleFrame>>,
+    /// The media of a pipe connection, for [`Self::frames`].
+    frames: Option<AsyncReceiver<PipeMedia>>,
 }
 
 impl Client {
@@ -302,13 +318,14 @@ impl Client {
         self.datagrams.clone()
     }
 
-    /// The class-1 media frames of a pipe connection, or `None` on QUIC.
+    /// The media of a pipe connection, or `None` on QUIC.
     ///
     /// Each frame is one object in the datagram form, so the UI's assembler
-    /// takes its payload exactly as it takes a datagram. Single consumer: the
+    /// takes its payload exactly as it takes a datagram. The lanes'
+    /// `StreamConfig` updates arrive here and not in [`Self::events`]. Single consumer: the
     /// media task owns it for the life of the connection.
     #[must_use]
-    pub const fn frames(&self) -> Option<&AsyncReceiver<RiffleFrame>> {
+    pub const fn frames(&self) -> Option<&AsyncReceiver<PipeMedia>> {
         self.frames.as_ref()
     }
 
@@ -461,7 +478,7 @@ async fn drive(
     out: Rc<Outbox>,
     pending: Pending,
     events: AsyncSender<ClientEvent>,
-    frames: Option<AsyncSender<RiffleFrame>>,
+    frames: Option<AsyncSender<PipeMedia>>,
 ) {
     loop {
         // One future for the frame's whole read (see the module docs).
@@ -482,16 +499,22 @@ async fn drive(
             // assembler, whole, on its own task.
             FrameClass::Media => {
                 if let Some(frames) = &frames
-                    && !matches!(
-                        out.flush_while(&mut wr, pin!(frames.send(frame))).await,
-                        Some(Ok(()))
-                    )
+                    && !deliver(&out, &mut wr, frames, PipeMedia::Object(frame)).await
                 {
                     break;
                 }
                 continue;
             }
             FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
+                Ok(ServerMessage::Update(Update::StreamConfig { lane, key, config }))
+                    if let Some(frames) = &frames =>
+                {
+                    let config = PipeMedia::Config { lane, key, config };
+                    if !deliver(&out, &mut wr, frames, config).await {
+                        break;
+                    }
+                    continue;
+                }
                 Ok(ServerMessage::Update(update)) => ClientEvent::Update(Box::new(update)),
                 Ok(ServerMessage::Snapshot(snapshot)) => ClientEvent::Snapshot(snapshot),
                 Ok(ServerMessage::Response { id, result }) => {
@@ -508,14 +531,20 @@ async fn drive(
                 }
             },
         };
-        if !matches!(
-            out.flush_while(&mut wr, pin!(events.send(event))).await,
-            Some(Ok(()))
-        ) {
+        if !deliver(&out, &mut wr, &events, event).await {
             break;
         }
     }
     fail(&out, &pending);
+}
+
+/// Waits for room in `queue`, writing requests meanwhile. `false` when the
+/// connection is over or nobody reads the queue any more.
+async fn deliver<T>(out: &Outbox, wr: &mut ClientWriter, queue: &AsyncSender<T>, item: T) -> bool {
+    matches!(
+        out.flush_while(wr, pin!(queue.send(item))).await,
+        Some(Ok(()))
+    )
 }
 
 fn fail(out: &Outbox, pending: &Pending) {
@@ -587,6 +616,33 @@ mod tests {
             client.send(Request::GetSnapshot).expect("queued");
             let message: ClientMessage = frames.read(&mut stream).await.expect("a request");
             assert!(matches!(message, ClientMessage::Request { .. }));
+        });
+    }
+
+    /// A restarted lane's config and its first frames often share one read, and
+    /// the player drops what it holds when the config arrives.
+    #[test]
+    fn a_config_keeps_its_place_among_the_frames() {
+        with_client("config", async |client, mut stream, _frames| {
+            let config = ServerMessage::Update(Update::StreamConfig {
+                key: StreamKey::new(7, None),
+                lane: 3,
+                config: StreamConfig {
+                    video: None,
+                    audio: None,
+                },
+            });
+            let mut bytes = Vec::new();
+            encode_media(b"old", &mut bytes).expect("encode");
+            encode(&config, &mut bytes).expect("encode");
+            encode_media(b"new", &mut bytes).expect("encode");
+            stream.write_all(bytes).await.0.expect("write");
+
+            let media = client.frames().expect("a pipe");
+            let next = async || media.recv().await.expect("open");
+            assert!(matches!(next().await, PipeMedia::Object(old) if old.payload() == b"old"));
+            assert!(matches!(next().await, PipeMedia::Config { lane: 3, .. }));
+            assert!(matches!(next().await, PipeMedia::Object(new) if new.payload() == b"new"));
         });
     }
 
