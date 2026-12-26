@@ -213,29 +213,12 @@ pub const fn install_and_relaunch(_installer: &Path) -> Result<(), UpdateError> 
     Err(UpdateError::NoInstaller)
 }
 
-/// Opens the release page for builds with no installer hand-off.
-#[cfg(windows)]
-pub fn open_page(url: &str) {
-    use std::os::windows::process::CommandExt as _;
-
-    // CREATE_NO_WINDOW: cmd would otherwise allocate a console that
-    // flashes on screen before `start` hands the URL to the browser.
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .creation_flags(0x0800_0000)
-        .spawn();
-}
-
-/// Opens the release page for builds with no installer hand-off.
-#[cfg(not(windows))]
-pub const fn open_page(_url: &str) {}
-
 /// The update offer as the UI renders it.
 pub fn update_view(release: &Release) -> UpdateView {
     UpdateView {
         version: release.version.to_string(),
         page_url: release.page_url.clone(),
-        installer: release.installer_url.is_some(),
+        installer: release.installer_url.is_some() && is_installed(),
     }
 }
 
@@ -247,19 +230,20 @@ impl App {
         if self.updates.job.is_some() {
             return;
         }
-        let installer = is_installed()
-            .then(|| offer.installer_url.clone())
-            .flatten();
-        if let Some(url) = installer {
-            self.updates.job = Some(UpdateJob::Downloading);
-            let client = Rc::clone(&self.client);
-            let version = offer.version;
-            self.spawn_job(async move {
-                JobDone::UpdateDownloadFinished(download_installer(&client, &url, &version).await)
-            });
-        } else {
-            open_page(&offer.page_url);
-        }
+        // The window opens the release page itself when there is no installer.
+        let Some(url) = update_view(&offer)
+            .installer
+            .then_some(offer.installer_url)
+            .flatten()
+        else {
+            return;
+        };
+        self.updates.job = Some(UpdateJob::Downloading);
+        let client = Rc::clone(&self.client);
+        let version = offer.version;
+        self.spawn_job(async move {
+            JobDone::UpdateDownloadFinished(download_installer(&client, &url, &version).await)
+        });
     }
 
     pub(crate) fn finish_update_download(&mut self, result: Result<PathBuf, UpdateError>) {

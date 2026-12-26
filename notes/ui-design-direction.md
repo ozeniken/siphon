@@ -86,13 +86,13 @@ plain tool labels, no explanatory narration.
     `ui.json`; `Record` is `Request::SetRecord`);
   - live rows show `▶ Watch` (promotes the stream to the Watch anchor and
     switches mode); offline/error rows show the status word; `×` removes with
-    an 8s Undo toast (a real re-add; pref switches are kept);
+    an 8s Undo toast (a real re-add; pref switches are kept, and `Record` is
+    sent again);
   - pin control on hover/focus (amber when pinned, adds a `Pinned` tag) plus a
     right-click ContextMenu accelerator for Pin/Remove.
 - Right rail pills: **Recordings**, **Notifications**, **Settings**.
   - Recordings: live `PipelineView` rows (channel avatar/edge, title, variant
-    or quality, position, bytes, segments, progress bar, `16:9` plus `9:16`
-    when `config.record_dual_format` is on, status Recording now / Complete /
+    or quality, position, bytes, status Recording now / Complete /
     Failed, Stop), empty row, and the pinned ad hoc form at the bottom:
     `Record once` login, free-text quality (Twitch variant id, optional; left
     empty for the default), `Portrait also` bound to `SetRecordDualFormat`, and
@@ -104,8 +104,7 @@ plain tool labels, no explanatory narration.
     pipeline and writing counts in the Logs subhead.
   - Settings: notification-filter chips with add/remove; recording directory
     with inline edit + Save/Disable (`SetRecordDir`, persisted in the daemon's
-    `config.json` as `recordDir`); HDR Off/Auto/On and VRR
-    (`Display::set`); Title/game changes, Silent notifications (inverse of the
+    `config.json` as `recordDir`); HDR Off/Auto/On; Title/game changes, Silent notifications (inverse of the
     sound switch), Capture portrait also (`SetRecordDualFormat`); Remote daemon
     pairing (endpoint, daemon key, XXX-XXX code, two-step Pair/Confirm and status
     — the real Riffle pairing flow, no fake local/remote toggle); read-only
