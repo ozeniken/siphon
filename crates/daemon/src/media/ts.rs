@@ -6,7 +6,7 @@
 //! one [`Sample`] per PES access unit.
 
 use siphon_shared::riffle::AudioConfig;
-use siphon_shared::riffle::StreamConfig;
+use siphon_shared::riffle::VideoConfig;
 
 use crate::media::aac;
 use crate::media::h264;
@@ -20,6 +20,7 @@ pub const TS_SYNC: u8 = 0x47;
 const PID_PAT: u16 = 0x0000;
 const STREAM_TYPE_H264: u8 = 0x1B;
 const STREAM_TYPE_AAC: u8 = 0x0F;
+/// PES timestamps are 33 bits: they start over every 26.5 hours.
 const PTS_WRAP: i64 = 1 << 33;
 
 /// The access unit being assembled: where its bytes start in the store, and
@@ -111,6 +112,9 @@ pub struct TsDemuxer {
     carry: Vec<u8>,
     h264: H264Params,
     audio_config: Option<AudioConfig>,
+    /// The last timestamp, continued past the wrap. Kept across segments: a
+    /// broadcast's clock runs through them.
+    clock: Option<i64>,
 }
 
 impl Default for TsDemuxer {
@@ -132,30 +136,33 @@ impl TsDemuxer {
             carry: Vec::with_capacity(TS_PACKET),
             h264: H264Params::default(),
             audio_config: None,
+            clock: None,
         }
     }
 
-    /// The one codec-config value this demuxer exposes: both shared configs in
-    /// the Riffle `StreamConfig` shape.
+    /// The codec configs known so far, video and audio.
     #[must_use]
-    pub fn stream_config(&self) -> StreamConfig {
-        StreamConfig {
-            video: self.h264.video_config(TS_TIMESCALE),
-            // This demuxer's packet timestamps are TS ticks (90 kHz),
-            // not AAC sample counts, so the wire timescale must say so.
-            // The AAC parser reports the sample rate in this field,
-            // which is the track timescale only for fMP4 (mdhd) sources;
-            // sending it verbatim inflated the client's audio clock by
-            // 90000/sample_rate and every video frame read as late.
-            audio: self.audio_config.clone().map(|mut config| {
-                config.timescale = TS_TIMESCALE;
-                config
-            }),
-        }
+    pub const fn configs(&self) -> (Option<&VideoConfig>, Option<&AudioConfig>) {
+        (self.h264.video_config(), self.audio_config.as_ref())
     }
 
-    /// Forget codec-specific state after a discontinuity. The PMT is kept: the
-    /// PIDs of one broadcast do not change across a dropout.
+    /// Continues a 33-bit timestamp past the wrap: of the values it can stand
+    /// for, the one nearest the last.
+    fn unwrap(&mut self, timestamp: i64) -> i64 {
+        let time = self.clock.map_or(timestamp, |last| {
+            let ahead = (timestamp - last).rem_euclid(PTS_WRAP);
+            if ahead < PTS_WRAP / 2 {
+                last + ahead
+            } else {
+                last + ahead - PTS_WRAP
+            }
+        });
+        self.clock = Some(time);
+        time
+    }
+
+    /// Drops the segment's samples and what was still being assembled. The PIDs,
+    /// the codec configs and the clock carry on into the next one.
     pub fn reset(&mut self, store: &mut SampleStore) {
         self.video.reset();
         self.audio.reset();
@@ -318,6 +325,7 @@ impl TsDemuxer {
         let Some((pts, dts, header_end, data)) = self.video.flush() else {
             return;
         };
+        let (pts, dts) = (self.unwrap(pts), self.unwrap(dts));
         let payload = &data[header_end..];
 
         if let Some(offset) = find_aud(payload) {
@@ -350,12 +358,8 @@ impl TsDemuxer {
         };
 
         let start = au.start;
-        if start >= store.video.len() {
-            store.video.truncate(start);
-            return;
-        }
         let nals_start = store.nals.len();
-        if !h264::split_annex_b(&store.video[start..], &mut store.nals, 0) {
+        if !h264::split_annex_b(&store.video[start..], &mut store.nals) {
             store.video.truncate(start);
             return;
         }
@@ -380,13 +384,10 @@ impl TsDemuxer {
 
         store.push(Sample {
             video: true,
-            track: 0,
             timescale: TS_TIMESCALE,
             pts: au.pts,
             dts: au.dts,
-            duration: 0,
             keyframe,
-            sync: true,
             data_start: start,
             data_end: store.video.len(),
             nals_start: first,
@@ -398,6 +399,7 @@ impl TsDemuxer {
         let Some((pts, _, header_end, data)) = self.audio.flush() else {
             return;
         };
+        let pts = self.unwrap(pts);
         let payload = &data[header_end..];
 
         let mut offset = 0;
@@ -410,23 +412,28 @@ impl TsDemuxer {
                 break;
             };
 
-            if self.audio_config.as_ref() != Some(&frame.config) {
-                self.audio_config = Some(frame.config.clone());
-            }
+            let total_len = frame.total_len();
+            // The timestamps here are TS ticks, not AAC sample counts, so the
+            // config must say so: with the sample rate in its place the client's
+            // audio clock ran 90000/sample_rate too fast.
+            let config = AudioConfig {
+                timescale: TS_TIMESCALE,
+                ..frame.config
+            };
 
             // One AAC frame is 1024 samples; ADTS input always uses short frames.
-            let ticks = 1024 * 90_000 / i64::from(frame.config.sample_rate);
+            let ticks = 1024 * i64::from(TS_TIMESCALE) / i64::from(config.sample_rate);
+            if self.audio_config.as_ref() != Some(&config) {
+                self.audio_config = Some(config);
+            }
             let start = store.audio.len();
             store.audio.extend_from_slice(raw);
             store.push(Sample {
                 video: false,
-                track: 0,
                 timescale: TS_TIMESCALE,
                 pts: pts + index * ticks,
                 dts: pts + index * ticks,
-                duration: ticks,
                 keyframe: false,
-                sync: true,
                 data_start: start,
                 data_end: store.audio.len(),
                 nals_start: 0,
@@ -434,7 +441,7 @@ impl TsDemuxer {
             });
 
             index += 1;
-            offset += frame.total_len();
+            offset += total_len;
         }
 
         self.audio.recycle(data);
@@ -496,9 +503,9 @@ fn parse_pes_header(data: &[u8]) -> Option<(i64, i64, usize, usize)> {
         return None;
     }
 
-    let pts = unwrap_pts(parse_timestamp(data.get(9..14)?));
+    let pts = parse_timestamp(data.get(9..14)?);
     let dts = if flags & 0x40 != 0 {
-        unwrap_pts(parse_timestamp(data.get(14..19)?))
+        parse_timestamp(data.get(14..19)?)
     } else {
         pts
     };
@@ -514,16 +521,11 @@ fn parse_timestamp(bytes: &[u8]) -> i64 {
         | (i64::from(bytes[4] & 0xFE) >> 1)
 }
 
-/// Keep the PTS/DTS in `0..PTS_WRAP` so arithmetic never observes the wrap
-/// marker bits.
-const fn unwrap_pts(pts: i64) -> i64 {
-    pts.rem_euclid(PTS_WRAP)
-}
-
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 mod tests {
     use super::*;
+    use crate::media::aac::adts_header;
 
     fn nals_of(store: &SampleStore, sample: Sample) -> Vec<&[u8]> {
         let data = store.data(sample);
@@ -585,17 +587,7 @@ mod tests {
     #[test]
     fn parses_pat_and_pmt() {
         let mut demuxer = TsDemuxer::new();
-        demuxer.packet(
-            &packet(PID_PAT, true, &pat_section()),
-            &mut SampleStore::new(),
-        );
-        let pmt_pid = demuxer.pmt_pid.expect("pmt pid");
-        demuxer.packet(
-            &packet(pmt_pid, true, &pmt_section()),
-            &mut SampleStore::new(),
-        );
-
-        assert_eq!(demuxer.video_pid, Some(0x101));
+        assert_eq!(video_pid(&mut demuxer), 0x101);
         assert_eq!(demuxer.audio_pid, Some(0x100));
     }
 
@@ -666,18 +658,6 @@ mod tests {
         assert_eq!(nals_of(&samples, b), [&[0x41, 3, 4][..]]);
     }
 
-    fn adts_header(profile: u8, frequency_index: u8, channels: u8, total_len: usize) -> [u8; 7] {
-        let mut header = [0u8; 7];
-        header[0] = 0xFF;
-        header[1] = 0xF1;
-        header[2] = (profile << 6) | (frequency_index << 2) | (channels >> 2);
-        header[3] = ((channels & 0x03) << 6) | ((total_len >> 11) as u8 & 0x03);
-        header[4] = (total_len >> 3) as u8;
-        header[5] = ((total_len as u8 & 0x07) << 5) | 0x1F;
-        header[6] = 0xFC;
-        header
-    }
-
     /// Twitch interleaves the audio and video PES streams, so an audio frame can
     /// land between two PES packets of the access unit still being assembled.
     /// The audio must never end up inside that access unit.
@@ -742,21 +722,48 @@ mod tests {
     #[test]
     fn decodes_a_pes_timestamp() {
         let pts = 0x0001_F000_i64;
-        let mut data = vec![0u8; 14];
-        data[0..3].copy_from_slice(&[0, 0, 1]);
-        data[3] = 0xE0;
-        data[7] = 0x80;
-        data[8] = 5;
-        data[9] = 0x21 | ((pts >> 29) as u8 & 0x0E);
-        data[10] = (pts >> 22) as u8;
-        data[11] = ((pts >> 14) as u8 & 0xFE) | 0x01;
-        data[12] = (pts >> 7) as u8;
-        data[13] = ((pts << 1) as u8 & 0xFE) | 0x01;
-
-        let (parsed, dts, header_end, declared) = parse_pes_header(&data).expect("pes");
+        let (parsed, dts, header_end, declared) =
+            parse_pes_header(&video_pes(pts, &[])).expect("pes");
         assert_eq!(parsed, pts);
         assert_eq!(dts, pts);
         assert_eq!(header_end, 14);
-        assert_eq!(declared, 0);
+        assert_eq!(declared, 8);
+    }
+
+    /// A broadcast that has run for 26.5 hours wraps its 33-bit clock. The
+    /// timestamps go on, across a segment boundary too, and an audio frame from
+    /// just before the wrap still comes before it.
+    #[test]
+    fn timestamps_continue_past_the_33_bit_wrap() {
+        let mut demuxer = TsDemuxer::new();
+        let video = video_pid(&mut demuxer);
+        let audio = demuxer.audio_pid.expect("audio pid");
+        let access_unit = [0, 0, 1, 0x09, 0xF0, 0, 0, 1, 0x65, 1];
+        let mut frame = adts_header(1, 3, 2, 8).to_vec();
+        frame.push(0xAA);
+
+        let mut store = SampleStore::new();
+        let mut segment = |pes: &[(u16, i64, &[u8])]| {
+            demuxer.reset(&mut store);
+            for &(pid, pts, payload) in pes {
+                demuxer.packet(&packet(pid, true, &video_pes(pts, payload)), &mut store);
+            }
+            demuxer.finish_segment(&mut store);
+            let mut times: Vec<i64> = store.samples().iter().map(|sample| sample.pts()).collect();
+            times.sort_unstable();
+            times
+        };
+        assert_eq!(
+            segment(&[(video, PTS_WRAP - 3_000, &access_unit)]),
+            [PTS_WRAP - 3_000]
+        );
+        assert_eq!(
+            segment(&[
+                (video, 3_000, &access_unit),
+                (audio, PTS_WRAP - 100, &frame)
+            ]),
+            [PTS_WRAP - 100, PTS_WRAP + 3_000]
+        );
+        assert_eq!(segment(&[(video, 9_000, &access_unit)]), [PTS_WRAP + 9_000]);
     }
 }

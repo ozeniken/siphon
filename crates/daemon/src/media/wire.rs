@@ -42,7 +42,8 @@
 //! guessed. The segment itself is validated before it is demuxed, so a
 //! truncated buffer is an [`Error`] rather than a silently partial yield.
 
-use siphon_shared::riffle::StreamConfig;
+use siphon_shared::riffle::AudioConfig;
+use siphon_shared::riffle::VideoConfig;
 use siphon_shared::riffle::fragment_count;
 use siphon_shared::riffle::object::Class;
 use siphon_shared::riffle::object::DATAGRAM_HEADER;
@@ -68,12 +69,6 @@ use crate::media::ts;
 /// [`siphon_shared::riffle::quic::Datagrams::max_size`], which is per path and moves with
 /// PMTU discovery. [`Packer`] is always built from that.
 pub const DATAGRAM_BUDGET: usize = 1200;
-
-/// Payload bytes per datagram at [`DATAGRAM_BUDGET`]: the budget less the
-/// header. The packer is driven by a carrier's budget, so this is the reference
-/// figure the tests pack against, not something the media path may assume.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const FRAGMENT_PAYLOAD: usize = DATAGRAM_BUDGET - DATAGRAM_HEADER;
 
 /// The container a segment is in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,7 +166,6 @@ impl AccessUnit<'_> {
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// [`Container::detect`] matched neither container.
-    #[cfg_attr(not(test), allow(dead_code))]
     #[error("unknown segment container")]
     UnknownContainer,
     /// An fMP4 media segment was handed over without its init segment.
@@ -189,7 +183,7 @@ pub enum Error {
 }
 
 enum Inner {
-    Ts { demuxer: ts::TsDemuxer },
+    Ts { demuxer: Box<ts::TsDemuxer> },
     Fmp4 { demuxer: fmp4::Fmp4Demuxer },
 }
 
@@ -215,7 +209,7 @@ impl SegmentSource {
     pub fn new(container: Container, init: Option<&[u8]>) -> Result<Self, Error> {
         let inner = match container {
             Container::Ts => Inner::Ts {
-                demuxer: ts::TsDemuxer::new(),
+                demuxer: Box::new(ts::TsDemuxer::new()),
             },
             Container::Fmp4 => Inner::Fmp4 {
                 demuxer: fmp4::Fmp4Demuxer::new(fmp4::Init::parse(
@@ -238,7 +232,6 @@ impl SegmentSource {
     ///
     /// [`Error::UnknownContainer`], plus everything [`SegmentSource::new`] and
     /// [`SegmentSource::feed`] return.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(segment: &[u8], init: Option<&[u8]>) -> Result<Self, Error> {
         let container = Container::detect(segment).ok_or(Error::UnknownContainer)?;
         let mut source = Self::new(container, init)?;
@@ -311,16 +304,15 @@ impl SegmentSource {
         }
     }
 
-    /// The codec configurations this source currently knows, in the Riffle
-    /// shape a sink is configured with. Either track may still be `None`:
-    /// MPEG-TS knows its video only once SPS/PPS have been parsed and its
-    /// audio only from the first ADTS header, while fMP4 knows both from
-    /// the init segment it was built with.
+    /// The codec configurations this source currently knows, video and audio.
+    /// Either may still be `None`: MPEG-TS knows its video only once SPS/PPS
+    /// have been parsed and its audio only from the first ADTS header, while
+    /// fMP4 knows both from the init segment it was built with.
     #[must_use]
-    pub fn stream_config(&self) -> StreamConfig {
+    pub fn configs(&self) -> (Option<&VideoConfig>, Option<&AudioConfig>) {
         match &self.inner {
-            Inner::Ts { demuxer } => demuxer.stream_config(),
-            Inner::Fmp4 { demuxer } => demuxer.stream_config(),
+            Inner::Ts { demuxer } => demuxer.configs(),
+            Inner::Fmp4 { demuxer } => demuxer.configs(),
         }
     }
 
@@ -329,10 +321,11 @@ impl SegmentSource {
     /// keyframe when the target precedes them all, and `None` when the segment
     /// carries no video keyframe at all.
     ///
-    /// This is the same mapping the lane producer uses — a track's container
-    /// clock offset by the difference between the playlist's segment start and
-    /// the segment's first access unit on that track — so a seek answer and the
-    /// first access unit the producer sends for it agree exactly.
+    /// This is the same mapping the lane producer uses: the container's clock is
+    /// offset by the difference between the playlist's segment start and the
+    /// segment's first access unit, of any track in MPEG-TS and of the video
+    /// track in fMP4, whose tracks have clocks of their own. So a seek answer and
+    /// the first access unit the producer sends for it agree exactly.
     ///
     /// A segment boundary is not a GOP boundary: Twitch's fMP4 segments carry
     /// several IRAPs, so the answer has to come from the access units and never
@@ -343,13 +336,13 @@ impl SegmentSource {
         let mut first = None;
         let mut last_before = None;
         for unit in self.access_units() {
-            if unit.track != Track::Video {
+            if unit.track != Track::Video && self.container() == Container::Fmp4 {
                 continue;
             }
             let container_ms = i64::try_from(unit.pts_ms()).unwrap_or(0);
             let offset = *anchor
                 .get_or_insert_with(|| i64::try_from(segment_ms).unwrap_or(0) - container_ms);
-            if !unit.keyframe {
+            if unit.track != Track::Video || !unit.keyframe {
                 continue;
             }
             let media = u64::try_from(container_ms.saturating_add(offset)).unwrap_or(0);
@@ -423,9 +416,8 @@ const fn track(video: bool) -> Track {
 ///
 /// `None` means fewer than [`TIMESTAMP_PREFIX`] bytes were passed, which only a
 /// fragment other than the first can be.
-// Nothing in the daemon reads a timestamp back — the receiver is the UI — so the
-// test build is what keeps this honest.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Only the client reads them back; this is the tests' copy.
+#[cfg(test)]
 #[must_use]
 pub fn timestamps(payload: &[u8]) -> Option<(i64, i64)> {
     let pts = payload.get(..8)?;
@@ -440,8 +432,7 @@ pub fn timestamps(payload: &[u8]) -> Option<(i64, i64)> {
 ///
 /// `obj_id` is monotonic for the life of a Riffle connection and never reset
 /// (`notes/riffle.md`, "One header"), so the packer that fills one lane owns
-/// the counter. A connection with several lanes either shares one packer or
-/// seeds the others with [`Packer::from_id`]/[`Packer::next_id`].
+/// the counter.
 ///
 /// The fragment size comes from the transport, not from a constant: build the
 /// packer with the carrier's [`siphon_shared::riffle::quic::Datagrams::max_size`] and
@@ -455,28 +446,7 @@ pub struct Packer {
     payload: usize,
 }
 
-impl Default for Packer {
-    fn default() -> Self {
-        Self::new(DATAGRAM_BUDGET)
-    }
-}
-
 impl Packer {
-    /// A packer for lane 0 whose first object is id 0 and whose datagrams may
-    /// be `datagram_budget` bytes on the wire.
-    #[must_use]
-    pub const fn new(datagram_budget: usize) -> Self {
-        Self::from_id(0, datagram_budget)
-    }
-
-    /// A packer that continues at `next_id`, still on lane 0. This is the
-    /// control plane's packer and what a test that does not care about lanes
-    /// builds.
-    #[must_use]
-    pub const fn from_id(next_id: u64, datagram_budget: usize) -> Self {
-        Self::for_lane(0, next_id, datagram_budget)
-    }
-
     /// A packer for one lane: every object it produces carries `lane`, and its
     /// ids start at `next_id` — normally `lane << 40`, so the ranges are
     /// disjoint.
@@ -489,13 +459,6 @@ impl Packer {
         }
     }
 
-    /// The lane this packer stamps on its objects.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub const fn lane(&self) -> u16 {
-        self.lane
-    }
-
     /// Continues the ids of a lane's earlier packer.
     pub const fn set_next_id(&mut self, next_id: u64) {
         self.next_id = next_id;
@@ -505,13 +468,6 @@ impl Packer {
     #[must_use]
     pub const fn next_id(&self) -> u64 {
         self.next_id
-    }
-
-    /// Payload bytes each fragment may carry right now.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[must_use]
-    pub const fn fragment_payload(&self) -> usize {
-        self.payload
     }
 
     /// Follow the carrier's budget: it moves with path-MTU discovery, so this
@@ -633,31 +589,24 @@ impl<'a> Iterator for Fragments<'a> {
         self.remaining -= 1;
         Some(object)
     }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = usize::try_from(self.remaining).unwrap_or(usize::MAX);
-        (remaining, Some(remaining))
-    }
 }
-
-impl ExactSizeIterator for Fragments<'_> {}
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::path::PathBuf;
 
     use siphon_shared::riffle::object::DATAGRAM_HEADER;
 
     use super::*;
+    use crate::media::sample::Sample;
     use crate::media::sample::TS_TIMESCALE;
+    use crate::testing::fixture;
 
-    /// The fixtures are gitignored, so a checkout without `captures/` skips.
-    fn fixture(relative: &str) -> Option<PathBuf> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../captures")
-            .join(relative);
-        path.exists().then_some(path)
+    /// Payload bytes per datagram at [`DATAGRAM_BUDGET`].
+    const FRAGMENT_PAYLOAD: usize = DATAGRAM_BUDGET - DATAGRAM_HEADER;
+
+    const fn packer() -> Packer {
+        Packer::for_lane(0, 0, DATAGRAM_BUDGET)
     }
 
     fn read(path: &Path) -> Vec<u8> {
@@ -719,8 +668,7 @@ mod tests {
                 }
                 assert_eq!(object.class, unit.track.class());
                 assert_eq!(
-                    object.lane,
-                    packer.lane(),
+                    object.lane, packer.lane,
                     "every fragment names the packer's lane"
                 );
                 assert_eq!(
@@ -736,7 +684,7 @@ mod tests {
                 );
                 assert_ne!(object.payload.len(), 0, "a fragment carries bytes");
                 assert!(
-                    object.payload.len() <= packer.fragment_payload(),
+                    object.payload.len() <= packer.payload,
                     "a fragment is {} bytes, past the budget",
                     object.payload.len()
                 );
@@ -779,7 +727,7 @@ mod tests {
 
             assert_eq!(
                 emitted,
-                fragment_count(total_len, packer.fragment_payload()),
+                fragment_count(total_len, packer.payload),
                 "the packer agrees with fragment_count exactly"
             );
             assert_eq!(
@@ -835,7 +783,7 @@ mod tests {
             keyframe: true,
             data: &[0, 0, 0, 1, 0x65, 1, 2, 3],
         };
-        let mut packer = Packer::new(DATAGRAM_BUDGET);
+        let mut packer = packer();
         let mut scratch = Vec::new();
 
         let objects: Vec<_> = packer.pack(unit, &mut scratch).unwrap().collect();
@@ -888,7 +836,7 @@ mod tests {
         let mut scratch = Vec::new();
         let objects: Vec<_> = packer.pack(unit, &mut scratch).unwrap().collect();
 
-        assert_eq!(packer.lane(), 7);
+        assert_eq!(packer.lane, 7);
         assert!(objects.len() > 1, "the unit fragments");
         for object in &objects {
             assert_eq!(object.lane, 7);
@@ -908,7 +856,7 @@ mod tests {
             keyframe: true,
             data: &data,
         };
-        let mut packer = Packer::new(DATAGRAM_BUDGET);
+        let mut packer = packer();
         let mut scratch = Vec::new();
         let objects: Vec<_> = packer.pack(unit, &mut scratch).unwrap().collect();
 
@@ -955,7 +903,7 @@ mod tests {
             keyframe: true,
             data: &data,
         };
-        let mut packer = Packer::from_id(7, DATAGRAM_BUDGET);
+        let mut packer = Packer::for_lane(0, 7, DATAGRAM_BUDGET);
         let mut scratch = Vec::new();
         assert!(matches!(
             packer.pack(unit, &mut scratch),
@@ -990,7 +938,7 @@ mod tests {
 
         let source = SegmentSource::open(&bytes, None).expect("the TS segment demuxes");
         assert_eq!(source.container(), Container::Ts);
-        let mut packer = Packer::new(DATAGRAM_BUDGET);
+        let mut packer = packer();
         let mut scratch = Vec::new();
         let report = pack_all(&source, &mut packer, &mut scratch);
         print_report("servermock/live/000000.ts", &report);
@@ -1032,7 +980,7 @@ mod tests {
 
         let source = SegmentSource::open(&segment, Some(&init)).expect("the fMP4 segment demuxes");
         assert_eq!(source.container(), Container::Fmp4);
-        let mut packer = Packer::new(DATAGRAM_BUDGET);
+        let mut packer = packer();
         let mut scratch = Vec::new();
         let report = pack_all(&source, &mut packer, &mut scratch);
         print_report("servermock-fmp4/landscape/live/000000.m4s", &report);
@@ -1064,7 +1012,7 @@ mod tests {
         assert_eq!(Container::detect(&segment), Some(Container::Fmp4));
 
         let source = SegmentSource::open(&segment, Some(&init)).expect("the fMP4 segment demuxes");
-        let mut packer = Packer::new(DATAGRAM_BUDGET);
+        let mut packer = packer();
         let mut scratch = Vec::new();
         let report = pack_all(&source, &mut packer, &mut scratch);
         print_report("ozeniken/1795300590544.m4s", &report);
@@ -1146,11 +1094,33 @@ mod tests {
     fn a_seek_point_needs_a_video_keyframe() {
         // Two whole MPEG-TS packets with no PAT, PMT or PES: valid framing,
         // no samples.
-        let Ok(source) = SegmentSource::open(&[0x47; 376], None) else {
-            return;
-        };
+        let source = SegmentSource::open(&[0x47; 376], None).expect("whole packets demux");
         assert_eq!(source.access_units().len(), 0);
         assert_eq!(source.seek_keyframe(0, 5_000), None);
+    }
+
+    /// MPEG-TS has one clock, and the producer anchors it at the first access
+    /// unit whatever its track. A seek answer from another anchor would name a
+    /// time the producer skips.
+    #[test]
+    fn a_ts_seek_is_anchored_at_the_first_unit_of_any_track() {
+        let mut source = SegmentSource::new(Container::Ts, None).unwrap();
+        for (video, pts) in [(false, 9_000), (true, 4_500), (true, 90_000)] {
+            source.store.push(Sample {
+                video,
+                timescale: TS_TIMESCALE,
+                pts,
+                dts: pts,
+                keyframe: video,
+                data_start: 0,
+                data_end: 0,
+                nals_start: 0,
+                nals_end: 0,
+            });
+        }
+        // The audio at 100 ms is where the segment starts.
+        assert_eq!(source.seek_keyframe(10_000, 10_500), Some(9_950));
+        assert_eq!(source.seek_keyframe(10_000, 11_000), Some(10_900));
     }
 
     #[test]
