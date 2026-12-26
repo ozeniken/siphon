@@ -45,6 +45,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
+use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -106,9 +107,6 @@ pub const PEERS_FILE: &str = "peers.json";
 /// that has to cross a process boundary.
 pub const PAIRING_FILE: &str = "pairing.json";
 
-/// How long a pairing window stays open.
-pub const PAIRING_WINDOW: Duration = Duration::from_secs(120);
-
 /// The TLS exporter label and context both sides call with. Any fixed pair
 /// works; changing either is a protocol break, because the two codes would no
 /// longer be equal.
@@ -119,8 +117,24 @@ const SAS_CONTEXT: &[u8] = b"riffle/1 pairing";
 /// from a terminal cannot become a different code.
 const SAS_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// How long a handshake may take before the client gives up.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a handshake may take before either side gives up.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a quiet connection sends a PING.
+///
+/// A control connection is quiet whenever nothing is live, and without this the
+/// idle timeout below would end it, over and over. Both sides set it, so either
+/// one alone keeps the connection up.
+#[cfg(not(test))]
+const KEEP_ALIVE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const KEEP_ALIVE: Duration = Duration::from_millis(250);
+
+/// How long a connection may hear nothing before it counts as lost.
+#[cfg(not(test))]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What both endpoints advertise and buffer for DATAGRAM, in bytes.
 ///
@@ -141,6 +155,12 @@ const DATAGRAM_RECEIVE_BUFFER: usize = 256 * 1024;
 fn transport_config() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER));
+    transport.keep_alive_interval(Some(KEEP_ALIVE));
+    transport.max_idle_timeout(Some(
+        IDLE_TIMEOUT
+            .try_into()
+            .expect("the idle timeout fits a QUIC varint"),
+    ));
     Arc::new(transport)
 }
 
@@ -159,9 +179,11 @@ impl Identity {
     /// Loads the daemon's certificate and key, generating them on first use.
     ///
     /// The files are stable across restarts: a new key is a new pin, which
-    /// every client would have to be told about. A corrupt or mismatched pair
-    /// is therefore an error rather than a silent regeneration — delete both
-    /// files to start over, deliberately.
+    /// every client would have to be told about. Only a directory with neither
+    /// file gets a new key. Anything unreadable, corrupt or mismatched is an
+    /// error — delete both files to start over, deliberately. A key whose
+    /// certificate is missing keeps its pin and gets a new certificate, because
+    /// the pin is the key and the certificate is only its wrapper.
     pub fn load_or_create(dir: &Path) -> Result<Self, Error> {
         Self::load_or_create_in(dir, CERT_FILE, KEY_FILE, SERVER_NAME)
     }
@@ -170,8 +192,8 @@ impl Identity {
     ///
     /// This is the key a daemon remembers in `peers.json`, so it must live
     /// somewhere stable and private: the UI's own app data directory, with the
-    /// same 0600/DPAPI treatment as the daemon's. Regenerating it is a fresh
-    /// pairing on every daemon this client talks to.
+    /// same protection as the daemon's. Regenerating it is a fresh pairing on
+    /// every daemon this client talks to.
     pub fn load_or_create_client(dir: &Path) -> Result<Self, Error> {
         Self::load_or_create_in(dir, CLIENT_CERT_FILE, CLIENT_KEY_FILE, "siphon-ui")
     }
@@ -184,39 +206,39 @@ impl Identity {
     ) -> Result<Self, Error> {
         let cert_path = dir.join(cert_file);
         let key_path = dir.join(key_file);
-        let existing = match (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-            (Ok(cert), Ok(key)) => Some((cert, key)),
-            _ => None,
+        let key = match read_optional(&key_path)? {
+            Some(key) => key,
+            None if cert_path.try_exists()? => {
+                return Err(Error::Identity(format!(
+                    "{} is missing but its certificate is not; delete the certificate to start over with a new key",
+                    key_path.display()
+                )));
+            }
+            None => {
+                let key = rcgen::KeyPair::generate()
+                    .map_err(|error| Error::Identity(error.to_string()))?
+                    .serialize_der();
+                create_private(&key_path, &key)?
+            }
         };
-        match existing {
-            Some((cert, key)) => Self::from_der(cert.into(), key.into()),
-            None => Self::generate(&cert_path, &key_path, common_name),
-        }
-    }
-
-    fn from_der(
-        cert: CertificateDer<'static>,
-        key: PrivatePkcs8KeyDer<'static>,
-    ) -> Result<Self, Error> {
+        let cert = if let Some(cert) = read_optional(&cert_path)? {
+            cert
+        } else {
+            let cert = self_signed(&key, common_name)?;
+            info!(
+                target: "rpc",
+                path = %cert_path.display(),
+                "quic: issued a self-signed certificate"
+            );
+            create_private(&cert_path, &cert)?
+        };
+        let cert = CertificateDer::from(cert);
         let pin = pin_of(&cert)?;
-        Ok(Self { cert, key, pin })
-    }
-
-    fn generate(cert_path: &Path, key_path: &Path, common_name: &str) -> Result<Self, Error> {
-        let rcgen::CertifiedKey { cert, signing_key } =
-            rcgen::generate_simple_self_signed(vec![common_name.to_owned()])
-                .map_err(|error| Error::Identity(error.to_string()))?;
-        let cert = cert.der().clone();
-        let pin = pin_of(&cert)?;
-        let key = PrivatePkcs8KeyDer::from(signing_key.serialize_der());
-        write_private(key_path, key.secret_pkcs8_der())?;
-        write_private(cert_path, cert.as_ref())?;
-        info!(
-            target: "rpc",
-            path = %cert_path.display(),
-            "quic: generated a self-signed identity"
-        );
-        Ok(Self { cert, key, pin })
+        Ok(Self {
+            cert,
+            key: key.into(),
+            pin,
+        })
     }
 
     /// The SPKI SHA-256: what the other side pins.
@@ -224,6 +246,16 @@ impl Identity {
     pub const fn pin(&self) -> &Pin {
         &self.pin
     }
+}
+
+/// A self-signed certificate for a PKCS#8 key.
+fn self_signed(key: &[u8], common_name: &str) -> Result<Vec<u8>, Error> {
+    let error = |error: rcgen::Error| Error::Identity(error.to_string());
+    let key = rcgen::KeyPair::try_from(key).map_err(error)?;
+    let cert = rcgen::CertificateParams::new(vec![common_name.to_owned()])
+        .and_then(|params| params.self_signed(&key))
+        .map_err(error)?;
+    Ok(cert.der().to_vec())
 }
 
 /// One pinned SPKI SHA-256. The byte array is the type; hex is only its
@@ -290,23 +322,8 @@ impl<'de> Deserialize<'de> for Pin {
     where
         D: serde::Deserializer<'de>,
     {
-        struct PinVisitor;
-        impl serde::de::Visitor<'_> for PinVisitor {
-            type Value = Pin;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a 64-character hex SPKI pin")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Pin::parse(value).map_err(|error| E::custom(error.to_string()))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                self.visit_str(&value)
-            }
-        }
-        deserializer.deserialize_str(PinVisitor)
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
     }
 }
 
@@ -339,21 +356,53 @@ fn lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Writes one file with the owner-only permissions a key needs, through a
-/// temporary name so a crash never leaves a half-written key.
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Reads one file, or `None` when it is not there. Any other failure is an
+/// error: a key that cannot be read right now is not a key that does not exist.
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Creates one owner-only file and returns what it ends up holding.
+///
+/// The bytes go to a temporary name first, so a crash never leaves half a key,
+/// and that file is owner-only from the moment it exists. It is then linked to
+/// the real name, which fails when another process got there first: the daemon
+/// and `siphon-daemon pair` can both be on their first run, and both must end
+/// up with the same key.
+///
+/// On Windows the protection is the profile directory's ACL.
+fn create_private(path: &Path, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = path.with_extension("der.tmp");
-    std::fs::write(&temporary, bytes)?;
+    let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+    // Only a crashed process with this id could have left one behind.
+    let _ = std::fs::remove_file(&temporary);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
 
-        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+        options.mode(0o600);
     }
-    std::fs::rename(&temporary, path)
+    let mut file = options.open(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    let linked = std::fs::hard_link(&temporary, path);
+    let _ = std::fs::remove_file(&temporary);
+    match linked {
+        Ok(()) => Ok(bytes.to_vec()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => std::fs::read(path),
+        Err(error) => Err(error),
+    }
 }
 
 /// Unix milliseconds, for the timestamps these files record.
@@ -395,9 +444,13 @@ struct PeersFile {
 
 /// The daemon's allowlist of client keys: `peers.json`.
 ///
-/// Revocation is deleting an entry, and the daemon's refresh picks that up, so
-/// it takes effect within a second and needs no restart. The other direction
-/// (adding a key by hand) is supported for the same reason.
+/// Revocation is deleting an entry: the daemon's refresh picks that up within a
+/// second, refuses the key from then on and closes any connection it still has.
+/// The other direction (adding a key by hand) works the same way.
+///
+/// Every write is a read-modify-write of the whole file, so only the daemon's
+/// loop makes them: two tasks doing it at once could undo a revocation or lose
+/// a key that was just paired.
 #[derive(Debug)]
 pub struct Peers {
     path: PathBuf,
@@ -434,12 +487,6 @@ impl Peers {
             path,
             peers: file.map_or_else(Vec::new, |file| file.peers),
         }
-    }
-
-    /// The file this allowlist is read from and written to.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Every entry, in file order.
@@ -489,14 +536,6 @@ impl Peers {
     ///
     /// The throttle is what keeps a reconnect loop from rewriting the file on
     /// every retry: the field is "roughly when it last connected", not a log.
-    pub fn touch(&mut self, spki: &Pin) -> Result<(), Error> {
-        if self.mark_seen(spki) {
-            Self::write(&self.path, &self.peers)?;
-        }
-        Ok(())
-    }
-
-    /// [`Self::touch`] with `compio::fs`.
     pub async fn touch_async(&mut self, spki: &Pin) -> Result<(), Error> {
         if self.mark_seen(spki) {
             Self::write_async(&self.path, &self.peers).await?;
@@ -564,6 +603,15 @@ pub struct PairingAttempt {
     /// answer can never outlive the code it answered.
     #[serde(default)]
     pub decision: Decision,
+}
+
+impl PairingAttempt {
+    /// Whether this is the attempt one client made. The code alone does not
+    /// name it: see [`Sas`] for what a client can do to its own code.
+    #[must_use]
+    pub fn is_for(&self, sas: &Sas, spki: &Pin) -> bool {
+        self.sas == *sas && self.spki == *spki
+    }
 }
 
 /// A pairing window: open until `expires_ms`, for one attempt, or closed.
@@ -638,21 +686,12 @@ impl PairingWindow {
         crate::store::read_async(path).await.ok().flatten()
     }
 
-    /// Records one attempt's code, clearing any answer for an earlier one.
+    /// Records one attempt's code, replacing an earlier attempt that nobody has
+    /// answered yet.
     ///
-    /// "One attempt at a time" is the file's own shape: a second handshake
-    /// during the same window replaces the attempt, and its code is what the
-    /// daemon will compare against — so the earlier approval cannot be reused.
-    pub fn record_attempt(path: &Path, sas: &Sas, spki: &Pin) -> Result<Self, Error> {
-        let Some(mut pairing) = Self::read(path) else {
-            return Err(Error::Pairing("no pairing window is open".to_owned()));
-        };
-        pairing.set_attempt(*sas, spki)?;
-        pairing.save(path)?;
-        Ok(pairing)
-    }
-
-    /// [`Self::record_attempt`] with `compio::fs`.
+    /// "One attempt at a time" is the file's own shape, so `siphon-daemon pair`
+    /// has to notice a replacement and ask again. An answered attempt is not
+    /// replaced: the client it was given to is about to use it.
     pub async fn record_attempt_async(path: &Path, sas: &Sas, spki: &Pin) -> Result<Self, Error> {
         let Some(mut pairing) = Self::read_async(path).await else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
@@ -663,22 +702,31 @@ impl PairingWindow {
     }
 
     fn set_attempt(&mut self, sas: Sas, spki: &Pin) -> Result<(), Error> {
-        match self {
-            Self::Open { attempt, .. } => {
-                *attempt = Some(PairingAttempt {
-                    sas,
-                    spki: *spki,
-                    at_ms: now_ms(),
-                    decision: Decision::Pending,
-                });
-                Ok(())
-            }
-            Self::Closed { .. } => Err(Error::Pairing("the pairing window is closed".to_owned())),
+        let Self::Open { attempt, .. } = self else {
+            return Err(Error::Pairing("the pairing window is closed".to_owned()));
+        };
+        if attempt
+            .as_ref()
+            .is_some_and(|attempt| attempt.decision != Decision::Pending)
+        {
+            return Err(Error::Pairing(
+                "the pairing window already has its answer".to_owned(),
+            ));
         }
+        *attempt = Some(PairingAttempt {
+            sas,
+            spki: *spki,
+            at_ms: now_ms(),
+            decision: Decision::Pending,
+        });
+        Ok(())
     }
 
-    /// Records the operator's answer for one attempt.
-    pub fn decide(path: &Path, sas: &Sas, approve: bool) -> Result<Self, Error> {
+    /// Records the operator's answer for one attempt: this code from this key.
+    ///
+    /// `false` means the attempt on file is a different one by now, so nothing
+    /// was answered and the operator has to be asked again.
+    pub fn decide(path: &Path, asked: &PairingAttempt, approve: bool) -> Result<bool, Error> {
         let Some(mut pairing) = Self::read(path) else {
             return Err(Error::Pairing("no pairing window is open".to_owned()));
         };
@@ -688,10 +736,8 @@ impl PairingWindow {
         let Some(attempt) = pairing.attempt_mut() else {
             return Err(Error::Pairing("no pairing attempt to answer".to_owned()));
         };
-        if attempt.sas != *sas {
-            return Err(Error::Pairing(
-                "the pairing attempt changed while asking".to_owned(),
-            ));
+        if !attempt.is_for(&asked.sas, &asked.spki) {
+            return Ok(false);
         }
         attempt.decision = if approve {
             Decision::Approved
@@ -699,7 +745,7 @@ impl PairingWindow {
             Decision::Denied
         };
         pairing.save(path)?;
-        Ok(pairing)
+        Ok(true)
     }
 
     fn close_now(&mut self) {
@@ -735,23 +781,13 @@ impl PairingWindow {
         matches!(self, Self::Open { expires_ms, .. } if *expires_ms > now_ms())
     }
 
-    /// How long the window has left; zero once it has expired.
+    /// Whether the operator approved exactly this code from exactly this key,
+    /// while the window is still open. An expired window approves nothing.
     #[must_use]
-    pub fn remaining(&self) -> Duration {
-        if self.is_open() {
-            Duration::from_millis(self.expires_ms().saturating_sub(now_ms()))
-        } else {
-            Duration::ZERO
-        }
-    }
-
-    /// Whether the operator approved exactly this code, while the window is
-    /// still open. An expired window approves nothing.
-    #[must_use]
-    pub fn approved(&self, sas: &Sas) -> bool {
+    pub fn approved(&self, sas: &Sas, spki: &Pin) -> bool {
         self.is_open()
             && self.attempt().is_some_and(|attempt| {
-                attempt.decision == Decision::Approved && attempt.sas == *sas
+                attempt.decision == Decision::Approved && attempt.is_for(sas, spki)
             })
     }
 
@@ -770,9 +806,8 @@ impl PairingWindow {
 /// pairing window.
 ///
 /// Both processes (`daemon` and `pair`) build this from the same state
-/// directory, which is the whole of how they share it. Startup, `pair` and the
-/// daemon's refresh are the only readers; the QUIC verifier never sees these
-/// paths, only the [`TrustSnapshot`] the daemon publishes from them.
+/// directory, which is the whole of how they share it. The QUIC verifier never
+/// sees these paths, only the [`SharedTrust`] the daemon publishes from them.
 #[derive(Debug, Clone)]
 pub struct Trust {
     peers: PathBuf,
@@ -814,16 +849,6 @@ impl Trust {
 
     /// Re-reads both files with `compio::fs` and publishes the result into
     /// `shared`, returning whether it changed.
-    ///
-    /// # Why the verifier does not do this
-    ///
-    /// rustls calls `verify_client_cert` synchronously on the reactor thread,
-    /// so reading a file there is exactly the blocking I/O the daemon must not
-    /// do. The verifier therefore reads the snapshot and nothing else, and this
-    /// is what keeps it honest: an operator's edit to `peers.json` — including
-    /// deleting a device to revoke it — takes effect on the next refresh, once
-    /// a second, instead of being re-read at every handshake or needing a
-    /// restart.
     ///
     /// A malformed `peers.json` is an error and leaves the previous snapshot in
     /// place: somebody halfway through editing the file must not silently
@@ -889,26 +914,26 @@ impl TrustSnapshot {
 
 /// The live [`TrustSnapshot`] the QUIC verifier consults.
 ///
-/// This is the only way a handshake reaches trust state, and it is a lock plus
-/// a comparison: no filesystem, no `.await`, nothing that could block the
-/// reactor. The mutex is rustls' `Send + Sync` requirement, not a shared
-/// reactor resource — the verifier and the refresh both run on the one compio
-/// thread, the lock is uncontended, and it is never held across an `.await`.
-#[derive(Debug, Clone, Default)]
-/// The trust snapshot the QUIC verifier reads while the daemon replaces it.
+/// rustls calls the verifier synchronously, on the reactor thread, so it must
+/// not read a file: it takes this lock, compares and returns. The daemon's loop
+/// re-reads the files once a second ([`Trust::refresh`]) and publishes a new
+/// snapshot when their parsed value changed.
 ///
-/// This is deliberately a mutex-guarded snapshot rather than the daemon's
-/// `Watch`: the verifier is called from the QUIC handshake, which may run off
-/// the daemon thread, so the shared value must be `Sync`. The protocol is
-/// pull-based: the daemon refreshes the files on its one-second tick and calls
-/// [`replace`](Self::replace), which only publishes when the parsed snapshot
-/// actually changed. The verifier then re-reads it per handshake.
+/// The mutex is rustls' `Send + Sync` requirement. Everything here runs on the
+/// one compio thread, and the lock is never held across an `.await`.
+#[derive(Debug, Clone, Default)]
 pub struct SharedTrust(Arc<Mutex<TrustSnapshot>>);
 
 impl SharedTrust {
     #[must_use]
     pub fn new(snapshot: TrustSnapshot) -> Self {
         Self(Arc::new(Mutex::new(snapshot)))
+    }
+
+    /// Whether the allowlist names this key as of the last refresh.
+    #[must_use]
+    pub fn allows(&self, spki: &Pin) -> bool {
+        self.judge(spki) == Verdict::Allowed
     }
 
     /// What the snapshot says about one presented key.
@@ -951,33 +976,26 @@ enum Verdict {
     Refused,
 }
 
-/// The short authentication string for one handshake, as `XXX-XXX`.
+/// The short authentication string for one handshake: six base32 characters (30
+/// bits), written `XXX-XXX`.
 ///
-/// # How it is derived, and what that detects
+/// The seed is the TLS exporter (`export_keying_material`), which covers the
+/// handshake up to the server's Finished: both key shares and the daemon's
+/// certificate. A man in the middle terminates TLS on each leg, so the two legs
+/// have different seeds and the two screens show different codes. A code made
+/// from the two public keys alone would be the same on both legs.
 ///
-/// The seed is the TLS exporter (`export_keying_material`), which is bound to
-/// the whole handshake transcript — both certificates, both key shares, both
-/// Finished messages. The two pinned keys are mixed in as well, so the string
-/// is a function of exactly the keys a person pins, and an active MITM cannot
-/// make the two sides agree: it terminates TLS on each leg, so the daemon's
-/// exporter seed and the client's differ, and the codes differ. A man in the
-/// middle relays, but the comparison is what he cannot relay.
-///
-/// A derivation of the form `truncate(H(H(server_spki) || H(client_spki)))`
-/// — the documented fallback if the carrier ever stopped exposing an exporter
-/// — would be computed from the public keys alone. It would still differ
-/// between an honest pair and a swapped key, but it would be *identical* on
-/// both of a MITM's legs, so it detects a wrong key and never an active
-/// attacker. The exporter is what makes the code proof rather than comparison.
-/// The pairing comparison code: six base32 characters (30 bits) packed
-/// into a `u32`. The typed form is only its rendering (`XXX-XXX`); every
-/// comparison, storage and wire use is the integer.
+/// The exporter does not cover the client's certificate, so both pins are mixed
+/// in. That leaves one thing the code does not prove on its own: a client knows
+/// its seed before it sends its certificate, so it could try keys until it hits
+/// a code it has already seen. An answer is therefore for a code *and* a key
+/// ([`PairingAttempt::is_for`]), and `siphon-daemon pair` asks again when the
+/// key behind a code changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sas(u32);
 
 impl Sas {
-    /// Derives the code for one handshake from its exporter seed and both
-    /// pins (see the module docs above `derive` for why the seed matters).
+    /// Derives the code for one handshake from its exporter seed and both pins.
     #[must_use]
     pub fn derive(seed: &[u8], server_spki: &Pin, client_spki: &Pin) -> Self {
         let mut material = Vec::with_capacity(seed.len() + 64);
@@ -1042,23 +1060,8 @@ impl<'de> Deserialize<'de> for Sas {
     where
         D: serde::Deserializer<'de>,
     {
-        struct SasVisitor;
-        impl serde::de::Visitor<'_> for SasVisitor {
-            type Value = Sas;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a six-character pairing code")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                Sas::parse(value).ok_or_else(|| E::custom("not a valid pairing code"))
-            }
-
-            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
-                self.visit_str(&value)
-            }
-        }
-        deserializer.deserialize_str(SasVisitor)
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("not a valid pairing code"))
     }
 }
 
@@ -1093,11 +1096,7 @@ fn peer_pin(connection: &Connection) -> Result<Pin, Error> {
 /// without it the daemon could never accept a client it does not already know,
 /// so pairing would be impossible rather than merely closed.
 ///
-/// rustls calls this synchronously, on the reactor thread, once per handshake,
-/// so the verifier touches no files: it takes [`SharedTrust`]'s lock, compares
-/// the presented pin against the snapshot and returns. The daemon's loop keeps
-/// that snapshot current ([`Trust::refresh`]), which is what makes an edit to
-/// `peers.json` — including a revocation — take effect within a second.
+/// It reads [`SharedTrust`] and nothing else, which says why.
 #[derive(Debug)]
 struct Allowlisted {
     trust: SharedTrust,
@@ -1200,32 +1199,23 @@ fn server_config(
     Ok(config)
 }
 
-/// The verifier's record of why a handshake was refused.
+/// The key a refused daemon presented.
 ///
 /// rustls reports a certificate refusal as a TLS alert, not as the value the
 /// verifier returned, so the typed answer is kept beside the handshake and
 /// read when it fails. The lock is rustls' `Send + Sync` requirement, not a
 /// shared reactor resource: everything here runs on the one compio thread.
 #[derive(Debug, Default)]
-struct Refusal(Mutex<Option<Mismatch>>);
-
-#[derive(Debug)]
-struct Mismatch {
-    expected: String,
-    presented: String,
-}
+struct Refusal(Mutex<Option<Pin>>);
 
 impl Refusal {
-    fn record(&self, expected: String, presented: String) {
+    fn record(&self, presented: Pin) {
         if let Ok(mut slot) = self.0.lock() {
-            *slot = Some(Mismatch {
-                expected,
-                presented,
-            });
+            *slot = Some(presented);
         }
     }
 
-    fn take(&self) -> Option<Mismatch> {
+    fn take(&self) -> Option<Pin> {
         self.0.lock().ok().and_then(|mut slot| slot.take())
     }
 }
@@ -1247,14 +1237,13 @@ impl ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let parsed = rustls::server::ParsedCertificate::try_from(end_entity)?;
-        let presented = Pin(sha256(parsed.subject_public_key_info().as_ref()));
+        let presented =
+            pin_of(end_entity).map_err(|error| rustls::Error::General(error.to_string()))?;
         if presented != self.pin {
-            let expected = self.pin.to_string();
-            let seen = presented.to_string();
-            self.refusal.record(expected.clone(), seen.clone());
+            self.refusal.record(presented);
             return Err(rustls::Error::General(format!(
-                "siphon: the pinned key is {expected}, the daemon presented {seen}"
+                "siphon: the pinned key is {}, the daemon presented {presented}",
+                self.pin
             )));
         }
         Ok(ServerCertVerified::assertion())
@@ -1350,7 +1339,7 @@ impl Listener {
 
 /// Why one datagram was not queued.
 ///
-/// Datagrams are unreliable, so `Ok` from [`Datagrams::send`] means "queued",
+/// Datagrams are unreliable, so `Ok` from [`Datagrams::send_wait`] means "queued",
 /// never "delivered"; these are the three ways the connection refuses one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DatagramError {
@@ -1381,31 +1370,13 @@ pub struct Datagrams {
 }
 
 impl Datagrams {
-    /// Queues one application datagram.
+    /// Queues one application datagram, waiting for buffer space instead of
+    /// discarding older queued datagrams to make room. A whole segment is far
+    /// larger than the send buffer, so getting a burst through needs the wait.
     ///
     /// `payload` is copied: quinn frees a datagram only once it has transmitted
     /// it, so it cannot borrow the caller's buffer. Use [`Self::max_size`] to
     /// size a fragment before this is called; the check here is the last word.
-    pub fn send(&self, payload: &[u8]) -> Result<(), DatagramError> {
-        let len = payload.len();
-        self.connection
-            .send_datagram(Bytes::copy_from_slice(payload))
-            .map_err(|error| match error {
-                SendDatagramError::TooLarge => DatagramError::TooLarge {
-                    len,
-                    max: self.connection.max_datagram_size().unwrap_or(0),
-                },
-                SendDatagramError::UnsupportedByPeer | SendDatagramError::Disabled => {
-                    DatagramError::Unsupported
-                }
-                SendDatagramError::ConnectionLost(_) => DatagramError::Closed,
-            })
-    }
-
-    /// Queues one datagram, waiting for buffer space instead of discarding
-    /// older queued datagrams to make room (which [`Self::send`] may do
-    /// under a burst). A whole segment is far larger than the send buffer,
-    /// so burst-through-intact needs the wait.
     pub async fn send_wait(&self, payload: &[u8]) -> Result<(), DatagramError> {
         self.connection
             .send_datagram_wait(Bytes::copy_from_slice(payload))
@@ -1422,7 +1393,7 @@ impl Datagrams {
             })
     }
 
-    /// The largest payload [`Self::send`] accepts right now, or `None` when the
+    /// The largest payload [`Self::send_wait`] accepts right now, or `None` when the
     /// peer did not advertise DATAGRAM.
     ///
     /// The number is already the application payload budget: quinn subtracts
@@ -1439,12 +1410,16 @@ impl Datagrams {
     ///
     /// Nothing is invented on a timeout and nothing is reordered: a lost
     /// datagram simply never appears here.
-    pub async fn recv(&self) -> Option<Vec<u8>> {
-        self.connection
-            .recv_datagram()
-            .await
-            .ok()
-            .map(|bytes| bytes.to_vec())
+    pub async fn recv(&self) -> Option<Bytes> {
+        self.connection.recv_datagram().await.ok()
+    }
+
+    /// Ends the whole connection, control stream included.
+    ///
+    /// Dropping the handles is not enough: a read in flight owns one of them,
+    /// so the peer would not hear that it was dropped.
+    pub fn close(&self) {
+        self.connection.close(compio_quic::VarInt::from_u32(0), &[]);
     }
 }
 
@@ -1456,7 +1431,8 @@ impl Datagrams {
 /// allowlist); a provisional one sends the code back.
 pub struct Session {
     datagrams: Datagrams,
-    stream: Stream,
+    reader: Reader,
+    writer: Writer,
     pin: Pin,
     sas: Sas,
 }
@@ -1475,41 +1451,11 @@ impl Session {
         &self.sas
     }
 
-    /// The control stream, for a peer whose key is already trusted.
-    ///
-    /// This consumes the datagram handle; call [`Self::datagrams`] first if the
-    /// same connection is also going to carry media.
+    /// The two halves of the control stream, and the datagram channel of the
+    /// connection they ride on.
     #[must_use]
-    pub fn into_stream(self) -> Stream {
-        self.stream
-    }
-
-    /// The datagram channel alone, for a caller that hands the stream to
-    /// somebody else and keeps sending media.
-    #[must_use]
-    pub fn datagrams(&self) -> Datagrams {
-        self.datagrams.clone()
-    }
-
-    /// Queues one media datagram on this connection.
-    pub fn send_datagram(&self, payload: &[u8]) -> Result<(), DatagramError> {
-        self.datagrams.send(payload)
-    }
-
-    /// The largest datagram payload this connection accepts, or `None` when the
-    /// peer did not advertise DATAGRAM.
-    #[must_use]
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        self.datagrams.max_size()
-    }
-
-    /// The next datagram from the peer, or `None` once the connection closed.
-    ///
-    /// Takes `&self`: the receive side is a handle into the connection, not
-    /// state of this session's, so a read can be armed while the same session
-    /// is still writing frames.
-    pub async fn read_datagram(&self) -> Option<Vec<u8>> {
-        self.datagrams.recv().await
+    pub fn into_parts(self) -> (Reader, Writer, Datagrams) {
+        (self.reader, self.writer, self.datagrams)
     }
 }
 
@@ -1539,6 +1485,16 @@ impl Handshake {
         &self.sas
     }
 
+    /// Whether the peer opens its control stream within `wait`.
+    ///
+    /// A client that is pairing stays silent until a person has compared the
+    /// code. One that speaks straight away does not know it is pairing.
+    pub async fn speaks_within(&self, wait: Duration) -> bool {
+        compio::time::timeout(wait, self.connection.accept_bi())
+            .await
+            .is_ok()
+    }
+
     /// Waits for the control stream and takes both halves of it.
     ///
     /// quinn does not announce a bidirectional stream until it carries bytes,
@@ -1554,11 +1510,11 @@ impl Handshake {
             datagrams: Datagrams {
                 connection: self.connection,
             },
-            stream: Stream {
-                endpoint: None,
-                send,
+            reader: Reader {
+                _endpoint: None,
                 recv,
             },
+            writer: Writer { send },
             pin: self.pin,
             sas: self.sas,
         })
@@ -1571,8 +1527,9 @@ impl Handshake {
 /// channel is the media lane's; the [`Connection`] is kept in the [`Session`]
 /// so both are reachable from one handle.
 pub async fn accept(incoming: Incoming, identity: &Identity) -> Result<Handshake, Error> {
-    let connection = incoming
+    let connection = compio::time::timeout(HANDSHAKE_TIMEOUT, incoming.into_future())
         .await
+        .map_err(|_| Error::Timeout)?
         .map_err(|error| Error::Connect(error.to_string()))?;
     let pin = peer_pin(&connection)?;
     let sas = session_sas(&connection, identity.pin(), &pin)?;
@@ -1581,14 +1538,6 @@ pub async fn accept(incoming: Incoming, identity: &Identity) -> Result<Handshake
         pin,
         sas,
     })
-}
-
-/// Completes one incoming handshake and takes its control stream.
-///
-/// The short form of [`accept`] followed by [`Handshake::stream`], for a caller
-/// that admits every connection the handshake allowed.
-pub async fn establish(incoming: Incoming, identity: &Identity) -> Result<Session, Error> {
-    accept(incoming, identity).await?.stream().await
 }
 
 /// Opens the client side: resolve, handshake against the pin, one stream.
@@ -1600,9 +1549,42 @@ pub async fn establish(incoming: Incoming, identity: &Identity) -> Result<Sessio
 /// where a UI keeps it (`ui.json`'s `Connection::Remote`) is the pairing
 /// screen's business. `identity` is this client's key, which the daemon
 /// either has in `peers.json` or is about to add.
+///
+/// A name can resolve to several addresses, and the daemon may listen on only
+/// one family, so each address is tried in turn with a share of the timeout. A
+/// daemon that answers with the wrong key ends the search.
 pub async fn connect(addr: &str, pin: &Pin, identity: &Identity) -> Result<Session, Error> {
+    let addrs: Vec<SocketAddr> = addr.to_socket_addrs_async().await?.collect();
+    connect_any(&addrs, pin, identity, HANDSHAKE_TIMEOUT).await
+}
+
+async fn connect_any(
+    addrs: &[SocketAddr],
+    pin: &Pin,
+    identity: &Identity,
+    timeout: Duration,
+) -> Result<Session, Error> {
+    let deadline = Instant::now() + timeout;
+    let mut failure = Error::Unresolved;
+    for (index, remote) in addrs.iter().enumerate() {
+        let left = u32::try_from(addrs.len() - index).unwrap_or(u32::MAX);
+        let wait = deadline.saturating_duration_since(Instant::now()) / left;
+        match connect_to(*remote, pin, identity, wait).await {
+            Ok(session) => return Ok(session),
+            Err(error @ Error::PinMismatch { .. }) => return Err(error),
+            Err(error) => failure = error,
+        }
+    }
+    Err(failure)
+}
+
+async fn connect_to(
+    remote: SocketAddr,
+    pin: &Pin,
+    identity: &Identity,
+    wait: Duration,
+) -> Result<Session, Error> {
     let (config, refusal) = client_config(*pin, identity)?;
-    let remote = resolve(addr).await?;
     let bind = if remote.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -1612,22 +1594,18 @@ pub async fn connect(addr: &str, pin: &Pin, identity: &Identity) -> Result<Sessi
     let connecting = endpoint
         .connect(remote, SERVER_NAME, Some(config))
         .map_err(|error| Error::Connect(error.to_string()))?;
-    let connection = match compio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => {
-            return Err(match refusal.take() {
-                Some(Mismatch {
-                    expected,
-                    presented,
-                }) => Error::PinMismatch {
-                    expected,
+    let connection = compio::time::timeout(wait, connecting)
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|error| {
+            refusal.take().map_or_else(
+                || Error::Connect(error.to_string()),
+                |presented| Error::PinMismatch {
+                    expected: *pin,
                     presented,
                 },
-                None => Error::Connect(error.to_string()),
-            });
-        }
-        Err(_) => return Err(Error::Timeout),
-    };
+            )
+        })?;
     let peer = peer_pin(&connection)?;
     let sas = session_sas(&connection, identity.pin(), &peer)?;
     let (send, recv) = connection
@@ -1635,73 +1613,21 @@ pub async fn connect(addr: &str, pin: &Pin, identity: &Identity) -> Result<Sessi
         .map_err(|error| Error::Stream(error.to_string()))?;
     Ok(Session {
         datagrams: Datagrams { connection },
-        stream: Stream {
-            endpoint: Some(endpoint),
-            send,
+        reader: Reader {
+            _endpoint: Some(endpoint),
             recv,
         },
+        writer: Writer { send },
         pin: peer,
         sas,
     })
 }
 
-async fn resolve(addr: &str) -> Result<SocketAddr, Error> {
-    addr.to_socket_addrs_async()
-        .await?
-        .next()
-        .ok_or(Error::Unresolved)
-}
-
-/// One bidirectional QUIC stream carrying control frames.
-///
-/// The write and read halves are separate QUIC stream handles, which is what
-/// lets the daemon arm a read and a write at the same time; [`Self::split`]
-/// hands them out separately.
-pub struct Stream {
+/// The read half of the control stream. Its own handle, so it can be armed
+/// while a write is in flight.
+pub struct Reader {
     /// Client-side only: the endpoint owns the UDP socket, so it must outlive
     /// the connection. A server's [`Listener`] already does that.
-    endpoint: Option<Endpoint>,
-    send: SendStream,
-    recv: RecvStream,
-}
-
-impl Stream {
-    /// Consumes the stream into the two halves the daemon's loop drives.
-    #[must_use]
-    pub fn split(self) -> (Reader, Writer) {
-        (
-            Reader {
-                _endpoint: self.endpoint,
-                recv: self.recv,
-            },
-            Writer { send: self.send },
-        )
-    }
-}
-
-impl AsyncRead for Stream {
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
-        self.recv.read(buf).await
-    }
-}
-
-impl AsyncWrite for Stream {
-    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        self.send.write(buf).await
-    }
-
-    async fn flush(&mut self) -> io::Result<()> {
-        self.send.flush().await
-    }
-
-    async fn shutdown(&mut self) -> io::Result<()> {
-        self.send.shutdown().await
-    }
-}
-
-/// The read half. Its own handle, so it can be armed while a write is in
-/// flight.
-pub struct Reader {
     _endpoint: Option<Endpoint>,
     recv: RecvStream,
 }
@@ -1746,7 +1672,7 @@ pub enum Error {
     #[error("pairing: {0}")]
     Pairing(String),
     #[error("the daemon presented {presented}, but the pinned key is {expected}")]
-    PinMismatch { expected: String, presented: String },
+    PinMismatch { expected: Pin, presented: Pin },
     #[error("a pin is required to connect to a remote daemon")]
     PinMissing,
     #[error("the pin must be 64 hex characters, got {0:?}")]
@@ -1798,60 +1724,91 @@ mod tests {
         }
     }
 
+    /// Completes one incoming handshake and takes its control stream.
+    async fn establish(incoming: Incoming, identity: &Identity) -> Result<Session, Error> {
+        accept(incoming, identity).await?.stream().await
+    }
+
+    fn code(text: &str) -> Sas {
+        Sas::parse(text).expect("code")
+    }
+
+    /// A pin made of one repeated byte, written as two hex characters.
+    fn pin(byte: &str) -> Pin {
+        Pin::parse(&byte.repeat(32)).expect("pin")
+    }
+
+    /// Both identities and a listener that allows the client's key.
+    async fn endpoints(dir: &Path) -> (Identity, Identity, Listener, String) {
+        let identity = Identity::load_or_create(dir).expect("identity");
+        let client = Identity::load_or_create_client(&dir.join("ui")).expect("client");
+        let trust = allow(dir, client.pin());
+        let listener = Listener::bind("127.0.0.1:0", &identity, trust)
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local addr").to_string();
+        (identity, client, listener, addr)
+    }
+
+    type Load = fn(&Path) -> Result<Identity, Error>;
+
     #[test]
     fn the_identity_is_stable_and_the_key_is_owner_only() {
         let dir = scratch("identity");
-        let first = Identity::load_or_create(&dir).expect("first identity");
-        let second = Identity::load_or_create(&dir).expect("second identity");
-        assert_eq!(first.pin(), second.pin());
-        assert_eq!(first.pin().to_string().len(), 64);
-        assert!(
-            first
-                .pin()
-                .to_string()
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
+        let kinds: [(Load, &str); 2] = [
+            (Identity::load_or_create, KEY_FILE),
+            (Identity::load_or_create_client, CLIENT_KEY_FILE),
+        ];
+        let pins = kinds.map(|(load, key_file)| {
+            let first = *load(&dir).expect("first identity").pin();
+            assert_eq!(first, *load(&dir).expect("second identity").pin());
+            let key = std::fs::metadata(dir.join(key_file)).expect("key metadata");
+            assert!(key.is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
 
-            let mode = std::fs::metadata(dir.join(KEY_FILE))
-                .expect("key metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "the QUIC key must not be group/world readable");
-        }
+                let mode = key.permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "the QUIC key must not be group/world readable");
+            }
+            first
+        });
+        assert_ne!(
+            pins[0], pins[1],
+            "the daemon and the client must not share a key"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// The UI's identity is the one a daemon remembers, so it is stable too and
-    /// its key has the same permissions as the daemon's.
+    /// Half an identity is never replaced by a new key: every paired client
+    /// would refuse the daemon, or the daemon every client.
     #[test]
-    fn the_client_identity_is_stable_and_owner_only() {
-        let dir = scratch("client-identity");
-        let first = Identity::load_or_create_client(&dir).expect("first client identity");
-        let second = Identity::load_or_create_client(&dir).expect("second client identity");
-        assert_eq!(first.pin(), second.pin());
-        assert_ne!(
-            first.pin(),
-            Identity::load_or_create(&dir)
-                .expect("daemon identity")
-                .pin(),
-            "the daemon and the client must not share a key"
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
+    fn a_damaged_identity_keeps_its_key_or_is_an_error() {
+        let dir = scratch("identity-damaged");
+        let pin = *Identity::load_or_create(&dir).expect("identity").pin();
+        let key = std::fs::read(dir.join(KEY_FILE)).expect("key");
 
-            let mode = std::fs::metadata(dir.join(CLIENT_KEY_FILE))
-                .expect("key metadata")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "the QUIC key must not be group/world readable");
-        }
+        // The certificate is only a wrapper, so it is issued again.
+        std::fs::remove_file(dir.join(CERT_FILE)).expect("remove");
+        assert_eq!(
+            *Identity::load_or_create(&dir).expect("re-issued").pin(),
+            pin
+        );
+
+        // A path that exists and cannot be read as a file.
+        std::fs::remove_file(dir.join(KEY_FILE)).expect("remove");
+        std::fs::create_dir(dir.join(KEY_FILE)).expect("block the key");
+        assert!(Identity::load_or_create(&dir).is_err());
+        std::fs::remove_dir(dir.join(KEY_FILE)).expect("unblock the key");
+
+        // The key is gone and the certificate says there was one.
+        assert!(Identity::load_or_create(&dir).is_err());
+
+        std::fs::write(dir.join(KEY_FILE), key).expect("restore");
+        assert_eq!(
+            *Identity::load_or_create(&dir).expect("restored").pin(),
+            pin
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1860,17 +1817,11 @@ mod tests {
         let dir = scratch("mismatch");
         let runtime = compio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
-            let identity = Identity::load_or_create(&dir).expect("identity");
-            let client_identity = Identity::load_or_create_client(&dir.join("ui")).expect("client");
             // The client's key is allowed, so the refusal can only be the pin:
             // otherwise the server's client-certificate check would fail first
             // and the client would see a plain handshake error.
-            let trust = allow(&dir, client_identity.pin());
-            let listener = Listener::bind("127.0.0.1:0", &identity, trust)
-                .await
-                .expect("bind");
-            let addr = listener.local_addr().expect("local addr").to_string();
-            let wrong = Pin::parse(&"00".repeat(32)).expect("wrong pin");
+            let (identity, client_identity, listener, addr) = endpoints(&dir).await;
+            let wrong = pin("00");
             // The server has to complete its side of the handshake, or the
             // client would time out before it ever sees the certificate.
             let accept = async {
@@ -1885,8 +1836,8 @@ mod tests {
                     expected,
                     presented,
                 }) => {
-                    assert_eq!(expected, wrong.to_string());
-                    assert_eq!(presented, identity.pin().to_string());
+                    assert_eq!(expected, wrong);
+                    assert_eq!(presented, *identity.pin());
                 }
                 Err(other) => panic!("expected a pin mismatch, got {other}"),
             }
@@ -1915,15 +1866,9 @@ mod tests {
         let dir = scratch("frame");
         let runtime = compio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
-            let identity = Identity::load_or_create(&dir).expect("identity");
-            let client_identity = Identity::load_or_create_client(&dir.join("ui")).expect("client");
-            let trust = allow(&dir, client_identity.pin());
+            let (identity, client_identity, listener, addr) = endpoints(&dir).await;
             // The `sha256:` spelling is what a UI may persist beside the key.
             let pin = Pin::parse(&format!("sha256:{}", identity.pin())).expect("pin");
-            let listener = Listener::bind("127.0.0.1:0", &identity, trust)
-                .await
-                .expect("bind");
-            let addr = listener.local_addr().expect("local addr").to_string();
             let hello = ClientMessage::Hello {
                 magic: MAGIC,
                 protocol: PROTOCOL_VERSION,
@@ -1936,7 +1881,7 @@ mod tests {
                 let mut session = connect(&addr, &pin, &client_identity)
                     .await
                     .expect("client");
-                codec::write(&mut session.stream, &hello)
+                codec::write(&mut session.writer, &hello)
                     .await
                     .expect("write hello");
                 session
@@ -1953,7 +1898,7 @@ mod tests {
 
             let mut reader = codec::FrameReader::new();
             let received: ClientMessage =
-                reader.read(&mut server.stream).await.expect("read hello");
+                reader.read(&mut server.reader).await.expect("read hello");
             assert!(matches!(
                 received,
                 ClientMessage::Hello { magic, protocol, .. }
@@ -1964,12 +1909,12 @@ mod tests {
                 protocol: PROTOCOL_VERSION,
                 server_version: "test".to_owned(),
             };
-            codec::write(&mut server.stream, &welcome)
+            codec::write(&mut server.writer, &welcome)
                 .await
                 .expect("write welcome");
             let mut reader = codec::FrameReader::new();
             let received: crate::riffle::protocol::ServerMessage =
-                reader.read(&mut client.stream).await.expect("read welcome");
+                reader.read(&mut client.reader).await.expect("read welcome");
             assert!(matches!(
                 received,
                 crate::riffle::protocol::ServerMessage::Welcome { .. }
@@ -2099,56 +2044,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An answer is for one code from one key, in a window that is still open.
     #[test]
-    fn the_window_expires_and_only_approves_the_code_it_was_asked_about() {
+    fn a_window_approves_only_the_attempt_it_was_asked_about() {
         let dir = scratch("window");
-        let trust = Trust::new(&dir);
-        let window = PairingWindow::open(trust.pairing(), Duration::from_secs(1)).expect("open");
-        assert!(window.is_open());
+        let path = Trust::new(&dir).pairing().to_owned();
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let record = |sas: Sas, spki: Pin| {
+                let path = path.clone();
+                async move {
+                    PairingWindow::record_attempt_async(&path, &sas, &spki)
+                        .await
+                        .map(|window| window.attempt().cloned().expect("the recorded attempt"))
+                }
+            };
+            let read = || PairingWindow::read(&path).expect("read");
+            let (first, second) = (code("ABC-123"), code("XYZ-789"));
+            PairingWindow::open(&path, Duration::from_mins(1)).expect("open");
 
-        PairingWindow::record_attempt(
-            trust.pairing(),
-            &Sas::parse("ABC-123").expect("code"),
-            &Pin::parse(&"ee".repeat(32)).expect("pin"),
-        )
-        .expect("attempt");
-        let attempt = PairingWindow::read(trust.pairing())
-            .expect("read")
-            .attempt()
-            .cloned();
-        assert_eq!(
-            attempt.expect("attempt").sas,
-            Sas::parse("ABC-123").expect("code")
-        );
+            // An unanswered attempt is replaced, and the answer meant for it is
+            // not taken, not even when the new client has the same code.
+            let asked = record(first, pin("ee")).await.expect("attempt");
+            record(first, pin("ff")).await.expect("replacement");
+            assert!(!PairingWindow::decide(&path, &asked, true).expect("decide"));
+            assert!(!read().approved(&first, &pin("ee")));
+            assert!(!read().approved(&first, &pin("ff")));
 
-        PairingWindow::decide(trust.pairing(), &Sas::parse("ABC-123").expect("code"), true)
-            .expect("decide");
-        let pairing = PairingWindow::read(trust.pairing()).expect("read");
-        assert!(pairing.approved(&Sas::parse("ABC-123").expect("code")));
-        assert!(
-            !pairing.approved(&Sas::parse("XYZ-789").expect("code")),
-            "a different attempt is not approved"
-        );
+            let asked = record(second, pin("ee")).await.expect("attempt");
+            assert!(PairingWindow::decide(&path, &asked, true).expect("decide"));
+            assert!(read().approved(&second, &pin("ee")));
+            assert!(!read().approved(&second, &pin("ff")), "another key");
+            assert!(!read().approved(&first, &pin("ee")), "another code");
 
-        // A second attempt during the same window clears the first answer, so
-        // an old `y` cannot admit it.
-        PairingWindow::record_attempt(
-            trust.pairing(),
-            &Sas::parse("XYZ-789").expect("code"),
-            &Pin::parse(&"ff".repeat(32)).expect("pin"),
-        )
-        .expect("attempt");
-        let pairing = PairingWindow::read(trust.pairing()).expect("read");
-        assert!(!pairing.approved(&Sas::parse("XYZ-789").expect("code")));
-        assert!(!pairing.approved(&Sas::parse("ABC-123").expect("code")));
+            // An answered attempt is not replaced.
+            assert!(record(first, pin("ff")).await.is_err());
+            assert!(read().approved(&second, &pin("ee")));
 
-        PairingWindow::close(trust.pairing()).expect("close");
-        let pairing = PairingWindow::read(trust.pairing()).expect("read");
-        assert!(!pairing.is_open());
-        assert!(
-            !pairing.approved(&Sas::parse("ABC-123").expect("code")),
-            "an expired window approves nothing"
-        );
+            // The same answer in a window whose time is up.
+            let mut expired = read();
+            let PairingWindow::Open { expires_ms, .. } = &mut expired else {
+                panic!("the window is open");
+            };
+            *expires_ms = now_ms();
+            assert!(!expired.is_open());
+            assert!(!expired.approved(&second, &pin("ee")));
+
+            PairingWindow::close(&path).expect("close");
+            assert!(!read().is_open());
+            assert!(!read().approved(&second, &pin("ee")));
+            assert!(record(first, pin("ff")).await.is_err());
+            assert!(PairingWindow::decide(&path, &asked, true).is_err());
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2164,17 +2111,6 @@ mod tests {
         changed.pairing_open_until_ms = Some(now_ms() + 1_000);
         assert!(shared.replace(changed.clone()), "a changed value publishes");
         assert!(!shared.replace(changed), "and only once");
-    }
-
-    /// Why this is a mutex snapshot and not the daemon's `Watch`: the QUIC
-    /// verifier is handed the shared value from the handshake path, which may
-    /// run off the daemon thread, so it must be `Send + Sync`. `Watch` is
-    /// `Rc`/`Cell`-based and deliberately not.
-    #[test]
-    fn the_shared_trust_is_sync_for_the_verifier() {
-        fn assert_send_sync<T: Send + Sync>() {}
-        assert_send_sync::<SharedTrust>();
-        assert_send_sync::<TrustSnapshot>();
     }
 
     /// The verifier answers from the snapshot and the snapshot follows the
@@ -2256,7 +2192,7 @@ mod tests {
 
         let mut session = connect(addr, pin, identity).await.expect("client");
         codec::write(
-            &mut session.stream,
+            &mut session.writer,
             &ClientMessage::Hello {
                 magic: MAGIC,
                 protocol: PROTOCOL_VERSION,
@@ -2270,13 +2206,7 @@ mod tests {
 
     /// One loopback connection with both ends established.
     async fn pair(dir: &Path) -> (Session, Session) {
-        let identity = Identity::load_or_create(dir).expect("identity");
-        let client_identity = Identity::load_or_create_client(&dir.join("ui")).expect("client");
-        let trust = allow(dir, client_identity.pin());
-        let listener = Listener::bind("127.0.0.1:0", &identity, trust)
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr").to_string();
+        let (identity, client_identity, listener, addr) = endpoints(dir).await;
         let client = client_session(&addr, identity.pin(), &client_identity);
         let accept = async {
             establish(listener.incoming().await.expect("incoming"), &identity)
@@ -2297,7 +2227,7 @@ mod tests {
             // Both sides advertised DATAGRAM, so the budget is the path's
             // payload allowance: over a kilobyte on any usable MTU, under one
             // QUIC frame (RFC 9221 caps the transport parameter at u16).
-            for budget in [client.max_datagram_size(), server.max_datagram_size()] {
+            for budget in [client.datagrams.max_size(), server.datagrams.max_size()] {
                 let budget = budget.expect("the peer advertised DATAGRAM");
                 assert!(
                     (1024..=usize::from(u16::MAX)).contains(&budget),
@@ -2306,15 +2236,21 @@ mod tests {
             }
 
             client
-                .send_datagram(b"an access unit")
+                .datagrams
+                .send_wait(b"an access unit")
+                .await
                 .expect("client send");
             assert_eq!(
-                server.read_datagram().await.as_deref(),
+                server.datagrams.recv().await.as_deref(),
                 Some(b"an access unit".as_slice())
             );
-            server.send_datagram(b"and back").expect("server send");
+            server
+                .datagrams
+                .send_wait(b"and back")
+                .await
+                .expect("server send");
             assert_eq!(
-                client.read_datagram().await.as_deref(),
+                client.datagrams.recv().await.as_deref(),
                 Some(b"and back".as_slice())
             );
         });
@@ -2329,9 +2265,9 @@ mod tests {
         let runtime = compio::runtime::Runtime::new().expect("runtime");
         runtime.block_on(async {
             let (client, server) = pair(&dir).await;
-            let max = client.max_datagram_size().expect("budget");
+            let max = client.datagrams.max_size().expect("budget");
             let oversized = vec![0u8; max + 1];
-            match client.send_datagram(&oversized) {
+            match client.datagrams.send_wait(&oversized).await {
                 Err(DatagramError::TooLarge { len, max: reported }) => {
                     assert_eq!(len, max + 1);
                     assert_eq!(reported, max);
@@ -2339,10 +2275,12 @@ mod tests {
                 other => panic!("expected TooLarge, got {other:?}"),
             }
             client
-                .send_datagram(b"still here")
+                .datagrams
+                .send_wait(b"still here")
+                .await
                 .expect("a small datagram still goes");
             assert_eq!(
-                server.read_datagram().await.as_deref(),
+                server.datagrams.recv().await.as_deref(),
                 Some(b"still here".as_slice())
             );
         });
@@ -2376,11 +2314,11 @@ mod tests {
             let (client, _server) = join(client, accept).await;
 
             assert_eq!(
-                client.max_datagram_size(),
+                client.datagrams.max_size(),
                 None,
                 "the peer advertised nothing"
             );
-            match client.send_datagram(b"anyone there") {
+            match client.datagrams.send_wait(b"anyone there").await {
                 Err(DatagramError::Unsupported) => {}
                 other => panic!("expected Unsupported, got {other:?}"),
             }
@@ -2388,26 +2326,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A connection with nothing to say outlives the idle timeout.
     #[test]
-    fn a_closed_window_refuses_the_next_attempt() {
-        let dir = scratch("closed");
-        let trust = Trust::new(&dir);
-        PairingWindow::open(trust.pairing(), Duration::from_secs(60)).expect("open");
-        PairingWindow::close(trust.pairing()).expect("close");
+    fn a_quiet_connection_stays_up() {
+        let dir = scratch("quiet");
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let (client, server) = pair(&dir).await;
+            compio::time::sleep(IDLE_TIMEOUT * 2).await;
+            server
+                .datagrams
+                .send_wait(b"still here")
+                .await
+                .expect("the connection is up");
+            assert_eq!(
+                client.datagrams.recv().await.as_deref(),
+                Some(b"still here".as_slice())
+            );
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
-        assert!(
-            PairingWindow::record_attempt(
-                trust.pairing(),
-                &Sas::parse("ABC-123").expect("code"),
-                &Pin::parse(&"ee".repeat(32)).expect("pin")
-            )
-            .is_err(),
-            "a closed window takes no attempt"
-        );
-        assert!(
-            PairingWindow::decide(trust.pairing(), &Sas::parse("ABC-123").expect("code"), true)
-                .is_err()
-        );
+    /// Closing reaches the peer even while a read of ours owns the stream.
+    #[test]
+    fn a_closed_connection_ends_the_peers_read() {
+        let dir = scratch("closed");
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let (mut client, server) = pair(&dir).await;
+            let mut reader = server.reader;
+            let armed = compio::runtime::spawn(async move {
+                let _ = reader.read(Vec::with_capacity(4096)).await;
+                reader.read(Vec::with_capacity(4096)).await.0
+            });
+            server.datagrams.close();
+            let read =
+                compio::time::timeout(IDLE_TIMEOUT / 2, client.reader.read(Vec::with_capacity(16)))
+                    .await
+                    .expect("the peer hears about it");
+            assert!(!matches!(read.0, Ok(1..)));
+            drop(armed);
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The daemon listens on IPv4 only and the name resolves to IPv6 first.
+    #[test]
+    fn every_resolved_address_is_tried() {
+        let dir = scratch("addresses");
+        let runtime = compio::runtime::Runtime::new().expect("runtime");
+        runtime.block_on(async {
+            let (identity, client_identity, listener, addr) = endpoints(&dir).await;
+            let live: SocketAddr = addr.parse().expect("address");
+            // Nothing answers here, so this one costs its share of the timeout.
+            let dead = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
+            let addrs = [dead.local_addr().expect("address"), live];
+            let connecting = connect_any(
+                &addrs,
+                identity.pin(),
+                &client_identity,
+                Duration::from_secs(2),
+            );
+            let accepting = async {
+                accept(listener.incoming().await.expect("incoming"), &identity)
+                    .await
+                    .expect("server")
+            };
+            let (client, _server) = join(connecting, accepting).await;
+            assert_eq!(client.expect("client").pin(), identity.pin());
+        });
         let _ = std::fs::remove_dir_all(dir);
     }
 }

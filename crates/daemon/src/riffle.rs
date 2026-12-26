@@ -16,16 +16,14 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
-use compio::buf::BufResult;
-use compio::buf::IoBuf;
-use compio::buf::IoBufMut;
-use compio::io::AsyncRead;
-use compio::io::AsyncWrite;
+use compio::io::AsyncRead as _;
 use compio::io::AsyncWriteExt as _;
 use siphon_shared::riffle::ConnStats;
 use siphon_shared::riffle::FrameDecoder;
+use siphon_shared::riffle::ReadHalf;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::WriteHalf;
 use siphon_shared::riffle::codec;
 use siphon_shared::riffle::quic;
 use siphon_shared::riffle::quic::PairingWindow;
@@ -63,76 +61,58 @@ type PlatformStream = compio::net::UnixStream;
 #[cfg(windows)]
 type PlatformStream = compio::fs::named_pipe::NamedPipeServer;
 
-/// The read half of an admin connection.
+pub type AdminReader = ReadHalf<PlatformStream>;
+pub type AdminWriter = WriteHalf<PlatformStream>;
+
+/// The connection both halves belong to.
 ///
-/// The halves are owned and shuttled through the loop's events rather than
-/// shared behind `Rc`: a QUIC connection is two separate stream handles, so a
-/// read and a write can be armed at once without an interior-mutable wrapper.
-pub enum AdminReader {
-    /// A pipe or domain socket. The two halves share one `Rc`.
+/// The halves travel through the loop's events, so while a read is armed the
+/// loop does not hold it. This is what the loop does hold: enough to send media
+/// on, and to hang up without waiting for that read.
+#[derive(Clone)]
+enum Carrier {
+    /// The pipe is a byte stream: its media is class-1 frames on the same
+    /// connection (`notes/riffle.md`, "Two carriers, one transport").
     Pipe(Rc<PlatformStream>),
-    /// One direction of a QUIC bidirectional stream.
-    Quic(quic::Reader),
+    /// The connection's datagram channel.
+    Quic(quic::Datagrams),
 }
 
-impl AsyncRead for AdminReader {
-    async fn read<B: IoBufMut>(&mut self, buf: B) -> BufResult<usize, B> {
+impl Carrier {
+    /// Ends the connection, so the peer reads an end of stream now and a read or
+    /// write of ours that is still in flight completes.
+    fn hang_up(&self) {
         match self {
             Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.read(buf).await
+                if let Err(error) = hang_up_pipe(stream) {
+                    tracing::debug!(target: "rpc", %error, "rpc: the client was already gone");
+                }
             }
-            Self::Quic(stream) => stream.read(buf).await,
+            Self::Quic(datagrams) => datagrams.close(),
         }
     }
 }
 
-/// The write half of an admin connection.
-pub enum AdminWriter {
-    Pipe(Rc<PlatformStream>),
-    Quic(quic::Writer),
+#[cfg(unix)]
+fn hang_up_pipe(stream: &PlatformStream) -> io::Result<()> {
+    use std::os::fd::AsFd as _;
+
+    let stream = std::os::unix::net::UnixStream::from(stream.as_fd().try_clone_to_owned()?);
+    stream.shutdown(std::net::Shutdown::Both)
 }
 
-impl AsyncWrite for AdminWriter {
-    async fn write<B: IoBuf>(&mut self, buf: B) -> BufResult<usize, B> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.write(buf).await
-            }
-            Self::Quic(stream) => stream.write(buf).await,
-        }
-    }
-
-    async fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.flush().await
-            }
-            Self::Quic(stream) => stream.flush().await,
-        }
-    }
-
-    async fn shutdown(&mut self) -> io::Result<()> {
-        match self {
-            Self::Pipe(stream) => {
-                let mut stream: &PlatformStream = stream;
-                stream.shutdown().await
-            }
-            Self::Quic(stream) => stream.shutdown().await,
-        }
-    }
+#[cfg(windows)]
+fn hang_up_pipe(stream: &PlatformStream) -> io::Result<()> {
+    stream.disconnect()
 }
 
 /// One accepted admin connection, whichever carrier it arrived on.
 pub struct AdminStream {
     pub reader: AdminReader,
     pub writer: AdminWriter,
-    /// The connection's datagram channel, when it is QUIC. The pipe is a byte
-    /// stream: its media is class-1 frames on the same connection
-    /// (`notes/riffle.md`, "Two carriers, one transport").
-    pub datagrams: Option<quic::Datagrams>,
+    carrier: Carrier,
+    /// The client's key, when it is one from `peers.json`.
+    pub peer: Option<quic::Pin>,
     /// Set when the client's key is not in `peers.json`: the connection may
     /// send one `PairConfirm` and nothing else, and is dropped when the
     /// window ends.
@@ -158,8 +138,9 @@ impl AdminStream {
         let stream = Rc::new(stream);
         Self {
             reader: AdminReader::Pipe(Rc::clone(&stream)),
-            writer: AdminWriter::Pipe(stream),
-            datagrams: None,
+            writer: AdminWriter::Pipe(Rc::clone(&stream)),
+            carrier: Carrier::Pipe(stream),
+            peer: None,
             provisional: None,
         }
     }
@@ -167,12 +148,13 @@ impl AdminStream {
     /// One bidirectional QUIC stream, plus the datagram channel of the
     /// connection it rides on.
     fn quic(session: quic::Session, provisional: Option<Provisional>) -> Self {
-        let datagrams = session.datagrams();
-        let (reader, writer) = session.into_stream().split();
+        let peer = provisional.is_none().then(|| *session.pin());
+        let (reader, writer, datagrams) = session.into_parts();
         Self {
             reader: AdminReader::Quic(reader),
             writer: AdminWriter::Quic(writer),
-            datagrams: Some(datagrams),
+            carrier: Carrier::Quic(datagrams),
+            peer,
             provisional,
         }
     }
@@ -181,9 +163,21 @@ impl AdminStream {
 /// Bytes one read asks for. Control traffic, not a hot loop.
 const READ_CHUNK: usize = 16 * 1024;
 
+/// A connection with more outbound bytes than this waiting is not asked for
+/// more: its requests stay in the decoder until a write has made room.
+pub const BACKLOG: usize = 512 * 1024;
+
 /// A connection whose outbound buffer exceeds this is dropped; the UI reconnects
 /// and resyncs from a snapshot.
-pub const MAX_OUT: usize = 1 << 20;
+///
+/// Only a client that stopped reading gets here: replies stop at [`BACKLOG`],
+/// and one more reply (a picture at most, under 1 MiB) fits on top of it.
+pub const MAX_OUT: usize = 2 << 20;
+
+const _: () = assert!(BACKLOG + siphon_shared::riffle::MAX_FRAME <= MAX_OUT);
+
+/// How long a client that was turned away gets to read why and hang up.
+const REJECTED_LINGER: Duration = Duration::from_secs(2);
 
 /// One connection's outbound bytes, shared with its media sender.
 ///
@@ -200,6 +194,12 @@ pub enum Phase {
     Handshake { provisional: Option<Provisional> },
     /// The welcome and snapshot were queued; requests are served.
     Ready,
+    /// A `Rejected` was queued. Nothing more is read, and the connection ends
+    /// when the client hangs up or at `until`.
+    ///
+    /// The daemon does not hang up first: that can discard the answer before
+    /// the client has read it, on a named pipe and on QUIC.
+    Rejected { until: Instant },
 }
 
 /// The write half: available, or owned by a write future right now.
@@ -228,6 +228,11 @@ pub struct Conn {
     pub out: Outbound,
     /// The buffer a completed write hands back, emptied for reuse.
     pub spare: Vec<u8>,
+    /// The buffer a completed read hands back, emptied for reuse.
+    pub read_buf: Vec<u8>,
+    /// The client's key, on a QUIC connection whose key is in `peers.json`.
+    /// The connection ends when the key leaves that file.
+    pub peer: Option<quic::Pin>,
     /// Handshake state. A connection is not served until it is ready, and a
     /// provisional one is a handshake with a pairing attempt attached.
     pub phase: Phase,
@@ -235,9 +240,7 @@ pub struct Conn {
     /// reader position on one UI: it is not daemon state, and one UI cannot see
     /// or close another's.
     pub lanes: Lanes,
-    /// The datagram channel of a QUIC connection. `None` on the pipe, whose
-    /// media rides the connection's own out buffer instead.
-    datagrams: Option<quic::Datagrams>,
+    carrier: Carrier,
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
     media: Option<MediaSender>,
@@ -259,11 +262,13 @@ impl Conn {
             decoder: FrameDecoder::new(),
             out: Rc::new(RefCell::new(Vec::new())),
             spare: Vec::new(),
+            read_buf: Vec::with_capacity(READ_CHUNK),
+            peer: stream.peer,
             phase: Phase::Handshake {
                 provisional: stream.provisional,
             },
             lanes: Lanes::default(),
-            datagrams: stream.datagrams,
+            carrier: stream.carrier,
             media: None,
             producers: HashMap::new(),
             lanes_opened: 0,
@@ -281,8 +286,48 @@ impl Conn {
     pub const fn provisional(&self) -> Option<&Provisional> {
         match &self.phase {
             Phase::Handshake { provisional } => provisional.as_ref(),
+            Phase::Ready | Phase::Rejected { .. } => None,
+        }
+    }
+
+    /// Whether this client was turned away.
+    #[must_use]
+    pub const fn is_rejected(&self) -> bool {
+        matches!(self.phase, Phase::Rejected { .. })
+    }
+
+    /// Queues the reason this client is turned away and stops serving it.
+    /// `false` as for [`Self::push`].
+    pub fn reject(&mut self, reason: String) -> bool {
+        self.phase = Phase::Rejected {
+            until: Instant::now() + REJECTED_LINGER,
+        };
+        self.push(&ServerMessage::Rejected(reason))
+    }
+
+    /// Whether the client's requests may be answered now, as opposed to left in
+    /// the decoder: see [`BACKLOG`].
+    #[must_use]
+    pub fn has_room(&self) -> bool {
+        self.out.borrow().len() <= BACKLOG
+    }
+
+    /// When the connection ends unless it moves on: a pairing window's end, or
+    /// the end of a rejected client's time to read why.
+    #[must_use]
+    pub fn expires_in(&self, now: Instant) -> Option<Duration> {
+        match &self.phase {
+            Phase::Handshake { provisional } => provisional.as_ref().map(|provisional| {
+                Duration::from_millis(provisional.expires_ms.saturating_sub(quic::now_ms()))
+            }),
+            Phase::Rejected { until } => Some(until.saturating_duration_since(now)),
             Phase::Ready => None,
         }
+    }
+
+    /// Ends the connection. See [`Carrier::hang_up`].
+    pub fn hang_up(&self) {
+        self.carrier.hang_up();
     }
 
     /// Finish the handshake: the welcome and snapshot are queued.
@@ -302,20 +347,19 @@ impl Conn {
     /// when the carrier cannot carry media at all.
     ///
     /// The pipe carries media as class-1 frames in this connection's out
-    /// buffer, which is why it is no longer a refusal. The one remaining `None`
-    /// is a QUIC peer that never advertised DATAGRAM: every send would fail, so
+    /// buffer. The one `None` is a QUIC peer that never advertised DATAGRAM: every send would fail, so
     /// the lane is refused instead of attaching and producing nothing.
     pub fn media(&mut self, wake: Rc<PipeSignal>) -> Option<MediaSender> {
         if self.media.is_none() {
-            let carrier = match &self.datagrams {
+            let sender = match &self.carrier {
                 // A peer without DATAGRAM would fail every send.
-                Some(datagrams) => {
+                Carrier::Quic(datagrams) => {
                     datagrams.max_size()?;
                     MediaSender::spawn_datagrams(datagrams.clone())
                 }
-                None => MediaSender::spawn_pipe(Rc::clone(&self.out), wake),
+                Carrier::Pipe(_) => MediaSender::spawn_pipe(Rc::clone(&self.out), wake),
             };
-            self.media = Some(carrier);
+            self.media = Some(sender);
         }
         self.media.clone()
     }
@@ -384,10 +428,15 @@ impl Conn {
         stats
     }
 
-    /// Takes the read half to arm the next read. A connection has at most one
-    /// read in flight, so `None` only while a future owns it.
-    pub const fn take_reader(&mut self) -> Option<AdminReader> {
-        self.reader.take()
+    /// Takes the read half and its buffer to arm the next read. `None` while a
+    /// read is in flight, and while the client has to wait for [`BACKLOG`]:
+    /// what it has already sent is not decoded yet.
+    pub fn take_reader(&mut self) -> Option<(AdminReader, Vec<u8>)> {
+        if !self.has_room() {
+            return None;
+        }
+        let reader = self.reader.take()?;
+        Some((reader, std::mem::take(&mut self.read_buf)))
     }
 
     /// Takes the write half to arm the next write.
@@ -435,10 +484,9 @@ pub async fn accept(queue: &kanal::AsyncReceiver<AdminStream>) -> ConnEvent {
     )
 }
 
-/// Reads up to [`READ_CHUNK`] bytes. The buffer and the read half come back
-/// for reuse.
-pub async fn read(conn: usize, mut reader: AdminReader) -> ConnEvent {
-    let buf = Vec::with_capacity(READ_CHUNK);
+/// Reads up to the buffer's capacity, [`READ_CHUNK`]. The buffer and the read
+/// half come back for reuse.
+pub async fn read(conn: usize, mut reader: AdminReader, buf: Vec<u8>) -> ConnEvent {
     let read = reader.read(buf).await;
     ConnEvent::Read {
         conn,
@@ -459,91 +507,144 @@ pub async fn write(conn: usize, mut writer: AdminWriter, buf: Vec<u8>) -> ConnEv
     }
 }
 
-/// Serves the admin endpoint forever, handing each accepted stream to the loop.
-///
-/// The bind happens inside the spawned task, so the caller never blocks on it;
-/// a failure is logged and leaves the daemon without an admin endpoint.
-#[cfg(unix)]
-pub fn spawn_listener(endpoint: String, queue: kanal::Sender<AdminStream>) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
+/// How long a listener waits after a failure before it tries again. Accepting
+/// fails for as long as the process is out of descriptors, and retrying at once
+/// would spin the one thread everything runs on.
+const ACCEPT_RETRY: Duration = Duration::from_millis(200);
 
-    use compio::net::UnixListener;
-
-    if siphon_shared::riffle::probe(&endpoint) {
-        return Err(io::Error::new(
-            io::ErrorKind::AddrInUse,
-            "admin socket is already in use",
-        ));
+/// Hands one accepted connection to the loop, or drops it when the loop is too
+/// far behind to serve it promptly.
+fn hand_over(queue: &kanal::Sender<AdminStream>, stream: AdminStream) {
+    if !matches!(queue.try_send(stream), Ok(true)) {
+        warn!("rpc: accepting faster than the loop drains");
     }
-    let _ = std::fs::remove_file(&endpoint);
-    compio::runtime::spawn(async move {
-        let listener = match UnixListener::bind(&endpoint).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                error!(%error, "rpc: bind failed");
-                return;
-            }
-        };
-        if let Err(error) =
-            std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))
-        {
-            warn!(%error, "rpc: could not restrict the admin socket");
-        }
-        info!(%endpoint, "rpc: listening");
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    if queue.try_send(AdminStream::pipe(stream)).is_err() {
-                        warn!("rpc: accepting faster than the loop drains");
-                    }
-                }
-                Err(error) => warn!(%error, "rpc: accept failed"),
-            }
-        }
-    })
-    .detach();
-    Ok(())
 }
 
-/// Serves the admin endpoint forever, handing each accepted pipe to the loop.
-#[cfg(windows)]
-pub fn spawn_listener(endpoint: String, queue: kanal::Sender<AdminStream>) -> io::Result<()> {
-    use compio::fs::named_pipe::ServerOptions;
+/// The bound local endpoint. Holding it is what makes this *the* daemon: a
+/// second one cannot bind the same endpoint, and must not run without it, or
+/// both would record the same broadcasts into the same files.
+#[cfg(unix)]
+pub struct AdminListener {
+    endpoint: String,
+    listener: compio::net::UnixListener,
+    /// Locked for as long as the process lives. A socket file outlives a daemon
+    /// that was killed, so it has to be removed and bound again, and two daemons
+    /// starting together could each remove the other's. The lock goes with its
+    /// process, however that ends.
+    _lock: std::fs::File,
+}
 
-    let mut server = ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&endpoint)?;
-    compio::runtime::spawn(async move {
+#[cfg(unix)]
+impl AdminListener {
+    /// Claims the endpoint, or fails with `AddrInUse` when a daemon has it.
+    pub async fn bind(endpoint: String) -> io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let in_use = || {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "another daemon is already running",
+            )
+        };
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(format!("{endpoint}.lock"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(in_use()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        // A daemon from before the lock file existed.
+        if siphon_shared::riffle::probe(&endpoint) {
+            return Err(in_use());
+        }
+        let _ = std::fs::remove_file(&endpoint);
+        let listener = compio::net::UnixListener::bind(&endpoint).await?;
+        std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self {
+            endpoint,
+            listener,
+            _lock: lock,
+        })
+    }
+
+    /// Accepts forever, handing each stream to the loop.
+    pub async fn serve(self, queue: kanal::Sender<AdminStream>) {
+        info!(endpoint = %self.endpoint, "rpc: listening");
+        loop {
+            match self.listener.accept().await {
+                Ok((stream, _)) => hand_over(&queue, AdminStream::pipe(stream)),
+                Err(error) => {
+                    warn!(%error, "rpc: accept failed");
+                    compio::time::sleep(ACCEPT_RETRY).await;
+                }
+            }
+        }
+    }
+}
+
+/// The bound local endpoint. Holding it is what makes this *the* daemon: a
+/// second one cannot create the first instance of the same pipe, and must not
+/// run without it, or both would record the same broadcasts into the same files.
+#[cfg(windows)]
+pub struct AdminListener {
+    endpoint: String,
+    server: PlatformStream,
+}
+
+#[cfg(windows)]
+impl AdminListener {
+    /// Claims the endpoint, or fails when a daemon has it.
+    #[allow(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the same signature as on Unix, where binding waits"
+    )]
+    pub async fn bind(endpoint: String) -> io::Result<Self> {
+        let server = compio::fs::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&endpoint)?;
+        Ok(Self { endpoint, server })
+    }
+
+    /// Accepts forever, handing each pipe to the loop.
+    pub async fn serve(self, queue: kanal::Sender<AdminStream>) {
+        let Self {
+            endpoint,
+            mut server,
+        } = self;
+        let instance = || compio::fs::named_pipe::ServerOptions::new().create(&endpoint);
         info!(%endpoint, "rpc: listening");
         loop {
             if let Err(error) = server.connect().await {
                 warn!(%error, "rpc: pipe connect failed");
+                // The instance has to be reset before it can listen again.
+                let _ = server.disconnect();
+                compio::time::sleep(ACCEPT_RETRY).await;
+                continue;
             }
-            // Create the next instance before handing this one over, so a
-            // client never finds the pipe briefly absent.
-            let next = match ServerOptions::new().create(&endpoint) {
-                Ok(next) => next,
-                Err(error) => {
-                    error!(%error, "rpc: could not create the next pipe instance");
-                    return;
+            // The next instance comes first, so the pipe's name never goes away
+            // between two clients. When that fails, this client is still served.
+            let mut next = instance();
+            hand_over(&queue, AdminStream::pipe(server));
+            server = loop {
+                match next {
+                    Ok(next) => break next,
+                    Err(error) => {
+                        error!(%error, "rpc: could not create the next pipe instance");
+                        compio::time::sleep(ACCEPT_RETRY).await;
+                        next = instance();
+                    }
                 }
             };
-            if queue.try_send(AdminStream::pipe(server)).is_err() {
-                warn!("rpc: accepting faster than the loop drains");
-            }
-            server = next;
         }
-    })
-    .detach();
-    Ok(())
+    }
 }
 
 /// Serves every `network.listen` address over QUIC, handing each accepted
 /// control stream to the loop through the same queue as the pipe.
-///
-/// One task per address, and one per connection: a stalled handshake or a peer
-/// that connects but never opens its control stream must not stop anything
-/// else from accepting.
 pub fn spawn_quic_listeners(
     identity: &Rc<quic::Identity>,
     trust: &Trust,
@@ -552,93 +653,84 @@ pub fn spawn_quic_listeners(
     queue: &kanal::Sender<AdminStream>,
 ) {
     for addr in addrs {
-        spawn_quic_listener(
-            Rc::clone(identity),
-            trust.clone(),
-            shared.clone(),
-            addr.clone(),
-            queue.clone(),
-        );
+        let identity = Rc::clone(identity);
+        let trust = trust.clone();
+        let shared = shared.clone();
+        let addr = addr.clone();
+        let queue = queue.clone();
+        compio::runtime::spawn(async move {
+            match quic::Listener::bind(addr.as_str(), &identity, shared).await {
+                Ok(listener) => serve_quic(listener, identity, trust, queue).await,
+                Err(error) => error!(%error, %addr, "quic: bind failed"),
+            }
+        })
+        .detach();
     }
 }
 
-fn spawn_quic_listener(
+/// Serves one bound address for as long as its endpoint is open.
+///
+/// Each connection is its own task: a stalled handshake or a peer that connects
+/// but never opens its control stream must not stop anything else from
+/// accepting.
+async fn serve_quic(
+    listener: quic::Listener,
     identity: Rc<quic::Identity>,
     trust: Trust,
-    shared: SharedTrust,
-    addr: String,
     queue: kanal::Sender<AdminStream>,
 ) {
-    compio::runtime::spawn(async move {
-        let listener = match quic::Listener::bind(addr.as_str(), &identity, shared).await {
-            Ok(listener) => listener,
-            Err(error) => {
-                error!(%error, %addr, "quic: bind failed");
-                return;
-            }
-        };
-        match listener.local_addr() {
-            Ok(local) => info!(%local, pin = %identity.pin(), "quic: listening"),
-            Err(error) => warn!(%error, %addr, "quic: bound but the local address is unknown"),
-        }
-        loop {
-            let Some(incoming) = listener.incoming().await else {
-                break;
+    match listener.local_addr() {
+        Ok(local) => info!(%local, pin = %identity.pin(), "quic: listening"),
+        Err(error) => warn!(%error, "quic: bound but the local address is unknown"),
+    }
+    while let Some(incoming) = listener.incoming().await {
+        let queue = queue.clone();
+        let trust = trust.clone();
+        let identity = Rc::clone(&identity);
+        compio::runtime::spawn(async move {
+            let handshake = match quic::accept(incoming, &identity).await {
+                Ok(handshake) => handshake,
+                Err(error) => {
+                    warn!(%error, "quic: handshake failed");
+                    return;
+                }
             };
-            let queue = queue.clone();
-            let trust = trust.clone();
-            let identity = Rc::clone(&identity);
-            compio::runtime::spawn(async move {
-                let handshake = match quic::accept(incoming, &identity).await {
-                    Ok(handshake) => handshake,
+            let Some(admission) = admit(&handshake, &trust).await else {
+                return;
+            };
+            let (session, provisional) = match admission {
+                Admission::Trusted => match handshake.stream().await {
+                    Ok(session) => (session, None),
                     Err(error) => {
-                        warn!(%error, "quic: handshake failed");
+                        warn!(%error, "quic: the client opened no control stream");
                         return;
                     }
-                };
-                let Some(admission) = admit(&handshake, &trust).await else {
-                    return;
-                };
-                let (session, provisional) = match admission {
-                    Admission::Trusted => match handshake.stream().await {
-                        Ok(session) => (session, None),
-                        Err(error) => {
-                            warn!(%error, "quic: the client opened no control stream");
+                },
+                Admission::Provisional(provisional) => {
+                    // The code has been published; the client sends its
+                    // `PairConfirm` once a person has compared the two, so
+                    // this waits for that frame and only until the window
+                    // closes.
+                    let wait = Duration::from_millis(
+                        provisional.expires_ms.saturating_sub(quic::now_ms()),
+                    );
+                    match compio::time::timeout(wait, handshake.stream()).await {
+                        Ok(Ok(session)) => (session, Some(provisional)),
+                        Ok(Err(error)) => {
+                            warn!(%error, "quic: the pairing client opened no stream");
                             return;
                         }
-                    },
-                    Admission::Provisional(provisional) => {
-                        // The code has been published; the client sends its
-                        // `PairConfirm` once a person has compared the two, so
-                        // this waits for that frame and only until the window
-                        // closes.
-                        let wait = Duration::from_millis(
-                            provisional.expires_ms.saturating_sub(quic::now_ms()),
-                        );
-                        match compio::time::timeout(wait, handshake.stream()).await {
-                            Ok(Ok(session)) => (session, Some(provisional)),
-                            Ok(Err(error)) => {
-                                warn!(%error, "quic: the pairing client opened no stream");
-                                return;
-                            }
-                            Err(_) => {
-                                info!(target: "rpc", "quic: a pairing attempt timed out");
-                                return;
-                            }
+                        Err(_) => {
+                            info!(target: "rpc", "quic: a pairing attempt timed out");
+                            return;
                         }
                     }
-                };
-                if queue
-                    .try_send(AdminStream::quic(session, provisional))
-                    .is_err()
-                {
-                    warn!("quic: accepting faster than the loop drains");
                 }
-            })
-            .detach();
-        }
-    })
-    .detach();
+            };
+            hand_over(&queue, AdminStream::quic(session, provisional));
+        })
+        .detach();
+    }
 }
 
 /// What the allowlist says about one completed handshake.
@@ -658,15 +750,25 @@ enum Admission {
 /// `siphon-daemon pair` to print. `None` drops it: an unknown key with no open
 /// window, or a window that cannot be read, is not a connection.
 ///
-/// Both files are read and written with `compio::fs`: this runs on the reactor,
-/// where the blocking calls in [`Peers::load`] would stall every task. The
-/// verifier has already admitted the key from its snapshot; the files are read
-/// again here because this is where the attempt is recorded and the operator's
-/// answer is the authority.
+/// An unknown client that speaks straight away is dropped too. It is not
+/// pairing: it is a UI that thinks it is already paired and retries every few
+/// seconds, and recording it would keep replacing the client somebody is trying
+/// to pair.
+///
+/// Both files are read with `compio::fs`: this runs on the reactor, where the
+/// blocking calls in [`Peers::load`] would stall every task. The verifier has
+/// already admitted the key from its snapshot; the files are read again here
+/// because this is where the attempt is recorded and the operator's answer is
+/// the authority. `peers.json` is only read: its writes are the loop's
+/// ([`Peers`]).
 async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> {
+    /// How long a client that is pairing has to stay silent. One that is not
+    /// sends its `Hello` right behind the handshake.
+    const SILENCE: Duration = Duration::from_secs(1);
+
     let pin = *handshake.pin();
     let sas = *handshake.sas();
-    let mut peers = match Peers::load_async(trust.peers()).await {
+    let peers = match Peers::load_async(trust.peers()).await {
         Ok(peers) => peers,
         Err(error) => {
             error!(%error, "quic: refusing every client, peers.json is unreadable");
@@ -674,33 +776,28 @@ async fn admit(handshake: &quic::Handshake, trust: &Trust) -> Option<Admission> 
         }
     };
     if peers.allows(&pin) {
-        if let Err(error) = peers.touch_async(&pin).await {
-            warn!(%error, "quic: could not record when a peer last connected");
-        }
         info!(%pin, "quic: client connected");
         return Some(Admission::Trusted);
     }
 
-    let pairing = PairingWindow::read_async(trust.pairing())
-        .await
-        .filter(|window| {
-            window.is_open()
-                && window
-                    .attempt()
-                    .is_none_or(|attempt| attempt.decision == quic::Decision::Pending)
-        })?;
-    match PairingWindow::record_attempt_async(trust.pairing(), &sas, &pin).await {
-        Ok(_) => info!(
-            target: "rpc",
-            %sas,
-            %pin,
-            "quic: pairing attempt, compare the code with the client"
-        ),
+    if handshake.speaks_within(SILENCE).await {
+        info!(target: "rpc", %pin, "quic: dropped an unknown client that was not pairing");
+        return None;
+    }
+    let pairing = match PairingWindow::record_attempt_async(trust.pairing(), &sas, &pin).await {
+        Ok(pairing) if pairing.is_open() => pairing,
+        Ok(_) => return None,
         Err(error) => {
             warn!(%error, "quic: could not record the pairing attempt");
             return None;
         }
-    }
+    };
+    info!(
+        target: "rpc",
+        %sas,
+        %pin,
+        "quic: pairing attempt, compare the code with the client"
+    );
     Some(Admission::Provisional(Provisional {
         sas,
         spki: pin,
@@ -717,9 +814,11 @@ mod tests {
     use siphon_shared::riffle::Client;
     use siphon_shared::riffle::ClientEvent;
     use siphon_shared::riffle::Config;
+    use siphon_shared::riffle::ConnectError;
     use siphon_shared::riffle::PlaybackPosition;
     use siphon_shared::riffle::Request;
     use siphon_shared::riffle::Response;
+    use siphon_shared::riffle::Snapshot;
     use siphon_shared::riffle::StreamPlayback;
     use siphon_shared::riffle::Update;
     use siphon_shared::riffle::quic;
@@ -826,77 +925,7 @@ mod tests {
         let dir = scratch_dir("pipe");
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
-            let http = Rc::new(HttpClient::new());
-            let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
-            let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
-            crate::downloader::spawn_downloaders::<1>(&http, &downloaders_rx, &downloader_metrics);
-
-            let bus = Bus::new();
-            let (jobs_tx, jobs_rx) = kanal::unbounded();
-            let registry = Registry::new(
-                Rc::clone(&http),
-                Rc::new(ArenaSet::new()),
-                downloaders_tx.to_async(),
-                downloader_metrics,
-                RegistryOptions {
-                    client_id: None,
-                    device_id: None,
-                    low_latency: true,
-                    recording: crate::registry::Recording {
-                        output: Some(dir.clone()),
-                        dual_format: false,
-                    },
-                    notify: None,
-                    keep_runs: false,
-                },
-                Rc::clone(&bus),
-                jobs_tx.clone(),
-            );
-            registry.seed_channel(
-                "sunnys",
-                7,
-                false,
-                vec![debug_variant("mock"), debug_portrait_variant("mock")],
-                std::num::NonZeroU64::new(42).unwrap(),
-            );
-
-            let (accept_tx, accept_rx) = kanal::unbounded();
-            let endpoint = siphon_shared::riffle::admin_endpoint(&format!(
-                "test-{}-{}",
-                std::process::id(),
-                dir.file_name().unwrap().to_string_lossy()
-            ));
-            spawn_listener(endpoint.clone(), accept_tx).unwrap();
-
-            let daemon = App::new(AppInit {
-                config: Config {
-                    channels: vec![Channel {
-                        login: "sunnys".to_owned(),
-                        id: 7,
-                        display_name: Some("Sunnys".to_owned()),
-                        record: false,
-                    }],
-                    ..Config::default()
-                },
-                config_path: dir.join("config.json"),
-                client: Rc::clone(&http),
-                registry,
-                bus,
-                accept: accept_rx.to_async(),
-                jobs: jobs_rx.to_async(),
-                jobs_tx,
-                client_id: None,
-                trust: None,
-                trust_shared: SharedTrust::default(),
-            });
-            compio::runtime::spawn(daemon.run()).detach();
-
-            for _ in 0..50 {
-                if siphon_shared::riffle::probe(&endpoint) {
-                    break;
-                }
-                compio::time::sleep(Duration::from_millis(20)).await;
-            }
+            let (endpoint, _) = pipe_daemon(&dir, "record", Some(dir.clone())).await;
 
             let (client, snapshot) = Client::connect(&endpoint, "test").await.unwrap();
             assert_eq!(snapshot.channels.len(), 1);
@@ -1026,6 +1055,19 @@ mod tests {
     }
 
     impl QuicDaemon {
+        /// Allows the test client's key.
+        async fn allow_client(&self) {
+            Peers::load(self.trust.peers())
+                .unwrap()
+                .add("test", self.identity.pin())
+                .unwrap();
+            self.refresh().await;
+        }
+
+        async fn connect(&self) -> Result<(Client, Snapshot), ConnectError> {
+            Client::connect_quic(&self.endpoint, &self.pin, &self.identity, "test").await
+        }
+
         /// Publishes the files into the snapshot, as the daemon's tick does.
         async fn refresh(&self) {
             self.trust.refresh(&self.shared).await.expect("refresh");
@@ -1040,20 +1082,23 @@ mod tests {
         consumers: Rc<Cell<usize>>,
     }
 
-    /// Builds the daemon both carrier tests share: a real [`App`], a registry
-    /// with one seeded channel fed from the test rather than a playlist, and the
-    /// loop. The caller owns the listener and feeds `accept`.
+    /// Builds the daemon the carrier tests share: a real [`App`], a registry with
+    /// one seeded channel and the loop. The caller owns the listener and feeds
+    /// `accept`. With no `output` to record into, its first pipeline is fed from
+    /// the test rather than a playlist.
     fn spawn_daemon(
         dir: &std::path::Path,
         accept: kanal::AsyncReceiver<AdminStream>,
         trust: Option<Trust>,
         shared: SharedTrust,
-    ) -> FixtureSource {
+        output: Option<PathBuf>,
+    ) -> Option<FixtureSource> {
         let http = Rc::new(HttpClient::new());
         let (downloaders_tx, downloaders_rx) = kanal::bounded(32);
         let downloader_metrics = Rc::new(DownloaderMetrics::new(32));
         crate::downloader::spawn_downloaders::<1>(&http, &downloaders_rx, &downloader_metrics);
 
+        let fixed = output.is_none();
         let bus = Bus::new();
         let (jobs_tx, jobs_rx) = kanal::unbounded();
         let registry = Registry::new(
@@ -1066,7 +1111,7 @@ mod tests {
                 device_id: None,
                 low_latency: true,
                 recording: crate::registry::Recording {
-                    output: None,
+                    output,
                     dual_format: false,
                 },
                 notify: None,
@@ -1082,9 +1127,10 @@ mod tests {
             vec![debug_variant("mock"), debug_portrait_variant("mock")],
             std::num::NonZeroU64::new(42).unwrap(),
         );
-        // The pipeline this daemon spawns is fed from the test rather than the
-        // playlist, which is what a `--debug` run does with the mock edge.
-        let (fixture, consumers) = registry.fixture_source();
+        let fixture = fixed.then(|| {
+            let (fixture, consumers) = registry.fixture_source();
+            FixtureSource { fixture, consumers }
+        });
 
         let daemon = App::new(AppInit {
             config: Config {
@@ -1108,11 +1154,11 @@ mod tests {
             trust_shared: shared,
         });
         compio::runtime::spawn(daemon.run()).detach();
-        FixtureSource { fixture, consumers }
+        fixture
     }
 
-    /// Builds the QUIC daemon: the shared one, plus the listener task wired
-    /// exactly as `spawn_quic_listener` wires it and the two identities.
+    /// Builds the QUIC daemon: the shared one, plus its listener and the two
+    /// identities.
     async fn quic_daemon(dir: &std::path::Path) -> QuicDaemon {
         let state = dir.join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -1126,43 +1172,12 @@ mod tests {
             .await
             .expect("bind");
         let endpoint = listener.local_addr().expect("local addr").to_string();
-        let queue = accept_tx.clone();
-        let listener_identity = Rc::clone(&identity);
-        let listener_trust = trust.clone();
-        compio::runtime::spawn(async move {
-            while let Some(incoming) = listener.incoming().await {
-                let queue = queue.clone();
-                let identity = Rc::clone(&listener_identity);
-                let trust = listener_trust.clone();
-                compio::runtime::spawn(async move {
-                    let Ok(handshake) = quic::accept(incoming, &identity).await else {
-                        return;
-                    };
-                    let Some(admission) = admit(&handshake, &trust).await else {
-                        return;
-                    };
-                    let (session, provisional) = match admission {
-                        Admission::Trusted => {
-                            let Ok(session) = handshake.stream().await else {
-                                return;
-                            };
-                            (session, None)
-                        }
-                        Admission::Provisional(provisional) => {
-                            let wait = Duration::from_millis(
-                                provisional.expires_ms.saturating_sub(quic::now_ms()),
-                            );
-                            match compio::time::timeout(wait, handshake.stream()).await {
-                                Ok(Ok(session)) => (session, Some(provisional)),
-                                _ => return,
-                            }
-                        }
-                    };
-                    let _ = queue.try_send(AdminStream::quic(session, provisional));
-                })
-                .detach();
-            }
-        })
+        compio::runtime::spawn(serve_quic(
+            listener,
+            Rc::clone(&identity),
+            trust.clone(),
+            accept_tx,
+        ))
         .detach();
 
         let fixture = spawn_daemon(
@@ -1170,7 +1185,9 @@ mod tests {
             accept_rx.to_async(),
             Some(trust.clone()),
             shared.clone(),
-        );
+            None,
+        )
+        .expect("a fixture source");
 
         QuicDaemon {
             endpoint,
@@ -1182,20 +1199,28 @@ mod tests {
         }
     }
 
-    /// Builds the pipe daemon: the shared one, plus the local socket listener
-    /// the UI's own start path uses.
-    async fn pipe_daemon(dir: &std::path::Path, name: &str) -> (String, FixtureSource) {
+    /// An endpoint of this process and test alone.
+    fn test_endpoint(name: &str) -> String {
+        siphon_shared::riffle::admin_endpoint(&format!("test-{}-{name}", std::process::id()))
+    }
+
+    /// Builds the pipe daemon: the shared one, plus its local listener.
+    async fn pipe_daemon(
+        dir: &std::path::Path,
+        name: &str,
+        output: Option<PathBuf>,
+    ) -> (String, Option<FixtureSource>) {
         let (accept_tx, accept_rx) = kanal::unbounded();
-        let endpoint =
-            siphon_shared::riffle::admin_endpoint(&format!("test-{}-{name}", std::process::id()));
-        spawn_listener(endpoint.clone(), accept_tx).unwrap();
-        let fixture = spawn_daemon(dir, accept_rx.to_async(), None, SharedTrust::default());
-        for _ in 0..50 {
-            if siphon_shared::riffle::probe(&endpoint) {
-                break;
-            }
-            compio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let endpoint = test_endpoint(name);
+        let listener = AdminListener::bind(endpoint.clone()).await.expect("bind");
+        compio::runtime::spawn(listener.serve(accept_tx)).detach();
+        let fixture = spawn_daemon(
+            dir,
+            accept_rx.to_async(),
+            None,
+            SharedTrust::default(),
+            output,
+        );
         (endpoint, fixture)
     }
 
@@ -1230,16 +1255,9 @@ mod tests {
             let daemon = quic_daemon(&dir).await;
             // The daemon's allowlist is the only thing that admits a client, and
             // the verifier sees it through the snapshot the tick publishes.
-            Peers::load(daemon.trust.peers())
-                .unwrap()
-                .add("test", daemon.identity.pin())
-                .unwrap();
-            daemon.refresh().await;
+            daemon.allow_client().await;
 
-            let (client, snapshot) =
-                Client::connect_quic(&daemon.endpoint, &daemon.pin, &daemon.identity, "test")
-                    .await
-                    .expect("quic connect");
+            let (client, snapshot) = daemon.connect().await.expect("quic connect");
             assert_eq!(snapshot.channels.len(), 1);
             // The connect path keeps the connection, so the media lane has a
             // datagram channel on the same connection as the control stream.
@@ -1275,16 +1293,9 @@ mod tests {
                 return;
             };
             let daemon = quic_daemon(&dir).await;
-            Peers::load(daemon.trust.peers())
-                .unwrap()
-                .add("test", daemon.identity.pin())
-                .unwrap();
-            daemon.refresh().await;
+            daemon.allow_client().await;
 
-            let (client, _) =
-                Client::connect_quic(&daemon.endpoint, &daemon.pin, &daemon.identity, "test")
-                    .await
-                    .expect("quic connect");
+            let (client, _) = daemon.connect().await.expect("quic connect");
             let key = StreamKey::new(7, None);
             let response = client
                 .request(Request::StreamOpen {
@@ -1324,13 +1335,6 @@ mod tests {
             // the carrier's receive buffer.
             compio::time::sleep(Duration::from_millis(50)).await;
 
-            daemon
-                .fixture
-                .fixture
-                .send(crate::scheduler::SegmentMessage::Segment(spooled(
-                    &arena, &segment, 1, 0,
-                )))
-                .expect("fixture segment");
             let send = |arena: &Rc<ArenaSet>, bytes: &[u8], sequence, timestamp_ms| {
                 daemon
                     .fixture
@@ -1343,7 +1347,7 @@ mod tests {
                     )))
                     .expect("fixture segment");
             };
-            let _ = &send;
+            send(&arena, &segment, 1, 0);
 
             // Until the lane goes quiet; the whole segment is inside the
             // client's buffer, so the producer sends all of it.
@@ -1548,7 +1552,8 @@ mod tests {
                 println!("captures/ is absent; skipping the pipe media test");
                 return;
             };
-            let (endpoint, fixture) = pipe_daemon(&dir, "media").await;
+            let (endpoint, fixture) = pipe_daemon(&dir, "media", None).await;
+            let fixture = fixture.expect("a fixture source");
             let (client, _) = Client::connect(&endpoint, "test")
                 .await
                 .expect("pipe connect");
@@ -1725,8 +1730,7 @@ mod tests {
         let runtime = compio::runtime::Runtime::new().unwrap();
         runtime.block_on(async {
             let daemon = quic_daemon(&dir).await;
-            let result =
-                Client::connect_quic(&daemon.endpoint, &daemon.pin, &daemon.identity, "test").await;
+            let result = daemon.connect().await;
             assert!(result.is_err(), "an unlisted key must not connect");
         });
         let _ = std::fs::remove_dir_all(dir);
@@ -1749,7 +1753,7 @@ mod tests {
             let pairing = begin_pairing(&daemon).await;
             let attempt = published_attempt(&daemon.trust).await;
             assert_eq!(attempt.sas, *pairing.sas(), "both sides derive one code");
-            PairingWindow::decide(daemon.trust.pairing(), &attempt.sas, true).unwrap();
+            assert!(PairingWindow::decide(daemon.trust.pairing(), &attempt, true).unwrap());
 
             let (client, snapshot) = pairing.confirm("test-ui").await.expect("paired");
             assert_eq!(snapshot.channels.len(), 1);
@@ -1790,9 +1794,9 @@ mod tests {
                 .await
                 .expect("provisional handshake");
             published_attempt(&daemon.trust).await;
-            let mut stream = session.into_stream();
+            let (mut reader, mut writer, _) = session.into_parts();
             codec::write(
-                &mut stream,
+                &mut writer,
                 &ClientMessage::PairConfirm {
                     sas: quic::Sas::parse("000-000").expect("code"),
                     name: "impostor".to_owned(),
@@ -1801,8 +1805,9 @@ mod tests {
             .await
             .expect("write the wrong code");
             // The daemon drops the connection rather than answering.
-            let mut reader = siphon_shared::riffle::FrameReader::new();
-            let reply: Result<ServerMessage, _> = reader.read(&mut stream).await;
+            let reply: Result<ServerMessage, _> = siphon_shared::riffle::FrameReader::new()
+                .read(&mut reader)
+                .await;
             assert!(reply.is_err(), "a wrong code must not be answered");
             assert!(
                 PairingWindow::read(daemon.trust.pairing())
@@ -1815,5 +1820,156 @@ mod tests {
             assert!(peers.entries().is_empty(), "no key was written");
         });
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A client that already thinks it is paired retries on its own. It must not
+    /// take the window from the client somebody is pairing.
+    #[test]
+    fn a_client_that_is_not_pairing_leaves_the_attempt_alone() {
+        let dir = scratch_dir("quic-pair-busy");
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let daemon = quic_daemon(&dir).await;
+            PairingWindow::open(daemon.trust.pairing(), Duration::from_mins(2)).unwrap();
+            daemon.refresh().await;
+            let _pairing = begin_pairing(&daemon).await;
+            let attempt = published_attempt(&daemon.trust).await;
+
+            let stale = quic::Identity::load_or_create_client(&dir.join("stale")).unwrap();
+            let refused = Client::connect_quic(&daemon.endpoint, &daemon.pin, &stale, "test").await;
+            assert!(refused.is_err(), "an unknown key is served nothing");
+            assert_eq!(published_attempt(&daemon.trust).await, attempt);
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Deleting a key from `peers.json` ends the connection it already has.
+    #[test]
+    fn a_revoked_client_is_disconnected() {
+        let dir = scratch_dir("quic-revoke");
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let daemon = quic_daemon(&dir).await;
+            daemon.allow_client().await;
+            let (client, _) = daemon.connect().await.expect("quic connect");
+            std::fs::write(daemon.trust.peers(), r#"{"peers":[]}"#).unwrap();
+            compio::time::timeout(Duration::from_secs(5), async {
+                while client.events().recv().await.is_ok() {}
+            })
+            .await
+            .expect("the connection ends");
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Two daemons would record the same broadcasts into the same files.
+    #[test]
+    fn a_second_daemon_cannot_have_the_endpoint() {
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let endpoint = test_endpoint("second");
+            let first = AdminListener::bind(endpoint.clone()).await.expect("bind");
+            assert!(AdminListener::bind(endpoint.clone()).await.is_err());
+            drop(first);
+            AdminListener::bind(endpoint)
+                .await
+                .expect("free once the first is gone");
+        });
+    }
+
+    #[cfg(unix)]
+    mod raw {
+        //! The daemon's side of the protocol, spoken to byte for byte.
+
+        use compio::net::UnixStream;
+        use siphon_shared::riffle::ClientMessage;
+        use siphon_shared::riffle::FrameReader;
+        use siphon_shared::riffle::MAGIC;
+        use siphon_shared::riffle::PROTOCOL_VERSION;
+
+        use super::*;
+
+        const fn hello(protocol: u16) -> ClientMessage {
+            ClientMessage::Hello {
+                magic: MAGIC,
+                protocol,
+                app_version: String::new(),
+            }
+        }
+
+        fn with_daemon(name: &str, test: impl AsyncFnOnce(UnixStream)) {
+            let dir = scratch_dir(name);
+            compio::runtime::Runtime::new().unwrap().block_on(async {
+                let (endpoint, _) = pipe_daemon(&dir, name, None).await;
+                let stream = UnixStream::connect(&endpoint).await.expect("connect");
+                compio::time::timeout(Duration::from_secs(20), test(stream))
+                    .await
+                    .expect("the daemon answered");
+            });
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        /// The client hears the end although it said nothing more and a read of
+        /// its connection was armed on the daemon's side.
+        #[test]
+        fn another_protocol_version_is_told_why_and_disconnected() {
+            with_daemon("raw-version", async |mut stream| {
+                codec::write(&mut stream, &hello(PROTOCOL_VERSION + 1))
+                    .await
+                    .expect("hello");
+                let mut frames = FrameReader::new();
+                let reply = frames.read(&mut stream).await;
+                assert!(matches!(reply, Ok(ServerMessage::Rejected(_))));
+                let end: Result<ServerMessage, _> = frames.read(&mut stream).await;
+                assert!(end.is_err());
+            });
+        }
+
+        #[test]
+        fn a_request_before_the_hello_ends_the_connection() {
+            with_daemon("raw-early", async |mut stream| {
+                let request = ClientMessage::Request {
+                    id: 0,
+                    request: Request::GetSnapshot,
+                };
+                codec::write(&mut stream, &request).await.expect("request");
+                let reply: Result<ServerMessage, _> = FrameReader::new().read(&mut stream).await;
+                assert!(reply.is_err());
+            });
+        }
+
+        /// The answers to one burst are several times [`MAX_OUT`].
+        #[test]
+        fn a_burst_of_requests_is_answered_in_full() {
+            const REQUESTS: u64 = 2_000;
+
+            with_daemon("raw-burst", async |mut stream| {
+                let mut burst = Vec::new();
+                codec::encode(&hello(PROTOCOL_VERSION), &mut burst).expect("encode");
+                for id in 0..REQUESTS {
+                    // A long setting makes every snapshot long.
+                    let request = if id == 0 {
+                        Request::SetRecordDir(Some("d".repeat(4096)))
+                    } else {
+                        Request::GetSnapshot
+                    };
+                    codec::encode(&ClientMessage::Request { id, request }, &mut burst)
+                        .expect("encode");
+                }
+                let mut writer = stream.clone();
+                compio::runtime::spawn(async move { writer.write_all(burst).await.0 }).detach();
+
+                let mut frames = FrameReader::new();
+                let mut answered = 0;
+                while answered < REQUESTS {
+                    let message: ServerMessage =
+                        frames.read(&mut stream).await.expect("still connected");
+                    if let ServerMessage::Response { id, .. } = message {
+                        assert_eq!(id, answered);
+                        answered += 1;
+                    }
+                }
+            });
+        }
     }
 }

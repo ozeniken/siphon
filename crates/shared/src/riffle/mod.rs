@@ -15,6 +15,7 @@
 pub mod client;
 pub mod codec;
 pub mod endpoint;
+mod halves;
 pub mod object;
 pub mod protocol;
 pub mod quic;
@@ -33,6 +34,8 @@ pub use endpoint::data_dir;
 pub use endpoint::log_path;
 pub use endpoint::probe;
 pub use endpoint::state_dir;
+pub use halves::ReadHalf;
+pub use halves::WriteHalf;
 pub use object::Class;
 pub use object::Flags;
 pub use object::Object;

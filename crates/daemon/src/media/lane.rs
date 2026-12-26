@@ -196,10 +196,10 @@ pub const PIPE_BUDGET: usize = 64 * 1024;
 /// How much of a pipe connection's out buffer media may take.
 ///
 /// The buffer belongs to the control plane too, and `MAX_OUT` drops a
-/// connection that outgrows it. Media stops at half, so a lane can never be the
-/// reason a connection loses control frames: the tail the control plane gets is
-/// always at least this much, whatever the lane is doing.
-pub const PIPE_MEDIA_OUT: usize = crate::riffle::MAX_OUT / 2;
+/// connection that outgrows it. Media stops at `BACKLOG`, so a lane can never be
+/// the reason a connection loses control frames: `MAX_OUT` leaves room for the
+/// largest one on top of it.
+pub const PIPE_MEDIA_OUT: usize = crate::riffle::BACKLOG;
 
 /// Wakes the daemon loop when a pipe frame has been queued.
 ///
