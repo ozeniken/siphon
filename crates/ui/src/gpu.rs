@@ -75,16 +75,10 @@ fn win32_support(adapter: &wgpu::hal::vulkan::Adapter) -> Vec<&'static CStr> {
     if id.device_luid_valid == vk::TRUE {
         let _ = ADAPTER_LUID.set(id.device_luid);
     }
-    // SAFETY: as above.
-    let advertised =
-        unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
+    let advertised = extensions(adapter);
     WIN32_EXTENSIONS
         .into_iter()
-        .filter(|name| {
-            advertised
-                .iter()
-                .any(|extension| extension.extension_name_as_c_str() == Ok(*name))
-        })
+        .filter(|name| has_extension(&advertised, name))
         .collect()
 }
 
@@ -176,25 +170,23 @@ pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
 
 /// Which of the dmabuf import extensions the physical device advertises.
 fn dmabuf_support(adapter: &wgpu::hal::vulkan::Adapter) -> DmabufImport {
-    let instance = adapter.shared_instance().raw_instance();
-    let physical = adapter.raw_physical_device();
-
-    // SAFETY: `physical` belongs to `instance`, and both outlive the calls.
-    let advertised = unsafe { instance.enumerate_device_extension_properties(physical) };
-    let Ok(advertised) = advertised else {
-        return DmabufImport {
-            external_memory_dma_buf: false,
-            image_drm_format_modifier: false,
-        };
-    };
-    let has = |name: &CStr| {
-        advertised.iter().any(|extension| {
-            // SAFETY: `extension_name` is a NUL-terminated 256-byte array.
-            (unsafe { CStr::from_ptr(extension.extension_name.as_ptr()) }) == name
-        })
-    };
+    let advertised = extensions(adapter);
     DmabufImport {
-        external_memory_dma_buf: has(DMA_BUF_EXTENSIONS[0]),
-        image_drm_format_modifier: has(DMA_BUF_EXTENSIONS[1]),
+        external_memory_dma_buf: has_extension(&advertised, DMA_BUF_EXTENSIONS[0]),
+        image_drm_format_modifier: has_extension(&advertised, DMA_BUF_EXTENSIONS[1]),
     }
+}
+
+/// What the physical device advertises; nothing when it cannot be asked.
+fn extensions(adapter: &wgpu::hal::vulkan::Adapter) -> Vec<vk::ExtensionProperties> {
+    let instance = adapter.shared_instance().raw_instance();
+    // SAFETY: the physical device belongs to `instance`.
+    unsafe { instance.enumerate_device_extension_properties(adapter.raw_physical_device()) }
+        .unwrap_or_default()
+}
+
+fn has_extension(advertised: &[vk::ExtensionProperties], name: &CStr) -> bool {
+    advertised
+        .iter()
+        .any(|extension| extension.extension_name_as_c_str() == Ok(name))
 }

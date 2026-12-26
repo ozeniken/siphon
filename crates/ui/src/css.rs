@@ -27,7 +27,6 @@ pub const THEME_CSS: &str = r"
     --zui-color-accent: oklch(0.271 0.011 285.6);
     --zui-color-accent-foreground: oklch(0.953 0.003 286.3);
     --zui-color-destructive: oklch(0.576 0.209 29.5);
-    --zui-color-destructive-foreground: oklch(1 0 0);
     --zui-color-border: oklch(0.356 0.015 285.6);
     --zui-color-input: oklch(0.356 0.015 285.6);
     --zui-color-ring: oklch(0.546 0.215 262.9);
@@ -38,10 +37,6 @@ pub const THEME_CSS: &str = r"
     --zui-color-control-switch-thumb: oklch(0.953 0.003 286.3);
     --zui-color-control-switch-thumb-on: oklch(0.165 0.004 285.9);
     --zui-radius-base: 0px;
-    /* The switch/checkbox components declare their own transition-property and
-       read this token; Terminal sets it to 0ms. Overriding the token is what
-       actually makes the stock transitions run. */
-    --zui-motion-duration-normal: 150ms;
     --zui-motion-ease-standard: ease;
     /* A slim bar in a permanently reserved right strip: the engine cannot do
        `scrollbar-gutter`, so the views that scroll reserve their own gutter. */
@@ -64,16 +59,10 @@ pub const SHEET: &str = css!(
     --line-2: oklch(0.271 0.011 285.6);
     --red: oklch(0.576 0.209 29.5);
     --amber: oklch(0.626 0.125 70.4);
-    --green: oklch(0.513 0.117 156.4);
     --blue: oklch(0.546 0.215 262.9);
     --error-fg: oklch(0.838 0.090 29.2);
     --ok-fg: oklch(0.716 0.158 153.0);
     --warn-fg: oklch(0.796 0.134 81.4);
-    --member-1: oklch(0.714 0.143 254.6);
-    --member-2: oklch(0.773 0.153 163.2);
-    --member-3: oklch(0.837 0.164 84.4);
-    --member-4: oklch(0.725 0.175 349.8);
-    --member-5: oklch(0.709 0.159 293.5);
     font-family: UIFont, Archivo, sans-serif;
     font-variation-settings: "wght" 400, "wdth" 92;
     background-color: var(--paper);
@@ -196,7 +185,8 @@ pub const SHEET: &str = css!(
     border: 1px solid var(--line);
     border-radius: 999px;
 }
-.seg-btn {
+.seg-btn,
+.right-tab-btn {
     border: 0;
     background-color: transparent;
     color: var(--ink-3);
@@ -212,10 +202,12 @@ pub const SHEET: &str = css!(
     justify-content: center;
     white-space: nowrap;
 }
-.seg-btn:hover {
+.seg-btn:hover,
+.right-tab-btn:hover {
     color: var(--ink);
 }
-.seg-btn.on {
+.seg-btn.on,
+.right-tab-btn.on {
     background-color: var(--ink);
     color: var(--paper);
 }
@@ -227,11 +219,13 @@ pub const SHEET: &str = css!(
 }
 .account-name {
     font-size: 13px;
+    font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
 }
-.account-avatar {
+.account-avatar,
+.account-row__avatar {
     width: 28px;
     height: 28px;
     border-radius: 50%;
@@ -242,10 +236,12 @@ pub const SHEET: &str = css!(
     align-items: center;
     justify-content: center;
     font-size: 14px;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     line-height: 1;
 }
-.account-avatar.signed-out {
+.account-avatar.signed-out,
+.account-row__avatar.signed-out {
     background-color: oklch(0.447 0.019 285.6);
 }
 .caption-btns {
@@ -345,10 +341,6 @@ pub const SHEET: &str = css!(
     font-size: 13px;
     line-height: 1.3;
 }
-.app .zui-input:focus-visible {
-    border-color: var(--blue);
-    box-shadow: 0 0 0 2px oklch(0.546 0.215 262.9 / 0.35);
-}
 .app .zui-native-select {
     height: 30px;
     padding: 4px 30px 4px 8px;
@@ -360,11 +352,14 @@ pub const SHEET: &str = css!(
     font-size: 12.5px;
     line-height: 1.3;
 }
+.app .zui-input:focus-visible,
 .app .zui-native-select:focus-visible {
     border-color: var(--blue);
     box-shadow: 0 0 0 2px oklch(0.546 0.215 262.9 / 0.35);
 }
-.btn {
+.btn,
+.btn-ghost-dark,
+.btn-sync {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -394,39 +389,18 @@ pub const SHEET: &str = css!(
     background-color: var(--ink-2);
 }
 .btn-ghost-dark {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 32px;
-    padding: 7px 13px;
-    border: 1px solid var(--line);
-    border-radius: 8px;
     background-color: transparent;
-    color: var(--ink);
-    font-family: UIFont, Archivo, sans-serif;
     font-size: 12.5px;
-    font-variation-settings: "wght" 600, "wdth" 92;
-    font-weight: 600;
-    line-height: 1;
-    white-space: nowrap;
 }
 .btn-ghost-dark:hover {
     background-color: var(--raised);
 }
 .btn-sync {
     flex: none;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    height: 32px;
-    white-space: nowrap;
     border: 0;
     background-color: var(--ink);
     color: var(--paper);
-    border-radius: 8px;
     padding: 7px 16px;
-    font-family: UIFont, Archivo, sans-serif;
-    font-size: 13px;
     font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
 }
@@ -462,10 +436,6 @@ pub const SHEET: &str = css!(
     width: 10px;
     height: 10px;
 }
-.wall-mute .icon {
-    width: 14px;
-    height: 14px;
-}
 .fs-btn .icon {
     width: 16px;
     height: 16px;
@@ -488,9 +458,9 @@ pub const SHEET: &str = css!(
     align-items: center;
     flex: none;
 }
-.app .zui-switch.zui-switch--sm {
-    width: 37px;
-    height: 21px;
+.app .zui-switch:focus-visible,
+.app .zui-switch.zui-switch--sm:focus-visible {
+    box-shadow: 0 0 0 2px oklch(0.546 0.215 262.9 / 0.6);
 }
 .app .zui-switch:checked,
 .app .zui-switch.zui-switch--sm:checked {
@@ -538,9 +508,6 @@ pub const SHEET: &str = css!(
     border-radius: 3px;
     background-color: var(--line);
     pointer-events: none;
-}
-.list-thumb.hidden {
-    display: none;
 }
 
 /* ============ Manage: two independent scrolling columns ============ */
@@ -604,27 +571,8 @@ pub const SHEET: &str = css!(
 .right-tab-btn {
     flex: 1 1 0;
     min-width: 0;
-    border: 0;
-    background-color: transparent;
-    color: var(--ink-3);
     padding: 6px 4px;
-    border-radius: 999px;
-    font-family: BrandFont, Chillax, sans-serif;
-    font-variation-settings: "wght" 600;
-    font-weight: 600;
     font-size: 13px;
-    letter-spacing: 0.01em;
-    white-space: nowrap;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-.right-tab-btn:hover {
-    color: var(--ink);
-}
-.right-tab-btn.on {
-    background-color: var(--ink);
-    color: var(--paper);
 }
 .right-tab-panel {
     flex: 1 1 auto;
@@ -751,11 +699,6 @@ pub const SHEET: &str = css!(
     font-weight: 700;
     letter-spacing: 0.02em;
     overflow: hidden;
-}
-.avatar--sm {
-    width: 24px;
-    height: 24px;
-    font-size: 10px;
 }
 .avatar-img {
     width: 100%;
@@ -957,9 +900,6 @@ pub const SHEET: &str = css!(
 .channel-row:hover .row-remove-btn {
     opacity: 1;
 }
-.pin-btn.is-pinned {
-    opacity: 0.9;
-}
 .row-remove-btn:hover {
     background-color: oklch(0.285 0.035 19.5);
     color: var(--ink);
@@ -987,6 +927,7 @@ pub const SHEET: &str = css!(
 }
 .merged-subhead .head-note {
     font-size: 12px;
+    font-variation-settings: "wght" 400, "wdth" 92;
     font-weight: 400;
     letter-spacing: 0;
     text-transform: none;
@@ -1047,9 +988,6 @@ pub const SHEET: &str = css!(
 }
 .rec-status.writing {
     color: var(--warn-fg);
-}
-.rec-status.gap {
-    color: oklch(0.730 0.140 76.3);
 }
 .rec-status.failed {
     color: var(--amber);
@@ -1234,10 +1172,6 @@ pub const SHEET: &str = css!(
     min-width: 0;
     width: auto;
 }
-.log-lines {
-    display: flex;
-    flex-direction: column;
-}
 .log-line {
     font-family: monospace;
     font-size: 11.5px;
@@ -1291,7 +1225,8 @@ pub const SHEET: &str = css!(
     width: auto;
     height: 30px;
 }
-.settings-subhead {
+.settings-subhead,
+.remote-daemon__title {
     padding: 10px 0 2px;
     font-size: 11px;
     font-variation-settings: "wght" 800, "wdth" 92;
@@ -1309,12 +1244,7 @@ pub const SHEET: &str = css!(
     gap: 7px;
 }
 .remote-daemon__title {
-    font-size: 11px;
-    font-variation-settings: "wght" 800, "wdth" 92;
-    font-weight: 800;
-    letter-spacing: 0.09em;
-    text-transform: uppercase;
-    color: var(--ink-2);
+    padding: 0;
 }
 .remote-fields {
     display: flex;
@@ -1352,20 +1282,6 @@ pub const SHEET: &str = css!(
 .account-row__avatar {
     width: 32px;
     height: 32px;
-    border-radius: 50%;
-    background-color: oklch(0.569 0.180 291.8);
-    color: var(--ink);
-    flex: none;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 14px;
-    font-variation-settings: "wght" 800, "wdth" 92;
-    font-weight: 800;
-    line-height: 1;
-}
-.account-row__avatar.signed-out {
-    background-color: oklch(0.447 0.019 285.6);
 }
 .account-row__main {
     flex: 1;
@@ -1695,15 +1611,6 @@ pub const SHEET: &str = css!(
     white-space: nowrap;
     overflow: hidden;
 }
-.group-name {
-    font-size: 12px;
-    font-variation-settings: "wght" 700, "wdth" 92;
-    font-weight: 700;
-}
-.group-sep {
-    font-size: 12px;
-    color: var(--ink-2);
-}
 .group-status {
     font-size: 10.5px;
     font-variation-settings: "wght" 700, "wdth" 92;
@@ -1796,6 +1703,7 @@ pub const SHEET: &str = css!(
 .wall-mix-label {
     font-family: UIFont, Archivo, sans-serif;
     font-size: 9px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-3);
     width: 8px;
@@ -1843,6 +1751,7 @@ pub const SHEET: &str = css!(
 .wall-chip-check {
     width: 13px;
     flex: none;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     color: oklch(0.838 0.121 159.6);
     text-align: center;
@@ -1886,6 +1795,7 @@ pub const SHEET: &str = css!(
     margin-left: 3px;
     font-family: UIFont, Archivo, sans-serif;
     font-size: 11px;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     line-height: 1;
 }
@@ -1967,16 +1877,10 @@ pub const SHEET: &str = css!(
     min-width: 0;
     height: 118px;
     display: flex;
+    gap: 10px;
     overflow-x: scroll;
     overflow-y: hidden;
     --zgui-scrollbar-thumb: oklch(0.356 0.015 285.6);
-}
-.cand-row {
-    display: flex;
-    gap: 10px;
-    min-width: 0;
-    padding-bottom: 2px;
-    align-items: flex-start;
 }
 .cand {
     position: relative;
@@ -2148,6 +2052,7 @@ pub const SHEET: &str = css!(
     align-self: center;
 }
 .pb-balance {
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .pb-streak {
@@ -2284,15 +2189,9 @@ pub const SHEET: &str = css!(
     font-size: 10.5px;
     margin-right: 4px;
 }
-.chat-kind {
-    margin-right: 4px;
-    color: var(--ink-3);
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: 0.04em;
-}
 .chat-badge {
     font-size: 8.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     letter-spacing: 0.03em;
     color: var(--paper);
@@ -2302,6 +2201,7 @@ pub const SHEET: &str = css!(
     margin-right: 4px;
 }
 .chat-sender {
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .chat-source {
@@ -2340,12 +2240,6 @@ pub const SHEET: &str = css!(
     white-space: nowrap;
     color: var(--ink-3);
 }
-.emote-stack .chat-emote.zw + .chat-emote-fallback {
-    display: none;
-}
-.emote-stack .chat-emote {
-    height: 26px;
-}
 /* A zero-width emote overlays its base emote, centered: the stack box is
    the base emote's size, the overlay keeps its own aspect at that height
    and bleeds past the base's sides when it is wider (WideAlert-style). */
@@ -2354,8 +2248,6 @@ pub const SHEET: &str = css!(
     top: 0;
     left: 50%;
     transform: translateX(-50%);
-    height: 26px;
-    width: auto;
     pointer-events: none;
 }
 /* FFZ's effects, ported from its `emotes.js`. The wrapper carries the flips
@@ -2530,13 +2422,12 @@ pub const SHEET: &str = css!(
 .hidden {
     display: none;
 }
-.msg-action.hidden,
-.chat-emote.hidden,
-.chat-emote-fallback.hidden {
+.msg-action.hidden {
     display: none;
 }
 .chat-cheer {
     color: #979797;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .chat-cheer.purple {
@@ -2563,6 +2454,7 @@ pub const SHEET: &str = css!(
 }
 .chat-mention {
     color: var(--ink);
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .chat-link {
@@ -2571,12 +2463,9 @@ pub const SHEET: &str = css!(
 }
 .chat-bits {
     color: oklch(0.75 0.12 85);
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     margin-left: 3px;
-}
-.chat-deleted {
-    color: var(--ink-3);
-    font-style: italic;
 }
 .chat-reply-quote {
     color: var(--ink-3);
@@ -2592,6 +2481,7 @@ pub const SHEET: &str = css!(
 }
 .msg-action {
     font-size: 10.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-3);
     border-radius: 4px;
@@ -2603,7 +2493,8 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     background-color: var(--raised);
 }
-.chat-pin-card {
+.chat-pin-card,
+.chat-card {
     margin: 8px 12px 0;
     padding: 8px 10px;
     background-color: var(--raised);
@@ -2614,13 +2505,17 @@ pub const SHEET: &str = css!(
     gap: 3px;
     flex: none;
 }
-.pin-head {
+.pin-head,
+.card-head,
+.outcome-head,
+.thread-head {
     display: flex;
     align-items: center;
     gap: 6px;
 }
 .pin-label {
     font-size: 10px;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     letter-spacing: 0.08em;
     text-transform: uppercase;
@@ -2651,6 +2546,7 @@ pub const SHEET: &str = css!(
 }
 .pin-sender {
     margin-right: 4px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .pin-expiry {
@@ -2658,23 +2554,11 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
 }
 .chat-card {
-    margin: 8px 12px 0;
-    padding: 8px 10px;
-    background-color: var(--raised);
-    border: 1px solid var(--line);
-    border-radius: 6px;
-    display: flex;
-    flex-direction: column;
     gap: 5px;
-    flex: none;
-}
-.card-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
 }
 .card-title {
     font-size: 12.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
 }
 .card-status {
@@ -2689,13 +2573,9 @@ pub const SHEET: &str = css!(
 .chat-outcome.winner .outcome-btn {
     outline: 1px solid oklch(0.75 0.12 85);
 }
-.outcome-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-}
 .outcome-btn {
     font-size: 12.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     border-radius: 5px;
     padding: 2px 8px;
@@ -2730,6 +2610,7 @@ pub const SHEET: &str = css!(
 }
 .your-bet {
     font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .bet-form {
@@ -2763,11 +2644,6 @@ pub const SHEET: &str = css!(
     flex: none;
     max-height: 46%;
 }
-.thread-head {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-}
 .thread-scroll {
     overflow-y: auto;
     min-height: 0;
@@ -2789,6 +2665,7 @@ pub const SHEET: &str = css!(
 }
 .chat-reply-clear {
     font-size: 11px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
     display: inline-flex;
@@ -2807,6 +2684,7 @@ pub const SHEET: &str = css!(
     background-color: oklch(0.62 0.18 25);
     color: var(--paper);
     font-size: 9.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     display: inline-flex;
     align-items: center;
@@ -2836,6 +2714,7 @@ pub const SHEET: &str = css!(
     padding: 0 10px;
     height: 26px;
     font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .zui-toast.zui-toast .zui-toast__action:hover {

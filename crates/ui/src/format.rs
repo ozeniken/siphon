@@ -17,10 +17,6 @@ pub fn format_duration_ms(millis: u64) -> String {
 
 /// A byte count with one decimal place once it leaves the kilobytes.
 #[must_use]
-#[allow(
-    clippy::cast_precision_loss,
-    reason = "a display-only approximation; exact bytes are never needed"
-)]
 pub fn format_bytes(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     let bytes = bytes as f64;
@@ -196,7 +192,6 @@ mod tests {
     fn the_clock_reads_in_the_systems_format() {
         let text = clock(1_797_954_858_000);
         assert!(text.contains(':'), "{text}");
-        println!("clock: {text}");
     }
 
     use super::*;

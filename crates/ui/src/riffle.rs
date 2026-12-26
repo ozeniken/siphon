@@ -50,6 +50,7 @@ use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::*;
 
+use crate::avatar::PictureKind;
 use crate::media::FeedMsg;
 use crate::media::MediaView;
 
@@ -654,7 +655,7 @@ impl Worker {
                         let client = Rc::clone(client);
                         let events = events.clone();
                         compio::runtime::spawn(async move {
-                            let path = crate::avatar::fetch(&client, id).await;
+                            let path = crate::avatar::fetch(&client, PictureKind::Avatar, id).await;
                             send_event(&events, UiEvent::Avatar { id, path }).await;
                         })
                         .detach();
@@ -663,7 +664,7 @@ impl Worker {
                         let client = Rc::clone(client);
                         let events = events.clone();
                         compio::runtime::spawn(async move {
-                            let path = crate::avatar::fetch_emote(&client, id).await;
+                            let path = crate::avatar::fetch(&client, PictureKind::Emote, id).await;
                             send_event(&events, UiEvent::EmoteImage { id, path }).await;
                         })
                         .detach();
@@ -987,16 +988,16 @@ pub struct UiState {
 pub struct Pictures {
     pub paths: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
     requests: Rc<RefCell<HashSet<u128>>>,
-    cached: fn(u128) -> Option<String>,
+    kind: PictureKind,
     fetch: fn(&IntentSender, u128) -> bool,
 }
 
 impl Pictures {
-    fn new(cached: fn(u128) -> Option<String>, fetch: fn(&IntentSender, u128) -> bool) -> Self {
+    fn new(kind: PictureKind, fetch: fn(&IntentSender, u128) -> bool) -> Self {
         Self {
             paths: RwSignal::new_local(Rc::new(HashMap::new())),
             requests: Rc::default(),
-            cached,
+            kind,
             fetch,
         }
     }
@@ -1009,7 +1010,7 @@ impl Pictures {
             return;
         }
         // A picture an earlier run cached needs no round trip at all.
-        if let Some(path) = (self.cached)(id) {
+        if let Some(path) = crate::avatar::cached(self.kind, id) {
             self.answer(id, Some(path));
         } else if (self.fetch)(intents, id) {
             self.requests.borrow_mut().insert(id);
@@ -1212,11 +1213,11 @@ impl UiState {
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
             logs: RwSignal::new_local(Rc::new(state.logs)),
-            avatars: Pictures::new(crate::avatar::cached, IntentSender::fetch_avatar),
+            avatars: Pictures::new(PictureKind::Avatar, IntentSender::fetch_avatar),
             pair: RwSignal::new_local(PairPhase::Idle),
             app_id: Some(crate::service::APP_ID),
             chat_rooms: RwSignal::new_local(Rc::new(Vec::new())),
-            emotes: Pictures::new(crate::avatar::cached_emote, IntentSender::fetch_emote),
+            emotes: Pictures::new(PictureKind::Emote, IntentSender::fetch_emote),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
