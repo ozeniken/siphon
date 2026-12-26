@@ -52,6 +52,7 @@ use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::*;
 
+use crate::avatar::PictureKind;
 use crate::media::FeedMsg;
 use crate::media::MediaView;
 
@@ -534,7 +535,7 @@ async fn serve_connection(
                     let client = Rc::clone(&client);
                     let events = events.clone();
                     compio::runtime::spawn(async move {
-                        let path = crate::avatar::fetch(&client, id).await;
+                        let path = crate::avatar::fetch(&client, PictureKind::Avatar, id).await;
                         let _ = events.try_send(UiEvent::Avatar { id, path });
                     })
                     .detach();
@@ -543,7 +544,7 @@ async fn serve_connection(
                     let client = Rc::clone(&client);
                     let events = events.clone();
                     compio::runtime::spawn(async move {
-                        let path = crate::avatar::fetch_emote(&client, id).await;
+                        let path = crate::avatar::fetch(&client, PictureKind::Emote, id).await;
                         let _ = events.try_send(UiEvent::EmoteImage { id, path });
                     })
                     .detach();
@@ -1213,7 +1214,7 @@ impl UiState {
             return;
         }
         // A picture an earlier run cached needs no round trip at all.
-        if let Some(path) = crate::avatar::cached(id) {
+        if let Some(path) = crate::avatar::cached(PictureKind::Avatar, id) {
             self.set_avatar(id, path);
             return;
         }
@@ -1272,7 +1273,7 @@ impl UiState {
         if !self.emote_requests.borrow_mut().insert(id) {
             return;
         }
-        if let Some(path) = crate::avatar::cached_emote(id) {
+        if let Some(path) = crate::avatar::cached(PictureKind::Emote, id) {
             self.set_emote(id, path);
             return;
         }

@@ -1,11 +1,8 @@
 //! Where the window's output goes.
 //!
-//! A release build has no console (`windows_subsystem`), so a subscriber that
-//! writes to stdout writes nowhere: the daemon has had a log file since it
-//! gained one for exactly this reason, and the window's equivalent — the
-//! `notify` and `riffle` targets most of all — was invisible until now. The
-//! file is `ui.log` beside the daemon's, in
-//! [`siphon_shared::riffle::state_dir`], JSONL like the daemon's so one `jq`
+//! A release build has no console (`windows_subsystem`), so what goes to
+//! stdout goes nowhere. Events also go to `ui.log` beside the daemon's log, in
+//! [`siphon_shared::riffle::state_dir`]: JSONL like the daemon's, so one `jq`
 //! reads both, and rotated at startup past the same size.
 
 use std::fs::File;
@@ -99,7 +96,7 @@ fn open(path: &Path) -> Option<File> {
     File::options().create(true).append(true).open(path).ok()
 }
 
-/// One file per event line, behind the lock a write by any thread takes: the
+/// The log file, one line per event, behind the lock every write takes: the
 /// window, the RPC worker and the notification thread all log here.
 struct FileWriter {
     file: Arc<Mutex<Option<File>>>,
