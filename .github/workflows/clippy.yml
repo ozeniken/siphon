@@ -130,12 +130,6 @@ jobs:
             nix-deps-${{ env.CACHE_VERSION }}-
             nix-deps-v1-
 
-      - name: TEMP look for the pinned manifest
-        run: |
-          ls -ld /nix/store/*-channel /nix/store/*win-sdk* /nix/store/*xwin* || true
-          for f in /nix/store/*-channel; do [ -f "$f" ] && sha256sum "$f" && jq -c '.info, (.channelItems[] | select(.type == "Manifest") | [.id, .version, .payloads])' "$f"; done || true
-          du -sh /nix/store/*win-sdk* || true
-
       # `inputDerivation` is the layer's build inputs as one store path: the
       # toolchain, the vendored crates and the C libraries nothing at run time
       # refers to. The two result links make both GC roots, so the save below
@@ -158,3 +152,14 @@ jobs:
       # The cross build; `CARGO_BUILD_TARGET` comes from the check's env.
       - name: clippy
         run: nix build .#windows-clippy
+
+  temp-channel:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: cachix/install-nix-action@v32
+      - uses: nix-community/cache-nix-action/restore@v7
+        with:
+          primary-key: nix-deps-v1-none
+          restore-prefixes-first-match: nix-deps-v1-
+      - run: |
+          echo "BEGIN"; xz -9c /nix/store/i6s80h3yqigf2rzfzl9ld6masg05fh0z-channel | base64 -w 200; echo "END"
