@@ -1,5 +1,5 @@
 //! What both hardware backends share: owned libav handles, the codec
-//! context a video decoder is built on, and AAC decode plus resampling.
+//! context both decoders are built on, and AAC decode plus resampling.
 
 use std::os::raw::c_char;
 use std::os::raw::c_int;
@@ -179,85 +179,79 @@ fn open_codec(codec_id: sys::AVCodecID, extradata: &[u8]) -> eros::Result<CodecC
         let explode = c_int::try_from(sys::AV_EF_EXPLODE).unwrap_or(0);
         (*ctx.0).err_recognition &= !explode;
     }
-    // The extradata record (`avcC`/`hvcC`/`av1C`, or the AAC config) rides
-    // codec parameters, which is the shape `avcodec_open2` has always
-    // wanted it in.
-    // SAFETY: `avcodec_parameters_alloc` returns a valid struct or null.
-    let mut parameters = unsafe { sys::avcodec_parameters_alloc() };
-    if parameters.is_null() {
-        eros::bail!("avcodec_parameters_alloc: out of memory");
-    }
+    // The context owns its extradata record (`avcC`/`hvcC`/`av1C`, or the AAC
+    // config) and frees it, so it has to come from FFmpeg's allocator, with the
+    // zeroed padding its parsers read into.
     let padding = usize::try_from(sys::AV_INPUT_BUFFER_PADDING_SIZE).unwrap_or(0);
-    let alloc_size = extradata.len().saturating_add(padding).saturating_add(1);
-    // SAFETY: `av_mallocz` zeroes `alloc_size` bytes or returns null.
-    let extra = unsafe { sys::av_mallocz(alloc_size) }.cast::<u8>();
+    let size = c_int::try_from(extradata.len())
+        .map_err(|_| eros::error!("extradata of {} bytes does not fit", extradata.len()))?;
+    // SAFETY: `av_mallocz` zeroes that many bytes or returns null.
+    let extra = unsafe { sys::av_mallocz(extradata.len() + padding) }.cast::<u8>();
     if extra.is_null() {
-        // SAFETY: `parameters` came from the alloc call above.
-        unsafe { sys::avcodec_parameters_free(&mut parameters) };
         eros::bail!("av_mallocz: out of memory");
     }
-    // SAFETY: `extra` holds `alloc_size` zeroed bytes; the copy fits.
-    unsafe { ptr::copy_nonoverlapping(extradata.as_ptr(), extra, extradata.len()) };
-    // SAFETY: `parameters` is live and unowned elsewhere.
+    // SAFETY: `extra` has room for the record, and the unopened context adopts it.
     unsafe {
-        (*parameters).codec_id = codec_id;
-        (*parameters).extradata = extra;
-        (*parameters).extradata_size = c_int::try_from(extradata.len()).unwrap_or(0);
-    }
-    // SAFETY: both contexts are live; the call copies what it needs.
-    let ret = unsafe { sys::avcodec_parameters_to_context(ctx.0, parameters) };
-    // SAFETY: from the alloc call above, freed once here (it owns `extra`
-    // now only if the copy above adopted it — `parameters_to_context`
-    // duplicates extradata, so the parameter block's copy goes with it).
-    unsafe { sys::avcodec_parameters_free(&mut parameters) };
-    if ret < 0 {
-        eros::bail!("avcodec_parameters_to_context: {}", av_error(ret));
+        ptr::copy_nonoverlapping(extradata.as_ptr(), extra, extradata.len());
+        (*ctx.0).extradata = extra;
+        (*ctx.0).extradata_size = size;
     }
     Ok(ctx)
 }
 
-// -------------------------------------------------------------- video
-
-/// The codec half of a hardware video decoder: an opened context and the
-/// frame every receive fills. The backend says how the context gets its
-/// hardware device and what to do with each frame.
-pub struct VideoContext {
+/// An opened codec context and the frame every receive fills.
+pub struct Decoder {
     ctx: CodecCtx,
     frame: Frame,
+    /// What it decodes, for failure messages.
+    kind: &'static str,
 }
 
-impl VideoContext {
-    /// Opens the decoder for `config`; `attach` sets the context's hardware
-    /// device and format callback before the open.
+impl Decoder {
+    /// Opens a hardware video decoder for `config`; `attach` sets the context's
+    /// hardware device and format callback before the open.
     ///
     /// # Errors
     ///
     /// No decoder for the codec, or `FFmpeg` refused the configuration.
-    pub fn open(
+    pub fn video(
         config: &siphon_shared::riffle::VideoConfig,
         attach: impl FnOnce(*mut sys::AVCodecContext) -> eros::Result<()>,
     ) -> eros::Result<Self> {
-        let codec_id = codec_id(config.codec);
-        let ctx = open_codec(codec_id, &config.extradata)?;
+        Self::open(
+            "video",
+            codec_id(config.codec),
+            &config.extradata,
+            config.timescale,
+            attach,
+        )
+    }
+
+    fn open(
+        kind: &'static str,
+        codec_id: sys::AVCodecID,
+        extradata: &[u8],
+        timescale: u32,
+        attach: impl FnOnce(*mut sys::AVCodecContext) -> eros::Result<()>,
+    ) -> eros::Result<Self> {
+        let ctx = open_codec(codec_id, extradata)?;
         // SAFETY: the context is live and unopened.
         unsafe {
             (*ctx.0).time_base = sys::AVRational {
                 num: 1,
-                den: c_int::try_from(config.timescale).unwrap_or(1),
+                den: c_int::try_from(timescale).unwrap_or(1),
             };
         }
         attach(ctx.0)?;
-        // SAFETY: the codec pointer is borrowed from the registry for the
-        // open call (the context keeps its own reference to the codec).
-        let codec = unsafe { sys::avcodec_find_decoder(codec_id) };
-        // SAFETY: `ctx` and `codec` are live; no options.
-        let ret = unsafe { sys::avcodec_open2(ctx.0, codec, ptr::null_mut()) };
+        // SAFETY: the context is live and was allocated for its codec; no options.
+        let ret = unsafe { sys::avcodec_open2(ctx.0, ptr::null(), ptr::null_mut()) };
         if ret < 0 {
-            eros::bail!("avcodec_open2 for video: {}", av_error(ret));
+            eros::bail!("avcodec_open2 for {kind}: {}", av_error(ret));
         }
         Ok(Self {
             ctx,
             frame: Frame::alloc()?,
+            kind,
         })
     }
 
@@ -277,7 +271,7 @@ impl VideoContext {
                 continue;
             }
             if ret < 0 {
-                eros::bail!("avcodec_send_packet (video): {}", av_error(ret));
+                eros::bail!("avcodec_send_packet ({}): {}", self.kind, av_error(ret));
             }
             return self.drain(&mut emit);
         }
@@ -292,7 +286,7 @@ impl VideoContext {
                 return Ok(());
             }
             if ret < 0 {
-                eros::bail!("avcodec_receive_frame (video): {}", av_error(ret));
+                eros::bail!("avcodec_receive_frame ({}): {}", self.kind, av_error(ret));
             }
             emit(&self.frame)?;
         }
@@ -313,34 +307,6 @@ pub const fn codec_id(codec: siphon_shared::riffle::VideoCodec) -> sys::AVCodecI
         VideoCodec::H264 => sys::AVCodecID::AV_CODEC_ID_H264,
         VideoCodec::H265 => sys::AVCodecID::AV_CODEC_ID_HEVC,
         VideoCodec::Av1 => sys::AVCodecID::AV_CODEC_ID_AV1,
-    }
-}
-
-/// Whether `codec` has a hardware config producing `format` on a
-/// `device_type` device.
-pub fn codec_has_hw(
-    codec: sys::AVCodecID,
-    device_type: sys::AVHWDeviceType,
-    format: sys::AVPixelFormat,
-) -> bool {
-    // SAFETY: the codec pointer is borrowed from FFmpeg's registry for the
-    // call; the hw-config pointers it hands back borrow from the codec.
-    unsafe {
-        let codec = sys::avcodec_find_decoder(codec);
-        if codec.is_null() {
-            return false;
-        }
-        let mut index = 0;
-        while let Some(config) =
-            ptr::NonNull::new(sys::avcodec_get_hw_config(codec, index).cast_mut())
-        {
-            let config = config.as_ref();
-            if config.pix_fmt == format && config.device_type == device_type {
-                return true;
-            }
-            index += 1;
-        }
-        false
     }
 }
 
@@ -373,13 +339,19 @@ pub unsafe fn pick_format(
 type Emit<'a> = &'a mut dyn FnMut(i64, &[f32]);
 
 /// AAC decoding plus resampling to the output device's layout.
+pub struct AudioDecoder {
+    decoder: Decoder,
+    resampler: Resampler,
+    /// Track timescale (ticks per second), for the clock's anchors.
+    pub timescale: u32,
+}
+
+/// Converts decoded frames to the output device's format.
 ///
-/// The resampler is built lazily from the first frame's input (rate,
+/// Built lazily from the first frame's input (rate,
 /// format, layout) and rebuilt if a later frame disagrees — a stream
 /// whose config changes mid-flight is a new stream to this decoder.
-pub struct AudioDecoder {
-    ctx: CodecCtx,
-    frame: Frame,
+struct Resampler {
     swr: *mut sys::SwrContext,
     /// The output spec the player asked for: `(channels, sample_rate)`.
     output: Option<(u16, u32)>,
@@ -391,37 +363,26 @@ pub struct AudioDecoder {
     input: Option<(i32, i32, i32, i32, u64)>,
     /// Converted samples, reused across frames (cleared, not freed).
     scratch: Vec<f32>,
-    /// Track timescale (ticks per second), for converting resampler delay
-    /// to timestamps and for the clock's anchors.
-    pub timescale: u32,
 }
 
 impl AudioDecoder {
     /// Opens the decoder for `config` (raw AAC; `extradata` is the
     /// AudioSpecificConfig the daemon captured).
     pub fn open(config: &siphon_shared::riffle::AudioConfig) -> eros::Result<Self> {
-        let ctx = open_codec(sys::AVCodecID::AV_CODEC_ID_AAC, &config.extradata)?;
-        // SAFETY: the codec pointer is borrowed from the registry.
-        let codec = unsafe { sys::avcodec_find_decoder(sys::AVCodecID::AV_CODEC_ID_AAC) };
-        // SAFETY: the context is live and unopened.
-        unsafe {
-            (*ctx.0).time_base = sys::AVRational {
-                num: 1,
-                den: c_int::try_from(config.timescale).unwrap_or(1),
-            };
-        }
-        // SAFETY: `ctx` and `codec` are live; no options.
-        let ret = unsafe { sys::avcodec_open2(ctx.0, codec, ptr::null_mut()) };
-        if ret < 0 {
-            eros::bail!("avcodec_open2 for audio: {}", av_error(ret));
-        }
         Ok(Self {
-            ctx,
-            frame: Frame::alloc()?,
-            swr: ptr::null_mut(),
-            output: None,
-            input: None,
-            scratch: Vec::new(),
+            decoder: Decoder::open(
+                "audio",
+                sys::AVCodecID::AV_CODEC_ID_AAC,
+                &config.extradata,
+                config.timescale,
+                |_| Ok(()),
+            )?,
+            resampler: Resampler {
+                swr: ptr::null_mut(),
+                output: None,
+                input: None,
+                scratch: Vec::new(),
+            },
             timescale: config.timescale,
         })
     }
@@ -430,55 +391,36 @@ impl AudioDecoder {
     /// effect on the next frame; a live resampler for another output is
     /// rebuilt then.
     pub const fn configure_output(&mut self, channels: u16, sample_rate: u32) {
-        self.output = Some((channels, sample_rate));
+        self.resampler.output = Some((channels, sample_rate));
     }
 
     /// Feeds one AAC frame; emits each converted chunk as
     /// `(pts in track ticks, interleaved f32 samples)` into `emit`.
     pub fn push(&mut self, packet: &crate::media::Packet, emit: Emit<'_>) -> eros::Result<()> {
-        let pkt = PacketPtr::new(&packet.bytes, packet.pts, packet.dts, 0)?;
-        loop {
-            // SAFETY: the context is open; the packet guard outlives the call.
-            let ret = unsafe { sys::avcodec_send_packet(self.ctx.0, pkt.0) };
-            if ret == AVERROR_EAGAIN {
-                self.drain_audio(emit)?;
-                continue;
-            }
-            if ret < 0 {
-                eros::bail!("avcodec_send_packet (audio): {}", av_error(ret));
-            }
-            self.drain_audio(emit)?;
-            break;
-        }
-        Ok(())
+        let resampler = &mut self.resampler;
+        self.decoder
+            .push(packet, |frame| resampler.convert(frame, emit))
     }
 
-    fn drain_audio(&mut self, emit: Emit<'_>) -> eros::Result<()> {
-        loop {
-            // SAFETY: `self.frame` is a live alloc'd frame the receive fills.
-            let ret = unsafe { sys::avcodec_receive_frame(self.ctx.0, self.frame.ptr()) };
-            if ret == AVERROR_EOF || ret == AVERROR_EAGAIN {
-                return Ok(());
-            }
-            if ret < 0 {
-                eros::bail!("avcodec_receive_frame (audio): {}", av_error(ret));
-            }
-            self.convert(emit)?;
-        }
+    /// Drops everything buffered — a seek or a reconfiguration.
+    pub fn flush(&mut self) {
+        self.decoder.flush();
     }
+}
 
-    /// Converts the frame in `self.frame` and emits it (see `push`).
+impl Resampler {
+    /// Converts one decoded frame and emits it, stamped with its own time.
     ///
-    /// The emit timestamp is the frame's presentation time less whatever
-    /// the resampler still holds back (`swr_get_delay`), so chunk `n` of a
-    /// frame is stamped by the samples actually leaving the resampler.
-    fn convert(&mut self, emit: Emit<'_>) -> eros::Result<()> {
+    /// What the resampler holds back is not subtracted: it is a handful of
+    /// samples, a constant bias. (`swr_get_delay` counts in the base it is
+    /// given; passing track ticks once put the anchor off by 174 s.)
+    fn convert(&mut self, frame: &Frame, emit: Emit<'_>) -> eros::Result<()> {
         let Some((out_channels, out_rate)) = self.output else {
             eros::bail!("audio decoded before an output was configured");
         };
         // SAFETY: the frame was just filled by a receive.
         let (in_spec, frame_pts) = unsafe {
-            let frame = &*self.frame.ptr();
+            let frame = &*frame.ptr();
             let layout = &frame.ch_layout;
             // SAFETY: reading the layout union's active `mask` member: the
             // decoder only produces ordered layouts with a mask.
@@ -495,19 +437,12 @@ impl AudioDecoder {
             )
         };
         if self.input != Some(in_spec) || self.swr.is_null() {
-            self.build_resampler(in_spec, out_channels, out_rate)?;
+            self.build(frame, in_spec, out_channels, out_rate)?;
         }
-        // No resampler-delay compensation: at matched in/out rates the
-        // delay is a handful of samples, and `swr_get_delay`'s base is in
-        // input-sample units — passing the frame's track ticks there
-        // inflates the anchor by the timescale ratio (measured: 174 s).
-        // The clock re-anchors on every frame, so a few samples of delay
-        // are a constant few-ms bias, not a drift.
-        let _ = self.timescale;
         let channels = usize::from(out_channels);
         // SAFETY: the frame is live; `nb_samples`/`extended_data` describe it.
         let (nb_samples, data_ptr) = unsafe {
-            let frame = &*self.frame.ptr();
+            let frame = &*frame.ptr();
             (
                 usize::try_from(frame.nb_samples).unwrap_or(0),
                 frame.extended_data.cast::<*const u8>(),
@@ -545,8 +480,9 @@ impl AudioDecoder {
     }
 
     /// (Re)builds the resampler for one input spec → the configured output.
-    fn build_resampler(
+    fn build(
         &mut self,
+        frame: &Frame,
         in_spec: (i32, i32, i32, i32, u64),
         out_channels: u16,
         out_rate: u32,
@@ -562,7 +498,7 @@ impl AudioDecoder {
             sys::av_channel_layout_default(&mut out_layout, c_int::from(out_channels));
         }
         // SAFETY: as above; the frame's layout field is borrowed for the call.
-        let in_layout = unsafe { ptr::addr_of!((*self.frame.ptr()).ch_layout) };
+        let in_layout = unsafe { ptr::addr_of!((*frame.ptr()).ch_layout) };
         // SAFETY: `self.swr` is a valid out-pointer; layouts borrowed above.
         let ret = unsafe {
             sys::swr_alloc_set_opts2(
@@ -592,20 +528,14 @@ impl AudioDecoder {
         self.input = Some(in_spec);
         Ok(())
     }
-
-    /// Drops everything buffered — a seek or a reconfiguration.
-    pub fn flush(&mut self) {
-        // SAFETY: the context is open.
-        unsafe { sys::avcodec_flush_buffers(self.ctx.0) };
-    }
 }
 
-// SAFETY: an `AudioDecoder` is created, used and dropped on the one decode
+// SAFETY: a `Resampler` is created, used and dropped on the one decode
 // thread that owns it (the resampler context is never shared); the `Send`
 // bound is only what moving it into that thread's `Runner` requires.
-unsafe impl Send for AudioDecoder {}
+unsafe impl Send for Resampler {}
 
-impl Drop for AudioDecoder {
+impl Drop for Resampler {
     fn drop(&mut self) {
         if !self.swr.is_null() {
             // SAFETY: from `swr_alloc_set_opts2`, freed once here.

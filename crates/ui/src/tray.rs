@@ -1,7 +1,7 @@
 //! System tray icon with an Open/Quit menu; left-click shows the window
 //! without opening the menu.
 //!
-//! A raw `Shell_NotifyIconW` icon on a hidden message window, owned by a
+//! A raw `Shell_NotifyIconW` icon on a hidden window, owned by a
 //! thread of its own: the window is created there and its messages are
 //! pumped there, so the modal menu `TrackPopupMenuEx` runs can block
 //! nothing but that thread — never the rendering one. A click's action is
@@ -16,15 +16,13 @@
 //! always owns one — absence of a tray is
 //! `Option<Tray>::None` at the call site, never a flag inside `Tray`.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicIsize;
 use std::sync::atomic::Ordering;
 
-use windows_sys::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Foundation::LPARAM;
@@ -38,12 +36,12 @@ use windows_sys::Win32::UI::Shell::NIF_SHOWTIP;
 use windows_sys::Win32::UI::Shell::NIF_TIP;
 use windows_sys::Win32::UI::Shell::NIM_ADD;
 use windows_sys::Win32::UI::Shell::NIM_DELETE;
+use windows_sys::Win32::UI::Shell::NIM_MODIFY;
 use windows_sys::Win32::UI::Shell::NIM_SETVERSION;
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::Shell::NOTIFYICON_VERSION_4;
 use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
 use windows_sys::Win32::UI::Shell::Shell_NotifyIconW;
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::AppendMenuW;
 use windows_sys::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
 use windows_sys::Win32::UI::WindowsAndMessaging::CreatePopupMenu;
@@ -57,7 +55,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
-use windows_sys::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::LR_DEFAULTCOLOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::MF_STRING;
 use windows_sys::Win32::UI::WindowsAndMessaging::MSG;
@@ -65,8 +63,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterClassW;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD;
@@ -76,11 +74,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDBLCLK;
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONDBLCLK;
-use windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER;
 use windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW;
+use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
+use windows_sys::Win32::UI::WindowsAndMessaging::WS_POPUP;
+
+use crate::notify::shell_open;
+use crate::notify::wide;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayAction {
@@ -88,11 +88,6 @@ pub enum TrayAction {
     Restart,
     Quit,
 }
-
-/// Raw bytes of the bundled icon, included exactly once. The toast
-/// registration writes these to disk.
-#[allow(dead_code)]
-pub static ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 
 /// Bundled `.ico`; the directory inside it names every image and its size.
 static ICON_ICO: &[u8] = include_bytes!("../icons/icon.ico");
@@ -107,11 +102,15 @@ const ICONDIRENTRY_SIZE: usize = 16;
 const TRAY_ICON: i32 = 32;
 
 const TRAY_ID: u32 = 1;
-/// Callback message the shell posts to the message window on tray input.
+/// Callback message the shell posts to the tray window on tray input.
 const WM_TRAY: u32 = WM_APP + 1;
 /// Keyboard activation of the icon; `windows-sys` omits this `shellapi.h`
 /// `NIN_*` value (`WM_USER + 1`), so it is spelled out here.
 const NIN_KEYSELECT: u32 = 1025;
+/// The timer that tries again to add an icon the taskbar did not take, and its
+/// period in milliseconds.
+const RETRY_TIMER: usize = 1;
+const RETRY_PERIOD: u32 = 2_000;
 const MENU_OPEN: i32 = 1001;
 const MENU_RESTART: i32 = 1002;
 const MENU_LICENSES: i32 = 1003;
@@ -134,9 +133,8 @@ pub struct Tray {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Starts the tray thread and waits until its window exists and the icon
-/// is added, so a failure is still reported at startup, where the caller
-/// logs it as before.
+/// Starts the tray thread and waits until its window exists, so a failure is
+/// reported at startup.
 pub fn build() -> eros::Result<Tray> {
     let (ready_tx, ready_rx) = kanal::bounded::<Result<isize, String>>(1);
     let thread = std::thread::Builder::new()
@@ -161,13 +159,11 @@ pub fn build() -> eros::Result<Tray> {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        if !self.hwnd.is_null() {
-            // SAFETY: the posted message carries no pointers; the tray
-            // thread owns the window and tears it (and the icon) down on
-            // `WM_CLOSE`, in its own procedure. A window already gone
-            // makes the post simply fail.
-            unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
-        }
+        // SAFETY: the posted message carries no pointers; the tray
+        // thread owns the window and tears it (and the icon) down on
+        // `WM_CLOSE`, in its own procedure. A window already gone
+        // makes the post simply fail.
+        unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -178,7 +174,7 @@ impl Drop for Tray {
 /// so nothing the shell does on this thread — above all the modal menu —
 /// can stall the rendering one.
 fn run(ready: &kanal::Sender<Result<isize, String>>) {
-    let hwnd = match ensure_window() {
+    let hwnd = match create_window() {
         Ok(hwnd) => hwnd,
         Err(error) => {
             let _ = ready.send(Err(error.to_string()));
@@ -195,18 +191,8 @@ fn run(ready: &kanal::Sender<Result<isize, String>>) {
             return;
         }
     };
-    if let Err(error) = add_icon(hwnd, icon) {
-        // SAFETY: icon created above, on this thread; `add_icon` failed
-        // before the shell took it, so no `NIM_DELETE` is owed.
-        unsafe { DestroyIcon(icon) };
-        // SAFETY: as above.
-        unsafe { DestroyWindow(hwnd) };
-        let _ = ready.send(Err(error.to_string()));
-        return;
-    }
-    if let Ok(mut guard) = icon_state().lock() {
-        *guard = Some(TrayIconState { hwnd, icon });
-    }
+    ICON.set(icon);
+    place_icon(hwnd);
     // Posted to from another thread by `show`, which may not touch a window.
     TRAY_HWND.store(hwnd as isize, Ordering::Release);
     if ready.send(Ok(hwnd as isize)).is_err() {
@@ -225,11 +211,6 @@ fn run(ready: &kanal::Sender<Result<isize, String>>) {
 /// Removes the icon from the tray and destroys its handle. Runs on the
 /// tray thread, which owns both.
 fn remove_icon(hwnd: HWND) {
-    let icon = icon_state()
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take())
-        .map(|state| state.icon);
     let nid: NOTIFYICONDATAW = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -239,11 +220,8 @@ fn remove_icon(hwnd: HWND) {
     // SAFETY: populated with the id from `add_icon`; the shell stops
     // tracking the icon.
     unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
-    if let Some(icon) = icon {
-        // SAFETY: icon created by `load_icon` on this thread and owned
-        // by `icon_state` until this take.
-        unsafe { DestroyIcon(icon) };
-    }
+    // SAFETY: created by `load_icon` on this thread, and `ICON` was its owner.
+    unsafe { DestroyIcon(ICON.replace(core::ptr::null_mut())) };
 }
 
 /// The tray thread's message loop, until `WM_QUIT`.
@@ -330,20 +308,10 @@ pub fn show() {
     unsafe { PostMessageW(hwnd, WM_TRAY, 0, NIN_SELECT as LPARAM) };
 }
 
-struct TrayIconState {
-    hwnd: HWND,
-    icon: HICON,
-}
-
-// SAFETY: the handles are only ever touched on the tray thread that owns
-// them; the mutex never moves them across threads for use.
-unsafe impl Send for TrayIconState {}
-
-/// Live icon for re-adding after Explorer restarts.
-static ICON_STATE: OnceLock<Mutex<Option<TrayIconState>>> = OnceLock::new();
-
-fn icon_state() -> &'static Mutex<Option<TrayIconState>> {
-    ICON_STATE.get_or_init(|| Mutex::new(None))
+thread_local! {
+    /// The icon, on the tray thread: kept to add it again after Explorer
+    /// restarts.
+    static ICON: Cell<HICON> = const { Cell::new(core::ptr::null_mut()) };
 }
 
 /// `TaskbarCreated` broadcast id; the icon is re-added when it arrives.
@@ -356,10 +324,6 @@ fn taskbar_created() -> u32 {
         // only read for the duration of the call.
         unsafe { RegisterWindowMessageW(name.as_ptr()) }
     })
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn write_tip(tip: &mut [u16; 128], text: &str) {
@@ -471,29 +435,38 @@ fn base_nid(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
     nid
 }
 
-/// Adds the icon and opts into version 4 event behavior.
-fn add_icon(hwnd: HWND, icon: HICON) -> eros::Result<()> {
-    let nid = base_nid(hwnd, icon);
+/// Adds the icon and opts into version 4 event behavior. Returns whether the
+/// taskbar has it.
+fn add_icon(hwnd: HWND) -> bool {
+    let mut nid = base_nid(hwnd, ICON.get());
     // SAFETY: `nid` is fully populated with our live window, icon, tooltip,
     // and callback message; the shell only reads it for this call.
-    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
-    if added == 0 {
-        eros::bail!("Shell_NotifyIconW NIM_ADD failed");
+    let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) } != 0;
+    // An add that timed out may still have gone through, and then only a
+    // modify succeeds.
+    // SAFETY: as above.
+    if !added && unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } == 0 {
+        return false;
     }
-    let mut versioned = nid;
-    versioned.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+    nid.Anonymous.uVersion = NOTIFYICON_VERSION_4;
     // SAFETY: same populated struct; the call only reads the id and the
     // version member.
-    unsafe { Shell_NotifyIconW(NIM_SETVERSION, &versioned) };
-    Ok(())
+    unsafe { Shell_NotifyIconW(NIM_SETVERSION, &nid) };
+    true
 }
 
-#[allow(clippy::significant_drop_tightening)]
-fn re_add() {
-    let guard = icon_state().lock();
-    let Ok(guard) = guard else { return };
-    if let Some(state) = guard.as_ref() {
-        let _ = add_icon(state.hwnd, state.icon);
+/// Adds the icon now, or keeps trying while there is no taskbar to take it, as
+/// at sign-in.
+fn place_icon(hwnd: HWND) {
+    if add_icon(hwnd) {
+        // SAFETY: our own window; a timer that is not running is an error this
+        // ignores.
+        unsafe { KillTimer(hwnd, RETRY_TIMER) };
+    } else {
+        tracing::warn!(target: "tray", "the taskbar did not take the icon, retrying");
+        // SAFETY: our own window, and no callback: the timer posts `WM_TIMER`.
+        // Setting it again only restarts it.
+        unsafe { SetTimer(hwnd, RETRY_TIMER, RETRY_PERIOD, None) };
     }
 }
 
@@ -503,26 +476,21 @@ fn show_menu(hwnd: HWND) {
     if menu.is_null() {
         return;
     }
-    let open = wide("Open");
-    let restart = wide("Restart service");
-    let licenses = wide("Third-party licenses");
-    let quit = wide("Quit");
-    // SAFETY: appending a string item to a live menu with a nul-terminated
-    // label that outlives the call.
-    unsafe { AppendMenuW(menu, MF_STRING, MENU_OPEN as usize, open.as_ptr()) };
-    // SAFETY: appending a string item to a live menu with a nul-terminated
-    // label that outlives the call.
-    unsafe { AppendMenuW(menu, MF_STRING, MENU_RESTART as usize, restart.as_ptr()) };
-    // SAFETY: appending a string item to a live menu with a nul-terminated
-    // label that outlives the call.
-    unsafe { AppendMenuW(menu, MF_STRING, MENU_LICENSES as usize, licenses.as_ptr()) };
-    // SAFETY: appending a string item to a live menu with a nul-terminated
-    // label that outlives the call.
-    unsafe { AppendMenuW(menu, MF_STRING, MENU_QUIT as usize, quit.as_ptr()) };
+    for (id, label) in [
+        (MENU_OPEN, "Open"),
+        (MENU_RESTART, "Restart service"),
+        (MENU_LICENSES, "Third-party licenses"),
+        (MENU_QUIT, "Quit"),
+    ] {
+        let label = wide(label);
+        // SAFETY: appending a string item to a live menu with a nul-terminated
+        // label that outlives the call.
+        unsafe { AppendMenuW(menu, MF_STRING, id as usize, label.as_ptr()) };
+    }
     let mut point = POINT { x: 0, y: 0 };
     // SAFETY: reading the cursor position into a struct we own.
     unsafe { GetCursorPos(&mut point) };
-    // SAFETY: our own message window; foreground status lets the menu take
+    // SAFETY: our own window; foreground status lets the menu take
     // input and dismiss.
     unsafe { SetForegroundWindow(hwnd) };
     // SAFETY: modal menu tracking on our window with no clip rect; returns
@@ -571,75 +539,49 @@ fn open_notices() {
         );
         return;
     }
-    let operation = wide("open");
-    let file = wide(&path.to_string_lossy());
-    // SAFETY: both strings are nul-terminated and outlive the call; the shell
-    // resolves `open` itself and needs no owning window.
-    let result = unsafe {
-        ShellExecuteW(
-            core::ptr::null_mut(),
-            operation.as_ptr(),
-            file.as_ptr(),
-            core::ptr::null(),
-            core::ptr::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    // ShellExecute returns a value <= 32 when it fails.
-    if result as isize <= 32 {
-        tracing::warn!(
-            target: "tray",
-            "the shell could not open {}",
-            path.display()
-        );
+    if !shell_open(&path.to_string_lossy()) {
+        tracing::warn!(target: "tray", "the shell could not open {}", path.display());
     }
 }
 
-static CLASS_READY: AtomicBool = AtomicBool::new(false);
-
-/// Registers the message-window class once and creates the hidden window
-/// the shell posts tray input to.
-fn ensure_window() -> eros::Result<HWND> {
+/// Creates the hidden window the shell posts tray input to.
+///
+/// A top-level window, not a message-only one: `TaskbarCreated` is broadcast,
+/// and message-only windows receive no broadcasts.
+fn create_window() -> eros::Result<HWND> {
     // SAFETY: null name queries the current module handle.
     let instance = unsafe { GetModuleHandleW(core::ptr::null()) };
     if instance.is_null() {
         eros::bail!("GetModuleHandleW failed");
     }
-    if !CLASS_READY.load(Ordering::Acquire) {
-        let class = wide("SiphonTray");
-        // SAFETY: zero is valid for every class field left unset; the
-        // procedure and name below are filled in before registering.
-        let mut wc: WNDCLASSW = unsafe { core::mem::zeroed() };
-        wc.lpfnWndProc = Some(wnd_proc);
-        wc.hInstance = instance;
-        wc.lpszClassName = class.as_ptr();
-        // SAFETY: registering the class described above; the name is copied
-        // by the call, so the local stays valid.
-        let atom = unsafe { RegisterClassW(&wc) };
-        if atom == 0 {
-            // SAFETY: reading the calling thread's last error after a failed
-            // registration.
-            let error = unsafe { GetLastError() };
-            if error != ERROR_CLASS_ALREADY_EXISTS {
-                eros::bail!("RegisterClassW failed ({error})");
-            }
-        }
-        CLASS_READY.store(true, Ordering::Release);
-    }
     let class = wide("SiphonTray");
-    // SAFETY: class "SiphonTray" is registered above; a message-only window
-    // needs no styles, geometry, or menu.
+    // SAFETY: zero is valid for every class field left unset; the
+    // procedure and name below are filled in before registering.
+    let mut wc: WNDCLASSW = unsafe { core::mem::zeroed() };
+    wc.lpfnWndProc = Some(wnd_proc);
+    wc.hInstance = instance;
+    wc.lpszClassName = class.as_ptr();
+    // SAFETY: registering the class described above; the name is copied
+    // by the call, so the local stays valid.
+    if unsafe { RegisterClassW(&wc) } == 0 {
+        // SAFETY: reading the calling thread's last error after a failed
+        // registration.
+        let error = unsafe { GetLastError() };
+        eros::bail!("RegisterClassW failed ({error})");
+    }
+    // SAFETY: the class is registered above; a window that is never shown
+    // needs no title, geometry, or menu.
     let hwnd = unsafe {
         CreateWindowExW(
-            0,
+            WS_EX_TOOLWINDOW,
             class.as_ptr(),
             core::ptr::null(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            core::ptr::null_mut(),
             core::ptr::null_mut(),
             instance,
             core::ptr::null(),
@@ -663,7 +605,7 @@ unsafe extern "system" fn wnd_proc(
         // The `Tray` value went away: the window comes down on the thread
         // that owns it, icon first. Destroying it sends `WM_DESTROY`.
         remove_icon(hwnd);
-        // SAFETY: our own window, created by `ensure_window` on this thread.
+        // SAFETY: our own window, created by `create_window` on this thread.
         unsafe { DestroyWindow(hwnd) };
         return 0;
     }
@@ -674,18 +616,17 @@ unsafe extern "system" fn wnd_proc(
     }
     if msg == WM_TRAY {
         // Version 4 carries the icon id in the high word of `lparam`,
-        // so only the low word names the event.
+        // so only the low word names the event. The raw button messages
+        // arrive as well, and acting on both would do everything twice.
         match (lparam as u32) & 0xFFFF {
-            NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                dispatch(TrayAction::Show);
-            }
-            WM_RBUTTONUP | WM_RBUTTONDBLCLK | WM_CONTEXTMENU => show_menu(hwnd),
+            NIN_SELECT | NIN_KEYSELECT => dispatch(TrayAction::Show),
+            WM_CONTEXTMENU => show_menu(hwnd),
             _ => {}
         }
         return 0;
     }
-    if msg == taskbar_created() {
-        re_add();
+    if msg == taskbar_created() || (msg == WM_TIMER && wparam == RETRY_TIMER) {
+        place_icon(hwnd);
         return 0;
     }
     // SAFETY: default handling for every message not processed above.

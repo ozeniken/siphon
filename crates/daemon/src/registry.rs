@@ -1,46 +1,41 @@
-//! The pipeline registry: one runtime per `(login, quality)`, the followed
-//! channels with their record preference, and the watch/record lifecycle.
+//! The pipeline registry: the running pipelines, the followed channels with
+//! their record preference, and the watch/record lifecycle.
 //!
 //! A runtime exists only while it is recording or watched. Recording starts on
-//! `stream-up` (or when record is toggled on), a DESCRIBE attaches the media
-//! engine to an existing recording runtime, and the last viewer of a
-//! non-recording runtime drops it together with the channel entry.
+//! `stream-up` (or when record is toggled on), a lane attaches to a running
+//! pipeline or starts one, and the last consumer to go drops it.
+//!
+//! A runtime serves one broadcast. When its playlist ends it stays for whoever
+//! still needs it (a recorder copying the end from the DVR, a lane that has not
+//! closed), and the next broadcast of that channel gets a runtime of its own.
 //!
 //! The registry is a field of the app loop, so it has no handle on the reactor:
-//! work that has to run after the call returns — an activation, a recording
-//! that finished — goes back to that loop as a [`Job`] through its job queue.
-//! Its state is behind `RefCell` because the loop calls it from `&self`
-//! contexts too (a snapshot, a connection close).
+//! what a task finds out (a resolved channel, a playlist or a recording that
+//! ended) goes back to that loop as a [`Job`] through its job queue. Its state is
+//! behind `RefCell` because the loop calls it from `&self` contexts too (a
+//! snapshot, a connection close).
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
-use std::future::poll_fn;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::task::Poll;
-use std::task::Waker;
+use std::time::Instant;
 
 use compio::buf::IoBuf as _;
 use kanal::AsyncSender;
-use siphon_shared::riffle::ArenaSummary;
 use siphon_shared::riffle::DiskView;
-use siphon_shared::riffle::DownloaderSummary;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::RpcError;
-use siphon_shared::riffle::StreamDetail;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
-use tracing::error;
 use tracing::info;
 use tracing::info_span;
 use tracing::warn;
@@ -48,10 +43,13 @@ use tracing::warn;
 use crate::app::JobDone;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
+use crate::constants::BROADCAST_ENDED_FOR;
 use crate::constants::DVR_SLOTS_MAX;
+use crate::constants::RESOLVE_ATTEMPTS;
+use crate::constants::RESOLVE_RETRY;
 use crate::disk::DiskOptions;
 use crate::disk::DiskOutput;
-use crate::downloader::ToDownloader;
+use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
@@ -60,37 +58,43 @@ use crate::media::lane::Vod;
 use crate::media::wire::Container;
 use crate::media::wire::SegmentSource;
 use crate::metrics::DiskMetrics;
-use crate::metrics::DownloaderMetrics;
 use crate::metrics::StreamMetrics;
 use crate::notify::Notifier;
 use crate::scheduler::ConsumerRegistration;
+use crate::scheduler::Exit;
 use crate::scheduler::LiveSegment;
 use crate::scheduler::StreamScheduler;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
 use crate::spool::Spool;
 use crate::spool::WakeSet;
-/// Why a channel could not be resolved into a pipeline.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ResolveError(u16);
-
-impl ResolveError {
-    const NOT_FOUND: Self = Self(404);
-    const UNAVAILABLE: Self = Self(503);
-
-    const fn status(self) -> u16 {
-        self.0
-    }
-}
-
 use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
-use crate::variant::VariantPlaylistError;
-use crate::variant::best_variant;
 use crate::variant::choose_variant;
+use crate::variant::has_video;
+use crate::variant::mock_dvr_url;
 use crate::variant::resolve_variants;
-use crate::variant::withheld_above;
+use crate::variant::withheld_message;
+
+/// Why a channel could not be resolved into a pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    /// The edge says the channel is not live.
+    Offline,
+    /// The question was not answered (GQL, TLS, usher), so asking again may
+    /// work.
+    Unavailable,
+}
+
+impl ResolveError {
+    fn describe(self, login: &str) -> String {
+        match self {
+            Self::Offline => format!("{login} is offline"),
+            Self::Unavailable => format!("couldn't resolve {login}, try again"),
+        }
+    }
+}
 
 /// Options shared by every stream the registry creates.
 pub struct Options {
@@ -99,13 +103,13 @@ pub struct Options {
     /// token lives here: playback rides the TV access token the app
     /// loop pushes in via `set_playback_auth`, or stays anonymous.
     pub device_id: Option<u128>,
-    pub low_latency: bool,
     /// Recording settings at startup. The live values are on the registry,
     /// because the UI can change them while the daemon runs.
     pub recording: Recording,
     pub notify: Option<Notifier>,
     pub keep_runs: bool,
 }
+
 /// Where complete broadcasts go and whether the second orientation is kept.
 pub struct Recording {
     pub output: Option<PathBuf>,
@@ -113,49 +117,80 @@ pub struct Recording {
     pub dual_format: bool,
 }
 
+/// A recording to start once its channel is resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordRequest {
+    key: StreamKey,
+    /// Asked for this broadcast only. Otherwise it follows from the channel's
+    /// persisted preference, for which an offline channel is the expected state.
+    once: bool,
+    /// How many times this request has been resolved again.
+    attempt: u32,
+}
+
 /// Work the registry hands back to the app loop.
 ///
-/// The registry is owned by [`App`](crate::app::App), so it cannot clone itself
-/// into a task to finish something later. A call that has to resolve a channel
-/// over the network, or react to a recorder ending, queues one of these instead
-/// and the loop performs it on its next pass. It is the same queue the loop's
-/// other background work returns through, never a channel of its own.
-#[derive(Clone, Debug)]
+/// The registry is owned by [`App`](crate::app::App), so a task cannot hold it.
+/// A task that resolves a channel over the network, or watches a playlist or a
+/// recorder to its end, queues one of these instead and the loop performs it on
+/// its next pass. It is the same queue the loop's other background work returns
+/// through, never a channel of its own.
 pub enum Job {
-    /// Start the recording pipeline for a wanted channel, unless it is running.
-    Activate(StreamKey),
-    /// Start a one-shot recording of the broadcast that is live right now.
-    ActivateOnce(StreamKey),
-    /// The disk recorder for this key ended, so its runtime can be released.
-    Finished(StreamKey),
+    /// Start a recording, unless it is running.
+    Record(RecordRequest),
+    /// The channel a recording waits for was resolved.
+    Resolved {
+        request: RecordRequest,
+        resolved: Resolved,
+    },
+    /// The playlist behind this runtime ended, so its broadcast is over.
+    Ended {
+        runtime: u64,
+        channel: u64,
+        broadcast_id: NonZeroU64,
+    },
+    /// A disk recorder ended. The recorder itself is its identity: the runtime
+    /// it belonged to may be recording again, or be gone.
+    Finished(Rc<DiskOutput>),
+}
+
+/// What asking Twitch about a channel found out.
+pub struct Resolved {
+    data: Result<Rc<ChannelData>, ResolveError>,
+    /// The credential it was resolved with. Data learned with another one may
+    /// miss renditions, so it is used but not kept.
+    token: Option<String>,
 }
 
 /// Everything the registry shares between streams.
 pub struct Registry {
     client: Rc<Client>,
     arena: Rc<ArenaSet>,
-    downloaders: AsyncSender<ToDownloader>,
+    downloaders: AsyncSender<FetchRequest>,
     client_id: Option<String>,
     /// The current TV access token for user-bound playback, pushed by
     /// the app loop on enrollment/refresh/logout. `None` is anonymous.
     playback_token: RefCell<Option<String>>,
     /// The stable per-install device id for playback requests.
     playback_device_id: RefCell<Option<u128>>,
-    low_latency: bool,
     notify: Option<Notifier>,
     keep_runs: bool,
     /// The live recording settings: the UI can change them while the daemon
     /// runs, so they are not part of the immutable options.
     recording: RefCell<Recording>,
     bus: Rc<Bus>,
-    downloader_metrics: Rc<DownloaderMetrics>,
     /// Every channel the registry serves: the followed ones from config, plus
     /// any a stream request pulled in on demand.
     channels: RefCell<Vec<Channel>>,
-    /// Live streams, by `(login, quality)`. At most a handful, so the scan is
-    /// cheaper than hashing two strings.
-    streams: RefCell<HashMap<PipelineId, Rc<StreamRuntime>>>,
-    gate: Gate,
+    /// The running pipelines, oldest first. At most a handful, so a scan is
+    /// cheaper than hashing. Two can share a channel and quality while the
+    /// older one finishes a broadcast that ended.
+    streams: RefCell<Vec<Rc<StreamRuntime>>>,
+    /// Recorders that have not ended yet, with the directory each writes to.
+    /// One that was stopped is still here until it has closed its files.
+    writing: RefCell<Vec<Writing>>,
+    /// The next [`StreamRuntime::serial`].
+    next_serial: Cell<u64>,
     /// Where a [`Job`] goes: the app loop's queue, drained every pass.
     jobs: kanal::Sender<Box<JobDone>>,
     /// Test-only: the next pipeline spawned serves its consumers from here
@@ -165,6 +200,13 @@ pub struct Registry {
     /// Test-only: how many consumers that feed currently serves.
     #[cfg(all(test, not(miri)))]
     fixture_consumers: Rc<Cell<usize>>,
+}
+
+/// A recorder at work on `broadcast`'s `variant`, which name its directory.
+struct Writing {
+    broadcast_id: NonZeroU64,
+    variant: Box<str>,
+    disk: Rc<DiskOutput>,
 }
 
 /// A channel row: the followed preference, the identity, and once fetched, the
@@ -182,14 +224,39 @@ struct Channel {
     /// The user stopped this broadcast. Compared against the broadcast id, so a
     /// restream (a new id) is not suppressed.
     stopped: Option<NonZeroU64>,
+    /// The broadcast whose playlist ended last, and when. The edge can go on
+    /// naming it for a while, and it must not be mistaken for a new one.
+    ended: Option<(NonZeroU64, Instant)>,
     /// False for a channel a stream request pulled in, so it can be dropped
     /// when its last pipeline goes away.
     followed: bool,
     data: Option<Rc<ChannelData>>,
 }
 
+impl Channel {
+    fn new(login: &str) -> Self {
+        Self {
+            login: login.to_owned(),
+            id: None,
+            title: None,
+            record: false,
+            stopped: None,
+            ended: None,
+            followed: false,
+            data: None,
+        }
+    }
+
+    /// Whether `broadcast` ended moments ago, whatever the edge still says.
+    fn just_ended(&self, broadcast: NonZeroU64) -> bool {
+        self.ended
+            .is_some_and(|(ended, at)| ended == broadcast && at.elapsed() < BROADCAST_ENDED_FOR)
+    }
+}
+
 /// What one GQL + usher round trip learns about a live channel.
-struct ChannelData {
+#[derive(Debug)]
+pub struct ChannelData {
     id: u64,
     login: String,
     title: String,
@@ -198,10 +265,9 @@ struct ChannelData {
     /// Renditions the master withheld from this request (entitlement,
     /// dual-format filtering, …). Empty unless the master said otherwise.
     unavailable: Vec<Unavailable>,
+    /// Whether the request carried an account's token.
+    authenticated: bool,
 }
-
-/// One pipeline's identity: the channel id and the variant, never the login.
-type PipelineId = siphon_shared::riffle::PipelineId;
 
 /// Where a lane's pipeline is right now, as scalars.
 ///
@@ -218,21 +284,16 @@ pub struct LanePlace {
     pub sequence: u64,
 }
 
-/// Where a seek will actually begin: the daemon's answer, in the wire type it
-/// is sent as.
-///
-/// The daemon is GOP-accurate and the client is precise: a start is the last
-/// keyframe at or before the target, never the target itself, because trimming
-/// back to the target would remove the keyframe the target needs to decode.
-pub type SeekPoint = StreamStarted;
-
 /// One running pipeline.
 pub struct StreamRuntime {
+    /// Tells this runtime from an earlier or later one with the same key.
+    serial: u64,
     key: StreamKey,
-    /// The channel's login: display, logging and the DVR's archive lookup. Not
-    /// identity; `key.channel` is.
-    login: String,
-    title: String,
+    /// The channel and broadcast this pipeline was resolved from. The channel
+    /// row may have moved on to the next broadcast.
+    data: Rc<ChannelData>,
+    /// Set once the playlist ended: nothing new will come out of this pipeline.
+    ended: Cell<bool>,
     dvr: Rc<Dvr>,
     client: Rc<Client>,
     wakes: Rc<WakeSet>,
@@ -247,8 +308,7 @@ pub struct StreamRuntime {
     dvr_spawned: Cell<bool>,
     /// For a lane reading the VOD: its chunk pool and the fetch workers.
     vod_arena: Rc<ArenaSet>,
-    downloaders: AsyncSender<ToDownloader>,
-    broadcast_id: NonZeroU64,
+    downloaders: AsyncSender<FetchRequest>,
     /// `STABLE-VARIANT-ID` of the variant this runtime serves; names its
     /// recording directory.
     variant: Box<str>,
@@ -259,48 +319,34 @@ pub struct StreamRuntime {
 }
 
 /// The consumers of one pipeline. They are one value because removal is one
-/// question: a runtime goes away exactly when both are gone and the channel is
-/// not wanted.
+/// question: a runtime goes away exactly when nobody is left.
 #[derive(Default)]
 struct Consumers {
     /// Lanes attached to this runtime across every connection.
     viewers: u32,
     /// The disk recorder while this pipeline is recording.
     recording: Option<Recorder>,
+    /// A recording was asked for while a stopped recorder was still closing the
+    /// same directory; it starts when that one is done.
+    waiting: bool,
 }
 
 impl Consumers {
     const fn empty(&self) -> bool {
-        self.viewers == 0 && self.recording.is_none()
+        self.viewers == 0 && !self.records()
     }
 
-    const fn viewers(&self) -> u32 {
-        self.viewers
-    }
-
-    const fn is_recording(&self) -> bool {
-        self.recording.is_some()
+    /// Whether this pipeline is recording, or will as soon as it can.
+    const fn records(&self) -> bool {
+        self.recording.is_some() || self.waiting
     }
 
     const fn attach(&mut self) {
         self.viewers = self.viewers.saturating_add(1);
     }
 
-    const fn detach(&mut self) -> u32 {
+    const fn detach(&mut self) {
         self.viewers = self.viewers.saturating_sub(1);
-        self.viewers
-    }
-
-    const fn set_viewers(&mut self, viewers: u32) {
-        self.viewers = viewers;
-    }
-
-    const fn take_recording(&mut self) -> Option<Recorder> {
-        self.recording.take()
-    }
-
-    fn set_recording(&mut self, recorder: Recorder) {
-        self.recording = Some(recorder);
     }
 }
 
@@ -310,8 +356,21 @@ struct Recorder {
 }
 
 impl StreamRuntime {
-    fn is_recording(&self) -> bool {
-        self.consumers.borrow().is_recording()
+    fn records(&self) -> bool {
+        self.consumers.borrow().records()
+    }
+
+    /// The key without the broadcast: a restream keeps it.
+    fn serves(&self, key: &StreamKey) -> bool {
+        self.key.channel == key.channel
+            && self.key.quality == key.quality
+            && key
+                .stream_id
+                .is_none_or(|broadcast| broadcast == self.data.broadcast_id)
+    }
+
+    fn quality_label(&self) -> String {
+        quality_label(&self.key)
     }
 
     /// Everything a media lane needs to read this pipeline: the registration
@@ -345,7 +404,7 @@ impl StreamRuntime {
         self.dvr.stop();
         self.reader_wake.wake();
         self.registration.borrow_mut().take();
-        if let Some(recording) = self.consumers.borrow_mut().take_recording() {
+        if let Some(recording) = self.consumers.borrow_mut().recording.take() {
             recording.disk.stop();
         }
     }
@@ -356,27 +415,31 @@ impl StreamRuntime {
         }
         crate::media::dvr::spawn(
             Rc::clone(&self.client),
-            Some(self.login.clone()),
+            Some(self.data.login.clone()),
             Rc::clone(&self.dvr),
         );
     }
 
     /// [`seek_point`] inside a VOD chunk, which has to be fetched to find the
     /// keyframe: chunks are several GOPs long.
-    async fn vod_seek_point(
-        &self,
-        chunk: DvrChunk,
-        init: Option<&Reader>,
-        target_ms: u64,
-    ) -> Option<SeekPoint> {
+    ///
+    /// The chunk brings its own `EXT-X-MAP`: the live one describes another
+    /// encoder run when the broadcast changed parameters in between.
+    async fn vod_seek_point(&self, chunk: DvrChunk, target_ms: u64) -> Option<StreamStarted> {
+        let init = match &chunk.map {
+            Some(map) => {
+                let bytes = crate::disk::fetch_map(&self.client, map).await.ok()?;
+                Some(Spool::filled(&self.vod_arena, &self.wakes, &bytes).ok()?)
+            }
+            None => None,
+        };
         let (writer, reader) =
             Spool::open_with_cap(&self.vod_arena, &self.wakes, DVR_SLOTS_MAX).ok()?;
-        let fetch = ToDownloader::FetchURL {
+        let fetch = FetchRequest {
             url: chunk.url.into(),
             writer,
             span: debug_span!("vod seek", sequence = chunk.meta.sequence),
             done: None,
-            stats: None,
         };
         self.downloaders.send(fetch).await.ok()?;
         // `seek_point` only reads finished spools, so wait for the last byte.
@@ -385,18 +448,18 @@ impl StreamRuntime {
         let mut arriving = reader.clone();
         while arriving.next_view(&wake).await.is_some() {}
         let segment = LiveSegment {
+            discontinuity: false,
             meta: chunk.meta,
             reader,
         };
-        seek_point(&[segment], init, target_ms, &self.wakes).await
+        seek_point(&[segment], init.as_ref(), target_ms, &self.wakes).await
     }
 
     /// Where this pipeline is right now: the live edge, the retained window's
     /// front, and the newest sequence. Scalars only, under one borrow.
     ///
     /// The retained window is the DVR archive's front when one has been
-    /// discovered, otherwise the live playlist's oldest segment. A watch-only
-    /// runtime does not spawn the DVR, so that half is usually absent.
+    /// discovered, otherwise the live playlist's oldest segment.
     pub(crate) fn place(&self) -> LanePlace {
         let (position_ms, live_start_ms, sequence) = {
             let window = self.live_window.borrow();
@@ -430,28 +493,32 @@ impl StreamRuntime {
     ///
     /// `None` when this pipeline retains nothing to aim at yet, so the caller
     /// answers with the place and no start.
-    pub(crate) async fn seek_point(&self, target_ms: u64) -> Option<SeekPoint> {
+    pub(crate) async fn seek_point(&self, target_ms: u64) -> Option<StreamStarted> {
         // A `RefCell` borrow must not survive an await, so the window is copied
         // out first. A `Segment` is a `Reader`, which pins its slot for the
         // length of the request and nothing longer.
         let window: Vec<LiveSegment> = self.live_window.borrow().clone();
-        let init = self.init.borrow().clone();
         if let Some(live_start) = window.first().map(|segment| segment.meta.start_ms.get())
             && target_ms < live_start
             && let Some(chunk) = self.dvr.chunk_at(target_ms)
             && chunk.meta.start_ms.get() < live_start
         {
-            return self.vod_seek_point(chunk, init.as_ref(), target_ms).await;
+            return self.vod_seek_point(chunk, target_ms).await;
         }
+        let init = self.init.borrow().clone();
         seek_point(&window, init.as_ref(), target_ms, &self.wakes).await
     }
 }
 
 /// Where a seek begins, from the segments a pipeline retains.
 ///
+/// The daemon is GOP-accurate and the client is precise: a start is the last
+/// keyframe at or before the target, never the target itself, because trimming
+/// back to the target would remove the keyframe the target needs to decode.
+///
 /// The newest segment in the window is usually still being written, so only a
 /// closed spool is demuxed: reading an open one would wait for the rest of the
-/// download inside a request handler. The last keyframe before a segment that
+/// download. The last keyframe before a segment that
 /// is still arriving is a GOP-aligned start too, and the client's discard
 /// covers the difference.
 ///
@@ -467,7 +534,7 @@ pub async fn seek_point(
     init: Option<&Reader>,
     target_ms: u64,
     wakes: &Rc<WakeSet>,
-) -> Option<SeekPoint> {
+) -> Option<StreamStarted> {
     let oldest = window.first()?;
     let window_start = oldest.meta.start_ms.get();
     let trimmed = target_ms < window_start;
@@ -534,8 +601,7 @@ impl Registry {
     pub fn new(
         client: Rc<Client>,
         arena: Rc<ArenaSet>,
-        downloaders: AsyncSender<ToDownloader>,
-        downloader_metrics: Rc<DownloaderMetrics>,
+        downloaders: AsyncSender<FetchRequest>,
         options: Options,
         bus: Rc<Bus>,
         jobs: kanal::Sender<Box<JobDone>>,
@@ -543,7 +609,6 @@ impl Registry {
         let Options {
             client_id,
             device_id,
-            low_latency,
             recording,
             notify,
             keep_runs,
@@ -555,15 +620,14 @@ impl Registry {
             client_id,
             playback_token: RefCell::new(None),
             playback_device_id: RefCell::new(device_id),
-            low_latency,
             notify,
             keep_runs,
             recording: RefCell::new(recording),
             bus,
-            downloader_metrics,
             channels: RefCell::new(Vec::new()),
-            streams: RefCell::new(HashMap::new()),
-            gate: Gate::default(),
+            streams: RefCell::new(Vec::new()),
+            writing: RefCell::new(Vec::new()),
+            next_serial: Cell::new(0),
             jobs,
             #[cfg(all(test, not(miri)))]
             fixture: RefCell::new(None),
@@ -576,8 +640,17 @@ impl Registry {
     /// enrolled playback is user-bound under the TV client id, anything
     /// else stays anonymous under the configured web client id. The
     /// legacy web token is never used here.
+    ///
+    /// A change drops what was resolved with the old one: the master lists what
+    /// that account may watch.
     pub fn set_playback_auth(&self, token: Option<String>) {
+        if *self.playback_token.borrow() == token {
+            return;
+        }
         *self.playback_token.borrow_mut() = token;
+        for row in &mut *self.channels.borrow_mut() {
+            row.data = None;
+        }
     }
 
     /// Pushes the stable per-install device id once one exists.
@@ -630,8 +703,10 @@ impl Registry {
     /// Mirrors the persisted follow list onto the channel table. Called at
     /// startup and whenever the UI adds, removes or toggles a channel.
     pub fn sync_channels(&self, channels: &[siphon_shared::riffle::Channel]) {
-        let mut rows = self.channels.borrow_mut();
-        for row in &mut *rows {
+        for channel in channels {
+            self.ensure_row(&channel.login);
+        }
+        for row in &mut *self.channels.borrow_mut() {
             let Some(channel) = channels.iter().find(|c| c.login == row.login) else {
                 row.followed = false;
                 row.record = false;
@@ -646,25 +721,6 @@ impl Registry {
                     .clone()
                     .unwrap_or_else(|| channel.login.clone()),
             );
-        }
-        for channel in channels {
-            if rows.iter().any(|row| row.login == channel.login) {
-                continue;
-            }
-            rows.push(Channel {
-                login: channel.login.clone(),
-                id: Some(channel.id),
-                title: Some(
-                    channel
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| channel.login.clone()),
-                ),
-                record: channel.record,
-                stopped: None,
-                followed: true,
-                data: None,
-            });
         }
     }
 
@@ -692,17 +748,45 @@ impl Registry {
                 variants,
                 broadcast_id,
                 unavailable: Vec::new(),
+                authenticated: false,
             }));
         });
     }
 
-    /// Performs one queued job. The app loop is the only caller: the registry
-    /// cannot reach the reactor on its own, so it asks the loop to.
-    pub async fn apply(&self, job: Job) {
+    /// Seeds a followed channel nothing is known about yet.
+    #[cfg(test)]
+    pub fn seed_unresolved(&self, login: &str, id: u64) {
+        self.ensure_row(login);
+        self.update_row(login, |row| {
+            row.id = Some(id);
+            row.followed = true;
+        });
+    }
+
+    /// The answer to a resolve of a channel that [`Self::seed_channel`] seeded.
+    #[cfg(test)]
+    pub fn seeded(&self, login: &str) -> Resolved {
+        let data = self.channel_row(login).and_then(|row| row.data);
+        Resolved {
+            data: Ok(data.expect("seeded")),
+            token: None,
+        }
+    }
+
+    /// Performs one queued job. The app loop is the only caller.
+    pub fn apply(&self, job: Job) {
         match job {
-            Job::Activate(key) => self.activate(key).await,
-            Job::ActivateOnce(key) => self.activate_once(key).await,
-            Job::Finished(key) => self.finish_stream(&key),
+            Job::Record(request) => self.resolve_and_record(request),
+            Job::Resolved { request, resolved } => {
+                let resolved = self.learn(resolved);
+                self.record_resolved(request, resolved);
+            }
+            Job::Ended {
+                runtime,
+                channel,
+                broadcast_id,
+            } => self.broadcast_ended(runtime, channel, broadcast_id),
+            Job::Finished(disk) => self.recorder_finished(&disk),
         }
     }
 
@@ -731,8 +815,8 @@ impl Registry {
         let recording: Vec<Rc<StreamRuntime>> = self
             .streams
             .borrow()
-            .values()
-            .filter(|runtime| runtime.is_recording() && runtime.key.quality.is_none())
+            .iter()
+            .filter(|runtime| runtime.records() && runtime.key.quality.is_none())
             .cloned()
             .collect();
         for runtime in recording {
@@ -744,22 +828,12 @@ impl Registry {
         }
     }
 
-    /// Get or build the channel row. Followed channels already exist.
-    fn ensure_row(&self, login: &str) -> bool {
+    /// Builds the channel row when there is none. Followed channels have one.
+    fn ensure_row(&self, login: &str) {
         let mut rows = self.channels.borrow_mut();
-        if rows.iter().any(|row| row.login == login) {
-            return true;
+        if !rows.iter().any(|row| row.login == login) {
+            rows.push(Channel::new(login));
         }
-        rows.push(Channel {
-            login: login.to_owned(),
-            id: None,
-            title: None,
-            record: false,
-            stopped: None,
-            followed: false,
-            data: None,
-        });
-        false
     }
 
     fn channel_row(&self, login: &str) -> Option<Channel> {
@@ -781,36 +855,12 @@ impl Registry {
         }
     }
 
-    /// The internal key for a wire key. The wire already carries the channel id.
-    fn stream_id(key: &StreamKey) -> PipelineId {
-        PipelineId::from(key)
-    }
-
-    /// The running pipeline for a wire key.
-    fn runtime(&self, key: &StreamKey) -> Option<Rc<StreamRuntime>> {
-        self.streams.borrow().get(&Self::stream_id(key)).cloned()
-    }
-
-    /// The running pipeline for a wire key, for a lane that has to start a
-    /// producer against it.
-    pub(crate) fn stream(&self, key: &StreamKey) -> Option<Rc<StreamRuntime>> {
-        self.runtime(key)
-    }
-
-    /// Where a seek to `target_ms` begins behind `key`, GOP-aligned.
-    ///
-    /// `None` when the pipeline is gone or has retained nothing to aim at.
-    pub(crate) async fn seek_point(&self, key: &StreamKey, target_ms: u64) -> Option<SeekPoint> {
-        self.runtime(key)?.seek_point(target_ms).await
-    }
-
-    /// The login of the channel with this id, from the channel table.
-    fn login_of(&self, channel: u64) -> Option<String> {
+    fn row_by_id(&self, channel: u64) -> Option<Channel> {
         self.channels
             .borrow()
             .iter()
             .find(|row| row.id == Some(channel))
-            .map(|row| row.login.clone())
+            .cloned()
     }
 
     fn update_row_by_id(&self, channel: u64, f: impl FnOnce(&mut Channel)) {
@@ -824,90 +874,104 @@ impl Registry {
         }
     }
 
-    /// Get or build the fetched half of a channel entry. One GQL fetch per
-    /// login, shared by every quality requested while the channel has streams.
-    ///
-    /// The caller holds this login's gate (every current caller does):
-    /// acquiring it again here deadlocks when the caller's key is the
-    /// quality-less one, because the gate is not reentrant and the guard
-    /// that would release it is the very future parked acquiring it. That
-    /// wedge froze the whole app loop on the first cold resolve for a
-    /// recording or a default-quality lane.
-    async fn channel_data(&self, login: &str) -> Result<Rc<ChannelData>, ResolveError> {
-        self.ensure_row(login);
-        if let Some(data) = self.channel_row(login).and_then(|row| row.data) {
-            return Ok(data);
-        }
-
-        // The daemon owns the login to id mapping: a followed channel arrives
-        // with its id through `sync_channels`. A login it was never told about
-        // is not a channel this registry serves.
-        let Some(row) = self.channel_row(login) else {
-            return Err(ResolveError::NOT_FOUND);
-        };
-        let Some(id) = row.id else {
-            debug!(
-                login,
-                "daemon: login is not followed, refusing to invent a stream"
-            );
-            return Err(ResolveError::NOT_FOUND);
-        };
-        let title = row.title.unwrap_or_else(|| login.to_owned());
-
-        let (client_id, auth_token, device_id) = self.playback_auth();
-        let resolved = resolve_variants(
-            &self.client,
-            Some(client_id.as_str()),
-            auth_token.as_deref(),
-            device_id,
-            login,
-            self.low_latency,
-        )
-        .await;
-        let data = match resolved {
-            Ok((variants, broadcast_id, unavailable)) => Rc::new(ChannelData {
-                id,
-                login: login.to_owned(),
-                title,
-                variants,
-                broadcast_id,
-                unavailable,
-            }),
-            Err(error) => {
-                // Offline is a 404; anything else (GQL, TLS, usher) may be
-                // transient, so tell the client to try again.
-                let status = match &error {
-                    VariantPlaylistError::NoVariants(_) => ResolveError::NOT_FOUND,
-                    _ => ResolveError::UNAVAILABLE,
-                };
-                warn!(%error, login, status = status.status(), "daemon: channel resolution failed");
-                return Err(status);
-            }
-        };
-
-        self.update_row(login, |row| {
-            row.title = Some(data.title.clone());
-            row.data = Some(Rc::clone(&data));
-        });
-        Ok(data)
+    /// The pipeline a wire key means: the newest one when the key does not name
+    /// its broadcast.
+    pub(crate) fn runtime(&self, key: &StreamKey) -> Option<Rc<StreamRuntime>> {
+        self.streams
+            .borrow()
+            .iter()
+            .rfind(|runtime| runtime.serves(key))
+            .cloned()
     }
 
+    /// The pipeline for `key` that a new consumer can join. One whose broadcast
+    /// ended has nothing left to give.
+    fn joinable(&self, key: &StreamKey) -> Option<Rc<StreamRuntime>> {
+        self.runtime(key).filter(|runtime| !runtime.ended.get())
+    }
+
+    fn runtimes_of(&self, login: &str) -> Vec<Rc<StreamRuntime>> {
+        self.streams
+            .borrow()
+            .iter()
+            .filter(|runtime| runtime.data.login == login)
+            .cloned()
+            .collect()
+    }
+
+    /// Asks Twitch what a channel is broadcasting. The future borrows nothing,
+    /// so it can run in its own task.
+    fn resolve(&self, channel: u64, row: &Channel) -> impl Future<Output = Resolved> + use<> {
+        let client = Rc::clone(&self.client);
+        let login = row.login.clone();
+        let title = row.title.clone().unwrap_or_else(|| login.clone());
+        let (client_id, auth_token, device_id) = self.playback_auth();
+        let token = self.playback_token.borrow().clone();
+        async move {
+            let resolved = resolve_variants(
+                &client,
+                Some(client_id.as_str()),
+                auth_token.as_deref(),
+                device_id,
+                &login,
+            )
+            .await;
+            let data = match resolved {
+                Ok((variants, broadcast_id, unavailable)) => Ok(Rc::new(ChannelData {
+                    id: channel,
+                    login,
+                    title,
+                    variants,
+                    broadcast_id,
+                    unavailable,
+                    authenticated: auth_token.is_some(),
+                })),
+                Err(error) if error.is_offline() => {
+                    debug!(%error, login, "daemon: channel is offline");
+                    Err(ResolveError::Offline)
+                }
+                Err(error) => {
+                    warn!(%error, login, "daemon: channel resolution failed");
+                    Err(ResolveError::Unavailable)
+                }
+            };
+            Resolved { data, token }
+        }
+    }
+
+    /// Takes in what a resolve found out.
+    fn learn(&self, resolved: Resolved) -> Result<Rc<ChannelData>, ResolveError> {
+        let Resolved { data, token } = resolved;
+        if let Ok(data) = &data
+            && *self.playback_token.borrow() == token
+        {
+            self.keep_data(data);
+        }
+        data
+    }
+
+    /// Keeps what a resolve learned for the channel's other qualities. A master
+    /// without video is still filling up, so it is asked for again.
+    fn keep_data(&self, data: &Rc<ChannelData>) {
+        if has_video(&data.variants) {
+            self.update_row_by_id(data.id, |row| row.data = Some(Rc::clone(data)));
+        }
+    }
+
+    /// Starts a pipeline with no consumer yet: the caller adds one and publishes
+    /// it.
     fn spawn_runtime(
         &self,
         key: &StreamKey,
-        data: &ChannelData,
+        data: &Rc<ChannelData>,
         variant: &Variant,
-        record: bool,
     ) -> Rc<StreamRuntime> {
+        let serial = self.next_serial.get();
+        self.next_serial.set(serial + 1);
         let key = key.clone().with_stream(data.broadcast_id);
-        let metrics = StreamMetrics::new(
-            key.clone(),
-            Some(variant.id.to_string()),
-            Rc::clone(&self.bus),
-        );
+        let metrics = StreamMetrics::new(Some(variant.id.to_string()));
 
-        let dvr = Dvr::new(mock_dvr_url(variant));
-        dvr.set_live_variant(variant);
+        let dvr = Dvr::new(variant, mock_dvr_url(variant));
 
         let wakes = WakeSet::new();
         let live_window = Rc::new(RefCell::new(Vec::new()));
@@ -940,34 +1004,41 @@ impl Registry {
             login = %data.login,
             channel = key.channel,
             stream_id = key.stream_id,
-            quality = key.quality.as_ref().map_or_else(|| "-".to_owned(), ToString::to_string),
+            quality = quality_label(&key),
         );
+        let ended = Job::Ended {
+            runtime: serial,
+            channel: data.id,
+            broadcast_id: data.broadcast_id,
+        };
+        let jobs = self.jobs.clone();
+        let schedule = async move {
+            if matches!(scheduler.main().await, Exit::Ended) {
+                enqueue(&jobs, ended);
+            }
+        }
+        .instrument(span);
         // A test can serve this pipeline's consumers from fixture segments
         // instead of the playlist, so the media lane is exercised end to end
         // without an HTTP edge.
         #[cfg(all(test, not(miri)))]
-        let fixture = self.fixture.borrow_mut().take();
-        #[cfg(all(test, not(miri)))]
-        let fixture_consumers = Rc::clone(&self.fixture_consumers);
-        #[cfg(all(test, not(miri)))]
-        match fixture {
-            Some(source) => {
-                crate::media::lane::spawn_fixture_feed(
-                    feed_receive,
-                    source,
-                    fixture_consumers,
-                    Rc::clone(&live_window),
-                );
-            }
-            None => compio::runtime::spawn(scheduler.main().instrument(span)).detach(),
+        match self.fixture.borrow_mut().take() {
+            Some(source) => crate::media::lane::spawn_fixture_feed(
+                feed_receive,
+                source,
+                Rc::clone(&self.fixture_consumers),
+                Rc::clone(&live_window),
+            ),
+            None => compio::runtime::spawn(schedule).detach(),
         }
         #[cfg(not(all(test, not(miri))))]
-        compio::runtime::spawn(scheduler.main().instrument(span)).detach();
+        compio::runtime::spawn(schedule).detach();
 
         let runtime = Rc::new(StreamRuntime {
-            key: key.clone(),
-            login: data.login.clone(),
-            title: data.title.clone(),
+            serial,
+            key,
+            data: Rc::clone(data),
+            ended: Cell::new(false),
             dvr,
             client: Rc::clone(&self.client),
             wakes,
@@ -979,28 +1050,23 @@ impl Registry {
             dvr_spawned: Cell::new(false),
             vod_arena: Rc::new(ArenaSet::new()),
             downloaders: self.downloaders.clone(),
-            broadcast_id: data.broadcast_id,
             variant: variant.id.clone(),
             variant_kind: variant.kind.clone(),
             metrics,
         });
 
-        if record {
-            self.start_recording(&runtime);
-        }
-
         info!(
             login = %data.login,
-            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
+            quality = runtime.quality_label(),
             variant = %variant.id,
-            recording = record,
             "daemon: stream started"
         );
+        self.streams.borrow_mut().push(Rc::clone(&runtime));
         runtime
     }
 
     fn start_recording(&self, runtime: &Rc<StreamRuntime>) {
-        if runtime.is_recording() {
+        if runtime.consumers.borrow().recording.is_some() {
             return;
         }
         let Some(output) = self.recording.borrow().output.clone() else {
@@ -1009,15 +1075,24 @@ impl Registry {
             )));
             return;
         };
-        runtime.ensure_dvr();
+        let broadcast_id = runtime.data.broadcast_id;
+        // Two recorders in one directory would write over each other.
+        let busy = self.writing.borrow().iter().any(|writing| {
+            writing.broadcast_id == broadcast_id && writing.variant == runtime.variant
+        });
+        runtime.consumers.borrow_mut().waiting = busy;
+        if busy {
+            return;
+        }
         let Some(registration) = runtime.registration.borrow().clone() else {
             return;
         };
-        let metrics = Rc::new(DiskMetrics::new());
+        runtime.ensure_dvr();
+        let metrics = Rc::new(DiskMetrics::default());
         let disk = Rc::new(crate::disk::spawn_disk_output(
             DiskOptions {
                 output,
-                broadcast_id: runtime.broadcast_id.get(),
+                broadcast_id: broadcast_id.get(),
                 variant: runtime.variant.clone(),
                 keep_runs: self.keep_runs,
                 notifier: self.notify.clone(),
@@ -1032,39 +1107,31 @@ impl Registry {
         ));
 
         let jobs = self.jobs.clone();
-        let key = runtime.key.clone();
         let watcher = Rc::clone(&disk);
         compio::runtime::spawn(async move {
-            if let Some(error) = watcher.wait().await {
-                error!(%error, "daemon: fatal disk output error");
-                std::process::exit(1);
-            }
-            enqueue(&jobs, Job::Finished(key));
+            // The recorder reported its own error; the daemon has others to run.
+            let _ = watcher.wait().await;
+            enqueue(&jobs, Job::Finished(watcher));
         })
         .detach();
 
-        runtime
-            .consumers
-            .borrow_mut()
-            .set_recording(Recorder { disk, metrics });
+        self.writing.borrow_mut().push(Writing {
+            broadcast_id,
+            variant: runtime.variant.clone(),
+            disk: Rc::clone(&disk),
+        });
+        runtime.consumers.borrow_mut().recording = Some(Recorder { disk, metrics });
         info!(
-            login = %runtime.login,
-            quality = runtime.key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
+            login = %runtime.data.login,
+            quality = runtime.quality_label(),
             "daemon: recording started"
         );
         self.bus.log_channel(
             LogLevel::Info,
             "recording",
-            format!(
-                "recording started ({})",
-                runtime
-                    .key
-                    .quality
-                    .as_ref()
-                    .map_or_else(|| "best".to_owned(), ToString::to_string)
-            ),
-            Some(runtime.login.clone()),
-            Some(runtime.broadcast_id),
+            format!("recording started ({})", runtime.quality_label()),
+            Some(runtime.data.login.clone()),
+            Some(broadcast_id),
         );
         self.publish_pipeline(runtime);
         self.maybe_record_second_orientation(runtime);
@@ -1082,53 +1149,44 @@ impl Registry {
         if !self.recording.borrow().dual_format || runtime.key.quality.is_some() {
             return;
         }
-        let Some(other_kind) = other_orientation(&runtime.variant_kind) else {
+        let Some(other) = other_orientation(&runtime.variant_kind) else {
             return;
         };
-        let Some((portrait, variant)) = self.orientation_variant(&runtime.login, &other_kind)
-        else {
+        let data = &runtime.data;
+        let Some(variant) = data.variants.iter().find(|variant| variant.kind == other) else {
             return;
         };
-        let Some(data) = self.channel_row(&runtime.login).and_then(|row| row.data) else {
-            return;
-        };
-        let id = PipelineId::new(data.id, Some(&QualityRef::exact(portrait.as_str())));
-        if let Some(existing) = self.streams.borrow().get(&id).cloned() {
-            // Already serving that quality for a viewer; record it as well.
-            self.start_recording(&existing);
-            return;
-        }
-        let key = StreamKey::new(data.id, Some(QualityRef::exact(&portrait)));
-        let sibling = self.spawn_runtime(&key, &data, &variant, true);
-        self.streams.borrow_mut().insert(id, Rc::clone(&sibling));
-        self.publish_pipeline(&sibling);
-        info!(
-            login = %runtime.login,
-            quality = %key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
-            "daemon: second orientation started"
-        );
-    }
-
-    /// The variant id and definition of `kind`, when this broadcast carries it.
-    fn orientation_variant(&self, login: &str, kind: &VariantKind) -> Option<(String, Variant)> {
-        let data = self.channel_row(login)?.data?;
-        data.variants
-            .iter()
-            .find(|variant| &variant.kind == kind)
-            .map(|variant| (variant.id.to_string(), variant.clone()))
+        let key = sibling_key(runtime, variant);
+        // It may be serving that quality for a viewer already.
+        let sibling = self.joinable(&key).unwrap_or_else(|| {
+            info!(
+                login = %data.login,
+                quality = quality_label(&key),
+                "daemon: second orientation started"
+            );
+            self.spawn_runtime(&key, data, variant)
+        });
+        self.start_recording(&sibling);
     }
 
     fn stop_recording(&self, runtime: &Rc<StreamRuntime>) {
-        let Some(recording) = runtime.consumers.borrow_mut().take_recording() else {
-            return;
+        let recording = {
+            let mut consumers = runtime.consumers.borrow_mut();
+            if !consumers.records() {
+                return;
+            }
+            consumers.waiting = false;
+            consumers.recording.take()
         };
-        recording.disk.stop();
+        if let Some(recording) = recording {
+            recording.disk.stop();
+        }
         self.bus.log_channel(
             LogLevel::Info,
             "recording",
             "recording stopped",
-            Some(runtime.login.clone()),
-            Some(runtime.broadcast_id),
+            Some(runtime.data.login.clone()),
+            Some(runtime.data.broadcast_id),
         );
         self.publish_pipeline(runtime);
         self.stop_second_orientation(runtime);
@@ -1140,20 +1198,18 @@ impl Registry {
         if runtime.key.quality.is_some() {
             return;
         }
-        let Some(other_kind) = other_orientation(&runtime.variant_kind) else {
+        let Some(other) = other_orientation(&runtime.variant_kind) else {
             return;
         };
-        let Some((portrait, _)) = self.orientation_variant(&runtime.login, &other_kind) else {
-            return;
-        };
-        let key = StreamKey::new(runtime.key.channel, Some(QualityRef::exact(&portrait)));
-        if let Some(sibling) = self.runtime(&key) {
+        let sibling = runtime
+            .data
+            .variants
+            .iter()
+            .find(|variant| variant.kind == other)
+            .and_then(|variant| self.runtime(&sibling_key(runtime, variant)));
+        if let Some(sibling) = sibling {
             self.stop_recording(&sibling);
-            // The primary recording is the only owner of that quality, but a
-            // lane watching it directly keeps its pipeline alive.
-            if sibling.consumers.borrow().viewers() == 0 {
-                self.remove_runtime(&key);
-            }
+            self.release_if_unused(&sibling);
         }
     }
 
@@ -1180,236 +1236,256 @@ impl Registry {
         if !self.wanted(login) {
             return;
         }
-        if let Some(runtime) = self
-            .streams
-            .borrow()
-            .values()
-            .find(|runtime| runtime.login == login && runtime.key.quality.is_none())
-            .cloned()
-        {
-            self.start_recording(&runtime);
-            return;
-        }
-        let Some(channel) = self.channel_row(login).and_then(|row| row.id) else {
+        let Some(row) = self.channel_row(login) else {
             return;
         };
-        // Resolving the channel is a GQL + usher round trip, so the loop starts
-        // it rather than this call.
-        enqueue(&self.jobs, Job::Activate(StreamKey::new(channel, None)));
+        let Some(channel) = row.id else {
+            return;
+        };
+        let key = StreamKey::new(channel, None);
+        if let Some(runtime) = self.joinable(&key) {
+            if row.stopped != Some(runtime.data.broadcast_id) {
+                self.record(&runtime);
+            }
+            return;
+        }
+        self.resolve_and_record(RecordRequest {
+            key,
+            once: false,
+            attempt: 0,
+        });
     }
 
     /// Record the broadcast that is live right now, without persisting
-    /// anything. An offline channel is a `NotFound`.
+    /// anything.
     pub fn record_once(&self, key: StreamKey) {
-        if let Some(runtime) = self.runtime(&key) {
-            self.start_recording(&runtime);
-            return;
-        }
-        enqueue(&self.jobs, Job::ActivateOnce(key));
+        self.resolve_and_record(RecordRequest {
+            key,
+            once: true,
+            attempt: 0,
+        });
     }
 
-    /// Say, where a recording is about to settle for less than the top
-    /// rendition the master withheld, that the cap is entitlement rather
-    /// than choice: a bus log line for the UI's log tab, plus the webhook
-    /// notifier when one is configured. The master parse already warns in
-    /// the daemon log; this is the version a person recording source
-    /// quality needs to see while it can still change (log in).
-    fn note_withheld(&self, login: &str, data: &ChannelData, variant: &Variant) {
-        let withheld = withheld_above(&data.unavailable, variant);
-        if withheld.is_empty() {
+    /// Records a pipeline somebody asked to record, and says so when that settles
+    /// for less than the master has: a line in the UI's log, plus the webhook
+    /// when one is configured. That is while it can still change, by logging in.
+    fn record(&self, runtime: &Rc<StreamRuntime>) {
+        if runtime.records() {
             return;
         }
-        let listed = withheld
+        let data = &runtime.data;
+        let recorded = data
+            .variants
             .iter()
-            .map(|entry| {
-                format!(
-                    "{} ({} [{}])",
-                    entry.id,
-                    entry.resolution_label(),
-                    entry.reasons
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let message = format!(
-            "{login}: recording {} but the master withheld {listed}; \
-             anonymous playback is capped — log in with the TV credential for full quality",
-            variant.id
-        );
-        self.bus.log_channel(
-            LogLevel::Error,
-            "variant",
-            message.clone(),
-            Some(login.to_owned()),
-            Some(data.broadcast_id),
-        );
-        if let Some(notify) = &self.notify {
-            notify.notify(message);
+            .find(|variant| variant.id == runtime.variant);
+        if let Some(message) = recorded.and_then(|variant| {
+            withheld_message(&data.login, &data.unavailable, variant, data.authenticated)
+        }) {
+            self.bus.log_channel(
+                LogLevel::Error,
+                "variant",
+                message.clone(),
+                Some(data.login.clone()),
+                Some(data.broadcast_id),
+            );
+            if let Some(notify) = &self.notify {
+                notify.notify(message);
+            }
+        }
+        self.start_recording(runtime);
+    }
+
+    /// Starts a recording now when the channel is known, or once a task has
+    /// resolved it: that is a GQL and usher round trip the loop must not wait
+    /// for.
+    fn resolve_and_record(&self, request: RecordRequest) {
+        let channel = request.key.channel;
+        let Some(row) = self.row_by_id(channel) else {
+            return;
+        };
+        if !request.once && !row.record {
+            return;
+        }
+        if let Some(runtime) = self.joinable(&request.key) {
+            self.record_runtime(&request, &row, &runtime);
+            return;
+        }
+        if let Some(data) = &row.data {
+            self.record_resolved(request, Ok(Rc::clone(data)));
+            return;
+        }
+        let resolve = self.resolve(channel, &row);
+        let jobs = self.jobs.clone();
+        compio::runtime::spawn(async move {
+            let resolved = resolve.await;
+            enqueue(&jobs, Job::Resolved { request, resolved });
+        })
+        .detach();
+    }
+
+    fn record_runtime(&self, request: &RecordRequest, row: &Channel, runtime: &Rc<StreamRuntime>) {
+        if request.once || row.stopped != Some(runtime.data.broadcast_id) {
+            self.record(runtime);
         }
     }
 
-    async fn activate(&self, key: StreamKey) {
-        let Some(login) = self.login_of(key.channel) else {
+    /// The second half of [`Self::resolve_and_record`]. The preference, the row
+    /// and the pipelines may all have changed while the channel was resolved.
+    fn record_resolved(
+        &self,
+        request: RecordRequest,
+        resolved: Result<Rc<ChannelData>, ResolveError>,
+    ) {
+        let Some(row) = self.row_by_id(request.key.channel) else {
             return;
         };
-        let _guard = self
-            .gate
-            .acquire(gate_key(&login, key.quality.as_ref()))
-            .await;
-        if !self.wanted(&login) {
+        if !request.once && !row.record {
             return;
         }
-        // `record` is persisted intent, not a request to record the broadcast
-        // that is live right now: an offline channel is the expected state
-        // the toggle sits in until Hermes reports stream-up (or the baseline
-        // finds it live) and calls `monitor_live` again. Only a resolve that
-        // failed for another reason is worth surfacing.
-        let data = match self.channel_data(&login).await {
-            Ok(data) => data,
-            Err(ResolveError::NOT_FOUND) => return,
-            Err(_) => {
-                self.bus.publish(Update::Error(Some(format!(
-                    "recording {login}: couldn't resolve channel"
-                ))));
-                return;
-            }
-        };
-        let id = PipelineId::new(data.id, key.quality.as_ref());
-        if self.streams.borrow().contains_key(&id) {
-            return;
-        }
-        if self
-            .channel_row(&login)
-            .is_some_and(|row| row.stopped == Some(data.broadcast_id))
-        {
-            return;
-        }
-        let Some(variant) = best_variant(&data.variants) else {
+        let fail = |message: String| {
             self.bus.publish(Update::Error(Some(format!(
-                "recording {login}: no variant"
+                "recording {}: {message}",
+                row.login
             ))));
-            return;
         };
-        self.note_withheld(&login, &data, variant);
-        let runtime = self.spawn_runtime(&key, &data, variant, true);
-        self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
-        self.publish_pipeline(&runtime);
+        let data = match resolved {
+            Ok(data) => data,
+            // The preference waits for the next stream-up; only a one-shot
+            // request fails because nothing is live.
+            Err(ResolveError::Offline) if !request.once => return,
+            Err(error) => return fail(error.describe(&row.login)),
+        };
+        if let Some(runtime) = self.joinable(&request.key) {
+            self.record_runtime(&request, &row, &runtime);
+            return;
+        }
+        if !request.once && row.stopped == Some(data.broadcast_id) {
+            return;
+        }
+        // Around a restream the edge still names the broadcast that ended, and
+        // the first master of a new one can have only its audio.
+        let over = row.just_ended(data.broadcast_id);
+        if (over || !has_video(&data.variants)) && request.attempt < RESOLVE_ATTEMPTS {
+            self.retry(request);
+            return;
+        }
+        if over {
+            if request.once {
+                fail(ResolveError::Offline.describe(&row.login));
+            }
+            return;
+        }
+        if !self.can_record() {
+            return fail("no output directory is set".to_owned());
+        }
+        let Some(variant) = choose_variant(&data.variants, request.key.quality.as_ref()) else {
+            return fail(format!("no {} variant", quality_label(&request.key)));
+        };
+        let runtime = self.spawn_runtime(&request.key, &data, variant);
+        self.record(&runtime);
     }
 
-    async fn activate_once(&self, key: StreamKey) {
-        let Some(login) = self.login_of(key.channel) else {
-            return;
-        };
-        let _guard = self
-            .gate
-            .acquire(gate_key(&login, key.quality.as_ref()))
-            .await;
-        // A one-shot recording of the broadcast live right now: offline is a
-        // failure of this request, unlike the persisted `record` intent.
-        let data = match self.channel_data(&login).await {
-            Ok(data) => data,
-            Err(error) => {
-                let message = if error == ResolveError::NOT_FOUND {
-                    format!("recording {login}: channel is offline")
-                } else {
-                    format!("recording {login}: couldn't resolve channel")
-                };
-                self.bus.publish(Update::Error(Some(message)));
-                return;
-            }
-        };
-        let id = PipelineId::new(data.id, key.quality.as_ref());
-        if let Some(runtime) = self.streams.borrow().get(&id).cloned() {
-            self.start_recording(&runtime);
-            return;
-        }
-        let Some(variant) = choose_variant(&data.variants, key.quality.as_ref()) else {
-            self.bus.publish(Update::Error(Some(format!(
-                "recording {login}: no such variant"
-            ))));
-            return;
-        };
-        self.note_withheld(&login, &data, variant);
-        let runtime = self.spawn_runtime(&key, &data, variant, true);
-        self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
-        self.publish_pipeline(&runtime);
+    fn retry(&self, mut request: RecordRequest) {
+        request.attempt += 1;
+        let jobs = self.jobs.clone();
+        compio::runtime::spawn(async move {
+            compio::time::sleep(RESOLVE_RETRY).await;
+            enqueue(&jobs, Job::Record(request));
+        })
+        .detach();
     }
 
     /// Attaches one lane as a consumer of `key`'s pipeline, spawning it when it
-    /// is not running.
+    /// is not running. [`Self::detach`] releases the claim.
     ///
-    /// This is the consumer the old DESCRIBE used to be: a lane keeps a
-    /// watch-only runtime alive, and [`Self::detach`] releases it. A key that is
-    /// already attached takes a second claim rather than spawning a second
-    /// pipeline; the lane set itself is per connection and the app only calls
-    /// this for a lane it does not already hold.
-    pub async fn attach(&self, key: &StreamKey) -> Result<Rc<StreamRuntime>, RpcError> {
-        if let Some(runtime) = self.runtime(key) {
+    /// A pipeline that is already running takes another claim; the lane set
+    /// itself is per connection and the app only calls this for a lane it does
+    /// not already hold.
+    ///
+    /// `None` when Twitch has to be asked about the channel first. That is a GQL
+    /// and usher round trip the loop must not wait for: the app runs
+    /// [`Self::resolve_channel`] in a task and gives the answer to
+    /// [`Self::attach_resolved`].
+    pub fn attach(&self, key: &StreamKey) -> Result<Option<Rc<StreamRuntime>>, RpcError> {
+        if let Some(runtime) = self.joinable(key) {
+            runtime.consumers.borrow_mut().attach();
+            return Ok(Some(runtime));
+        }
+        let row = self.row_by_id(key.channel).ok_or(RpcError::NotFound)?;
+        row.data
+            .as_ref()
+            .map(|data| self.attach_new(key, &row, data))
+            .transpose()
+    }
+
+    /// Asks Twitch about `channel`, for a lane. `None` when there is no such
+    /// channel.
+    pub fn resolve_channel(&self, channel: u64) -> Option<impl Future<Output = Resolved> + use<>> {
+        self.row_by_id(channel)
+            .map(|row| self.resolve(channel, &row))
+    }
+
+    /// The second half of [`Self::attach`]. The channel may be gone by now, or
+    /// something else may have started the pipeline.
+    pub fn attach_resolved(
+        &self,
+        key: &StreamKey,
+        resolved: Resolved,
+    ) -> Result<Rc<StreamRuntime>, RpcError> {
+        let data = self.learn(resolved);
+        if let Some(runtime) = self.joinable(key) {
             runtime.consumers.borrow_mut().attach();
             return Ok(runtime);
         }
-        let Some(login) = self.login_of(key.channel) else {
-            return Err(RpcError::NotFound);
-        };
-        let _guard = self
-            .gate
-            .acquire(gate_key(&login, key.quality.as_ref()))
-            .await;
-        if let Some(runtime) = self.runtime(key) {
-            runtime.consumers.borrow_mut().attach();
-            return Ok(runtime);
+        let row = self.row_by_id(key.channel).ok_or(RpcError::NotFound)?;
+        let data = data.map_err(|error| RpcError::Failed(error.describe(&row.login)))?;
+        self.attach_new(key, &row, &data)
+    }
+
+    fn attach_new(
+        &self,
+        key: &StreamKey,
+        row: &Channel,
+        data: &Rc<ChannelData>,
+    ) -> Result<Rc<StreamRuntime>, RpcError> {
+        let login = &row.login;
+        if row.just_ended(data.broadcast_id) {
+            return Err(RpcError::Failed(ResolveError::Offline.describe(login)));
         }
-        // Offline is the channel's answer, not an unknown one: `login_of`
-        // already established that this channel exists.
-        let data = self
-            .channel_data(&login)
-            .await
-            .map_err(|_| RpcError::Failed(format!("{login} is offline")))?;
         let Some(variant) = choose_variant(&data.variants, key.quality.as_ref()) else {
             return Err(RpcError::BadRequest(format!(
                 "{login} has no {} variant",
-                key.quality
-                    .as_ref()
-                    .map_or_else(|| "default".to_owned(), ToString::to_string)
+                quality_label(key)
             )));
         };
-        let id = PipelineId::new(data.id, key.quality.as_ref());
-        let runtime = self.spawn_runtime(key, &data, variant, false);
-        runtime.consumers.borrow_mut().set_viewers(1);
-        self.streams.borrow_mut().insert(id, Rc::clone(&runtime));
+        let runtime = self.spawn_runtime(key, data, variant);
+        runtime.consumers.borrow_mut().attach();
         self.publish_pipeline(&runtime);
         info!(
-            login = %runtime.login,
-            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
+            login,
+            quality = runtime.quality_label(),
             "daemon: lane attached"
         );
         Ok(runtime)
     }
 
-    /// Releases one lane's claim on its pipeline.
+    /// Releases one lane's claim on its pipeline, which goes away with its last
+    /// consumer. A pipeline that is already gone is not an error.
     ///
-    /// The runtime goes away when this was the last lane, nothing is recording
-    /// and the channel's record preference is off — the same condition the old
-    /// `release_stream` used. A runtime that is already gone (stopped, or the
-    /// broadcast ended) is not an error.
+    /// A lane's key does not name the broadcast. The oldest watched pipeline is
+    /// the one to release: a client leaves the broadcast that ended before it
+    /// opens the next.
     pub fn detach(&self, key: &StreamKey) {
-        let Some(runtime) = self.runtime(key) else {
-            return;
-        };
-        let released = {
-            let mut consumers = runtime.consumers.borrow_mut();
-            consumers.detach();
-            consumers.empty()
-        };
-        if !released || self.wanted(&runtime.login) {
-            return;
+        let runtime = self
+            .streams
+            .borrow()
+            .iter()
+            .find(|runtime| runtime.serves(key) && runtime.consumers.borrow().viewers > 0)
+            .cloned();
+        if let Some(runtime) = runtime {
+            runtime.consumers.borrow_mut().detach();
+            self.release_if_unused(&runtime);
         }
-        info!(
-            login = %runtime.login,
-            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
-            "daemon: lane detached, stream stopped"
-        );
-        self.remove_runtime(&runtime.key);
     }
 
     /// Where the pipeline behind `key` is right now, if it is running.
@@ -1426,47 +1502,21 @@ impl Registry {
 
     /// Recording was turned off for a channel: stop the disk, keep viewers.
     pub fn monitor_clear(&self, login: &str) {
-        let entries: Vec<(PipelineId, Rc<StreamRuntime>)> = self
-            .streams
-            .borrow()
-            .iter()
-            .filter(|(_, runtime)| runtime.login == login)
-            .map(|(id, runtime)| (id.clone(), Rc::clone(runtime)))
-            .collect();
-        for (id, runtime) in entries {
+        for runtime in self.runtimes_of(login) {
             self.stop_recording(&runtime);
             // The recording is what a monitor owns; a lane is another consumer
             // and keeps the runtime until it detaches.
-            if !runtime.consumers.borrow().empty() {
-                continue;
-            }
-            self.remove_runtime_id(&id, &runtime.key);
+            self.release_if_unused(&runtime);
         }
     }
 
     /// Hermes `stream-down`. Recording runtimes stop through the scheduler's
-    /// `ENDLIST` so the tail is not cut; watch-only runtimes stay for their
-    /// viewers. The stop latch is per broadcast, so it is cleared here.
+    /// `ENDLIST` so the tail is not cut; watched ones stay for their viewers.
     pub fn stream_down(&self, login: &str) {
-        self.update_row(login, |row| {
-            row.stopped = None;
-            // The broadcast is over; the variants and broadcast id are stale.
-            row.data = None;
-        });
-        let entries: Vec<(PipelineId, Rc<StreamRuntime>)> = self
-            .streams
-            .borrow()
-            .iter()
-            .filter(|(_, runtime)| runtime.login == login)
-            .map(|(id, runtime)| (id.clone(), Rc::clone(runtime)))
-            .collect();
-        for (id, runtime) in entries {
-            // A recording is stopped through the scheduler's ENDLIST, and a
-            // lane is the client's cue to close; either keeps the runtime.
-            if !runtime.consumers.borrow().empty() {
-                continue;
-            }
-            self.remove_runtime_id(&id, &runtime.key);
+        // The broadcast is over; its variants and id are stale.
+        self.update_row(login, |row| row.data = None);
+        for runtime in self.runtimes_of(login) {
+            self.release_if_unused(&runtime);
         }
     }
 
@@ -1475,118 +1525,130 @@ impl Registry {
     /// lanes [`LaneState::Starved`](siphon_shared::riffle::LaneState::Starved)
     /// until they close.
     pub fn stop_pipeline(&self, key: &StreamKey, force: bool) {
-        let runtime = self.runtime(key);
-        if let Some(runtime) = &runtime {
-            let stopped = Some(runtime.broadcast_id);
-            self.update_row_by_id(key.channel, |row| row.stopped = stopped);
-        }
-        let Some(runtime) = runtime else {
-            return;
-        };
-        self.stop_recording(&runtime);
-        if !force && runtime.consumers.borrow().viewers() > 0 {
-            // A lane is watching: `force` is what disconnects viewers, so
-            // without it the pipeline outlives its recording.
-            return;
-        }
-        self.remove_runtime(key);
-    }
-
-    pub fn restart_pipeline(&self, key: &StreamKey) {
-        self.update_row_by_id(key.channel, |row| row.stopped = None);
-        self.remove_runtime(key);
-        let wanted = self
-            .login_of(key.channel)
-            .is_some_and(|login| self.wanted(&login));
-        if wanted {
-            enqueue(&self.jobs, Job::Activate(key.clone()));
-        }
-    }
-
-    pub const fn disconnect_viewers(&self, key: &StreamKey) {
-        // Nothing can be watching until the Riffle media path exists, so there
-        // is no viewer to disconnect. The intent stays accepted rather than
-        // erroring on a surface the UI still offers.
-        let _ = (self, key);
-    }
-
-    /// The disk recorder for `key` finished. Release the stream when nobody is
-    /// watching it any more.
-    fn finish_stream(&self, key: &StreamKey) {
         let Some(runtime) = self.runtime(key) else {
             return;
         };
-        runtime.consumers.borrow_mut().take_recording();
-        let (released, viewers) = {
-            let consumers = runtime.consumers.borrow();
-            (consumers.empty(), consumers.viewers())
-        };
-        info!(
-            login = %runtime.login,
-            quality = key.quality.as_ref().map_or_else(|| "<first>".to_owned(), ToString::to_string),
-            viewers,
-            "daemon: recording finished"
-        );
-        // The recording was one consumer; a lane is another.
-        if !released {
-            self.publish_pipeline(&runtime);
-            return;
+        let stopped = Some(runtime.data.broadcast_id);
+        self.update_row_by_id(key.channel, |row| row.stopped = stopped);
+        self.stop_recording(&runtime);
+        if force {
+            self.remove_runtime(&runtime);
+        } else {
+            self.release_if_unused(&runtime);
         }
-        self.remove_runtime(key);
     }
 
-    fn remove_runtime(&self, key: &StreamKey) {
-        let id = Self::stream_id(key);
-        self.remove_runtime_id(&id, key);
-    }
-
-    fn remove_runtime_id(&self, id: &PipelineId, key: &StreamKey) {
-        let removed = self.streams.borrow_mut().remove(id);
-        let Some(runtime) = removed else {
-            return;
-        };
-        let login = runtime.login.clone();
-        runtime.stop();
-        // Publish the runtime's own key, not the caller's: a caller may hold an
-        // unresolved one (stream id 0), and the UI keys its rows on what the
-        // snapshot gave it.
-        let _ = key;
-        self.publish_removed(&runtime.key);
-        self.prune_channel(&login);
-    }
-
-    fn prune_channel(&self, login: &str) {
-        if self
+    /// A playlist ended. The runtime stays while its recorder copies the end of
+    /// the broadcast from the DVR, but the channel can go live again meanwhile.
+    fn broadcast_ended(&self, serial: u64, channel: u64, broadcast_id: NonZeroU64) {
+        self.update_row_by_id(channel, |row| {
+            row.ended = Some((broadcast_id, Instant::now()));
+            if row
+                .data
+                .as_ref()
+                .is_some_and(|data| data.broadcast_id == broadcast_id)
+            {
+                row.data = None;
+            }
+        });
+        let runtime = self
             .streams
             .borrow()
-            .values()
-            .any(|runtime| runtime.login == login)
-        {
+            .iter()
+            .find(|runtime| runtime.serial == serial)
+            .cloned();
+        if let Some(runtime) = runtime {
+            runtime.ended.set(true);
+            runtime.registration.borrow_mut().take();
+            self.release_if_unused(&runtime);
+        }
+        // The next broadcast may have been announced while this one was still
+        // recording, when there was nothing to start.
+        self.resolve_and_record(RecordRequest {
+            key: StreamKey::new(channel, None),
+            once: false,
+            attempt: 0,
+        });
+    }
+
+    /// A recorder closed its files. Release its pipeline when nobody is watching
+    /// it, and start the recording that waited for this directory.
+    fn recorder_finished(&self, disk: &Rc<DiskOutput>) {
+        self.writing
+            .borrow_mut()
+            .retain(|writing| !Rc::ptr_eq(&writing.disk, disk));
+        let streams = self.streams.borrow().clone();
+        for runtime in &streams {
+            let mut consumers = runtime.consumers.borrow_mut();
+            if consumers.waiting {
+                drop(consumers);
+                self.start_recording(runtime);
+                self.release_if_unused(runtime);
+            } else if consumers
+                .recording
+                .take_if(|recording| Rc::ptr_eq(&recording.disk, disk))
+                .is_some()
+            {
+                drop(consumers);
+                info!(
+                    login = %runtime.data.login,
+                    quality = runtime.quality_label(),
+                    "daemon: recording finished"
+                );
+                self.publish_pipeline(runtime);
+                self.release_if_unused(runtime);
+            }
+        }
+    }
+
+    fn release_if_unused(&self, runtime: &Rc<StreamRuntime>) {
+        if runtime.consumers.borrow().empty() {
+            self.remove_runtime(runtime);
+        }
+    }
+
+    fn remove_runtime(&self, runtime: &Rc<StreamRuntime>) {
+        let removed = {
+            let mut streams = self.streams.borrow_mut();
+            let before = streams.len();
+            streams.retain(|other| other.serial != runtime.serial);
+            streams.len() < before
+        };
+        if !removed {
             return;
         }
-        let mut rows = self.channels.borrow_mut();
-        let followed = rows.iter().any(|row| row.login == login && row.followed);
-        if followed {
-            // Keep the row, its preference and the fetched data: another
-            // quality of the same broadcast may still need it.
+        runtime.stop();
+        info!(
+            login = %runtime.data.login,
+            quality = runtime.quality_label(),
+            "daemon: stream stopped"
+        );
+        self.bus
+            .publish(Update::PipelineRemove(runtime.key.clone()));
+        self.prune_channel(&runtime.data.login);
+    }
+
+    /// The channel's last pipeline is gone. What it was broadcasting may change
+    /// from here on without anyone telling the registry, so it is asked again
+    /// next time; a channel nobody follows goes altogether.
+    fn prune_channel(&self, login: &str) {
+        if !self.runtimes_of(login).is_empty() {
             return;
         }
-        if rows.iter().any(|row| row.login == login) {
-            rows.retain(|row| row.login != login);
-            debug!(login, "daemon: channel entry dropped");
-        }
+        self.channels.borrow_mut().retain_mut(|row| {
+            if row.login == login {
+                row.data = None;
+            }
+            row.followed || row.login != login
+        });
     }
 
     fn publish_pipeline(&self, runtime: &Rc<StreamRuntime>) {
         self.bus
-            .publish(Update::PipelineUpsert(self.pipeline_view(runtime)));
+            .publish(Update::PipelineUpsert(Self::pipeline_view(runtime)));
     }
 
-    fn publish_removed(&self, key: &StreamKey) {
-        self.bus.publish(Update::PipelineRemove(key.clone()));
-    }
-
-    fn pipeline_view(&self, runtime: &Rc<StreamRuntime>) -> PipelineView {
+    fn pipeline_view(runtime: &Rc<StreamRuntime>) -> PipelineView {
         let metrics = &runtime.metrics;
         let last_error = metrics.last_error.borrow().clone();
         let live_edge_ms = runtime
@@ -1606,19 +1668,11 @@ impl Registry {
         let disk = recording.map(|recording| DiskView::from(&*recording.metrics));
         PipelineView {
             key: runtime.key.clone(),
-            title: runtime.title.clone(),
-            variant: metrics.variant(),
+            title: runtime.data.title.clone(),
+            variant: metrics.variant.clone(),
             state,
-            pinned: recording.is_some() || self.wanted(&runtime.login),
             recording: recording.is_some(),
-            sessions: consumers.viewers(),
-            position_ms: live_edge_ms,
             live_edge_ms,
-            segment_tail: metrics.segment_tail.get(),
-            prefetch_tail: metrics.prefetch_tail.get(),
-            window: metrics.window.get(),
-            polls: metrics.polls.get(),
-            poll_failures: metrics.poll_failures.get(),
             last_error,
             disk,
         }
@@ -1629,56 +1683,9 @@ impl Registry {
     pub fn views(&self) -> Vec<PipelineView> {
         self.streams
             .borrow()
-            .values()
-            .map(|runtime| self.pipeline_view(runtime))
+            .iter()
+            .map(Self::pipeline_view)
             .collect()
-    }
-
-    #[must_use]
-    pub fn detail(&self, key: &StreamKey, limit: usize) -> Option<StreamDetail> {
-        let runtime = self.runtime(key)?;
-        Some(StreamDetail {
-            pipeline: self.pipeline_view(&runtime),
-            segments: runtime.metrics.recent(limit),
-        })
-    }
-
-    #[must_use]
-    pub fn segments(
-        &self,
-        key: &StreamKey,
-        limit: usize,
-    ) -> Option<Vec<siphon_shared::riffle::SegmentRecord>> {
-        self.runtime(key)
-            .map(|runtime| runtime.metrics.recent(limit))
-    }
-
-    #[must_use]
-    pub fn disk_view(&self, key: &StreamKey) -> Option<DiskView> {
-        let runtime = self.runtime(key)?;
-        let consumers = runtime.consumers.borrow();
-        let metrics = consumers
-            .recording
-            .as_ref()
-            .map(|recording| &recording.metrics)?;
-        Some(DiskView::from(&**metrics))
-    }
-
-    #[must_use]
-    pub fn arena_summary(&self) -> ArenaSummary {
-        ArenaSummary {
-            live_slots: u32::try_from(self.arena.live_slots()).unwrap_or(u32::MAX),
-            arenas: u32::try_from(self.arena.arena_count()).unwrap_or(u32::MAX),
-            high_water: u32::try_from(self.arena.high_water()).unwrap_or(u32::MAX),
-            alloc_failures: self.arena.alloc_failures(),
-            spool_cap_failures: self.arena.spool_cap_failures(),
-            backoffs: self.arena.backoffs(),
-        }
-    }
-
-    #[must_use]
-    pub fn downloader_summary(&self) -> DownloaderSummary {
-        DownloaderSummary::from(&*self.downloader_metrics)
     }
 }
 
@@ -1700,127 +1707,34 @@ const fn other_orientation(kind: &VariantKind) -> Option<VariantKind> {
     }
 }
 
-/// A fixed DVR playlist for the mock edge, whose archive route is not Twitch's.
-///
-/// Keyed off the variant URL so there is no mode flag in the registry: anything
-/// served by the edge `--debug` named gets the mock's DVR path, everything else
-/// is probed the way a real broadcast is. Dev builds only.
-#[cfg(debug_assertions)]
-fn mock_dvr_url(variant: &Variant) -> Option<String> {
-    let base = crate::constants::mock_base()?;
-    variant.url.strip_prefix(base).map(|_| {
-        let file = if variant.kind == VariantKind::Portrait {
-            "portrait-dvr.m3u8"
-        } else {
-            "index-dvr.m3u8"
-        };
-        format!("{base}/{file}")
-    })
-}
-
-#[cfg(not(debug_assertions))]
-const fn mock_dvr_url(_: &Variant) -> Option<String> {
-    None
-}
-
-/// One gate key: the `(login, quality)` pair itself. Resolution is rare,
-/// so the owned key beats a hash the gate would have to trust never to
-/// collide two different resolutions into one another.
-type GateKey = (String, Option<QualityRef>);
-
-fn gate_key(login: &str, quality: Option<&QualityRef>) -> GateKey {
-    (login.to_owned(), quality.cloned())
-}
-
-/// One async mutex per key, without three dependency crates.
-///
-/// Resolution is rare (one DESCRIBE per stream, one GQL round trip per channel),
-/// so a keyed gate is enough: waiters are woken all at once and re-check, which
-/// happens at most twice per resolution.
-#[derive(Default)]
-struct Gate {
-    busy: RefCell<HashSet<GateKey>>,
-    waiters: RefCell<Vec<Waker>>,
-}
-
-struct GateGuard<'a> {
-    gate: &'a Gate,
-    key: GateKey,
-}
-
-impl Drop for GateGuard<'_> {
-    fn drop(&mut self) {
-        self.gate.busy.borrow_mut().remove(&self.key);
-        for waker in self.gate.waiters.borrow_mut().drain(..) {
-            waker.wake();
-        }
+/// The pipeline key of `runtime`'s broadcast in another of its variants.
+fn sibling_key(runtime: &StreamRuntime, variant: &Variant) -> StreamKey {
+    StreamKey {
+        channel: runtime.key.channel,
+        stream_id: Some(runtime.data.broadcast_id),
+        quality: Some(QualityRef::exact(&variant.id)),
     }
 }
 
-impl Gate {
-    async fn acquire(&self, key: GateKey) -> GateGuard<'_> {
-        loop {
-            // Check-then-insert with no `.await` between: one reactor
-            // thread, so nothing can take the key in between.
-            if !self.busy.borrow().contains(&key) {
-                self.busy.borrow_mut().insert(key.clone());
-                return GateGuard { gate: self, key };
-            }
-            poll_fn(|context| {
-                // Re-check before parking so a release cannot be lost.
-                if !self.busy.borrow().contains(&key) {
-                    return Poll::Ready(());
-                }
-                self.waiters.borrow_mut().push(context.waker().clone());
-                Poll::Pending
-            })
-            .await;
-        }
-    }
+fn quality_label(key: &StreamKey) -> String {
+    key.quality
+        .as_ref()
+        .map_or_else(|| "best".to_owned(), ToString::to_string)
 }
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use std::future::Future;
     use std::time::Duration;
-
-    use futures_util::future::Either;
-    use futures_util::future::select;
-    use futures_util::pin_mut;
 
     use super::*;
     use crate::media::SegmentMeta;
+    use crate::testing::fixture;
+    use crate::testing::run;
     use crate::variant::debug_portrait_variant;
     use crate::variant::debug_variant;
 
-    fn run<F: Future>(future: F) -> F::Output {
-        compio::runtime::Runtime::new()
-            .expect("runtime")
-            .block_on(future)
-    }
-
-    /// The fixtures are gitignored, so a checkout without `captures/` skips.
-    fn fixture(relative: &str) -> Option<PathBuf> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../captures")
-            .join(relative);
-        path.exists().then_some(path)
-    }
-
-    /// Writes one segment into a closed spool and hands back the reader the
-    /// scheduler gives a consumer. A closed spool is a complete segment.
     fn spooled(arena: &Rc<ArenaSet>, wakes: &Rc<WakeSet>, bytes: &[u8]) -> Reader {
-        let (mut writer, reader) = Spool::open(arena, wakes).expect("spool");
-        let mut offset = 0;
-        while offset < bytes.len() {
-            let tail = writer.tail().expect("spool capacity");
-            let len = tail.len().min(bytes.len() - offset);
-            tail[..len].copy_from_slice(&bytes[offset..offset + len]);
-            writer.commit(len);
-            offset += len;
-        }
-        drop(writer);
-        reader
+        Spool::filled(arena, wakes, bytes).expect("spool")
     }
 
     const fn retained(
@@ -1830,6 +1744,7 @@ mod tests {
         duration_ms: u64,
     ) -> LiveSegment {
         LiveSegment {
+            discontinuity: false,
             meta: SegmentMeta {
                 sequence,
                 start_ms: crate::media::BroadcastMs::new(timestamp_ms),
@@ -1935,178 +1850,185 @@ mod tests {
         assert!(run(seek_point(&[], None, 0, &wakes)).is_none());
     }
 
-    #[test]
-    fn the_gate_serializes_the_same_key_only() {
-        let gate = Gate::default();
-        run(async {
-            let first = gate.acquire(gate_key("sunnys", None)).await;
-            let other = gate.acquire(gate_key("shroud", None)).await;
-            drop(other);
+    const OLD: NonZeroU64 = NonZeroU64::new(42).unwrap();
+    const NEW: NonZeroU64 = NonZeroU64::new(43).unwrap();
 
-            // The same key must wait until the first guard is dropped.
-            let wait = gate.acquire(gate_key("sunnys", None));
-            let timeout = compio::time::sleep(Duration::from_millis(20));
-            pin_mut!(wait, timeout);
-            assert!(
-                matches!(select(wait, timeout).await, Either::Right(_)),
-                "a second resolution of the same key must wait"
-            );
-
-            drop(first);
-            let second = gate.acquire(gate_key("sunnys", None)).await;
-            drop(second);
-        });
+    /// A registry with the followed channel `sunnys`, its bus, and the app
+    /// loop's job queue, so a test can perform the work the real loop would.
+    ///
+    /// Nothing answers its downloads, so a pipeline stays up and a recorder that
+    /// was started runs until it is stopped.
+    struct Harness {
+        registry: Registry,
+        bus: Rc<Bus>,
+        jobs: kanal::AsyncReceiver<Box<JobDone>>,
+        output: PathBuf,
     }
 
-    /// A registry plus the app loop's job queue, so a test can perform the work
-    /// the real loop would.
-    fn new_registry(bus: &Rc<Bus>) -> (Registry, kanal::AsyncReceiver<Box<JobDone>>) {
-        let (downloaders, _rx) = kanal::bounded(4);
-        let (jobs_tx, jobs_rx) = kanal::unbounded();
-        let registry = Registry::new(
-            Rc::new(Client::new()),
-            Rc::new(ArenaSet::new()),
-            downloaders.to_async(),
-            Rc::new(DownloaderMetrics::new(4)),
-            Options {
-                client_id: None,
-                device_id: None,
-                low_latency: true,
-                recording: Recording {
-                    output: None,
-                    dual_format: false,
-                },
-                notify: None,
-                keep_runs: false,
-            },
-            Rc::clone(bus),
-            jobs_tx,
-        );
-        (registry, jobs_rx.to_async())
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.output);
+        }
     }
 
-    #[test]
-    fn set_record_starts_a_pipeline_and_publishes_it() {
-        run(async {
+    impl Harness {
+        fn new() -> Self {
+            let output = std::env::temp_dir()
+                .join(format!("siphon-registry-{:032x}", rand::random::<u128>()));
             let bus = Bus::new();
-            let (registry, jobs) = new_registry(&bus);
-            registry.seed_channel(
-                "sunnys",
-                7,
-                false,
-                vec![debug_variant("mock")],
-                NonZeroU64::new(42).unwrap(),
+            let (downloaders, _rx) = kanal::bounded(4);
+            let (jobs_tx, jobs) = kanal::unbounded();
+            let registry = Registry::new(
+                Rc::new(Client::new()),
+                Rc::new(ArenaSet::new()),
+                downloaders.to_async(),
+                Options {
+                    client_id: None,
+                    device_id: None,
+                    recording: Recording {
+                        output: Some(output.clone()),
+                        dual_format: false,
+                    },
+                    notify: None,
+                    keep_runs: false,
+                },
+                Rc::clone(&bus),
+                jobs_tx,
             );
-            registry.set_record("sunnys", true);
-            // The loop performs what the registry queues; here the test is it.
-            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
+            registry.seed_unresolved("sunnys", 7);
+            Self {
+                registry,
+                bus,
+                jobs: jobs.to_async(),
+                output,
+            }
+        }
+
+        /// The channel is live with `broadcast`, and the registry knows it.
+        fn live(&self, broadcast: NonZeroU64) {
+            let record = self.registry.wanted("sunnys");
+            let variants = vec![debug_variant("mock"), debug_portrait_variant("mock")];
+            self.registry
+                .seed_channel("sunnys", 7, record, variants, broadcast);
+        }
+
+        /// The answer to a recording's resolve, as its task would queue it.
+        fn resolved(&self, once: bool, resolved: Result<NonZeroU64, ResolveError>) {
+            let resolved = resolved.map(|broadcast| {
+                self.live(broadcast);
+                self.registry
+                    .channel_row("sunnys")
+                    .and_then(|row| row.data)
+                    .expect("seeded")
+            });
+            self.registry.apply(Job::Resolved {
+                request: RecordRequest {
+                    key: StreamKey::new(7, None),
+                    once,
+                    attempt: 0,
+                },
+                resolved: Resolved {
+                    data: resolved,
+                    token: None,
+                },
+            });
+        }
+
+        /// The playlist of `runtime` ends.
+        fn end(&self, runtime: &StreamRuntime) {
+            self.registry.apply(Job::Ended {
+                runtime: runtime.serial,
+                channel: 7,
+                broadcast_id: runtime.data.broadcast_id,
+            });
+        }
+
+        async fn next_job(&self) -> Job {
+            let done = compio::time::timeout(Duration::from_secs(5), self.jobs.recv())
                 .await
-                .expect("activation queued")
+                .expect("a job was queued")
                 .expect("queue open");
             let JobDone::Registry(job) = *done else {
                 panic!("the registry queues its own work");
             };
-            registry.apply(job).await;
-            let pending = bus.take_pending();
+            job
+        }
+
+        fn errors(&self) -> Vec<String> {
+            self.bus
+                .take_pending()
+                .into_iter()
+                .filter_map(|broadcast| match broadcast.update {
+                    Update::Error(message) => message,
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn runtime(&self, broadcast: NonZeroU64) -> Option<Rc<StreamRuntime>> {
+            self.registry
+                .runtime(&StreamKey::new(7, None).with_stream(broadcast))
+        }
+
+        fn is_recording(&self, broadcast: NonZeroU64) -> bool {
+            self.runtime(broadcast)
+                .is_some_and(|runtime| runtime.consumers.borrow().recording.is_some())
+        }
+    }
+
+    #[test]
+    fn set_record_starts_a_recording_and_publishes_it() {
+        run(async {
+            let harness = Harness::new();
+            harness.live(OLD);
+            harness.registry.set_record("sunnys", true);
+            let pending = harness.bus.take_pending();
             assert!(
                 pending.iter().any(|broadcast| matches!(
                     &broadcast.update,
-                    Update::PipelineUpsert(view) if view.key.channel == 7
+                    Update::PipelineUpsert(view) if view.key.channel == 7 && view.recording
                 )),
                 "no pipeline update in {pending:?}"
             );
-            assert_eq!(registry.views().len(), 1);
+            assert_eq!(harness.registry.views().len(), 1);
         });
     }
 
-    /// The first cold resolve for a recording used to deadlock: `activate`
-    /// held the quality-less gate while `channel_data` tried to acquire it
-    /// again, parking the app loop (the only caller of `apply`) forever.
-    /// `seed_channel` hid this by pre-populating the cache. The resolve
-    /// itself may fail here (no usable network/token), but it must finish.
+    /// The `record` switch is persisted intent, so an offline channel is its
+    /// normal state. A one-shot recording has nothing to wait for.
     #[test]
-    fn activate_with_cold_channel_data_does_not_deadlock_on_the_gate() {
+    fn an_offline_channel_fails_a_one_shot_recording_only() {
         run(async {
-            let bus = Bus::new();
-            let (registry, jobs) = new_registry(&bus);
-            registry.ensure_row("sunnys");
-            registry.update_row("sunnys", |row| {
-                row.id = Some(7);
-                row.title = Some("sunnys".to_owned());
-                row.followed = true;
-            });
-            registry.set_record("sunnys", true);
-            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
-                .await
-                .expect("activation queued")
-                .expect("queue open");
-            let JobDone::Registry(job) = *done else {
-                panic!("the registry queues its own work");
-            };
-            compio::time::timeout(Duration::from_secs(30), Box::pin(registry.apply(job)))
-                .await
-                .expect("activation must not deadlock on the gate");
+            let harness = Harness::new();
+            harness
+                .registry
+                .update_row("sunnys", |row| row.record = true);
+            harness.resolved(false, Err(ResolveError::Offline));
+            assert_eq!(harness.errors(), Vec::<String>::new());
+
+            harness.resolved(true, Err(ResolveError::Offline));
+            assert_eq!(harness.errors(), ["recording sunnys: sunnys is offline"]);
+
+            // A failure to ask is worth saying either way.
+            harness.resolved(false, Err(ResolveError::Unavailable));
+            assert_eq!(harness.errors().len(), 1);
+            assert_eq!(harness.registry.views().len(), 0);
         });
     }
 
-    /// The `record` switch is persisted intent to record future broadcasts,
-    /// so arming it while the channel cannot be recorded now must not
-    /// surface "channel is offline" as an error. The resolve may fail as
-    /// offline (`NOT_FOUND`, silent) or transiently (`UNAVAILABLE`, an
-    /// honest "couldn't resolve channel") depending on the network this
-    /// test runs on; either way the intent stays on for the next stream-up.
+    /// A recording that starts below a withheld higher rendition says so:
+    /// anonymous playback capped at 1080p while the master withheld 1440p is
+    /// the operator's cue to log in, and only an anonymous one's.
     #[test]
-    fn recording_an_offline_channel_is_intent_not_an_error() {
-        run(async {
-            let bus = Bus::new();
-            let (registry, jobs) = new_registry(&bus);
-            registry.ensure_row("sunnys");
-            registry.update_row("sunnys", |row| {
-                row.id = Some(7);
-                row.title = Some("sunnys".to_owned());
-                row.followed = true;
-            });
-            registry.set_record("sunnys", true);
-            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
-                .await
-                .expect("activation queued")
-                .expect("queue open");
-            let JobDone::Registry(job) = *done else {
-                panic!("the registry queues its own work");
-            };
-            compio::time::timeout(Duration::from_secs(30), Box::pin(registry.apply(job)))
-                .await
-                .expect("activation must finish");
-            let pending = bus.take_pending();
-            assert!(
-                !pending.iter().any(|broadcast| matches!(
-                    &broadcast.update,
-                    Update::Error(Some(message)) if message.contains("offline")
-                )),
-                "offline is not an error for a persisted intent: {pending:?}"
-            );
-            assert!(registry.wanted("sunnys"), "the intent stays armed");
-        });
-    }
-
-    /// A recording that starts below a withheld higher rendition says so on
-    /// the bus (and would webhook): anonymous playback capped at 1080p
-    /// while the master withheld 1440p is the operator's cue to log in.
-    #[test]
-    fn activation_logs_a_withheld_higher_rendition() {
-        run(async {
-            let bus = Bus::new();
-            let (registry, jobs) = new_registry(&bus);
-            registry.seed_channel(
-                "sunnys",
-                7,
-                false,
-                vec![debug_variant("mock")],
-                NonZeroU64::new(42).unwrap(),
-            );
-            registry.update_row("sunnys", |row| {
-                if let Some(data) = &mut row.data {
-                    Rc::get_mut(data).expect("seeded").unavailable = vec![Unavailable {
+    fn a_recording_logs_a_withheld_higher_rendition() {
+        for authenticated in [false, true] {
+            run(async {
+                let harness = Harness::new();
+                harness.live(OLD);
+                harness.registry.update_row("sunnys", |row| {
+                    let data = row.data.as_mut().and_then(Rc::get_mut).expect("seeded");
+                    data.authenticated = authenticated;
+                    data.unavailable = vec![Unavailable {
                         id: "1440p60".to_owned(),
                         groups: "landscape".to_owned(),
                         resolution: Some((
@@ -2115,53 +2037,64 @@ mod tests {
                         )),
                         reasons: "FR_EXAMPLE".to_owned(),
                     }];
-                }
+                });
+                harness.registry.set_record("sunnys", true);
+                let logged = harness
+                    .bus
+                    .take_pending()
+                    .into_iter()
+                    .find_map(|broadcast| match broadcast.update {
+                        Update::Log(entry) if entry.message.contains("1440p60") => {
+                            Some(entry.message)
+                        }
+                        _ => None,
+                    })
+                    .expect("the withheld rendition is logged");
+                assert_eq!(logged.contains("log in"), !authenticated, "{logged}");
+                assert!(harness.is_recording(OLD), "the recording still starts");
             });
-            registry.set_record("sunnys", true);
-            let done = compio::time::timeout(Duration::from_secs(1), jobs.recv())
-                .await
-                .expect("activation queued")
-                .expect("queue open");
-            let JobDone::Registry(job) = *done else {
-                panic!("the registry queues its own work");
-            };
-            registry.apply(job).await;
-            let pending = bus.take_pending();
-            assert!(
-                pending.iter().any(|broadcast| matches!(
-                    &broadcast.update,
-                    Update::Log(entry) if entry.message.contains("1440p60")
-                )),
-                "no withheld-rendition log in {pending:?}"
-            );
-            assert_eq!(registry.views().len(), 1, "the recording still starts");
+        }
+    }
+
+    fn attached(registry: &Registry, key: &StreamKey) -> Rc<StreamRuntime> {
+        registry
+            .attach(key)
+            .expect("attach")
+            .expect("the channel is resolved")
+    }
+
+    /// Two tiles can open the same channel while Twitch is asked about it.
+    #[test]
+    fn a_pipeline_started_during_the_resolve_is_shared() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            let key = StreamKey::new(7, None);
+            assert!(matches!(registry.attach(&key), Ok(None)), "not resolved");
+
+            harness.live(OLD);
+            let (one, two) = (registry.seeded("sunnys"), registry.seeded("sunnys"));
+            let first = registry.attach_resolved(&key, one).expect("attach");
+            let second = registry.attach_resolved(&key, two).expect("attach");
+            assert!(Rc::ptr_eq(&first, &second));
+            assert_eq!(second.consumers.borrow().viewers, 2);
         });
     }
 
     #[test]
-    fn attach_is_idempotent_and_the_last_detach_releases_the_pipeline() {
+    fn attach_is_shared_and_the_last_detach_releases_the_pipeline() {
         run(async {
-            let bus = Bus::new();
-            let (registry, _jobs) = new_registry(&bus);
-            registry.seed_channel(
-                "sunnys",
-                7,
-                false,
-                vec![debug_variant("mock")],
-                NonZeroU64::new(42).unwrap(),
-            );
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
 
             let key = StreamKey::new(7, None);
-            let first = registry.attach(&key).await.expect("attach");
-            assert_eq!(first.consumers.borrow().viewers(), 1);
-            // A second lane takes a second claim on the same runtime.
-            let second = registry.attach(&key).await.expect("attach");
+            let first = attached(registry, &key);
+            let second = attached(registry, &key);
             assert!(Rc::ptr_eq(&first, &second));
-            assert_eq!(second.consumers.borrow().viewers(), 2);
-            assert_eq!(registry.views().len(), 1);
+            assert_eq!(second.consumers.borrow().viewers, 2);
 
             registry.detach(&key);
-            assert_eq!(first.consumers.borrow().viewers(), 1);
             assert_eq!(registry.views().len(), 1);
             registry.detach(&key);
             assert!(registry.views().is_empty(), "the last lane releases it");
@@ -2169,52 +2102,208 @@ mod tests {
             registry.detach(&key);
 
             assert!(matches!(
-                registry.attach(&StreamKey::new(8, None)).await,
+                registry.attach(&StreamKey::new(8, None)),
                 Err(RpcError::NotFound)
             ));
         });
     }
 
+    /// The preference alone does not keep a pipeline alive: a wanted channel
+    /// whose recording was stopped is let go with its last viewer.
     #[test]
-    fn the_primary_recording_follows_the_broadcast_orientation() {
-        // Dual format: the landscape source is the primary and portrait is the
-        // second recording. Portrait only: portrait *is* the primary, and there
-        // is no other orientation to add.
-        let dual = vec![debug_variant("mock"), debug_portrait_variant("mock")];
-        assert_eq!(
-            best_variant(&dual).map(|variant| &variant.kind),
-            Some(&VariantKind::Landscape)
-        );
-        let portrait_only = vec![debug_portrait_variant("mock")];
-        assert_eq!(
-            best_variant(&portrait_only).map(|variant| &variant.kind),
-            Some(&VariantKind::Portrait)
-        );
-        assert!(
-            other_orientation(&VariantKind::Portrait)
-                .is_some_and(|kind| kind == VariantKind::Landscape)
-        );
-        assert!(other_orientation(&VariantKind::Audio).is_none());
+    fn the_last_viewer_of_a_stopped_recording_releases_the_pipeline() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            registry.set_record("sunnys", true);
+            let key = StreamKey::new(7, None);
+            attached(registry, &key);
+
+            registry.stop_pipeline(&key, false);
+            assert_eq!(registry.views().len(), 1, "the viewer keeps it");
+            // A second announcement of the broadcast the user stopped.
+            registry.monitor_live("sunnys");
+            assert!(!harness.is_recording(OLD), "stopped means stopped");
+
+            registry.detach(&key);
+            assert_eq!(registry.views().len(), 0);
+        });
+    }
+
+    /// The next broadcast is recorded although the recorder of the last one is
+    /// still copying its end, and that recorder's end is not taken for the new
+    /// one's.
+    #[test]
+    fn a_restream_is_recorded_while_the_last_broadcast_finishes() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            registry.set_record("sunnys", true);
+            let old = harness.runtime(OLD).expect("recording");
+
+            harness.end(&old);
+            assert!(harness.is_recording(OLD), "the end is still being copied");
+
+            // The master can name the old broadcast for a while.
+            harness.resolved(false, Ok(OLD));
+            assert_eq!(registry.views().len(), 1, "no second pipeline for it");
+
+            harness.resolved(false, Ok(NEW));
+            assert!(harness.is_recording(NEW));
+            assert_eq!(registry.views().len(), 2);
+
+            let disk = old
+                .consumers
+                .borrow()
+                .recording
+                .as_ref()
+                .map(|recording| Rc::clone(&recording.disk))
+                .expect("recording");
+            registry.apply(Job::Finished(disk));
+            assert!(harness.runtime(OLD).is_none(), "the old one is released");
+            assert!(harness.is_recording(NEW), "the new one goes on");
+        });
+    }
+
+    /// Off and on again: the stopped recorder is still closing its files, so the
+    /// next one waits instead of writing over them.
+    #[test]
+    fn one_directory_has_one_recorder() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            registry.set_record("sunnys", true);
+            registry.set_record("sunnys", false);
+            assert_eq!(registry.views().len(), 0);
+
+            harness.live(OLD);
+            registry.set_record("sunnys", true);
+            assert_eq!(registry.views().len(), 1, "it waits for its turn");
+            assert!(!harness.is_recording(OLD));
+
+            loop {
+                let job = harness.next_job().await;
+                let finished = matches!(job, Job::Finished(_));
+                registry.apply(job);
+                if finished {
+                    break;
+                }
+            }
+            assert!(harness.is_recording(OLD));
+        });
+    }
+
+    /// The first master of a broadcast may list only its audio. Recording that
+    /// would miss the picture, so it is asked for again.
+    #[test]
+    fn a_master_without_video_is_not_recorded_yet() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            registry.update_row("sunnys", |row| row.record = true);
+            let audio = Variant {
+                id: "audio_only".into(),
+                kind: VariantKind::Audio,
+                ..debug_variant("mock")
+            };
+            registry.seed_channel("sunnys", 7, true, vec![audio], OLD);
+            let data = registry
+                .channel_row("sunnys")
+                .and_then(|row| row.data)
+                .expect("seeded");
+            registry.update_row("sunnys", |row| row.data = None);
+            let answer = |attempt| Job::Resolved {
+                request: RecordRequest {
+                    key: StreamKey::new(7, None),
+                    once: false,
+                    attempt,
+                },
+                resolved: Resolved {
+                    data: Ok(Rc::clone(&data)),
+                    token: None,
+                },
+            };
+            registry.apply(answer(0));
+            assert_eq!(registry.views().len(), 0);
+            assert!(
+                registry
+                    .channel_row("sunnys")
+                    .is_some_and(|row| row.data.is_none()),
+                "and it is not kept for a viewer either"
+            );
+            // Some broadcasts really have none.
+            registry.apply(answer(RESOLVE_ATTEMPTS));
+            assert!(harness.is_recording(OLD));
+        });
+    }
+
+    /// What a master lists depends on the account and the broadcast, so neither
+    /// a login nor the last pipeline leaves the old list behind.
+    #[test]
+    fn what_was_resolved_is_forgotten_when_it_can_change() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            let known = || {
+                registry
+                    .channel_row("sunnys")
+                    .is_some_and(|row| row.data.is_some())
+            };
+            harness.live(OLD);
+            registry.set_playback_auth(Some("token".to_owned()));
+            assert!(!known(), "a login");
+
+            harness.live(OLD);
+            registry.set_playback_auth(Some("token".to_owned()));
+            assert!(known(), "the same token again changes nothing");
+
+            let key = StreamKey::new(7, None);
+            attached(registry, &key);
+            registry.detach(&key);
+            assert!(!known(), "the last pipeline");
+
+            harness.live(OLD);
+            let runtime = attached(registry, &key);
+            harness.end(&runtime);
+            assert!(!known(), "the end of the broadcast");
+        });
     }
 
     #[test]
-    fn quality_selects_the_variant_and_none_takes_the_first() {
-        let variants = vec![
-            debug_variant("mock"),
-            Variant {
-                id: "audio_only".into(),
-                ..debug_variant("mock")
-            },
-        ];
-        assert_eq!(
-            choose_variant(&variants, Some(&QualityRef::exact("audio_only")))
-                .map(|variant| variant.id.as_ref()),
-            Some("audio_only")
-        );
-        assert_eq!(
-            choose_variant(&variants, None).map(|variant| variant.id.as_ref()),
-            Some("1080p")
-        );
-        assert!(choose_variant(&variants, Some(&QualityRef::exact("720p60"))).is_none());
+    fn dual_format_records_the_other_orientation_too() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            registry.set_dual_format(true);
+            registry.set_record("sunnys", true);
+            let recording = |registry: &Registry| {
+                registry
+                    .views()
+                    .into_iter()
+                    .filter(|view| view.recording)
+                    .count()
+            };
+            assert_eq!(recording(registry), 2);
+            registry.set_dual_format(false);
+            assert_eq!(recording(registry), 1);
+            assert!(harness.is_recording(OLD), "the primary is the one left");
+        });
+    }
+
+    #[test]
+    fn the_other_orientation_of_a_picture_is_the_other_picture() {
+        assert!(matches!(
+            other_orientation(&VariantKind::Portrait),
+            Some(VariantKind::Landscape)
+        ));
+        assert!(matches!(
+            other_orientation(&VariantKind::Landscape),
+            Some(VariantKind::Portrait)
+        ));
+        assert!(other_orientation(&VariantKind::Audio).is_none());
     }
 }

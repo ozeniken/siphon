@@ -1,7 +1,5 @@
 //! Index v4: the on-disk record format. `index.hexpat` mirrors it.
 
-use std::io::Read;
-
 use super::DiskOutputError;
 
 pub(super) const INDEX_MAGIC: [u8; 8] = *b"OZENIKEN";
@@ -23,8 +21,6 @@ pub(super) const RUN_COMPLETE_OFFSET: u64 = 1 + 4 + 8 + 8 + 8 + 8 + 4;
 
 pub(super) const SOURCE_LIVE: u8 = 0;
 pub(super) const SOURCE_DVR: u8 = 1;
-
-// Index v4 records
 
 /// Sanity cap for a `Run` marker's reserved record area. A torn marker cannot
 /// make the resume path reserve an unbounded index range.
@@ -65,6 +61,11 @@ impl SegmentRecord {
         }
     }
 
+    /// The offset after the record's last media byte.
+    pub(super) fn byte_end(&self) -> u64 {
+        self.byte_offset.saturating_add(u64::from(self.byte_length))
+    }
+
     /// The program date time, if the playlist published one. Zero is the
     /// record's "absent" encoding; everything above the format sees an Option.
     pub(super) const fn pdt(&self) -> Option<u64> {
@@ -78,11 +79,7 @@ impl SegmentRecord {
 
 /// A millisecond count narrowed to a record's `u32` field, saturating.
 pub(super) fn ms_u32(value: u64) -> u32 {
-    if value > u64::from(u32::MAX) {
-        u32::MAX
-    } else {
-        u32::try_from(value).unwrap_or(u32::MAX)
-    }
+    u32::try_from(value).unwrap_or(u32::MAX)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,14 +89,6 @@ pub(super) struct InitRecord {
     pub(super) byte_offset: u64,
     pub(super) byte_length: u32,
     pub(super) hash: u128,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct DiscontinuityRecord {
-    pub(super) width: u16,
-    pub(super) height: u16,
-    pub(super) rate_num: u16,
-    pub(super) rate_denom: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,7 +107,9 @@ pub(super) struct RunRecord {
 pub(super) enum Record {
     Segment(SegmentRecord),
     Init(InitRecord),
-    Discontinuity(DiscontinuityRecord),
+    /// Its position is the information. The geometry the format reserves is
+    /// written as zeros and skipped.
+    Discontinuity,
     Run(RunRecord),
 }
 
@@ -127,7 +118,7 @@ impl Record {
         match self {
             Self::Segment(_) => TAG_SEGMENT,
             Self::Init(_) => TAG_INIT,
-            Self::Discontinuity(_) => TAG_DISCONTINUITY,
+            Self::Discontinuity => TAG_DISCONTINUITY,
             Self::Run(_) => TAG_RUN,
         }
     }
@@ -136,7 +127,7 @@ impl Record {
         match self {
             Self::Segment(_) => 1 + SEGMENT_BODY,
             Self::Init(_) => 1 + INIT_BODY,
-            Self::Discontinuity(_) => 1 + DISCONTINUITY_BODY,
+            Self::Discontinuity => 1 + DISCONTINUITY_BODY,
             Self::Run(_) => 1 + RUN_BODY,
         }
     }
@@ -171,12 +162,7 @@ impl Record {
                 out.extend_from_slice(&init.byte_length.to_le_bytes());
                 out.extend_from_slice(&init.hash.to_le_bytes());
             }
-            Self::Discontinuity(discontinuity) => {
-                out.extend_from_slice(&discontinuity.width.to_le_bytes());
-                out.extend_from_slice(&discontinuity.height.to_le_bytes());
-                out.extend_from_slice(&discontinuity.rate_num.to_le_bytes());
-                out.extend_from_slice(&discontinuity.rate_denom.to_le_bytes());
-            }
+            Self::Discontinuity => out.extend_from_slice(&[0; DISCONTINUITY_BODY as usize]),
             Self::Run(run) => {
                 out.extend_from_slice(&run.run.to_le_bytes());
                 out.extend_from_slice(&run.dst_segs_offset.to_le_bytes());
@@ -189,48 +175,54 @@ impl Record {
         }
     }
 
-    pub(super) fn decode<R: Read>(tag: u8, reader: &mut R) -> std::io::Result<Self> {
-        Ok(match tag {
+    /// Decode the body of a `tag` record. `None` when the tag is unknown or the
+    /// body is short.
+    pub(super) fn decode(tag: u8, mut body: &[u8]) -> Option<Self> {
+        let body = &mut body;
+        Some(match tag {
             TAG_SEGMENT => Self::Segment(SegmentRecord {
-                source: read_u8(reader)?,
-                sequence: read_u64(reader)?,
-                elapsed_ms: read_u32(reader)?,
-                pdt_ms: read_u64(reader)?,
-                duration_ms: read_u32(reader)?,
-                byte_offset: read_u64(reader)?,
-                byte_length: read_u32(reader)?,
-                hash: read_u128(reader)?,
-                flags: read_u8(reader)?,
+                source: u8::from_le_bytes(take(body)?),
+                sequence: u64::from_le_bytes(take(body)?),
+                elapsed_ms: u32::from_le_bytes(take(body)?),
+                pdt_ms: u64::from_le_bytes(take(body)?),
+                duration_ms: u32::from_le_bytes(take(body)?),
+                byte_offset: u64::from_le_bytes(take(body)?),
+                byte_length: u32::from_le_bytes(take(body)?),
+                hash: u128::from_le_bytes(take(body)?),
+                flags: u8::from_le_bytes(take(body)?),
             }),
             TAG_INIT => Self::Init(InitRecord {
-                source: read_u8(reader)?,
-                counter: read_u64(reader)?,
-                byte_offset: read_u64(reader)?,
-                byte_length: read_u32(reader)?,
-                hash: read_u128(reader)?,
+                source: u8::from_le_bytes(take(body)?),
+                counter: u64::from_le_bytes(take(body)?),
+                byte_offset: u64::from_le_bytes(take(body)?),
+                byte_length: u32::from_le_bytes(take(body)?),
+                hash: u128::from_le_bytes(take(body)?),
             }),
-            TAG_DISCONTINUITY => Self::Discontinuity(DiscontinuityRecord {
-                width: read_u16(reader)?,
-                height: read_u16(reader)?,
-                rate_num: read_u16(reader)?,
-                rate_denom: read_u16(reader)?,
-            }),
-            TAG_RUN => Self::Run(RunRecord {
-                run: read_u32(reader)?,
-                dst_segs_offset: read_u64(reader)?,
-                segs_len: read_u64(reader)?,
-                source_segs_offset: read_u64(reader)?,
-                source_index_offset: read_u64(reader)?,
-                record_len: read_u32(reader)?,
-                complete: read_u8(reader)?,
-            }),
-            tag => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unknown record tag {tag}"),
-                ));
+            TAG_DISCONTINUITY => {
+                take::<{ DISCONTINUITY_BODY as usize }>(body)?;
+                Self::Discontinuity
             }
+            TAG_RUN => Self::Run(RunRecord {
+                run: u32::from_le_bytes(take(body)?),
+                dst_segs_offset: u64::from_le_bytes(take(body)?),
+                segs_len: u64::from_le_bytes(take(body)?),
+                source_segs_offset: u64::from_le_bytes(take(body)?),
+                source_index_offset: u64::from_le_bytes(take(body)?),
+                record_len: u32::from_le_bytes(take(body)?),
+                complete: u8::from_le_bytes(take(body)?),
+            }),
+            _ => return None,
         })
+    }
+
+    /// The offset in `segs` after the last byte the record accounts for.
+    pub(super) fn segs_end(&self) -> u64 {
+        match self {
+            Self::Segment(segment) => segment.byte_end(),
+            Self::Init(init) => init.byte_offset.saturating_add(init.byte_length.into()),
+            Self::Run(run) => run.dst_segs_offset.saturating_add(run.segs_len),
+            Self::Discontinuity => 0,
+        }
     }
 
     /// Hash-covered byte range, for resume integrity checks.
@@ -240,7 +232,7 @@ impl Record {
                 Some((segment.byte_offset, segment.byte_length, segment.hash))
             }
             Self::Init(init) => Some((init.byte_offset, init.byte_length, init.hash)),
-            Self::Discontinuity(_) | Self::Run(_) => None,
+            Self::Discontinuity | Self::Run(_) => None,
         }
     }
 
@@ -255,7 +247,7 @@ impl Record {
                 init.counter = *init_counter;
                 *init_counter += 1;
             }
-            Self::Discontinuity(_) | Self::Run(_) => {}
+            Self::Discontinuity | Self::Run(_) => {}
         }
     }
 }
@@ -268,44 +260,11 @@ pub(super) fn add_signed(value: u64, delta: i64) -> u64 {
         .unwrap_or(value)
 }
 
-pub(super) fn read_u8<R: Read>(reader: &mut R) -> std::io::Result<u8> {
-    let mut bytes = [0u8; 1];
-    reader.read_exact(&mut bytes)?;
-    Ok(bytes[0])
-}
-
-pub(super) fn read_u16<R: Read>(reader: &mut R) -> std::io::Result<u16> {
-    let mut bytes = [0u8; 2];
-    reader.read_exact(&mut bytes)?;
-    Ok(u16::from_le_bytes(bytes))
-}
-
-pub(super) fn read_u32<R: Read>(reader: &mut R) -> std::io::Result<u32> {
-    let mut bytes = [0u8; 4];
-    reader.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
-pub(super) fn read_u64<R: Read>(reader: &mut R) -> std::io::Result<u64> {
-    let mut bytes = [0u8; 8];
-    reader.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-pub(super) fn read_u128<R: Read>(reader: &mut R) -> std::io::Result<u128> {
-    let mut bytes = [0u8; 16];
-    reader.read_exact(&mut bytes)?;
-    Ok(u128::from_le_bytes(bytes))
-}
-
-pub(super) const fn body_len(tag: u8) -> Option<u32> {
-    match tag {
-        TAG_SEGMENT => Some(SEGMENT_BODY),
-        TAG_INIT => Some(INIT_BODY),
-        TAG_DISCONTINUITY => Some(DISCONTINUITY_BODY),
-        TAG_RUN => Some(RUN_BODY),
-        _ => None,
-    }
+/// The next `N` bytes of `body`, which moves past them.
+fn take<const N: usize>(body: &mut &[u8]) -> Option<[u8; N]> {
+    let (head, rest) = body.split_first_chunk()?;
+    *body = rest;
+    Some(*head)
 }
 
 pub(super) fn encode_header(broadcast_id: u64) -> Vec<u8> {
@@ -345,52 +304,61 @@ pub(super) struct Located<T> {
 
 pub(super) type ParsedRecord = Located<Record>;
 
-/// Structurally parse the index. A truncated tail is not an error: the caller
+/// Structurally parse the records in `bytes`, starting at `start`; their offsets
+/// are positions in `bytes`. A truncated tail is not an error: the caller
 /// truncates at the end of the last complete record.
-pub(super) fn parse_records(bytes: &[u8]) -> Result<Vec<ParsedRecord>, DiskOutputError> {
+pub(super) fn parse_records(bytes: &[u8], start: usize) -> Vec<ParsedRecord> {
     let mut records = Vec::new();
-    let mut position = HEADER_LEN;
+    let mut position = start;
     while position < bytes.len() {
-        let Some(&tag) = bytes.get(position) else {
+        let tag = bytes[position];
+        let Some(record) = bytes
+            .get(position + 1..)
+            .and_then(|body| Record::decode(tag, body))
+        else {
+            break; // torn tail: no valid tag, or a partial body
+        };
+        // A Run marker may be followed by a reserved record area that a crash
+        // left missing; keep the marker so resume can redo it.
+        if let Record::Run(run) = &record
+            && usize::try_from(run.record_len).is_ok_and(|len| len > MAX_RUN_RECORDS)
+        {
             break;
-        };
-        let Some(body) = body_len(tag) else {
-            break; // torn tail: no valid tag
-        };
-        let body = body as usize;
-        if position + 1 + body > bytes.len() {
-            break; // torn tail: partial body
         }
-        let mut reader = &bytes[position + 1..position + 1 + body];
-        let record = Record::decode(tag, &mut reader)
-            .map_err(|error| DiskOutputError::Record(error.to_string()))?;
-        let span = record.span();
-        let fits = usize::try_from(span).is_ok_and(|span| span <= bytes.len() - position);
-        if !fits {
-            // A complete Run marker may be followed by a reserved record area
-            // that a crash left missing; keep the marker so resume can redo it.
-            if tag != TAG_RUN || position + 1 + body > bytes.len() {
-                break;
-            }
-            let Record::Run(run) = &record else {
-                break;
-            };
-            if usize::try_from(run.record_len).is_ok_and(|len| len > MAX_RUN_RECORDS) {
-                break;
-            }
-        }
+        let len = record.span();
         records.push(ParsedRecord {
             offset: position as u64,
-            len: span,
+            len,
             value: record,
         });
-        let Some(next) = usize::try_from(span)
+        let Some(next) = usize::try_from(len)
             .ok()
-            .and_then(|span| position.checked_add(span))
+            .and_then(|len| position.checked_add(len))
         else {
             break;
         };
         position = next;
     }
-    Ok(records)
+    records
+}
+
+/// Move a run's encoded records to their place in the canonical: byte offsets by
+/// `delta`, `Init` counters from `init_counter` on. Every record keeps its
+/// length. Also returns the hash of the last `Init` among them, which is the map
+/// in effect after them. `None` when the bytes are not whole records.
+pub(super) fn rebase_records(
+    bytes: &[u8],
+    delta: i64,
+    init_counter: &mut u64,
+) -> Option<(Vec<u8>, Option<u128>)> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut active_init = None;
+    for mut parsed in parse_records(bytes, 0) {
+        parsed.value.rebase(delta, init_counter);
+        if let Record::Init(init) = &parsed.value {
+            active_init = Some(init.hash);
+        }
+        parsed.value.encode(&mut out);
+    }
+    (out.len() == bytes.len()).then_some((out, active_init))
 }

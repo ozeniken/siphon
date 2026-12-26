@@ -7,11 +7,6 @@
 //! present. The interface is drawn once into the acquired image; there is no
 //! cross-API copy and no driver layering to synchronize with.
 
-#![expect(
-    clippy::unused_self,
-    reason = "the chain interface is shared by both surface backends"
-)]
-
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,64 +55,37 @@ pub struct Chain {
         expect(dead_code, reason = "the field exists only for Drop on Windows")
     )]
     hwnd: usize,
-    /// The present sequence: unavailable, ready to acquire, or one frame
-    /// acquired and awaiting submit.
-    phase: Cell<PresentPhase>,
-    /// The last swapchain surface colorspace this chain logged, so a
-    /// recreation (or a format the driver swaps under us) is visible in
-    /// the log exactly once instead of per frame.
-    space_note: Cell<Option<String>>,
+    /// The surface format and color space last logged, so a recreation (or a
+    /// format the driver swaps under us) is in the log once, not per frame.
+    logged: Cell<Option<SurfaceColors>>,
 }
 
-/// The present lifecycle of one swapchain.
-///
-/// `Ready -> Acquired -> Ready` is one frame. Keeping it as a value makes
-/// `submit` without `acquire` (and a double acquire) a checked transition
-/// rather than an implicit assumption about call order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PresentPhase {
-    Ready,
-    Acquired,
-}
+/// A surface's format, primaries, transfer, maximum luminance and light level.
+type SurfaceColors = (
+    pl::pl_fmt,
+    pl::pl_color_primaries,
+    pl::pl_color_transfer,
+    f32,
+    f32,
+);
 
-impl PresentPhase {
-    /// `Ready -> Acquired`. False when there is nothing to acquire.
-    const fn acquire(&mut self) -> bool {
-        if matches!(self, Self::Ready) {
-            *self = Self::Acquired;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// `Acquired -> Ready`. False when no frame was acquired.
-    const fn release(&mut self) -> bool {
-        if matches!(self, Self::Acquired) {
-            *self = Self::Ready;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Hints the swapchain for an HDR (PQ / BT.2020) surface format.
-fn hint_hdr(swapchain: pl::pl_swapchain) {
-    let colorspace = pl::pl_color_space {
-        primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_2020,
-        transfer: pl::pl_color_transfer::PL_COLOR_TRC_PQ,
-        ..Default::default()
+/// Hints the swapchain for an HDR (PQ / BT.2020) or an SDR (sRGB / BT.709)
+/// surface format.
+fn hint(swapchain: pl::pl_swapchain, hdr: bool) {
+    let (primaries, transfer) = if hdr {
+        (
+            pl::pl_color_primaries::PL_COLOR_PRIM_BT_2020,
+            pl::pl_color_transfer::PL_COLOR_TRC_PQ,
+        )
+    } else {
+        (
+            pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
+            pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
+        )
     };
-    // SAFETY: the swapchain is live and the color space is a local.
-    unsafe { pl::pl_swapchain_colorspace_hint(swapchain, &colorspace) };
-}
-
-/// Hints the swapchain back for an SDR (sRGB / BT.709) surface format.
-fn hint_sdr(swapchain: pl::pl_swapchain) {
     let colorspace = pl::pl_color_space {
-        primaries: pl::pl_color_primaries::PL_COLOR_PRIM_BT_709,
-        transfer: pl::pl_color_transfer::PL_COLOR_TRC_SRGB,
+        primaries,
+        transfer,
         ..Default::default()
     };
     // SAFETY: the swapchain is live and the color space is a local.
@@ -197,11 +165,17 @@ impl Chain {
         };
 
         // SAFETY: the physical device and the surface just created are live.
-        let modes =
-            unsafe { surface_ext.get_physical_device_surface_present_modes(physical, vk_surface) }
-                .context("vkGetPhysicalDeviceSurfacePresentModesKHR")?;
-        // Mailbox is latest-frame-wins with no queue and no tearing, which is
-        // the latency behaviour the old DXGI flip path was trying to buy.
+        let modes = match unsafe {
+            surface_ext.get_physical_device_surface_present_modes(physical, vk_surface)
+        } {
+            Ok(modes) => modes,
+            Err(error) => {
+                // SAFETY: the surface was made above and nothing uses it.
+                unsafe { surface_ext.destroy_surface(vk_surface, None) };
+                eros::bail!("vkGetPhysicalDeviceSurfacePresentModesKHR: {error}");
+            }
+        };
+        // Mailbox is latest-frame-wins with no queue and no tearing.
         let present_mode = [
             vk::PresentModeKHR::MAILBOX,
             vk::PresentModeKHR::FIFO_RELAXED,
@@ -241,7 +215,7 @@ impl Chain {
         // when the display advertises one and stays SDR when it does not.
         let hdr = super::wants_hdr(display);
         if hdr {
-            hint_hdr(swapchain);
+            hint(swapchain, true);
         }
 
         // Follow the display's SDR white and peak from here on; the values
@@ -262,71 +236,21 @@ impl Chain {
             hdr,
             display: Rc::clone(display),
             hwnd: hwnd_raw,
-            phase: Cell::new(PresentPhase::Ready),
-            space_note: Cell::new(None),
+            logged: Cell::new(None),
         };
         this.resize(width, height);
         Ok(this)
     }
 
-    /// The SDR white point in nits: live from the display on Windows (see
-    /// `display`), the standing 200 nits everywhere else.
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "const only where the Windows branch is compiled out"
-    )]
-    pub fn sdr_white(&self) -> f32 {
-        #[cfg(windows)]
-        {
-            super::display::sdr_white()
-        }
-        #[cfg(not(windows))]
-        {
-            200.0
-        }
-    }
-
-    /// Whether this presentation is HDR: the surface was created for it and,
-    /// on Windows, the display still reports an HDR advanced colour kind.
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "const only where the Windows branch is compiled out"
-    )]
-    pub fn hdr(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.hdr && super::display::display_hdr()
-        }
-        #[cfg(not(windows))]
-        {
-            self.hdr
-        }
-    }
-
-    /// The display's peak luminance in nits, or zero when it did not say.
-    /// Windows reports it through WinRT (`display`); other platforms have no
-    /// source, and libplacebo can still infer it from the surface's HDR
-    /// metadata when it has any.
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "const only where the Windows branch is compiled out"
-    )]
-    pub fn peak(&self) -> f32 {
-        #[cfg(windows)]
-        {
-            super::display::max_nits()
-        }
-        #[cfg(not(windows))]
-        {
-            0.0
-        }
+    /// Whether this presentation is HDR.
+    pub const fn hdr(&self) -> bool {
+        self.hdr
     }
 
     /// Follows the HDR setting and the display's own state (the window can move
     /// to another monitor): when either flips, the swapchain is re-hinted
     /// and resized, which makes libplacebo recreate the underlying
-    /// `VkSwapchainKHR` with the new surface format now — without this the
-    /// creation-time format stuck until the window was restarted. Called
+    /// `VkSwapchainKHR` with the new surface format. Called
     /// before a frame is acquired, so no frame is in flight across it.
     pub fn apply_display(&mut self) {
         let want = super::wants_hdr(&self.display);
@@ -334,21 +258,15 @@ impl Chain {
             return;
         }
         self.hdr = want;
-        if want {
-            hint_hdr(self.swapchain);
-        } else {
-            hint_sdr(self.swapchain);
-        }
+        hint(self.swapchain, want);
         // The hint only marks the swapchain for recreation when the picked
         // format actually changes; resizing at the same extent is what
         // performs it (and is a no-op when the format stayed the same).
         self.resize(self.width, self.height);
         info!(
             target: "ui",
-            "display: HDR hint {} (sdrWhite {:.0} nits, peak {:.0} nits)",
-            if want { "on" } else { "off" },
-            self.sdr_white(),
-            self.peak()
+            "display: HDR hint {}",
+            if want { "on" } else { "off" }
         );
     }
 
@@ -367,32 +285,25 @@ impl Chain {
         (self.width, self.height)
     }
 
-    pub fn resize(&mut self, width: u32, height: u32) -> bool {
+    fn resize(&mut self, width: u32, height: u32) {
         let mut width = i32::try_from(width.max(1)).unwrap_or(i32::MAX);
         let mut height = i32::try_from(height.max(1)).unwrap_or(i32::MAX);
         // SAFETY: the swapchain is live; libplacebo writes back the extent it
         // actually created, which can differ from the request by surface caps.
         if !unsafe { pl::pl_swapchain_resize(self.swapchain, &mut width, &mut height) } {
             warn!(target: "ui", "WSI: swapchain resize failed");
-            return false;
+            return;
         }
         self.width = u32::try_from(width).unwrap_or(1);
         self.height = u32::try_from(height).unwrap_or(1);
-        true
     }
 
-    pub fn begin(&self, _ui: (u32, u32)) -> Option<Acquired> {
-        let mut phase = self.phase.get();
-        if !phase.acquire() {
-            return None;
-        }
-        self.phase.set(phase);
+    /// Acquires the next image. A frame that is returned must be followed by
+    /// [`Self::end`].
+    pub fn begin(&self) -> Option<Acquired> {
         let mut sc_frame = pl::pl_swapchain_frame::default();
         // SAFETY: the swapchain is live and the out-parameter is a local.
         if !unsafe { pl::pl_swapchain_start_frame(self.swapchain, &mut sc_frame) } {
-            let mut phase = self.phase.get();
-            phase.release();
-            self.phase.set(phase);
             return None;
         }
         // Log the container the driver actually picked for this
@@ -402,14 +313,15 @@ impl Chain {
         let space = sc_frame.color_space;
         // SAFETY: `sc_frame.fbo` is the live image just acquired.
         let format = unsafe { (*sc_frame.fbo).params.format };
-        let note = format!(
-            "format {format:?} primaries {:?} transfer {:?} max_luma {:.0} max_cll {:.0}",
-            space.primaries, space.transfer, space.hdr.max_luma, space.hdr.max_cll
-        );
-        if self.space_note.take().as_ref() != Some(&note) {
-            info!(target: "ui", "swapchain surface: {note}");
+        let (primaries, transfer) = (space.primaries, space.transfer);
+        let (max_luma, max_cll) = (space.hdr.max_luma, space.hdr.max_cll);
+        let seen = Some((format, primaries, transfer, max_luma, max_cll));
+        if self.logged.replace(seen) != seen {
+            info!(
+                target: "ui",
+                "swapchain surface: format {format:?} primaries {primaries:?} transfer {transfer:?} max_luma {max_luma:.0} max_cll {max_cll:.0}",
+            );
         }
-        self.space_note.set(Some(note));
         let mut frame = pl::pl_frame::default();
         // SAFETY: `sc_frame` describes a live image from this swapchain, and
         // the frame borrows only its color metadata and texture handle.
@@ -422,12 +334,6 @@ impl Chain {
     }
 
     pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
-        let mut phase = self.phase.get();
-        if !phase.release() {
-            warn!(target: "ui", "WSI: submit with no acquired frame");
-            return false;
-        }
-        self.phase.set(phase);
         // SAFETY: a frame was acquired and rendered before this call.
         if !unsafe { pl::pl_swapchain_submit_frame(self.swapchain) } {
             warn!(target: "ui", "WSI: swapchain submit failed");
@@ -438,11 +344,6 @@ impl Chain {
         // SAFETY: the submitted image is the one acquired by `begin`.
         unsafe { pl::pl_swapchain_swap_buffers(self.swapchain) };
         true
-    }
-
-    pub fn present_failed(&self) {
-        self.phase.set(PresentPhase::Ready);
-        warn!(target: "ui", "WSI: present failed");
     }
 }
 
@@ -458,21 +359,5 @@ impl Drop for Chain {
             pl::pl_swapchain_destroy(&raw mut self.swapchain);
             self.surface_ext.destroy_surface(self.vk_surface, None);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PresentPhase;
-
-    #[test]
-    fn the_present_phase_moves_one_frame_at_a_time() {
-        let mut phase = PresentPhase::Ready;
-        assert!(phase.acquire());
-        assert_eq!(phase, PresentPhase::Acquired);
-        assert!(!phase.acquire(), "no second acquire before submit");
-        assert!(phase.release());
-        assert_eq!(phase, PresentPhase::Ready);
-        assert!(!phase.release(), "nothing was acquired");
     }
 }

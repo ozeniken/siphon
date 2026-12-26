@@ -20,9 +20,9 @@ use thiserror::Error;
 use crate::media::BroadcastMs;
 use crate::media::SegmentMeta;
 use crate::media::WallMs;
+use crate::time::parse_iso_ms;
 use crate::utils::attribute;
 use crate::utils::float_string_to_millis;
-use crate::utils::parse_iso8601_millis;
 
 /// HLS byte ranges are `length[@offset]`; the offset defaults to zero.
 fn parse_byte_range(value: &str) -> Option<(u64, u64)> {
@@ -55,8 +55,6 @@ pub enum Event<'a> {
     MediaSequence(u64),
     Init(InitMap),
     Discontinuity,
-    /// An `EXT-X-PROGRAM-DATE-TIME` tag, in milliseconds since the Unix epoch.
-    ProgramDateTime(u64),
     /// A sparse `EXT-X-TWITCH-LIVE-SEQUENCE` annotation together with the
     /// sequence the next item will be assigned.
     Checkpoint {
@@ -175,15 +173,12 @@ impl<'a> Iterator for Playlist<'a> {
                     })
                 }
                 "EXT-X-DISCONTINUITY" => Event::Discontinuity,
-                "EXT-X-PROGRAM-DATE-TIME" => match parse_iso8601_millis(value) {
-                    Some(ms) => match u64::try_from(ms) {
-                        Ok(ms) => {
-                            self.pending_pdt = Some(ms);
-                            Event::ProgramDateTime(ms)
-                        }
-                        // Before the Unix epoch: not a broadcast timestamp.
-                        Err(_) => continue,
-                    },
+                "EXT-X-PROGRAM-DATE-TIME" => match parse_iso_ms(value) {
+                    Some(ms) => {
+                        // Before the Unix epoch it is not a broadcast timestamp.
+                        self.pending_pdt = u64::try_from(ms).ok().or(self.pending_pdt);
+                        continue;
+                    }
                     None => return Some(Err(ManifestParseError::Split())),
                 },
                 "EXT-X-ENDLIST" => Event::Ended,

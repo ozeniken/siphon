@@ -9,7 +9,6 @@
 use std::rc::Rc;
 
 use siphon_shared::settings::ClientSettings;
-use siphon_shared::settings::HdrMode;
 use siphon_shared::settings::RenderSettings;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -45,21 +44,6 @@ impl Display {
     #[must_use]
     pub fn present(&self) -> RenderSettings {
         self.settings.with_untracked(ClientSettings::render)
-    }
-
-    /// The settings as the view reads them, so a switch follows a change made
-    /// anywhere else.
-    #[must_use]
-    pub fn get(&self) -> RenderSettings {
-        self.settings.with(ClientSettings::render)
-    }
-
-    /// Changes the display settings, keeping the file and the screen in step.
-    pub fn set(&self, hdr: HdrMode, tearing: bool) {
-        update(self.settings, |settings| {
-            settings.hdr = hdr;
-            settings.tearing = tearing;
-        });
     }
 }
 

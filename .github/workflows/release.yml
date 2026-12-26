@@ -1,6 +1,6 @@
 name: release
 
-# A `vX.Y.Z` tag publishes a draft release; `siphon-daemon --version` and the
+# A `vX.Y.Z` tag publishes a draft release once the lints and tests pass; the
 # asset names must match the workspace version, which `build.yml` checks.
 #
 # This trigger lives apart from `build.yml` because that workflow also builds
@@ -13,9 +13,17 @@ on:
       - "v[0-9]*.[0-9]*.[0-9]*"
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
+  check:
+    uses: ./.github/workflows/clippy.yml
+
   release:
+    needs: check
+    # What `build.yml`'s publish job may use; its other jobs stay read-only.
+    permissions:
+      contents: write
+      actions: read
     uses: ./.github/workflows/build.yml

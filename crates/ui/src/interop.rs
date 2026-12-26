@@ -10,14 +10,32 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Foundation::GENERIC_ALL;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::LUID;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE;
+use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_SHARED;
+use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAGS;
+use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES;
+use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_DEFAULT;
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
+use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON;
 use windows::Win32::Graphics::Direct3D12::D3D12CreateDevice;
+use windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Direct3D12::ID3D12DeviceChild;
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
+use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
+use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::CreateDXGIFactory2;
 use windows::Win32::Graphics::Dxgi::DXGI_CREATE_FACTORY_FLAGS;
 use windows::Win32::Graphics::Dxgi::IDXGIAdapter1;
 use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+use windows::Win32::System::Threading::CreateEventW;
+use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::core::PCWSTR;
 use windows::core::Param;
 
@@ -41,6 +59,11 @@ impl Shared {
         Ok(Self(handle))
     }
 
+    /// Takes over a handle someone else created.
+    pub const fn own(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
     fn vulkan(&self) -> vk::HANDLE {
         self.0.0 as vk::HANDLE
     }
@@ -48,7 +71,7 @@ impl Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        // SAFETY: from `CreateSharedHandle`, closed once.
+        // SAFETY: ours, closed once.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
@@ -74,6 +97,86 @@ pub fn open_device() -> eros::Result<ID3D12Device> {
             .context("create the D3D12 device")?;
         Ok(device.context("D3D12 returned no device")?)
     }
+}
+
+/// Creates a 2D texture other APIs can open.
+pub fn shared_texture(
+    device: &ID3D12Device,
+    format: DXGI_FORMAT,
+    (width, height): (u32, u32),
+    heap: D3D12_HEAP_FLAGS,
+    flags: D3D12_RESOURCE_FLAGS,
+) -> eros::Result<ID3D12Resource> {
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: valid descriptions and out-pointer.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            D3D12_HEAP_FLAG_SHARED | heap,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(width),
+                Height: height,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Flags: flags,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut texture,
+        )
+    }
+    .context("create a shared texture")?;
+    Ok(texture.context("D3D12 returned no texture")?)
+}
+
+/// Creates a command list and its allocator. The list is closed, so every use
+/// starts with `Reset`.
+pub fn command_list(
+    device: &ID3D12Device,
+    kind: D3D12_COMMAND_LIST_TYPE,
+) -> eros::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> {
+    // SAFETY: plain creation calls on a live device.
+    unsafe {
+        let allocator: ID3D12CommandAllocator = device
+            .CreateCommandAllocator(kind)
+            .context("create a command allocator")?;
+        let list: ID3D12GraphicsCommandList = device
+            .CreateCommandList(0, kind, &allocator, None)
+            .context("create a command list")?;
+        list.Close().context("close a command list")?;
+        Ok((allocator, list))
+    }
+}
+
+/// Blocks until `fence` reaches `value`, for at most `timeout_ms`.
+pub fn wait_fence(fence: &ID3D12Fence, value: u64, timeout_ms: u32) -> eros::Result<()> {
+    // SAFETY: a live fence and an event of our own; D3D12 keeps its own
+    // reference to the event, so closing ours after a timeout is fine.
+    unsafe {
+        if fence.GetCompletedValue() >= value {
+            return Ok(());
+        }
+        let event = CreateEventW(None, false, false, None).context("create a fence event")?;
+        let event = Shared::own(event);
+        fence
+            .SetEventOnCompletion(value, event.0)
+            .context("wait for a fence")?;
+        eros::ensure!(
+            WaitForSingleObject(event.0, timeout_ms) == WAIT_OBJECT_0,
+            "the GPU did not finish within {timeout_ms} ms"
+        );
+    }
+    Ok(())
 }
 
 /// Imports a shared D3D12 fence as a timeline semaphore. The caller destroys
