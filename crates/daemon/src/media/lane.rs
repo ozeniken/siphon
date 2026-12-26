@@ -61,7 +61,7 @@ use tracing::warn;
 
 use crate::arena::ArenaSet;
 use crate::constants::DVR_SLOTS_MAX;
-use crate::downloader::ToDownloader;
+use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::lane::LaneHandle;
 use crate::lane::Start;
@@ -76,6 +76,7 @@ use crate::media::wire::Track;
 use crate::riffle::Outbound;
 use crate::scheduler::ConsumerRegistration;
 use crate::scheduler::LiveSegment;
+use crate::scheduler::Overflow;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
@@ -523,7 +524,7 @@ pub struct Vod {
     /// VOD chunks are several times a live segment, so they get their own pool.
     pub arena: Rc<ArenaSet>,
     pub wakes: Rc<WakeSet>,
-    pub downloaders: AsyncSender<ToDownloader>,
+    pub downloaders: AsyncSender<FetchRequest>,
 }
 
 impl Vod {
@@ -568,7 +569,7 @@ impl SegmentStream {
             // A full queue drops an individual segment rather than
             // disconnecting the lane: the push rule, not the queue, decides
             // what this lane needs, and it re-registers anyway.
-            lossy: true,
+            overflow: Overflow::Skip,
         };
         slot.send(registration).ok()?;
         // A scheduler parked for want of a reader is waiting on this wake
@@ -1010,13 +1011,8 @@ impl<S: Sink + 'static> LaneProducer<S> {
                         }
                     }
                 }
-                SegmentMessage::Discontinuity() => {
-                    // The timelines restart, so the anchors are stale — and
-                    // the client must reopen its decoders on the next
-                    // segment, so the configuration is sent again even if
-                    // it comes back identical.
-                    self.demux.reset();
-                    self.sent_config = None;
+                SegmentMessage::Discontinuity => {
+                    self.new_clock();
                     self.sent_through = [None, None];
                     self.forget_order();
                 }
@@ -1026,12 +1022,22 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     }
                     self.ahead.push_back(segment);
                 }
-                SegmentMessage::Ad { .. } => self.forget_order(),
-                // A control-plane seek carries no media this producer owns.
-                SegmentMessage::Seek(_) => {}
+                SegmentMessage::Ad => self.forget_order(),
             }
         }
         debug!(channel = self.key.channel, "media: lane producer stopped");
+    }
+
+    /// The container's timestamps restart, so the anchors are stale — and the
+    /// client must reopen its decoders on the next segment, so the configuration
+    /// is sent again even if it comes back identical.
+    ///
+    /// What was sent of the segment stays recorded: a segment that is replayed
+    /// after a pause resets its clock again, and its first units must not go
+    /// twice.
+    fn new_clock(&mut self) {
+        self.demux.reset();
+        self.sent_config = None;
     }
 
     /// Drops the prefetch bookkeeping when the sequence stops being one run.
@@ -1057,13 +1063,19 @@ impl<S: Sink + 'static> LaneProducer<S> {
             if self.start.is_some() || self.demux.shared_anchor.is_none() {
                 return;
             }
+            // A prefetch behind a discontinuity waits for its playlist entry:
+            // only a whole segment can anchor the new clock.
             let Some(segment) = self
                 .ahead
-                .pop_front_if(|segment| segment.meta.sequence == next)
+                .pop_front_if(|segment| segment.meta.sequence == next && !segment.discontinuity)
             else {
                 return;
             };
+            let reader = segment.reader.clone();
             match self.feed_growing(segment).await {
+                // The download gave up. The scheduler fetches the segment again
+                // once the playlist lists it, and that copy has the rest.
+                Outcome::Done if reader.is_failed() => return,
                 Outcome::Done => {
                     self.fed_through = Some(next);
                     self.prefetched_through = Some(next);
@@ -1082,7 +1094,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
 
     /// [`Self::feed`] for a segment that is still downloading.
     async fn feed_growing(&mut self, segment: LiveSegment) -> Outcome {
-        let LiveSegment { meta, mut reader } = segment;
+        let LiveSegment {
+            meta, mut reader, ..
+        } = segment;
         let Some(mut source) = self.demux.take_source() else {
             return Outcome::Closed;
         };
@@ -1206,7 +1220,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 warn!("media: VOD spool allocation failed");
                 break;
             };
-            let fetch = ToDownloader::FetchURL {
+            let fetch = FetchRequest {
                 url: chunk.url.into(),
                 writer,
                 span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
@@ -1223,6 +1237,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 let segment = LiveSegment {
                     meta: chunk.meta,
                     reader: reader.clone(),
+                    discontinuity: false,
                 };
                 match self.feed(segment, align).await {
                     Outcome::Paused => self.wait_for_room().await,
@@ -1255,9 +1270,8 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 SegmentMessage::Init { reader } if !self.replaying => {
                     self.read_init(reader).await;
                 }
-                SegmentMessage::Discontinuity() if !self.replaying => {
-                    self.demux.reset();
-                    self.sent_config = None;
+                SegmentMessage::Discontinuity if !self.replaying => {
+                    self.new_clock();
                     self.sent_through = [None, None];
                 }
                 _ => {}
@@ -1303,7 +1317,14 @@ impl<S: Sink + 'static> LaneProducer<S> {
     /// `align` is the keyframe a seek starts at, when this is the segment that
     /// holds it.
     async fn feed(&mut self, segment: LiveSegment, align: Option<u64>) -> Outcome {
-        let LiveSegment { meta, mut reader } = segment;
+        let LiveSegment {
+            meta,
+            mut reader,
+            discontinuity,
+        } = segment;
+        if discontinuity {
+            self.new_clock();
+        }
         if !self.read_segment(&mut reader).await {
             return Outcome::Closed;
         }
@@ -1779,6 +1800,7 @@ mod tests {
         write(&mut writer, bytes);
         drop(writer);
         LiveSegment {
+            discontinuity: false,
             meta: SegmentMeta {
                 sequence: sequence_num,
                 start_ms: crate::media::BroadcastMs::new(timestamp_ms),
@@ -2136,7 +2158,7 @@ mod tests {
 
             // A discontinuity restarts the timelines: the same configuration
             // is sent again.
-            let _ = harness.feed.try_send(SegmentMessage::Discontinuity());
+            let _ = harness.feed.try_send(SegmentMessage::Discontinuity);
             harness.segment_at(&bytes, 3, 4_000);
             until(|| harness.sent_configs().len() == 3).await;
             // The discontinuity cleared the anchor, but the producer

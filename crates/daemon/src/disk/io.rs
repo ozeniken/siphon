@@ -36,7 +36,7 @@ use super::index::SegmentRecord;
 use super::plan::Clock;
 use super::plan::DiscontinuityMark;
 use crate::constants::DVR_SLOTS_MAX;
-use crate::downloader::ToDownloader;
+use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::dvr::DvrChunk;
 use crate::metrics::DiskMetrics;
@@ -529,7 +529,7 @@ pub(super) fn spawn_fetch(
     chunk: DvrChunk,
     arena: Rc<ArenaSet>,
     wakes: Rc<WakeSet>,
-    downloaders: AsyncSender<ToDownloader>,
+    downloaders: AsyncSender<FetchRequest>,
     events: AsyncSender<Event>,
 ) {
     compio::runtime::spawn(async move {
@@ -544,7 +544,7 @@ pub(super) fn spawn_fetch(
         let (done_tx, done_rx) = kanal::bounded(1);
         let span = debug_span!("dvr chunk", sequence = chunk.meta.sequence);
         let send = downloaders
-            .send(ToDownloader::FetchURL {
+            .send(FetchRequest {
                 url: chunk.url.into(),
                 writer,
                 span,
