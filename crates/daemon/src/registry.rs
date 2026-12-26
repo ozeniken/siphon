@@ -51,7 +51,7 @@ use crate::bus::Bus;
 use crate::constants::DVR_SLOTS_MAX;
 use crate::disk::DiskOptions;
 use crate::disk::DiskOutput;
-use crate::downloader::ToDownloader;
+use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
@@ -134,7 +134,7 @@ pub enum Job {
 pub struct Registry {
     client: Rc<Client>,
     arena: Rc<ArenaSet>,
-    downloaders: AsyncSender<ToDownloader>,
+    downloaders: AsyncSender<FetchRequest>,
     client_id: Option<String>,
     /// The current TV access token for user-bound playback, pushed by
     /// the app loop on enrollment/refresh/logout. `None` is anonymous.
@@ -247,7 +247,7 @@ pub struct StreamRuntime {
     dvr_spawned: Cell<bool>,
     /// For a lane reading the VOD: its chunk pool and the fetch workers.
     vod_arena: Rc<ArenaSet>,
-    downloaders: AsyncSender<ToDownloader>,
+    downloaders: AsyncSender<FetchRequest>,
     broadcast_id: NonZeroU64,
     /// `STABLE-VARIANT-ID` of the variant this runtime serves; names its
     /// recording directory.
@@ -371,7 +371,7 @@ impl StreamRuntime {
     ) -> Option<SeekPoint> {
         let (writer, reader) =
             Spool::open_with_cap(&self.vod_arena, &self.wakes, DVR_SLOTS_MAX).ok()?;
-        let fetch = ToDownloader::FetchURL {
+        let fetch = FetchRequest {
             url: chunk.url.into(),
             writer,
             span: debug_span!("vod seek", sequence = chunk.meta.sequence),
@@ -385,6 +385,7 @@ impl StreamRuntime {
         let mut arriving = reader.clone();
         while arriving.next_view(&wake).await.is_some() {}
         let segment = LiveSegment {
+            discontinuity: false,
             meta: chunk.meta,
             reader,
         };
@@ -534,7 +535,7 @@ impl Registry {
     pub fn new(
         client: Rc<Client>,
         arena: Rc<ArenaSet>,
-        downloaders: AsyncSender<ToDownloader>,
+        downloaders: AsyncSender<FetchRequest>,
         downloader_metrics: Rc<DownloaderMetrics>,
         options: Options,
         bus: Rc<Bus>,
@@ -1672,7 +1673,7 @@ impl Registry {
             high_water: u32::try_from(self.arena.high_water()).unwrap_or(u32::MAX),
             alloc_failures: self.arena.alloc_failures(),
             spool_cap_failures: self.arena.spool_cap_failures(),
-            backoffs: self.arena.backoffs(),
+            backoffs: 0,
         }
     }
 
@@ -1830,6 +1831,7 @@ mod tests {
         duration_ms: u64,
     ) -> LiveSegment {
         LiveSegment {
+            discontinuity: false,
             meta: SegmentMeta {
                 sequence,
                 start_ms: crate::media::BroadcastMs::new(timestamp_ms),

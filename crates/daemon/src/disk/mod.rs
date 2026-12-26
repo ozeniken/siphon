@@ -47,6 +47,7 @@
 //! On-disk format: `index.hexpat`. Design and rationale:
 //! `notes/disk-complete-recording.md`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -117,7 +118,7 @@ use self::resume::read_canonical;
 use self::resume::rename_canonical_to_run;
 use self::resume::run_paths;
 use self::resume::scan_run_number;
-use crate::downloader::ToDownloader;
+use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::BroadcastMs;
 use crate::media::WallMs;
@@ -128,6 +129,7 @@ use crate::metrics::DiskMetrics;
 use crate::notify::Notifier;
 use crate::scheduler::ConsumerRegistration;
 use crate::scheduler::LiveSegment;
+use crate::scheduler::Overflow;
 use crate::scheduler::SegmentMessage;
 use crate::spool::ArenaSet;
 use crate::spool::ConsumerWake;
@@ -248,10 +250,11 @@ impl DiskOutput {
 pub fn spawn_disk_output(
     options: DiskOptions,
     wakes: &Rc<WakeSet>,
-    downloaders: &AsyncSender<ToDownloader>,
+    downloaders: &AsyncSender<FetchRequest>,
     add_output: Option<&Sender<ConsumerRegistration>>,
 ) -> DiskOutput {
     let (live_tx, live_rx) = kanal::bounded(LIVE_QUEUE);
+    let lagged = Rc::new(Cell::new(false));
     let (stop_tx, stop_rx) = kanal::bounded(1);
     let (done_tx, done_rx) = kanal::bounded(1);
 
@@ -263,7 +266,7 @@ pub fn spawn_disk_output(
                 // live source can still see, so record them before the DVR is
                 // known.
                 backlog: true,
-                lossy: false,
+                overflow: Overflow::Disconnect(Rc::clone(&lagged)),
             };
             if let Err(error) = add_output.send(registration) {
                 error!(%error, "failed to register disk output");
@@ -283,7 +286,7 @@ pub fn spawn_disk_output(
     let notifier = options.notifier.clone();
     compio::runtime::spawn(async move {
         metrics.active.set(true);
-        let result = run_disk(options, live_rx, stop_rx, &downloaders, live_wake).await;
+        let result = run_disk(options, live_rx, lagged, stop_rx, &downloaders, live_wake).await;
         metrics.active.set(false);
         if let Err(error) = &result {
             *metrics.last_error.borrow_mut() = Some(error.to_string());
@@ -340,7 +343,7 @@ struct LiveSide {
     /// The live playlist is still producing segments.
     open: bool,
     discontinuities: Vec<DiscontinuityMark>,
-    /// A `Discontinuity` tag arrived; the next live segment supplies its time.
+    /// The scheduler started over; the next live segment supplies its time.
     pending_discontinuity: bool,
 }
 
@@ -612,9 +615,12 @@ struct Disk {
     pub(super) dir: PathBuf,
     pub(super) client: Rc<Client>,
     pub(super) live_rx: Option<AsyncReceiver<SegmentMessage>>,
+    /// The scheduler dropped this recording for falling behind, so the end of
+    /// `live_rx` is not the end of the broadcast.
+    pub(super) lagged: Rc<Cell<bool>>,
     pub(super) events: LocalBoxStream<'static, Event>,
     pub(super) events_tx: AsyncSender<Event>,
-    pub(super) downloaders: AsyncSender<ToDownloader>,
+    pub(super) downloaders: AsyncSender<FetchRequest>,
     pub(super) live_wake: Rc<ConsumerWake>,
     pub(super) dvr: Rc<Dvr>,
     pub(super) dvr_arena: Rc<ArenaSet>,
@@ -661,8 +667,9 @@ enum Event {
 async fn run_disk(
     options: DiskOptions,
     live_rx: Receiver<SegmentMessage>,
+    lagged: Rc<Cell<bool>>,
     stop_rx: Receiver<()>,
-    downloaders: &AsyncSender<ToDownloader>,
+    downloaders: &AsyncSender<FetchRequest>,
     live_wake: Rc<ConsumerWake>,
 ) -> Result<(), DiskOutputError> {
     let dir = options
@@ -680,6 +687,7 @@ async fn run_disk(
         dir,
         client,
         live_rx: Some(live_rx.to_async()),
+        lagged,
         events: event_stream(events_rx.to_async()),
         events_tx: events_tx.clone(),
         downloaders: downloaders.clone(),
@@ -967,7 +975,7 @@ impl Disk {
         }
         match message {
             SegmentMessage::Segment(segment) => {
-                if self.live.pending_discontinuity {
+                if self.live.pending_discontinuity || segment.discontinuity {
                     // The tag precedes the segment it applies to, so this
                     // segment's timestamp is where the new domain starts.
                     self.live.pending_discontinuity = false;
@@ -1025,11 +1033,11 @@ impl Disk {
                 }
                 Ok(())
             }
-            SegmentMessage::Discontinuity() => {
+            SegmentMessage::Discontinuity => {
                 self.live.pending_discontinuity = true;
                 Ok(())
             }
-            SegmentMessage::Ad { .. } => {
+            SegmentMessage::Ad => {
                 // An ad is a hole in the live timeline, not a segment. Closing
                 // the run here makes the DVR pump fetch the skipped span as
                 // content the live path never had. Keep an empty run that was
@@ -1044,7 +1052,7 @@ impl Disk {
                 }
                 Ok(())
             }
-            SegmentMessage::Prefetch(..) | SegmentMessage::Seek(_) => Ok(()),
+            SegmentMessage::Prefetch(..) => Ok(()),
         }
     }
 
@@ -1271,6 +1279,14 @@ impl Disk {
         } else if matches!(self.phase, Phase::Discovering) {
             self.promote().await?;
             self.finished = true;
+        }
+        if self.finished {
+            if self.lagged.get() {
+                self.finish().await?;
+                return Err(DiskOutputError::Io(std::io::Error::other(
+                    "the disk fell too far behind the live stream",
+                )));
+            }
         } else {
             // Keep going until the DVR playlist says ENDLIST and every chunk has
             // been written.

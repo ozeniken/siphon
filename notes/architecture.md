@@ -40,12 +40,19 @@ whenever the push rule pauses it, so a lane holds a reader only while it reads.
 
 - One manifest poll per iteration; the manifest is fetched through the shared
   `Client` and parsed by `playlist.rs`.
-- `reload` applies events as it parses: media sequence, init, discontinuity,
-  checkpoints, media, prefetch. `segment_tail` is the next undispatched
+- `reload` parses the whole playlist before it applies any of it: media
+  sequence, init, discontinuity, checkpoints, media, prefetch. A playlist that
+  does not arrive or parse therefore changes nothing; only a failure while
+  dispatching resets the window. `segment_tail` is the next undispatched
   sequence; ads consume a sequence number but are never fetched.
+- A playlist that answers 403/404/410 for `PLAYLIST_GONE_AFTER` ends the stream,
+  for a broadcast whose `#EXT-X-ENDLIST` was missed.
+- `#EXT-X-DISCONTINUITY` travels as a flag on the segment it precedes, so it
+  applies once however long the tag stays listed. `SegmentMessage::Discontinuity`
+  is only the scheduler starting over.
 - Fetch URLs are shared as `Rc<str>` between the fetch message and the prefetch
   entry; a prefetched segment is dispatched from its spool instead of being
-  fetched again.
+  fetched again, unless that download failed.
 - Consumer registration is also the life signal: when the last registration
   sender is gone and the channel is empty, the scheduler returns instead of
   waiting for a consumer that can never arrive.
@@ -54,8 +61,9 @@ whenever the push rule pauses it, so a lane holds a reader only while it reads.
 
 ## `downloader.rs`
 
-`constants::DOWNLOAD_TASKS` worker tasks pull `ToDownloader::FetchURL` from a
-bounded queue and stream the body into the segment's spool. Retries back off
+`constants::DOWNLOAD_TASKS` worker tasks pull `FetchRequest`s from a bounded
+queue and stream the body into the segment's spool. `Writer::finish` marks a whole
+segment; a writer dropped without it leaves the reader reporting `is_failed`. Retries back off
 only while the spool is still empty: retrying after bytes were written would
 append a second copy onto the same segment.
 

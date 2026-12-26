@@ -1693,6 +1693,7 @@ mod tests {
         }
         drop(writer);
         crate::scheduler::LiveSegment {
+            discontinuity: false,
             meta: SegmentMeta {
                 sequence: sequence_num,
                 start_ms: crate::media::BroadcastMs::new(timestamp_ms),

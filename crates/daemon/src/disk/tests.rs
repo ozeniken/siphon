@@ -679,11 +679,11 @@ fn an_event_landing_beside_a_live_message_is_kept() {
                 poll_immediate(next.as_mut()).await.is_none(),
                 "nothing is ready, so both receives are armed"
             );
-            assert!(live_tx.try_send(SegmentMessage::Discontinuity()).unwrap());
+            assert!(live_tx.try_send(SegmentMessage::Discontinuity).unwrap());
             assert!(events_tx.try_send(Event::Stop).unwrap());
             assert!(matches!(
                 poll_immediate(next).await,
-                Some(Some(Incoming::Live(Ok(SegmentMessage::Discontinuity()))))
+                Some(Some(Incoming::Live(Ok(SegmentMessage::Discontinuity))))
             ));
         }
         assert!(matches!(
