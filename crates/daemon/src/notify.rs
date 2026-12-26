@@ -39,7 +39,7 @@ impl Notifier {
                     continue;
                 };
                 match client
-                    .post(&url, "application/json", &body, &[])
+                    .post_once(&url, "application/json", &body, &[])
                     .await
                 {
                     Ok(mut response) => {

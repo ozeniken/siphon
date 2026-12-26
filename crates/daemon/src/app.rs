@@ -775,19 +775,22 @@ impl App {
             crate::chat::events::EventsSocket::Down { .. }
             | crate::chat::events::EventsSocket::Connecting { .. } => {}
         }
-        // The BTTV live-updates reconnect deadline, and the next queued
-        // user announcement while the socket is open.
+        // The BTTV live-updates reconnect and liveness deadlines, and the next
+        // queued user announcement while the socket is open.
         match &self.chat.bttv.socket {
             crate::chat::bttv::Socket::Down { retry_at, .. }
                 if self.config.chat_third_party_emotes && !self.chat.rooms.is_empty() =>
             {
                 at = at.min(*retry_at);
             }
-            crate::chat::bttv::Socket::Open(_) if !self.chat.bttv.lookup_queue.is_empty() => {
-                let due = self.chat.bttv.last_broadcast.map_or(now, |last| {
-                    last + crate::chat::bttv::ChatBttv::BROADCAST_INTERVAL
-                });
-                at = at.min(due);
+            crate::chat::bttv::Socket::Open(open) => {
+                at = at.min(open.check_at());
+                if !self.chat.bttv.lookup_queue.is_empty() {
+                    let due = self.chat.bttv.last_broadcast.map_or(now, |last| {
+                        last + crate::chat::bttv::ChatBttv::BROADCAST_INTERVAL
+                    });
+                    at = at.min(due);
+                }
             }
             _ => {}
         }

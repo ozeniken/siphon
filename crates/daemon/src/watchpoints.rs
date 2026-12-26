@@ -35,6 +35,7 @@ use crate::app::App;
 use crate::app::JobDone;
 use crate::constants;
 use crate::http::Client;
+use crate::http::Replay;
 use crate::utils::Generation;
 
 /// The `SmartTV` user agent measured working with the TV client: playback
@@ -235,13 +236,15 @@ fn record_event(attempt: &mut StreakAttempt, broadcast_id: u64, now_ms: i64) -> 
 /// One authed GQL POST for watchpoints: TV client id, the TV access
 /// token, the stable device id and a per-install session id. Returns
 /// `(status, json)`; transport failures are strings. No body or header
-/// here ever carries a secret worth echoing into an error.
+/// here ever carries a secret worth echoing into an error. A mutation passes
+/// [`Replay::Never`], so a lost answer cannot make it run twice.
 pub async fn post_authed(
     client: &Client,
     access_token: &str,
     device_id: u128,
     session_id: u128,
     body: &Value,
+    replay: Replay,
 ) -> Result<(u16, Value), String> {
     let authorization = format!("OAuth {access_token}");
     let device_header = format!("{device_id:032x}");
@@ -256,11 +259,12 @@ pub async fn post_authed(
     let bytes = sonic_rs::to_vec(body).map_err(|error| error.to_string())?;
     let mut response = crate::http::timeout(
         REQUEST_TIMEOUT,
-        client.post(
+        client.post_with(
             constants::gql_endpoint(),
             "application/json",
             &bytes,
             &headers,
+            replay,
         ),
     )
     .await
@@ -336,7 +340,8 @@ async fn fetch_streaks(
             "variables": { "filter": filter },
             "query": "query BatchGetWatchStreaks($filter: WatchStreakFilter) { batchGetWatchStreaks(filter: $filter) { channel { id owner { login } stream { id createdAt } } value achievedAt isSuspended state expiresAt } }",
         });
-        let (status, value) = post_authed(client, access, device_id, session_id, &body).await?;
+        let (status, value) =
+            post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
         if status != 200 {
             return Err(format!("streak read returned {status}"));
         }
@@ -404,7 +409,8 @@ async fn send_minute_watched(
         },
         "query": "mutation SendEvents($input: SendSpadeEventsInput!) { sendSpadeEvents(input: $input) { statusCode } }",
     });
-    let (status, value) = post_authed(client, access, device_id, session_id, &body).await?;
+    let (status, value) =
+        post_authed(client, access, device_id, session_id, &body, Replay::Never).await?;
     if status != 200 {
         return Err(format!("heartbeat returned {status}"));
     }
@@ -428,7 +434,8 @@ async fn fetch_points_context(
         "variables": { "channelLogin": channel_login },
         "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
     });
-    let (status, value) = post_authed(client, access, device_id, session_id, &body).await?;
+    let (status, value) =
+        post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
     if status != 200 {
         return Err(format!("points context returned {status}"));
     }
@@ -454,7 +461,8 @@ async fn claim_community_points(
         "variables": { "input": { "claimID": claim_id } },
         "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CLAIM_HASH } },
     });
-    let (status, value) = post_authed(client, access, device_id, session_id, &body).await?;
+    let (status, value) =
+        post_authed(client, access, device_id, session_id, &body, Replay::Never).await?;
     if status != 200 {
         return Err(format!("claim returned {status}"));
     }

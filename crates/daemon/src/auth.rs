@@ -409,7 +409,7 @@ async fn post_form(
     ];
     let mut response = crate::http::timeout(
         TOKEN_TIMEOUT,
-        client.post(
+        client.post_once(
             url,
             "application/x-www-form-urlencoded",
             body.as_bytes(),

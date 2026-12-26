@@ -50,8 +50,7 @@ mod time;
 #[allow(clippy::future_not_send)]
 mod update;
 // compio tasks are deliberately !Send (one thread-per-core reactor).
-// `dead_code`: the client exposes a slightly wider surface than this binary uses.
-#[allow(dead_code, clippy::future_not_send)]
+#[allow(clippy::future_not_send)]
 mod http;
 #[allow(clippy::future_not_send)]
 mod media;

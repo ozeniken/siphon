@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::time::Duration;
 use std::time::Instant;
 
 use sonic_rs::JsonValueTrait as _;
@@ -135,6 +136,35 @@ pub struct Open {
     pub socket: WsStream,
     pub attempt: u32,
     pub joined: HashSet<u64>,
+    /// When the last ping of ours went out.
+    pub pinged_at: Option<Instant>,
+}
+
+impl Open {
+    /// How long it then has to answer before the connection counts as dead.
+    pub const PONG_WAIT: Duration = Duration::from_secs(60);
+    /// Silence after which the server is asked for a pong.
+    const QUIET: Duration = Duration::from_secs(60);
+
+    /// When the current silence is long enough to ping.
+    pub fn silent_until(&self) -> Instant {
+        self.socket.last_received() + Self::QUIET
+    }
+
+    /// Whether this silence was already pinged.
+    pub fn pinged(&self) -> bool {
+        self.pinged_at
+            .is_some_and(|at| at > self.socket.last_received())
+    }
+
+    /// The next moment the connection needs a look: to ping it, or to drop it.
+    pub fn check_at(&self) -> Instant {
+        if self.pinged() {
+            self.silent_until() + Self::PONG_WAIT
+        } else {
+            self.silent_until()
+        }
+    }
 }
 
 pub struct ChatBttv {
@@ -156,7 +186,7 @@ pub struct ChatBttv {
 impl ChatBttv {
     /// The server accepts one `broadcast_me` per connection every 5 s and
     /// silently drops extras; keep a small margin.
-    pub const BROADCAST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5_100);
+    pub const BROADCAST_INTERVAL: Duration = Duration::from_millis(5_100);
     pub const MAX_KNOWN: usize = 2_048;
     /// Queue and known-user caps so a busy wall cannot grow them unbounded.
     pub const MAX_QUEUE: usize = 256;

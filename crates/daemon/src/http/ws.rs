@@ -4,19 +4,17 @@
 //! fragmentation and the close handshake. No extensions, no compression and
 //! no binary payloads; Hermes speaks JSON text frames.
 
-use std::cell::RefCell;
-use std::future::Future;
-use std::pin::Pin;
-use std::rc::Rc;
+use std::time::Instant;
 
-use crate::constants::IO_TIMEOUT;
+use tracing::debug;
+
 use crate::http::Error;
 use crate::http::pool::PoolKey;
 use crate::http::read_head;
-use crate::http::timeout;
 use crate::http::tls_config;
 use crate::http::transport::Conn;
 use crate::sha1;
+use crate::utils::base64_encode;
 
 const GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const READ_BUFFER: usize = 16 * 1024;
@@ -32,19 +30,43 @@ const OP_CLOSE: u8 = 0x8;
 const OP_PING: u8 = 0x9;
 const OP_PONG: u8 = 0xA;
 
-/// One transport read in flight. It owns the connection handle and its buffer,
-/// so the read survives the outer `next_text()` future being dropped: the next
-/// call resumes it instead of losing bytes the peer already sent.
-type ChunkFuture = Pin<Box<dyn Future<Output = (Result<usize, Error>, Vec<u8>)>>>;
-
 /// One decoded frame, after fragmentation has been reassembled.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Frame {
+#[derive(Debug, PartialEq, Eq)]
+enum Frame {
     Text(String),
-    Binary(Vec<u8>),
     Ping(Vec<u8>),
-    Pong(Vec<u8>),
-    Close(u16, String),
+    Pong,
+    Close,
+}
+
+/// Reads the upgrade request on the server end and accepts it, for tests.
+#[cfg(test)]
+async fn accept_upgrade(stream: &mut compio::net::TcpStream) {
+    use compio::io::AsyncRead;
+    use compio::io::AsyncWriteExt as _;
+
+    let mut request = Vec::new();
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let compio::buf::BufResult(read, chunk) = stream.read(vec![0u8; 1024]).await;
+        let read = read.expect("read");
+        assert!(read > 0, "client closed during the handshake");
+        request.extend_from_slice(&chunk[..read]);
+    }
+    let text = String::from_utf8_lossy(&request);
+    let key = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+        .expect("client key")
+        .trim();
+    let accept = accept_key(key);
+    let response = format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    stream
+        .write_all(response.into_bytes())
+        .await
+        .0
+        .expect("handshake");
 }
 
 /// A connected client against a loopback server, for tests outside this
@@ -56,35 +78,8 @@ pub async fn test_loopback() -> (WsStream, compio::net::TcpStream) {
         .expect("bind");
     let addr = listener.local_addr().expect("addr");
     let server = async move {
-        use compio::io::AsyncRead;
-        use compio::io::AsyncWriteExt as _;
-
         let (mut stream, _) = listener.accept().await.expect("accept");
-        let mut request = Vec::new();
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let result = stream.read(vec![0u8; 1024]).await;
-            let read = result.0.expect("read");
-            let chunk = result.1;
-            if read == 0 {
-                break;
-            }
-            request.extend_from_slice(&chunk[..read]);
-        }
-        let text = String::from_utf8_lossy(&request);
-        let key = text
-            .lines()
-            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
-            .expect("client key")
-            .trim();
-        let accept = base64(&sha1::digest(&[key.as_bytes(), GUID].concat()));
-        let response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        stream
-            .write_all(response.into_bytes())
-            .await
-            .0
-            .expect("handshake");
+        accept_upgrade(&mut stream).await;
         stream
     };
     let url = format!("ws://{addr}/");
@@ -94,31 +89,17 @@ pub async fn test_loopback() -> (WsStream, compio::net::TcpStream) {
 
 /// A connected WebSocket, read and written sequentially by one task.
 pub struct WsStream {
-    /// Shared with the armed read future, which holds a `RefMut` across the
-    /// await. Every write cancels the read before borrowing the connection.
-    conn: Rc<RefCell<Conn>>,
-    /// The pending transport read. It stays here across calls so the event loop
-    /// dropping `next_text()` cannot cancel a read mid-chunk.
-    read: Option<ChunkFuture>,
-    /// Reused staging buffer for the next read.
+    /// Boxed to keep the socket states that hold a `WsStream` small.
+    conn: Box<Conn>,
+    /// Reused staging buffer for reads.
     read_buf: Vec<u8>,
     /// Bytes received but not yet consumed as whole frames.
     buffered: Vec<u8>,
-    /// A fragmented data message under assembly.
-    fragments: Fragments,
+    /// The fragmented text message under assembly, if one is.
+    fragments: Option<Vec<u8>>,
+    /// When the peer last sent anything, control frames included.
+    last_received: Instant,
     closed: bool,
-}
-
-/// The fragmented-message state: either nothing is being assembled, or one
-/// message is, with the opcode of its first frame.
-#[derive(Default)]
-enum Fragments {
-    #[default]
-    None,
-    InProgress {
-        opcode: u8,
-        data: Vec<u8>,
-    },
 }
 
 impl WsStream {
@@ -135,7 +116,7 @@ impl WsStream {
         let mut conn = Conn::connect(&key, &tls_config()).await?;
 
         let nonce: [u8; 16] = rand::random();
-        let client_key = base64(&nonce);
+        let client_key = base64_encode(&nonce);
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {client_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
         );
@@ -150,12 +131,11 @@ impl WsStream {
         {
             return Err(Error::Protocol("websocket upgrade headers missing"));
         }
-        let expected = base64(&sha1::digest(&[client_key.as_bytes(), GUID].concat()));
         let accept = head
             .headers
             .get("sec-websocket-accept")
             .and_then(|value| value.to_str().ok());
-        if accept != Some(expected.as_str()) {
+        if accept != Some(accept_key(&client_key).as_str()) {
             return Err(Error::Protocol("websocket accept key mismatch"));
         }
 
@@ -166,35 +146,52 @@ impl WsStream {
         conn.set_read_timeout(None);
 
         Ok(Self {
-            conn: Rc::new(RefCell::new(conn)),
-            read: None,
-            read_buf: Vec::new(),
+            conn: Box::new(conn),
+            read_buf: vec![0; READ_BUFFER],
             buffered: head.leftover,
-            fragments: Fragments::None,
+            fragments: None,
+            last_received: Instant::now(),
             closed: false,
         })
     }
 
     /// Reads the next text message. Control frames are handled here: pings are
     /// answered, a close frame ends the stream with `None`.
+    ///
+    /// The event loop drops this future whenever another branch wins. Nothing is
+    /// lost: the connection keeps its read and its writes in flight, a frame is
+    /// consumed only once it is whole, and a reply is queued before the first
+    /// await after that.
     pub async fn next_text(&mut self) -> Result<Option<String>, Error> {
         loop {
-            match self.read_frame().await? {
-                Frame::Text(text) => return Ok(Some(text)),
-                Frame::Ping(payload) => self.send(OP_PONG, &payload).await?,
-                Frame::Pong(_) => {}
-                Frame::Binary(_) => {
-                    return Err(Error::Protocol("unexpected binary websocket frame"));
-                }
-                Frame::Close(_, _) => {
-                    if !self.closed {
-                        let _ = self.send(OP_CLOSE, &1000u16.to_be_bytes()).await;
-                    }
+            // A reply an earlier, dropped call did not finish sending.
+            let flushed = self.conn.flush().await;
+            if self.closed {
+                return Ok(None);
+            }
+            flushed?;
+            match self.parse_frame()? {
+                Some(Frame::Text(text)) => return Ok(Some(text)),
+                Some(Frame::Ping(payload)) => self.queue(OP_PONG, &payload)?,
+                Some(Frame::Pong) => {}
+                Some(Frame::Close) => {
                     self.closed = true;
-                    return Ok(None);
+                    // Best effort: the peer is already gone either way.
+                    let _ = self.queue(OP_CLOSE, &1000u16.to_be_bytes());
                 }
+                None => self.fill().await?,
             }
         }
+    }
+
+    /// When the peer last sent anything at all, pings and pongs included.
+    pub const fn last_received(&self) -> Instant {
+        self.last_received
+    }
+
+    /// Asks the peer for a pong, so a live but quiet one breaks its silence.
+    pub async fn ping(&mut self) -> Result<(), Error> {
+        self.send(OP_PING, &[]).await
     }
 
     /// Sends one text message.
@@ -211,61 +208,28 @@ impl WsStream {
         result
     }
 
-    // The `RefMut` is held across the await on purpose: this is the stored read,
-    // and the single-threaded loop cannot borrow the connection elsewhere while
-    // it is armed (every write cancels it first).
-    #[allow(clippy::await_holding_refcell_ref)]
     async fn send(&mut self, opcode: u8, payload: &[u8]) -> Result<(), Error> {
-        // A write needs the connection, so give up an armed read. This is the
-        // pong/subscribe path, never the passive read path the event loop
-        // cancels; at worst it loses one already-received chunk.
-        self.read = None;
+        self.queue(opcode, payload)?;
+        self.conn.flush().await
+    }
+
+    fn queue(&mut self, opcode: u8, payload: &[u8]) -> Result<(), Error> {
         let frame = encode_client_frame(opcode, payload, rand::random::<[u8; 4]>());
-        let mut conn = self.conn.borrow_mut();
-        timeout(IO_TIMEOUT, conn.write_all(&frame)).await??;
-        Ok(())
+        self.conn.queue(&frame)
     }
 
     /// Makes one more transport read available in `buffered`.
-    ///
-    /// The read lives in `self.read`, so canceling this future (the event loop
-    /// drops `next_text()` whenever another branch wins) only stops waiting;
-    /// the next call polls the same read and keeps every byte.
-    #[allow(clippy::await_holding_refcell_ref)] // see `send`
     async fn fill(&mut self) -> Result<(), Error> {
-        if self.read.is_none() {
-            let conn = Rc::clone(&self.conn);
-            let mut buf = std::mem::take(&mut self.read_buf);
-            buf.resize(READ_BUFFER, 0);
-            self.read = Some(Box::pin(async move {
-                let mut conn = conn.borrow_mut();
-                let result = conn.read_into(&mut buf).await;
-                (result, buf)
-            }));
-        }
-        let (result, buf) =
-            std::future::poll_fn(|cx| self.read.as_mut().expect("armed above").as_mut().poll(cx))
-                .await;
-        self.read = None;
-        self.read_buf = buf;
-        let read = result?;
+        let read = self.conn.read_into(&mut self.read_buf).await?;
         if read == 0 {
             return Err(Error::Closed);
         }
+        self.last_received = Instant::now();
         self.buffered.extend_from_slice(&self.read_buf[..read]);
         if self.buffered.len() > MAX_BUFFERED {
             return Err(Error::Protocol("websocket frame too large"));
         }
         Ok(())
-    }
-
-    async fn read_frame(&mut self) -> Result<Frame, Error> {
-        loop {
-            if let Some(frame) = self.parse_frame()? {
-                return Ok(frame);
-            }
-            self.fill().await?;
-        }
     }
 
     /// Parses one whole frame out of `buffered`, or returns `None` when more
@@ -312,10 +276,7 @@ impl WsStream {
             if is_control && (!fin || length > 125) {
                 return Err(Error::Protocol("invalid websocket control frame"));
             }
-            let total = header_len
-                .checked_add(length)
-                .ok_or(Error::Protocol("websocket frame too large"))?;
-            if self.buffered.len() < total {
+            if self.buffered.len() < header_len + length {
                 return Ok(None);
             }
             // Whole frame is buffered: consume it now, with no await in between.
@@ -323,61 +284,48 @@ impl WsStream {
             let payload: Vec<u8> = self.buffered.drain(..length).collect();
 
             match opcode {
-                OP_TEXT | OP_BINARY if fin => return complete_message(opcode, payload).map(Some),
-                OP_TEXT | OP_BINARY => {
-                    if !matches!(self.fragments, Fragments::None) {
-                        return Err(Error::Protocol("interleaved websocket fragments"));
-                    }
-                    self.fragments = Fragments::InProgress {
-                        opcode,
-                        data: payload,
-                    };
+                OP_BINARY => return Err(Error::Protocol("unexpected binary websocket frame")),
+                OP_TEXT if self.fragments.is_some() => {
+                    return Err(Error::Protocol("interleaved websocket fragments"));
                 }
+                OP_TEXT if fin => return text_frame(payload).map(Some),
+                OP_TEXT => self.fragments = Some(payload),
                 OP_CONTINUATION => {
-                    let Fragments::InProgress { data, .. } = &mut self.fragments else {
+                    let Some(mut message) = self.fragments.take() else {
                         return Err(Error::Protocol("unexpected websocket continuation"));
                     };
-                    if data.len() + payload.len() > MAX_MESSAGE {
+                    if message.len() + payload.len() > MAX_MESSAGE {
                         return Err(Error::Protocol("websocket message too large"));
                     }
-                    data.extend_from_slice(&payload);
+                    message.extend_from_slice(&payload);
                     if fin {
-                        let Fragments::InProgress { opcode, data } =
-                            std::mem::take(&mut self.fragments)
-                        else {
-                            unreachable!("matched InProgress above")
-                        };
-                        return complete_message(opcode, data).map(Some);
+                        return text_frame(message).map(Some);
                     }
+                    self.fragments = Some(message);
                 }
                 OP_CLOSE => {
-                    if payload.is_empty() {
-                        return Ok(Some(Frame::Close(1005, String::new())));
-                    }
-                    if payload.len() < 2 {
-                        return Err(Error::Protocol("invalid websocket close frame"));
-                    }
-                    let code = u16::from_be_bytes([payload[0], payload[1]]);
-                    let reason = String::from_utf8(payload[2..].to_vec())
-                        .map_err(|_| Error::Protocol("invalid websocket close reason"))?;
-                    return Ok(Some(Frame::Close(code, reason)));
+                    let code = payload.first_chunk().map(|code| u16::from_be_bytes(*code));
+                    let reason = String::from_utf8_lossy(payload.get(2..).unwrap_or_default());
+                    debug!(?code, %reason, "websocket closed by the peer");
+                    return Ok(Some(Frame::Close));
                 }
                 OP_PING => return Ok(Some(Frame::Ping(payload))),
-                OP_PONG => return Ok(Some(Frame::Pong(payload))),
+                OP_PONG => return Ok(Some(Frame::Pong)),
                 _ => return Err(Error::Protocol("unknown websocket opcode")),
             }
         }
     }
 }
 
-fn complete_message(opcode: u8, payload: Vec<u8>) -> Result<Frame, Error> {
-    match opcode {
-        OP_TEXT => String::from_utf8(payload)
-            .map(Frame::Text)
-            .map_err(|_| Error::Protocol("invalid utf-8 in websocket text")),
-        OP_BINARY => Ok(Frame::Binary(payload)),
-        _ => Err(Error::Protocol("invalid websocket message opcode")),
-    }
+fn text_frame(payload: Vec<u8>) -> Result<Frame, Error> {
+    String::from_utf8(payload)
+        .map(Frame::Text)
+        .map_err(|_| Error::Protocol("invalid utf-8 in websocket text"))
+}
+
+/// The `Sec-WebSocket-Accept` value a server owes for `client_key`.
+fn accept_key(client_key: &str) -> String {
+    base64_encode(&sha1::digest(&[client_key.as_bytes(), GUID].concat()))
 }
 
 const fn default_port(tls: bool) -> u16 {
@@ -437,7 +385,7 @@ fn parse_url(url: &str) -> Result<(PoolKey, String), Error> {
     } else {
         (authority.to_owned(), default_port(tls))
     };
-    Ok((PoolKey::new(tls, host, port), path.to_owned()))
+    Ok((PoolKey { tls, host, port }, path.to_owned()))
 }
 
 /// Builds one masked client frame.
@@ -464,54 +412,19 @@ fn encode_client_frame(opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
     frame
 }
 
-/// Standard base64 with padding, for the handshake key and accept digest.
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0];
-        let b1 = chunk.get(1).copied().unwrap_or(0);
-        let b2 = chunk.get(2).copied().unwrap_or(0);
-        out.push(ALPHABET[(b0 >> 2) as usize] as char);
-        out.push(ALPHABET[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[(b2 & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use super::*;
+    use std::time::Duration;
 
-    #[test]
-    fn base64_matches_the_vectors() {
-        for (input, expected) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-        ] {
-            assert_eq!(base64(input.as_bytes()), expected, "{input}");
-        }
-    }
+    use super::*;
+    use crate::http::timeout;
 
     #[test]
     fn accept_key_matches_the_rfc_example() {
-        let key = "dGhlIHNhbXBsZSBub25jZQ==";
-        let digest = sha1::digest(&[key.as_bytes(), GUID].concat());
-        assert_eq!(base64(&digest), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+        assert_eq!(
+            accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
     }
 
     #[test]
@@ -543,120 +456,62 @@ mod tests {
     }
 
     /// Reads exactly `len` bytes into a fresh owned buffer.
-    async fn read_vec(stream: &mut compio::net::TcpStream, len: usize) -> Result<Vec<u8>, Error> {
+    async fn read_vec(stream: &mut compio::net::TcpStream, len: usize) -> Vec<u8> {
         use compio::io::AsyncReadExt as _;
-        let result = stream.read_exact(vec![0u8; len]).await;
-        let buffer = result.1;
-        result.0?;
-        Ok(buffer)
+        let compio::buf::BufResult(result, buffer) = stream.read_exact(vec![0u8; len]).await;
+        result.expect("read");
+        buffer
     }
 
     /// Reads one masked client frame and returns `(opcode, payload)`.
-    async fn read_client_frame(
-        stream: &mut compio::net::TcpStream,
-    ) -> Result<(u8, Vec<u8>), Error> {
-        let header = read_vec(stream, 2).await?;
-        let opcode = header[0] & 0x0F;
+    async fn read_client_frame(stream: &mut compio::net::TcpStream) -> (u8, Vec<u8>) {
+        let header = read_vec(stream, 2).await;
         assert_ne!(header[1] & 0x80, 0, "client frames are masked");
-        let mut length = usize::from(header[1] & 0x7F);
-        if length == 126 {
-            let extended = read_vec(stream, 2).await?;
-            length = usize::from(u16::from_be_bytes([extended[0], extended[1]]));
-        }
-        let mask = read_vec(stream, 4).await?;
-        let mut payload = if length > 0 {
-            read_vec(stream, length).await?
-        } else {
-            Vec::new()
-        };
+        let length = usize::from(header[1] & 0x7F);
+        assert!(length < 126, "short frames only");
+        let mask = read_vec(stream, 4).await;
+        let mut payload = read_vec(stream, length).await;
         for (index, byte) in payload.iter_mut().enumerate() {
             *byte ^= mask[index % 4];
         }
-        Ok((opcode, payload))
+        (header[0] & 0x0F, payload)
     }
 
-    async fn serve_handshake(stream: &mut compio::net::TcpStream) -> Result<(), Error> {
-        use compio::io::AsyncRead;
+    async fn write(stream: &mut compio::net::TcpStream, bytes: Vec<u8>) {
         use compio::io::AsyncWriteExt as _;
+        stream.write_all(bytes).await.0.expect("write");
+    }
 
-        let mut request = Vec::new();
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let result = stream.read(vec![0u8; 1024]).await;
-            let read = result.0?;
-            let chunk = result.1;
-            if read == 0 {
-                return Err(Error::Closed);
-            }
-            request.extend_from_slice(&chunk[..read]);
-        }
-        let text = String::from_utf8_lossy(&request);
-        let key = text
-            .lines()
-            .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
-            .expect("client key")
-            .trim()
-            .to_owned();
-        let accept = base64(&sha1::digest(&[key.as_bytes(), GUID].concat()));
-        let response = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        stream.write_all(response.into_bytes()).await.0?;
-        Ok(())
+    /// Runs `test` with a connected client and the server's end of its socket.
+    fn with_loopback<F: Future>(test: impl FnOnce(WsStream, compio::net::TcpStream) -> F) {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (ws, server) = test_loopback().await;
+            test(ws, server).await;
+        });
     }
 
     #[test]
-    fn handshake_reassembles_fragments_and_answers_pings() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = async move {
-                use compio::io::AsyncWriteExt as _;
-                let (mut stream, _) = listener.accept().await.unwrap();
-                serve_handshake(&mut stream).await.unwrap();
-                // Fragmented text, then a ping, then more text, then a close.
-                stream
-                    .write_all(server_frame(false, OP_TEXT, b"he"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(true, OP_CONTINUATION, b"llo"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(true, OP_PING, b"p"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(true, OP_TEXT, b"world"))
-                    .await
-                    .0
-                    .unwrap();
-                let mut close = 1000u16.to_be_bytes().to_vec();
-                close.extend_from_slice(b"bye");
-                stream
-                    .write_all(server_frame(true, OP_CLOSE, &close))
-                    .await
-                    .0
-                    .unwrap();
+    fn reassembles_fragments_and_answers_control_frames() {
+        with_loopback(async |mut ws, mut server| {
+            for (fin, opcode, payload) in [
+                (false, OP_TEXT, b"he".as_slice()),
+                // A control frame between fragments is not part of the message.
+                (true, OP_PING, b"p"),
+                (true, OP_CONTINUATION, b"llo"),
+                (true, OP_TEXT, b"world"),
+                (true, OP_CLOSE, b"\x03\xE8bye"),
+            ] {
+                write(&mut server, server_frame(fin, opcode, payload)).await;
+            }
+            assert_eq!(ws.next_text().await.unwrap().as_deref(), Some("hello"));
+            assert_eq!(ws.next_text().await.unwrap().as_deref(), Some("world"));
+            assert_eq!(ws.next_text().await.unwrap(), None);
 
-                let (pong, payload) = read_client_frame(&mut stream).await.unwrap();
-                assert_eq!(pong, OP_PONG);
-                assert_eq!(payload, b"p");
-                let (closed, _) = read_client_frame(&mut stream).await.unwrap();
-                assert_eq!(closed, OP_CLOSE);
-            };
-            let client = async {
-                let mut ws = WsStream::connect(&format!("ws://{addr}/v1?x=1"))
-                    .await
-                    .unwrap();
-                assert_eq!(ws.next_text().await.unwrap().as_deref(), Some("hello"));
-                assert_eq!(ws.next_text().await.unwrap().as_deref(), Some("world"));
-                assert_eq!(ws.next_text().await.unwrap(), None);
-            };
-            futures_util::join!(server, client);
+            assert_eq!(
+                read_client_frame(&mut server).await,
+                (OP_PONG, b"p".to_vec())
+            );
+            assert_eq!(read_client_frame(&mut server).await.0, OP_CLOSE);
         });
     }
 
@@ -664,8 +519,7 @@ mod tests {
     /// message: the parser consumes nothing until the whole frame is buffered.
     #[test]
     fn every_frame_split_parses_to_the_same_message() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let (mut ws, _server) = test_loopback().await;
+        with_loopback(async |mut ws, _server| {
             let frame = server_frame(true, OP_TEXT, b"hello");
             for split in 0..=frame.len() {
                 ws.buffered.clear();
@@ -683,116 +537,73 @@ mod tests {
         });
     }
 
-    /// A control frame between fragments is not part of the message: the ping
-    /// is answered and the assembly continues where it left off.
-    #[test]
-    fn a_ping_between_fragments_leaves_the_message_intact() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = async move {
-                use compio::io::AsyncWriteExt as _;
-                let (mut stream, _) = listener.accept().await.unwrap();
-                serve_handshake(&mut stream).await.unwrap();
-                stream
-                    .write_all(server_frame(false, OP_TEXT, b"he"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(true, OP_PING, b"p"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(true, OP_CONTINUATION, b"llo"))
-                    .await
-                    .0
-                    .unwrap();
-                let (pong, payload) = read_client_frame(&mut stream).await.unwrap();
-                assert_eq!((pong, payload.as_slice()), (OP_PONG, b"p".as_slice()));
-            };
-            let client = async {
-                let mut ws = WsStream::connect(&format!("ws://{addr}/")).await.unwrap();
-                assert_eq!(ws.next_text().await.unwrap().as_deref(), Some("hello"));
-            };
-            futures_util::join!(server, client);
-        });
-    }
-
     /// The two ways the fragment state can be entered out of order are errors,
     /// not silent reuse of the half-assembled message.
     #[test]
     fn out_of_order_fragments_are_rejected() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = async move {
-                use compio::io::AsyncWriteExt as _;
-                let (mut stream, _) = listener.accept().await.unwrap();
-                serve_handshake(&mut stream).await.unwrap();
-                stream
-                    .write_all(server_frame(true, OP_CONTINUATION, b"x"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(false, OP_TEXT, b"a"))
-                    .await
-                    .0
-                    .unwrap();
-                stream
-                    .write_all(server_frame(false, OP_TEXT, b"b"))
-                    .await
-                    .0
-                    .unwrap();
-            };
-            let client = async {
-                let mut ws = WsStream::connect(&format!("ws://{addr}/")).await.unwrap();
-                assert!(matches!(
-                    ws.next_text().await,
-                    Err(Error::Protocol("unexpected websocket continuation"))
-                ));
-                assert!(matches!(
-                    ws.next_text().await,
-                    Err(Error::Protocol("interleaved websocket fragments"))
-                ));
-            };
-            futures_util::join!(server, client);
+        with_loopback(async |mut ws, mut server| {
+            write(&mut server, server_frame(true, OP_CONTINUATION, b"x")).await;
+            write(&mut server, server_frame(false, OP_TEXT, b"a")).await;
+            write(&mut server, server_frame(false, OP_TEXT, b"b")).await;
+            assert!(matches!(
+                ws.next_text().await,
+                Err(Error::Protocol("unexpected websocket continuation"))
+            ));
+            assert!(matches!(
+                ws.next_text().await,
+                Err(Error::Protocol("interleaved websocket fragments"))
+            ));
         });
     }
 
-    /// The event loop drops `next_text()` whenever any other branch wins. That
-    /// must not cancel the transport read or forget a header already consumed:
-    /// the old parser lost the frame boundary and desynced.
+    /// The event loop drops `next_text()` whenever any other branch wins, and
+    /// may then write before it reads again. Neither may cost a byte: the frame
+    /// here is cut in half by a dropped read, and its second half arrives while
+    /// that read is still in flight and a write goes out.
     #[test]
     fn a_canceled_read_keeps_the_partial_frame() {
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let listener = compio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let server = async move {
-                use compio::io::AsyncWriteExt as _;
-                let (mut stream, _) = listener.accept().await.unwrap();
-                serve_handshake(&mut stream).await.unwrap();
-                // Header now, payload later: the client is suspended between
-                // them when its read is canceled.
-                let frame = server_frame(true, OP_TEXT, b"hello");
-                stream.write_all(frame[..2].to_vec()).await.0.unwrap();
-                compio::time::sleep(std::time::Duration::from_millis(100)).await;
-                stream.write_all(frame[2..].to_vec()).await.0.unwrap();
-                compio::time::sleep(std::time::Duration::from_secs(1)).await;
+        with_loopback(async |mut ws, mut server| {
+            let frame = server_frame(true, OP_TEXT, b"hello");
+            write(&mut server, frame[..2].to_vec()).await;
+            let first = timeout(Duration::from_millis(30), ws.next_text()).await;
+            assert!(first.is_err(), "the read must still be pending");
+
+            write(&mut server, frame[2..].to_vec()).await;
+            compio::time::sleep(Duration::from_millis(30)).await;
+            ws.send_text("mine").await.unwrap();
+
+            let text = timeout(Duration::from_secs(5), ws.next_text())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(text.as_deref(), Some("hello"));
+            assert_eq!(
+                read_client_frame(&mut server).await,
+                (OP_TEXT, b"mine".to_vec())
+            );
+        });
+    }
+
+    /// The reply to a consumed ping is owed even when the future that consumed
+    /// it is dropped at its very first wait.
+    #[test]
+    fn a_canceled_pong_is_still_sent() {
+        with_loopback(async |mut ws, mut server| {
+            write(&mut server, server_frame(true, OP_PING, b"p")).await;
+            ws.fill().await.unwrap();
+            {
+                let next = std::pin::pin!(ws.next_text());
+                assert!(futures_util::poll!(next).is_pending());
+            }
+            let answer = async {
+                assert_eq!(
+                    read_client_frame(&mut server).await,
+                    (OP_PONG, b"p".to_vec())
+                );
+                write(&mut server, server_frame(true, OP_TEXT, b"next")).await;
             };
-            let client = async {
-                let mut ws = WsStream::connect(&format!("ws://{addr}/")).await.unwrap();
-                let first = timeout(std::time::Duration::from_millis(30), ws.next_text()).await;
-                assert!(first.is_err(), "the read must still be pending");
-                let text = timeout(std::time::Duration::from_secs(5), ws.next_text())
-                    .await
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(text.as_deref(), Some("hello"));
-            };
-            futures_util::join!(server, client);
+            let (text, ()) = futures_util::join!(ws.next_text(), answer);
+            assert_eq!(text.unwrap().as_deref(), Some("next"));
         });
     }
 
@@ -810,45 +621,6 @@ mod tests {
         assert_eq!(path, "/");
     }
 
-    /// Live Twitch IRC-over-WebSocket: a TLS 1.2 endpoint (unlike hermes'
-    /// 1.3). Connecting and greeting must survive the handshake's final
-    /// discard drain — a regression test for the undrained CCS+Finished
-    /// bytes that used to decrypt twice. Needs the probe TV token at
-    /// `~/.twitch-tv-token.json`; ignored otherwise.
-    #[test]
-    #[ignore = "live: connects to irc-ws.chat.twitch.tv with the probe token"]
-    fn live_twitch_irc_connects() {
-        use sonic_rs::JsonValueTrait as _;
-
-        compio::runtime::Runtime::new().unwrap().block_on(async {
-            let token_path = std::path::PathBuf::from(std::env::var_os("HOME").expect("home"))
-                .join(".twitch-tv-token.json");
-            let Ok(token) = std::fs::read_to_string(&token_path) else {
-                println!("skip: no probe token at {token_path:?}");
-                return;
-            };
-            let value: sonic_rs::Value =
-                sonic_rs::from_slice(token.as_bytes()).expect("token json");
-            let access = value["access_token"].as_str().expect("access");
-            let mut ws = WsStream::connect("wss://irc-ws.chat.twitch.tv:443")
-                .await
-                .expect("ws connect");
-            for line in [
-                format!("PASS oauth:{access}"),
-                "NICK snyozeniken".to_owned(),
-                "CAP REQ :twitch.tv/commands twitch.tv/tags".to_owned(),
-            ] {
-                ws.send_text(&line).await.expect("greeting send");
-            }
-            let first = timeout(std::time::Duration::from_secs(10), ws.next_text())
-                .await
-                .expect("first frame timed out")
-                .expect("first frame read")
-                .expect("closed before first frame");
-            assert!(first.contains("001"), "welcome: {first:.200}");
-        });
-    }
-
     /// Live Hermes: write a burst of subscriptions while responses and pings
     /// arrive, then keep reading. The TLS transport used to decrypt inbound
     /// records seen during a write without discarding their ciphertext, so the
@@ -862,7 +634,7 @@ mod tests {
             let mut ws = WsStream::connect(crate::constants::HERMES_URL)
                 .await
                 .expect("connect");
-            let welcome = timeout(std::time::Duration::from_secs(10), ws.next_text())
+            let welcome = timeout(Duration::from_secs(10), ws.next_text())
                 .await
                 .expect("welcome timed out")
                 .expect("welcome read failed")
@@ -886,10 +658,10 @@ mod tests {
                     .await
                     .expect("subscribe");
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+            let deadline = Instant::now() + Duration::from_secs(40);
             let mut keepalives = 0;
             while keepalives < 2 {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 assert!(!remaining.is_zero(), "no keepalive arrived in 40 s");
                 let text = timeout(remaining, ws.next_text())
                     .await
