@@ -6461,13 +6461,10 @@ fn begin_listening(
                         continue;
                     };
                     let rate = tap.capture_rate();
-                    let Some(audio) = tap.take_capture(seq) else {
-                        failures.push(format!("{name} had a gap in its audio, try again"));
-                        continue;
-                    };
+                    let audio = tap.take_capture(seq).unwrap_or_default();
                     let needed = (f64::from(rate) * align::CAPTURE_SECS * 0.7) as usize;
                     if audio.len() < needed {
-                        failures.push(format!("{name} had no audio"));
+                        failures.push(format!("{name} had a gap in its audio, try again"));
                         continue;
                     }
                     captures.push((*member, audio, rate));
