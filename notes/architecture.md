@@ -40,12 +40,19 @@ whenever the push rule pauses it, so a lane holds a reader only while it reads.
 
 - One manifest poll per iteration; the manifest is fetched through the shared
   `Client` and parsed by `playlist.rs`.
-- `reload` applies events as it parses: media sequence, init, discontinuity,
-  checkpoints, media, prefetch. `segment_tail` is the next undispatched
+- `reload` parses the whole playlist before it applies any of it: media
+  sequence, init, discontinuity, checkpoints, media, prefetch. A playlist that
+  does not arrive or parse therefore changes nothing; only a failure while
+  dispatching resets the window. `segment_tail` is the next undispatched
   sequence; ads consume a sequence number but are never fetched.
+- A playlist that answers 403/404/410 for `PLAYLIST_GONE_AFTER` ends the stream,
+  for a broadcast whose `#EXT-X-ENDLIST` was missed.
+- `#EXT-X-DISCONTINUITY` travels as a flag on the segment it precedes, so it
+  applies once however long the tag stays listed. `SegmentMessage::Discontinuity`
+  is only the scheduler starting over.
 - Fetch URLs are shared as `Rc<str>` between the fetch message and the prefetch
   entry; a prefetched segment is dispatched from its spool instead of being
-  fetched again.
+  fetched again, unless that download failed.
 - Consumer registration is also the life signal: when the last registration
   sender is gone and the channel is empty, the scheduler returns instead of
   waiting for a consumer that can never arrive.
@@ -54,8 +61,9 @@ whenever the push rule pauses it, so a lane holds a reader only while it reads.
 
 ## `downloader.rs`
 
-`constants::DOWNLOAD_TASKS` worker tasks pull `ToDownloader::FetchURL` from a
-bounded queue and stream the body into the segment's spool. Retries back off
+`constants::DOWNLOAD_TASKS` worker tasks pull `FetchRequest`s from a bounded
+queue and stream the body into the segment's spool. `Writer::finish` marks a whole
+segment; a writer dropped without it leaves the reader reporting `is_failed`. Retries back off
 only while the spool is still empty: retrying after bytes were written would
 append a second copy onto the same segment.
 
@@ -63,9 +71,8 @@ append a second copy onto the same segment.
 
 The stream registry behind `daemon` mode; `daemon-mode.md` has the lifecycle,
 URI and resolver, and `daemon-one-loop.md` the current design. In short: one
-global `Client`, `ArenaSet` and downloader queue; `(login, quality)` maps to a
-`Stream`; DESCRIBE resolves the channel, picks the variant and attaches the media
-engine. There is no stream cap and no eviction: the arena bounds memory, and a
+global `Client`, `ArenaSet` and downloader queue; a pipeline serves one quality of
+one broadcast, and lanes and the disk recorder are its consumers. There is no stream cap and no eviction: the arena bounds memory, and a
 missing slot fails one segment (`ArenaFull`) instead of aborting.
 
 A followed channel is one row with `record: bool`, `stopped: Option<broadcast
@@ -91,15 +98,7 @@ never for the network.
 
 ## Listeners
 
-- `play` binds `127.0.0.1` and `::1` on the **same** port: v4 first (it resolves
-  the port when `0` asks for an ephemeral one), then v6 on that number. Both go
-  through `socket2` (`TcpListener::from_std`) rather than compio's binder, which
-  sets `SO_REUSEADDR` unconditionally — on Windows that lets a second process
-  share a port instead of failing, so the ephemeral fallback would never
-  trigger. Unix still sets it, to rebind over `TIME_WAIT`. `AddrInUse` on
-  either family moves the whole pair to an ephemeral port; a family that cannot
-  bind at all (IPv6 switched off) is skipped.
-- Never bind `[::]`: the wildcard is LAN-reachable, and loopback-only is the
-  point.
-- `daemon` binds exactly `--bind`, so the dual-family fallback is a `play`
-  feature.
+- The admin endpoint is a named pipe on Windows and a Unix socket elsewhere, so it
+  is never reachable from the network.
+- QUIC binds exactly the addresses in `network.listen`. It is empty by default, so
+  a local install has no network listener.

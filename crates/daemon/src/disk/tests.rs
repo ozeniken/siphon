@@ -1,14 +1,17 @@
 //! Unit tests for the index format, the hole arithmetic and the repair path.
 
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
+use std::fs;
+use std::path::Path;
+
+use xxhash_rust::xxh3::xxh3_128;
 
 use super::index::*;
 use super::plan::*;
 use super::*;
-use crate::media::BroadcastMs;
 use crate::media::SegmentMeta;
-use crate::media::WallMs;
+use crate::spool::Reader;
+use crate::spool::Spool;
+use crate::variant::debug_variant;
 
 fn segment(
     source: u8,
@@ -31,44 +34,81 @@ fn segment(
     }
 }
 
+/// The bytes on disk, spelled out: recordings made by earlier builds, and
+/// `index.hexpat`, depend on every offset.
 #[test]
-fn v4_records_round_trip() {
-    let records = [
-        Record::Segment(segment(SOURCE_LIVE, 1_794_119_852_191, 0, 2_000, 0, 1_000)),
-        Record::Init(InitRecord {
-            source: SOURCE_DVR,
-            counter: 7,
-            byte_offset: 10,
-            byte_length: 20,
-            hash: 42,
-        }),
-        Record::Discontinuity(DiscontinuityRecord {
-            width: 1920,
-            height: 1080,
-            rate_num: 60,
-            rate_denom: 1,
-        }),
-        Record::Run(RunRecord {
-            run: 3,
-            dst_segs_offset: 1,
-            segs_len: 2,
-            source_segs_offset: 3,
-            source_index_offset: 4,
-            record_len: 5,
-            complete: 1,
-        }),
+fn v4_records_have_a_fixed_layout() {
+    let mut media = segment(
+        SOURCE_DVR,
+        0x0807_0605_0403_0201,
+        0x1413_1211,
+        7,
+        9,
+        0x2423_2221,
+    );
+    media.sequence = 5;
+    media.hash = 6;
+    media.flags = 1;
+    let cases: [(Record, Vec<&[u8]>); 4] = [
+        (
+            Record::Segment(media),
+            vec![
+                &[0, 1],
+                &[5, 0, 0, 0, 0, 0, 0, 0],
+                &[0x11, 0x12, 0x13, 0x14],
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                &[7, 0, 0, 0],
+                &[9, 0, 0, 0, 0, 0, 0, 0],
+                &[0x21, 0x22, 0x23, 0x24],
+                &[6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+                &[1],
+            ],
+        ),
+        (
+            Record::Init(InitRecord {
+                source: SOURCE_DVR,
+                counter: 7,
+                byte_offset: 10,
+                byte_length: 20,
+                hash: 42,
+            }),
+            vec![
+                &[1, 1],
+                &[7, 0, 0, 0, 0, 0, 0, 0],
+                &[10, 0, 0, 0, 0, 0, 0, 0],
+                &[20, 0, 0, 0],
+                &[42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            ],
+        ),
+        (Record::Discontinuity, vec![&[2], &[0; 8]]),
+        (
+            Record::Run(RunRecord {
+                run: 3,
+                dst_segs_offset: 1,
+                segs_len: 2,
+                source_segs_offset: 3,
+                source_index_offset: 4,
+                record_len: 5,
+                complete: 1,
+            }),
+            vec![
+                &[3],
+                &[3, 0, 0, 0],
+                &[1, 0, 0, 0, 0, 0, 0, 0],
+                &[2, 0, 0, 0, 0, 0, 0, 0],
+                &[3, 0, 0, 0, 0, 0, 0, 0],
+                &[4, 0, 0, 0, 0, 0, 0, 0],
+                &[5, 0, 0, 0],
+                &[1],
+            ],
+        ),
     ];
-
-    for record in records {
+    for (record, layout) in cases {
         let mut encoded = Vec::new();
         record.encode(&mut encoded);
-        assert_eq!(
-            u32::try_from(encoded.len()).expect("record length"),
-            record.encoded_len()
-        );
-        let mut reader = &encoded[1..];
-        let decoded = Record::decode(encoded[0], &mut reader).expect("decode");
-        assert_eq!(decoded, record);
+        assert_eq!(encoded, layout.concat());
+        assert_eq!(encoded.len(), record.encoded_len() as usize);
+        assert_eq!(Record::decode(encoded[0], &encoded[1..]), Some(record));
     }
 }
 
@@ -123,16 +163,7 @@ fn the_phase_only_moves_its_live_side_inside_dvr() {
     let parked = Parked {
         run: 3,
         hole_start: 1_000,
-        crossing: DvrChunk {
-            meta: SegmentMeta {
-                sequence: 4,
-                start_ms: BroadcastMs::new(900),
-                duration_ms: 200,
-                pdt_ms: None,
-            },
-            url: "chunk".to_owned(),
-            map: None,
-        },
+        crossing: None,
     };
     phase.park(parked);
     assert_eq!(phase.live(), Live::Draining, "parking keeps the live side");
@@ -150,43 +181,7 @@ fn the_phase_only_moves_its_live_side_inside_dvr() {
 
 #[test]
 fn prefill_and_hole_boundaries_follow_chunk_edges() {
-    let timeline = DvrTimeline {
-        segments: vec![
-            DvrChunk {
-                meta: SegmentMeta {
-                    start_ms: BroadcastMs::new(0),
-                    duration_ms: 10_000,
-                    pdt_ms: Some(WallMs::new(1_000_000)),
-                    sequence: 0,
-                },
-                url: "a".into(),
-                map: None,
-            },
-            DvrChunk {
-                meta: SegmentMeta {
-                    start_ms: BroadcastMs::new(10_000),
-                    duration_ms: 10_000,
-                    pdt_ms: Some(WallMs::new(1_010_000)),
-                    sequence: 1,
-                },
-                url: "b".into(),
-                map: None,
-            },
-            DvrChunk {
-                meta: SegmentMeta {
-                    start_ms: BroadcastMs::new(20_000),
-                    duration_ms: 10_000,
-                    pdt_ms: Some(WallMs::new(1_020_000)),
-                    sequence: 2,
-                },
-                url: "c".into(),
-                map: None,
-            },
-        ],
-        maps: Vec::new(),
-        end_ms: 30_000,
-        ended: false,
-    };
+    let mut timeline = timeline(3, false);
     // Mid-chunk end: resume at the chunk's start.
     assert_eq!(
         hole_end(&timeline, 1_015_000, Clock::Pdt, Some(1_000_000)),
@@ -196,6 +191,12 @@ fn prefill_and_hole_boundaries_follow_chunk_edges() {
         hole_end(&timeline, 1_020_000, Clock::Pdt, Some(1_000_000)),
         Some(1_020_000)
     );
+    // Past the last chunk: more of the DVR may come, unless it has ended.
+    let after = 1_034_000;
+    let end = |timeline: &DvrTimeline| hole_end(timeline, after, Clock::Pdt, None);
+    assert_eq!(end(&timeline), Some(1_020_000));
+    timeline.ended = true;
+    assert_eq!(end(&timeline), Some(after));
 }
 
 #[test]
@@ -210,7 +211,7 @@ fn plan_trims_the_records_the_dvr_edges_supply() {
     .into_iter()
     .map(|(pdt, offset, duration, len)| RunRecordMeta {
         value: segment(SOURCE_LIVE, pdt, pdt - 1_000_000, duration, offset, len),
-        offset: HEADER_LEN as u64 + offset / 50,
+        offset: HEADER_LEN as u64 + offset / 100 * u64::from(1 + SEGMENT_BODY),
         len: u64::from(1 + SEGMENT_BODY),
     })
     .collect();
@@ -218,11 +219,14 @@ fn plan_trims_the_records_the_dvr_edges_supply() {
     // DVR covers [0, 1_004_000) and [1_010_000, ...): keep only the records
     // fully inside the hole.
     let plan = plan_hole(&records, 1_004_000, 1_010_000, Clock::Pdt, Some(1_000_000));
-    assert_eq!(plan.records, 3);
     // Records at 1_004_000, 1_006_000, 1_008_000.
     assert_eq!(plan.source_segs_offset, 200);
     assert_eq!(plan.segs_len, 300);
     assert_eq!(plan.record_len, 3 * (1 + u64::from(SEGMENT_BODY)));
+
+    // Either playlist may round the same instant the other way.
+    let skewed = plan_hole(&records, 1_004_001, 1_009_999, Clock::Pdt, Some(1_000_000));
+    assert_eq!(skewed, plan);
 }
 
 #[test]
@@ -278,7 +282,7 @@ fn a_torn_tail_is_ignored_by_the_parser() {
     record.encode(&mut bytes);
     bytes.truncate(bytes.len() - 3);
 
-    let parsed = parse_records(&bytes).expect("parse");
+    let parsed = parse_records(&bytes, HEADER_LEN);
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].len, u64::from(1 + SEGMENT_BODY));
     assert!(bytes.len() > complete);
@@ -301,7 +305,7 @@ fn a_run_marker_skips_its_reserved_area() {
     let after = Record::Segment(segment(SOURCE_DVR, 2, 0, 2_000, 0, 5));
     after.encode(&mut bytes);
 
-    let parsed = parse_records(&bytes).expect("parse");
+    let parsed = parse_records(&bytes, HEADER_LEN);
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed[0].len, u64::from(1 + RUN_BODY) + 20);
     assert_eq!(parsed[1].offset, parsed[0].offset + parsed[0].len);
@@ -309,124 +313,7 @@ fn a_run_marker_skips_its_reserved_area() {
 
 #[cfg(not(miri))]
 #[test]
-fn resume_redoes_a_pending_run_hole() {
-    use std::fs;
-
-    let dir = std::env::temp_dir().join(format!(
-        "twitch-disk-resume-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).expect("dir");
-
-    let before = b"0123456789";
-    let middle = b"abcdefghij";
-    let after = b"KLMNOPQRST";
-
-    let mut canonical_segs = Vec::new();
-    canonical_segs.extend_from_slice(before);
-    canonical_segs.extend_from_slice(&[0u8; 10]); // reserved hole
-    canonical_segs.extend_from_slice(after);
-
-    let mut canonical_index = encode_header(0);
-    Record::Segment(SegmentRecord {
-        source: SOURCE_DVR,
-        sequence: 0,
-        elapsed_ms: 0,
-        pdt_ms: 1_000_000,
-        duration_ms: 10_000,
-        byte_offset: 0,
-        byte_length: 10,
-        hash: xxh3_128(before),
-        flags: 0,
-    })
-    .encode(&mut canonical_index);
-    Record::Run(RunRecord {
-        run: 0,
-        dst_segs_offset: 10,
-        segs_len: 10,
-        source_segs_offset: 0,
-        source_index_offset: HEADER_LEN as u64,
-        record_len: 1 + SEGMENT_BODY,
-        complete: 0,
-    })
-    .encode(&mut canonical_index);
-    canonical_index.extend_from_slice(&[0u8; (1 + SEGMENT_BODY) as usize]);
-    Record::Segment(SegmentRecord {
-        source: SOURCE_DVR,
-        sequence: 1,
-        elapsed_ms: 20_000,
-        pdt_ms: 1_020_000,
-        duration_ms: 10_000,
-        byte_offset: 20,
-        byte_length: 10,
-        hash: xxh3_128(after),
-        flags: 0,
-    })
-    .encode(&mut canonical_index);
-
-    fs::write(dir.join("segs"), &canonical_segs).expect("segs");
-    fs::write(dir.join("index"), &canonical_index).expect("index");
-
-    let mut run_index = encode_header(0);
-    Record::Segment(SegmentRecord {
-        source: SOURCE_LIVE,
-        sequence: 7,
-        elapsed_ms: 10_000,
-        pdt_ms: 1_010_000,
-        duration_ms: 10_000,
-        byte_offset: 0,
-        byte_length: 10,
-        hash: xxh3_128(middle),
-        flags: 0,
-    })
-    .encode(&mut run_index);
-    let (segs_path, index_path) = run_paths(&dir, 0);
-    fs::write(&segs_path, middle).expect("run segs");
-    fs::write(&index_path, &run_index).expect("run index");
-
-    let snapshot = compio::runtime::Runtime::new()
-        .expect("runtime")
-        .block_on(read_canonical(&dir, 0, false))
-        .expect("canonical")
-        .expect("snapshot");
-
-    assert!(snapshot.has_dvr);
-    let Record::Run(run) = &snapshot.records[1].value else {
-        panic!("second record is the run marker");
-    };
-    assert_eq!(run.complete, 1);
-    assert_eq!(snapshot.segs_end, 30);
-    assert!(!segs_path.exists(), "the source pair is deleted");
-    assert!(!index_path.exists(), "the source pair is deleted");
-
-    let segs = fs::read(dir.join("segs")).expect("segs");
-    assert_eq!(&segs[10..20], middle);
-    // The copied record is rebased into the hole and readable.
-    let index = fs::read(dir.join("index")).expect("index");
-    let marker_offset = usize::try_from(snapshot.records[1].offset).expect("marker offset");
-    let mut reader = &index[marker_offset + 1 + RUN_BODY as usize
-        ..marker_offset + 1 + RUN_BODY as usize + (1 + SEGMENT_BODY) as usize];
-    let tag = reader[0];
-    reader = &reader[1..];
-    let Record::Segment(copied) = Record::decode(tag, &mut reader).expect("copied record") else {
-        panic!("copied segment");
-    };
-    assert_eq!(copied.byte_offset, 10);
-    assert_eq!(copied.sequence, 7);
-    assert_eq!(copied.hash, xxh3_128(middle));
-
-    fs::remove_dir_all(&dir).ok();
-}
-
-#[cfg(not(miri))]
-#[test]
 fn copies_fill_a_hole_without_touching_their_neighbours() {
-    use std::fs;
-
     // The copy is longer than a block, so the reusable buffer is cycled and the
     // last block is partial.
     const PREFIX: usize = 1_003;
@@ -442,27 +329,20 @@ fn copies_fill_a_hole_without_touching_their_neighbours() {
 
     // `true` runs the block copy (Windows' only path); `false` the splice one.
     for blocks_only in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "twitch-disk-copy-{}-{}-{blocks_only}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).expect("dir");
+        let dir = TempDir::new();
+        let dir = dir.path();
         fs::write(dir.join("source"), &source).expect("source");
         fs::write(dir.join("destination"), &destination).expect("destination");
 
         compio::runtime::Runtime::new()
             .expect("runtime")
             .block_on(async {
-                let source = OpenOptions::new()
+                let source = compio::fs::OpenOptions::new()
                     .read(true)
                     .open(dir.join("source"))
                     .await
                     .expect("source");
-                let mut destination = OpenOptions::new()
+                let mut destination = compio::fs::OpenOptions::new()
                     .write(true)
                     .open(dir.join("destination"))
                     .await
@@ -507,155 +387,569 @@ fn copies_fill_a_hole_without_touching_their_neighbours() {
                 .all(|&byte| byte == 0)
         );
         assert_eq!(&written[PREFIX + HOLE..], &[0xBBu8; TAIL]);
+    }
+}
 
-        fs::remove_dir_all(&dir).ok();
+/// Five 10 s DVR chunks at most, on a broadcast that began at PDT 1 000 000.
+fn timeline(chunks: u64, ended: bool) -> DvrTimeline {
+    DvrTimeline {
+        segments: (0..chunks)
+            .map(|chunk| DvrChunk {
+                meta: meta(chunk, 10_000),
+                url: chunk.to_string(),
+                map: None,
+            })
+            .collect(),
+        maps: Vec::new(),
+        end_ms: chunks * 10_000,
+        ended,
+    }
+}
+
+fn meta(sequence: u64, duration_ms: u64) -> SegmentMeta {
+    let start = sequence * duration_ms;
+    SegmentMeta {
+        sequence,
+        start_ms: BroadcastMs::new(start),
+        duration_ms,
+        pdt_ms: Some(WallMs::new(1_000_000 + start)),
+    }
+}
+
+/// What the edge does with a DVR chunk's request.
+enum Edge {
+    Serve,
+    /// The connection drops halfway through.
+    Break,
+    /// No answer.
+    Hang,
+}
+
+/// One recording of one broadcast, from start to end.
+struct Session {
+    dvr: Option<DvrTimeline>,
+    live: Vec<SegmentMessage>,
+    edge: fn(chunk: &str, request: usize) -> Edge,
+    keep_runs: bool,
+    /// Ask it to stop, rather than letting the broadcast end.
+    stop: bool,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            dvr: None,
+            live: Vec::new(),
+            edge: |_, _| Edge::Serve,
+            keep_runs: false,
+            stop: false,
+        }
+    }
+}
+
+thread_local! {
+    static SPOOLS: (Rc<ArenaSet>, Rc<WakeSet>) = (Rc::new(ArenaSet::new()), WakeSet::new());
+}
+
+/// A finished download of `bytes`.
+fn spool(bytes: &[u8]) -> Reader {
+    SPOOLS.with(|(arena, wakes)| {
+        let (mut writer, reader) = Spool::open(arena, wakes).expect("spool");
+        let tail = writer.tail().expect("slot");
+        tail[..bytes.len()].copy_from_slice(bytes);
+        writer.commit(bytes.len());
+        writer.finish();
+        reader
+    })
+}
+
+/// The 2 s live segments `range`, each with its own bytes.
+fn live(range: std::ops::RangeInclusive<u64>) -> Vec<SegmentMessage> {
+    range
+        .map(|sequence| {
+            SegmentMessage::Segment(LiveSegment {
+                meta: meta(sequence, 2_000),
+                reader: spool(&[100 + u8::try_from(sequence).unwrap(); 40]),
+                discontinuity: false,
+            })
+        })
+        .collect()
+}
+
+fn init(bytes: &[u8]) -> SegmentMessage {
+    SegmentMessage::Init {
+        reader: spool(bytes),
+    }
+}
+
+impl Session {
+    /// Run it and return its error and its metrics.
+    fn run(self, dir: &Path) -> (Option<String>, Rc<DiskMetrics>) {
+        compio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                compio::time::timeout(Duration::from_secs(20), self.record(dir))
+                    .await
+                    .expect("the recording ends")
+            })
+    }
+
+    async fn record(self, dir: &Path) -> (Option<String>, Rc<DiskMetrics>) {
+        let variant = debug_variant("mock");
+        let dvr = self.dvr.map_or_else(
+            || Dvr::absent(&variant),
+            |timeline| {
+                let dvr = Dvr::new(&variant, Some("mock".to_owned()));
+                dvr.set_timeline(timeline);
+                dvr
+            },
+        );
+        let (requests, received) = kanal::unbounded::<FetchRequest>();
+        let edge = self.edge;
+        compio::runtime::spawn(async move {
+            let received = received.to_async();
+            let mut count = 0;
+            while let Ok(mut request) = received.recv().await {
+                count += 1;
+                let bytes = [request.url.parse::<u8>().expect("chunk"); 100];
+                let (len, outcome) = match edge(&request.url, count) {
+                    Edge::Serve => (100, FetchOutcome::Complete),
+                    Edge::Break => (50, FetchOutcome::Failed),
+                    Edge::Hang => {
+                        std::mem::forget(request);
+                        continue;
+                    }
+                };
+                request.writer.tail().expect("slot")[..len].copy_from_slice(&bytes[..len]);
+                request.writer.commit(len);
+                let _ = request.done.expect("done").send(outcome);
+                if len == 100 {
+                    request.writer.finish();
+                }
+            }
+        })
+        .detach();
+
+        let metrics = Rc::new(DiskMetrics::new());
+        let (register, registered) = kanal::unbounded();
+        let wakes = SPOOLS.with(|(_, wakes)| Rc::clone(wakes));
+        let output = spawn_disk_output(
+            DiskOptions {
+                output: dir.to_owned(),
+                broadcast_id: 7,
+                variant: "v".into(),
+                keep_runs: self.keep_runs,
+                notifier: None,
+                dvr,
+                client: Rc::new(Client::new()),
+                metrics: Rc::clone(&metrics),
+                live: true,
+            },
+            &wakes,
+            &requests.to_async(),
+            Some(&register),
+        );
+        let consumer = registered.recv().expect("registration");
+        let live = u64::try_from(self.live.len()).unwrap();
+        for message in self.live {
+            consumer.tx.send(message).expect("queued");
+        }
+        if self.stop {
+            while metrics.segments.get() < live {
+                compio::time::sleep(Duration::from_millis(1)).await;
+            }
+            output.stop();
+        } else {
+            drop(consumer);
+        }
+        (output.wait().await, metrics)
+    }
+}
+
+fn canonical(dir: &Path) -> RunPaths {
+    canonical_paths(&dir.join("7").join("v"))
+}
+
+/// Every record of the archive in order, those inside holes included. All media
+/// is checked against its hash.
+fn records(dir: &Path) -> Vec<Record> {
+    fn walk(bytes: &[u8], start: usize, segs: &[u8], out: &mut Vec<Record>) {
+        for parsed in parse_records(bytes, start) {
+            if let Some((offset, len, hash)) = parsed.value.hashed_range() {
+                let offset = usize::try_from(offset).unwrap();
+                assert_eq!(xxh3_128(&segs[offset..offset + len as usize]), hash);
+            }
+            out.push(parsed.value.clone());
+            if let Record::Run(run) = &parsed.value {
+                assert_eq!(run.complete, 1);
+                let start = usize::try_from(parsed.offset).unwrap() + 1 + RUN_BODY as usize;
+                walk(&bytes[start..start + run.record_len as usize], 0, segs, out);
+            }
+        }
+    }
+    let paths = canonical(dir);
+    let mut out = Vec::new();
+    let index = fs::read(&paths.index).expect("index");
+    walk(
+        &index,
+        HEADER_LEN,
+        &fs::read(&paths.segs).expect("segs"),
+        &mut out,
+    );
+    out
+}
+
+/// The archive's media: `c3` is DVR chunk 3, `l14` is live segment 14.
+fn media(dir: &Path) -> String {
+    let names: Vec<String> = records(dir)
+        .iter()
+        .filter_map(|record| match record {
+            Record::Segment(segment) if segment.source == SOURCE_DVR => {
+                Some(format!("c{}", segment.sequence))
+            }
+            Record::Segment(segment) => Some(format!("l{}", segment.sequence)),
+            _ => None,
+        })
+        .collect();
+    names.join(" ")
+}
+
+fn run_files(dir: &Path) -> usize {
+    fs::read_dir(dir.join("7").join("v"))
+        .expect("dir")
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("live."))
+        .count()
+}
+
+/// Joined 12 s in, recorded until 42 s: the DVR supplies the start and the whole
+/// chunks at both edges, the run the middle.
+const COMPLETE: &str = "c0 c1 l10 l11 l12 l13 l14 l15 l16 l17 l18 l19 c4";
+
+fn complete() -> Session {
+    Session {
+        dvr: Some(timeline(5, true)),
+        live: live(6..=20),
+        ..Session::default()
     }
 }
 
 #[cfg(not(miri))]
 #[test]
-fn init_insertion_is_hash_gated_and_shifts_offsets() {
-    use std::fs;
+fn a_run_fills_the_hole_the_dvr_leaves_and_a_broken_chunk_is_fetched_again() {
+    let dir = TempDir::new();
+    let (error, metrics) = Session {
+        edge: |chunk, request| match (chunk, request) {
+            ("1", 2) => Edge::Break,
+            _ => Edge::Serve,
+        },
+        ..complete()
+    }
+    .run(dir.path());
+    assert_eq!(error, None);
+    assert_eq!(media(dir.path()), COMPLETE);
+    assert_eq!(run_files(dir.path()), 0);
+    assert_eq!(
+        metrics.position_ms.get(),
+        40_000,
+        "DVR chunks count as progress"
+    );
+    let segs = fs::metadata(canonical(dir.path()).segs)
+        .expect("segs")
+        .len();
+    assert_eq!(
+        segs,
+        3 * 100 + 10 * 40,
+        "nothing of the broken attempt is left"
+    );
+}
 
-    let dir = std::env::temp_dir().join(format!(
-        "twitch-disk-init-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).expect("dir");
-
-    compio::runtime::Runtime::new()
-        .expect("runtime")
-        .block_on(async {
-            let mut canonical = create_canonical(&dir, 0).await.expect("canonical");
-            let first = b"ftypA";
-            let second = b"ftypBBBB";
-
-            assert!(
-                write_init_bytes(&mut canonical, SOURCE_DVR, first)
-                    .await
-                    .expect("first init")
-            );
-            let segs_after_first = canonical.segs_end;
-            let index_after_first = canonical.index_end;
-
-            // The same map is already active: no bytes, no record.
-            assert!(
-                !write_init_bytes(&mut canonical, SOURCE_DVR, first)
-                    .await
-                    .expect("duplicate init")
-            );
-            assert_eq!(canonical.segs_end, segs_after_first);
-            assert_eq!(canonical.index_end, index_after_first);
-
-            assert!(
-                write_init_bytes(&mut canonical, SOURCE_LIVE, second)
-                    .await
-                    .expect("second init")
-            );
-            assert_eq!(
-                canonical.segs_end,
-                segs_after_first + u64::try_from(second.len()).unwrap()
-            );
-            assert_eq!(
-                canonical.index_end,
-                index_after_first + u64::from(1 + INIT_BODY)
-            );
-            assert_eq!(canonical.active_init, Some(xxh3_128(second)));
-
-            drop(canonical);
-            let snapshot = read_canonical(&dir, 0, false)
-                .await
-                .expect("read")
-                .expect("snapshot");
-            assert_eq!(snapshot.active_init, Some(xxh3_128(second)));
-            let inits: Vec<_> = snapshot
-                .records
-                .iter()
-                .filter_map(|parsed| match &parsed.value {
-                    Record::Init(init) => Some(init.clone()),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(inits.len(), 2);
-            assert_eq!(inits[0].counter, 0);
-            assert_eq!(inits[1].counter, 1);
-            assert_eq!(inits[1].byte_offset, segs_after_first);
-            assert_eq!(inits[1].hash, xxh3_128(second));
-        });
-
-    fs::remove_dir_all(&dir).ok();
+/// A chunk the edge refuses for good must not take the run's start with it.
+#[cfg(not(miri))]
+#[test]
+fn a_run_supplies_its_own_start_when_the_crossing_chunk_is_lost() {
+    let dir = TempDir::new();
+    let (error, _) = Session {
+        edge: |chunk, _| {
+            if chunk == "1" {
+                Edge::Break
+            } else {
+                Edge::Serve
+            }
+        },
+        ..complete()
+    }
+    .run(dir.path());
+    assert_eq!(error, None);
+    assert_eq!(
+        media(dir.path()),
+        "c0 l6 l7 l8 l9 l10 l11 l12 l13 l14 l15 l16 l17 l18 l19 c4"
+    );
 }
 
 #[cfg(not(miri))]
 #[test]
-fn discontinuity_markers_are_written_when_the_archive_reaches_them() {
-    use std::fs;
+fn a_run_past_the_end_of_the_dvr_is_kept() {
+    let dir = TempDir::new();
+    let session = Session {
+        dvr: Some(timeline(1, true)),
+        live: live(3..=7),
+        ..Session::default()
+    };
+    assert_eq!(session.run(dir.path()).0, None);
+    assert_eq!(media(dir.path()), "c0 l5 l6 l7");
+}
 
-    let dir = std::env::temp_dir().join(format!(
-        "twitch-disk-discontinuity-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir_all(&dir).expect("dir");
+/// A restart replays the live window; what it repeats is already recorded.
+#[cfg(not(miri))]
+#[test]
+fn restarting_a_live_only_recording_repeats_nothing() {
+    let dir = TempDir::new();
+    for range in [0..=5, 3..=8] {
+        let session = Session {
+            live: live(range),
+            ..Session::default()
+        };
+        assert_eq!(session.run(dir.path()).0, None);
+    }
+    assert_eq!(media(dir.path()), "l0 l1 l2 l3 l4 l5 l6 l7 l8");
+}
 
-    compio::runtime::Runtime::new()
-        .expect("runtime")
-        .block_on(async {
-            let mut canonical = create_canonical(&dir, 0).await.expect("canonical");
-            let mut marks = vec![
-                DiscontinuityMark {
-                    pdt_ms: Some(1_000),
-                    elapsed_ms: 500,
-                },
-                DiscontinuityMark {
-                    pdt_ms: Some(9_000),
-                    elapsed_ms: 8_500,
-                },
-            ];
+/// Stopped while the DVR was still behind the run: no marker names it yet. The
+/// next session finds it whether or not there still is a DVR.
+#[cfg(not(miri))]
+#[test]
+fn a_run_without_a_marker_survives_a_restart() {
+    for (dvr, expected) in [
+        (
+            None,
+            "l6 l7 l8 l9 l10 l11 l12 l13 l14 l15 l16 l17 l18 l19 l20",
+        ),
+        (Some(timeline(5, true)), COMPLETE),
+    ] {
+        let dir = TempDir::new();
+        let interrupted = Session {
+            live: live(6..=15),
+            edge: |_, _| Edge::Hang,
+            stop: true,
+            ..complete()
+        };
+        assert_eq!(interrupted.run(dir.path()).0, None);
+        assert_eq!(run_files(dir.path()), 2);
+        let resumed = Session {
+            dvr,
+            live: live(14..=20),
+            ..Session::default()
+        };
+        assert_eq!(resumed.run(dir.path()).0, None);
+        assert_eq!(run_files(dir.path()), 0);
+        assert_eq!(media(dir.path()), expected);
+    }
+}
 
-            // Before the first mark: nothing is placed.
-            write_discontinuities(&mut canonical, &mut marks, 999, Clock::Pdt, None)
-                .await
-                .expect("nothing");
-            assert_eq!(canonical.index_end, HEADER_LEN as u64);
-            assert_eq!(marks.len(), 2);
+/// The interrupted part of a recording: its last chunk's record is torn off, so
+/// a filled hole is the newest thing in the index.
+#[cfg(not(miri))]
+#[test]
+fn a_filled_hole_at_the_tail_survives_a_restart() {
+    let dir = TempDir::new();
+    assert_eq!(complete().run(dir.path()).0, None);
+    let index = canonical(dir.path()).index;
+    let bytes = fs::read(&index).expect("index");
+    fs::write(&index, &bytes[..bytes.len() - 5]).expect("truncate");
 
-            // Past the first: exactly one record, and the second stays pending.
-            write_discontinuities(&mut canonical, &mut marks, 1_000, Clock::Pdt, None)
-                .await
-                .expect("first");
-            assert_eq!(
-                canonical.index_end,
-                HEADER_LEN as u64 + u64::from(1 + DISCONTINUITY_BODY)
+    let resumed = Session {
+        live: Vec::new(),
+        edge: |chunk, _| {
+            assert_eq!(chunk, "4", "only the lost chunk is fetched");
+            Edge::Serve
+        },
+        ..complete()
+    };
+    assert_eq!(resumed.run(dir.path()).0, None);
+    assert_eq!(media(dir.path()), COMPLETE);
+}
+
+#[cfg(not(miri))]
+#[test]
+fn a_pending_hole_is_copied_again_on_resume() {
+    let dir = TempDir::new();
+    let kept = Session {
+        keep_runs: true,
+        ..complete()
+    };
+    assert_eq!(kept.run(dir.path()).0, None);
+
+    // As a crash during the copy leaves it: a pending marker over zeros.
+    let RunPaths { segs, index } = canonical(dir.path());
+    let mut bytes = fs::read(&index).expect("index");
+    let (marker, run) = parse_records(&bytes, HEADER_LEN)
+        .into_iter()
+        .find_map(|parsed| match parsed.value {
+            Record::Run(run) => Some((usize::try_from(parsed.offset).unwrap(), run)),
+            _ => None,
+        })
+        .expect("marker");
+    let area = marker + 1 + RUN_BODY as usize;
+    bytes[marker + usize::try_from(RUN_COMPLETE_OFFSET).unwrap()] = 0;
+    bytes[area..area + run.record_len as usize].fill(0);
+    fs::write(&index, bytes).expect("index");
+    let mut bytes = fs::read(&segs).expect("segs");
+    let hole = usize::try_from(run.dst_segs_offset).unwrap();
+    bytes[hole..hole + usize::try_from(run.segs_len).unwrap()].fill(0);
+    fs::write(&segs, bytes).expect("segs");
+
+    let resumed = Session {
+        live: Vec::new(),
+        ..complete()
+    };
+    assert_eq!(resumed.run(dir.path()).0, None);
+    assert_eq!(media(dir.path()), COMPLETE);
+    assert_eq!(run_files(dir.path()), 0);
+}
+
+/// A live-only recording with a map change in it becomes one run of the DVR file
+/// once there is a DVR. The change stays between the same two segments.
+#[cfg(not(miri))]
+#[test]
+fn a_live_only_recording_becomes_a_run_when_a_dvr_appears() {
+    let dir = TempDir::new();
+    let mut messages = vec![init(b"first")];
+    messages.extend(live(6..=14));
+    messages.push(init(b"other"));
+    messages.extend(live(15..=20));
+    let session = Session {
+        live: messages,
+        ..Session::default()
+    };
+    assert_eq!(session.run(dir.path()).0, None);
+    let resumed = Session {
+        live: Vec::new(),
+        ..complete()
+    };
+    assert_eq!(resumed.run(dir.path()).0, None);
+    assert_eq!(media(dir.path()), COMPLETE);
+    let records = records(dir.path());
+    let inits: Vec<(usize, u64)> = records
+        .iter()
+        .enumerate()
+        .filter_map(|(position, record)| match record {
+            Record::Init(init) => Some((position, init.counter)),
+            _ => None,
+        })
+        .collect();
+    // c0 c1 [init] Run l10..l14 [init] l15..
+    assert_eq!(inits, [(2, 0), (9, 1)]);
+}
+
+/// The discontinuity separates the live segments it was announced between, also
+/// when the run around it ends up in a hole.
+#[cfg(not(miri))]
+#[test]
+fn a_discontinuity_is_placed_before_the_segment_it_announces() {
+    for (dvr, before) in [(None, "l13"), (Some(timeline(5, true)), "l15")] {
+        let dir = TempDir::new();
+        let mut messages = live(6..=20);
+        let at = if dvr.is_some() { 14 } else { 13 };
+        let Some(SegmentMessage::Segment(segment)) = messages.get_mut(at - 6) else {
+            unreachable!()
+        };
+        segment.discontinuity = true;
+        let session = Session {
+            dvr,
+            live: messages,
+            ..Session::default()
+        };
+        assert_eq!(session.run(dir.path()).0, None);
+        let records = records(dir.path());
+        let mark = records
+            .iter()
+            .position(|record| *record == Record::Discontinuity)
+            .expect("mark");
+        let next = records[mark..]
+            .iter()
+            .find_map(|record| match record {
+                Record::Segment(segment) => Some(format!("l{}", segment.sequence)),
+                _ => None,
+            })
+            .expect("media");
+        assert_eq!(next, before);
+    }
+}
+
+#[cfg(not(miri))]
+#[test]
+fn an_unreadable_index_is_set_aside_and_recording_starts_over() {
+    let dir = TempDir::new();
+    let RunPaths { segs, index } = canonical(dir.path());
+    fs::create_dir_all(segs.parent().expect("parent")).expect("dir");
+    fs::write(&segs, b"old media").expect("segs");
+    fs::write(&index, [0; 11]).expect("index");
+    let session = Session {
+        live: live(0..=2),
+        ..Session::default()
+    };
+    assert_eq!(session.run(dir.path()).0, None);
+    assert_eq!(media(dir.path()), "l0 l1 l2");
+    let kept = fs::read_dir(segs.parent().expect("parent"))
+        .expect("dir")
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("segs.bad-"))
+        .expect("the old media is kept");
+    assert_eq!(fs::read(kept.path()).expect("old"), b"old media");
+}
+
+/// An event that lands in the same pass as a live segment must survive the
+/// segment winning: a lost `Stop` or `ChunkDone` leaves the recording waiting
+/// for something that already happened.
+#[test]
+fn an_event_landing_beside_a_live_message_is_kept() {
+    use futures_util::future::poll_immediate;
+
+    compio::runtime::Runtime::new().unwrap().block_on(async {
+        let (live_tx, live_rx) = kanal::bounded(1);
+        let live_rx = live_rx.to_async();
+        let (events_tx, events_rx) = kanal::bounded(1);
+        let mut events = event_stream(events_rx.to_async());
+        {
+            let next = next_incoming(Some(&live_rx), &mut events);
+            pin_mut!(next);
+            assert!(
+                poll_immediate(next.as_mut()).await.is_none(),
+                "nothing is ready, so both receives are armed"
             );
-            assert_eq!(marks.len(), 1);
+            assert!(live_tx.try_send(SegmentMessage::Discontinuity).unwrap());
+            assert!(events_tx.try_send(Event::Stop).unwrap());
+            assert!(matches!(
+                poll_immediate(next).await,
+                Some(Some(Incoming::Live(Ok(SegmentMessage::Discontinuity))))
+            ));
+        }
+        assert!(matches!(
+            poll_immediate(next_incoming(Some(&live_rx), &mut events)).await,
+            Some(Some(Incoming::Event(Event::Stop)))
+        ));
+    });
+}
 
-            write_discontinuities(&mut canonical, &mut marks, u64::MAX, Clock::Pdt, None)
-                .await
-                .expect("second");
-            assert!(marks.is_empty());
+/// A directory of its own, removed when the test ends however it ends.
+struct TempDir(PathBuf);
 
-            let index = fs::read(dir.join("index")).expect("index");
-            let mut position = HEADER_LEN;
-            let mut tags = Vec::new();
-            while position < index.len() {
-                let tag = index[position];
-                let body = body_len(tag).expect("tag");
-                tags.push((tag, position));
-                position += 1 + body as usize;
-            }
-            assert_eq!(tags.len(), 2);
-            assert!(tags.iter().all(|(tag, _)| *tag == TAG_DISCONTINUITY));
-            assert!(tags[0].1 < tags[1].1);
-            assert_eq!(position, index.len());
-        });
+impl TempDir {
+    fn new() -> Self {
+        let path =
+            std::env::temp_dir().join(format!("siphon-disk-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&path).expect("temp dir");
+        Self(path)
+    }
 
-    fs::remove_dir_all(&dir).ok();
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }

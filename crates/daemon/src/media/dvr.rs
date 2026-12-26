@@ -13,15 +13,15 @@
 //!    live and `1080p-portrait` archived), so `RESOLUTION` is the key. That
 //!    lets the master be fetched without waiting for the live pick.
 //! 3. Otherwise Twitch's private DVR path is probed on each VOD domain:
-//!    `sha1("{channel}_{stream_id}_{start}")[..20]_…/chunked/index-dvr.m3u8`.
+//!    `sha1("{channel}_{stream_id}_{start}")[..20]_…/{rendition}/index-dvr.m3u8`,
+//!    where the source rendition's directory is `chunked` and every other one is
+//!    named after its id.
 //!
 //! Discovery and refresh run in a background task, in parallel with the live
 //! scheduler, so a seek never has to fetch a playlist first.
 
-// The seek helpers below serve the Riffle media lane; nothing seeks yet.
-#![allow(dead_code)]
-
 use std::cell::Cell;
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -30,10 +30,8 @@ use sonic_rs::JsonValueTrait;
 use sonic_rs::pointer;
 use tracing::debug;
 
-use crate::constants::DEFAULT_CLIENT_ID;
-use crate::constants::MAX_JSON;
 use crate::constants::MAX_VOD_MANIFEST;
-use crate::constants::TWITCH_GQL_ENDPOINT;
+use crate::gql;
 use crate::http::Client;
 use crate::media::SegmentMeta;
 use crate::playlist::Event;
@@ -49,6 +47,9 @@ use crate::utils::parse_iso8601_millis;
 use crate::utils::query_string;
 use crate::utils::random_id;
 use crate::variant::Variant;
+use crate::variant::VariantKind;
+use crate::variant::parse_resolution;
+use crate::variant::unavailable_media;
 use crate::watch::Watch;
 
 const STREAM_METADATA_HASH: &str =
@@ -94,11 +95,6 @@ const DISCOVERY_PROBES: [Duration; 4] = [
     Duration::from_secs(45),
     Duration::from_secs(120),
 ];
-/// How long the public archive's master may wait for the live variant choice.
-/// The master itself is fetched in parallel; only picking one of its media
-/// playlists depends on the scheduler's variant.
-const VARIANT_WAIT: Duration = Duration::from_secs(5);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DvrChunk {
     pub meta: SegmentMeta,
@@ -109,7 +105,7 @@ pub struct DvrChunk {
     pub map: Option<Rc<InitMap>>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DvrTimeline {
     /// Sorted by `start_ms`.
     pub segments: Vec<DvrChunk>,
@@ -126,43 +122,33 @@ impl DvrTimeline {
     #[must_use]
     pub fn parse(base_url: &str, text: &str) -> Self {
         let mut timeline = Self::default();
-        timeline.reload(base_url, text);
-        timeline
-    }
-
-    /// Replace the timeline with a freshly fetched playlist.
-    pub fn reload(&mut self, base_url: &str, text: &str) {
-        self.segments.clear();
-        self.maps.clear();
-        self.end_ms = 0;
-        self.ended = false;
         let mut current_map = None;
 
         for event in Playlist::new(text).flatten() {
             match event {
-                Event::Ended => self.ended = true,
+                Event::Ended => timeline.ended = true,
                 Event::Init(init) => {
                     let uri = resolve_url(base_url, &init.uri);
                     let wanted = InitMap {
                         uri,
                         byterange: init.byterange,
                     };
-                    let map = self
+                    let map = timeline
                         .maps
                         .iter()
                         .find(|map| ***map == wanted)
                         .cloned()
                         .unwrap_or_else(|| {
                             let map = Rc::new(wanted);
-                            self.maps.push(Rc::clone(&map));
+                            timeline.maps.push(Rc::clone(&map));
                             map
                         });
                     current_map = Some(map);
                 }
                 Event::Media(media) => {
                     let url = resolve_url(base_url, media.uri);
-                    self.end_ms = media.meta.end_ms().get();
-                    self.segments.push(DvrChunk {
+                    timeline.end_ms = media.meta.end_ms().get();
+                    timeline.segments.push(DvrChunk {
                         meta: media.meta,
                         url,
                         map: current_map.clone(),
@@ -171,17 +157,7 @@ impl DvrTimeline {
                 _ => {}
             }
         }
-    }
-
-    /// Index of the segment containing `position_ms`.
-    #[must_use]
-    pub fn find(&self, position_ms: u64) -> Option<usize> {
-        let index = self
-            .segments
-            .partition_point(|segment| segment.meta.start_ms.get() <= position_ms);
-        let index = index.checked_sub(1)?;
-        let segment = &self.segments[index];
-        (position_ms < segment.meta.end_ms().get()).then_some(index)
+        timeline
     }
 
     /// `pdt - elapsed` for the segment at `index`, the broadcast's wall-clock
@@ -194,8 +170,7 @@ impl DvrTimeline {
     }
 }
 
-#[derive(Default)]
-/// The live variant the scheduler chose.
+/// The live variant being recorded or watched.
 ///
 /// Its `STABLE-VARIANT-ID` is *not* what the archive master publishes: the same
 /// portrait source is `1920p` live and `1080p-portrait` in the archive, and a
@@ -203,75 +178,82 @@ impl DvrTimeline {
 /// masters agree on, so it is what the archive is really matched by.
 #[derive(Clone, Debug)]
 struct LiveVariant {
-    id: String,
-    res: Option<(u16, u16)>,
+    id: Box<str>,
+    res: Option<(NonZeroU16, NonZeroU16)>,
+    /// The landscape source, which the private DVR calls `chunked` whatever its
+    /// live id is. A portrait source keeps its own directory.
+    landscape_source: bool,
 }
 
-#[derive(Default)]
-struct DvrState {
-    source: DvrSource,
-    /// The variant the live scheduler picked. The public archive's master is
-    /// fetched in parallel, but its media playlist can only be chosen once this
-    /// is known.
-    live_variant: Option<LiveVariant>,
+impl LiveVariant {
+    fn new(variant: &Variant) -> Self {
+        Self {
+            id: variant.id.clone(),
+            res: variant.res,
+            landscape_source: variant.source && variant.kind == VariantKind::Landscape,
+        }
+    }
+
+    /// The rendition's directory inside a private DVR.
+    fn private_dir(&self) -> &str {
+        if self.landscape_source {
+            "chunked"
+        } else {
+            &self.id
+        }
+    }
 }
 
 /// What the DVR knows about its playlist.
-///
-/// The URL and the timeline are one value on purpose: a timeline parsed from an
-/// old URL must never be served after the URL moves. A URL change drops back to
-/// [`Self::Discovering`], so the next refresh is the only way to get a timeline
-/// again.
 #[derive(Default)]
 enum DvrSource {
+    /// A probe may still find it.
     #[default]
     Undiscovered,
-    /// The playlist URL is known; no timeline has been parsed from it yet.
-    Discovering { url: String },
-    /// The timeline in effect, parsed from exactly this URL.
-    Ready {
-        url: String,
-        timeline: Rc<DvrTimeline>,
-    },
-}
-
-impl DvrSource {
-    fn url(&self) -> Option<&str> {
-        match self {
-            Self::Undiscovered => None,
-            Self::Discovering { url } | Self::Ready { url, .. } => Some(url),
-        }
-    }
-
-    const fn timeline(&self) -> Option<&Rc<DvrTimeline>> {
-        match self {
-            Self::Ready { timeline, .. } => Some(timeline),
-            Self::Undiscovered | Self::Discovering { .. } => None,
-        }
-    }
+    /// Every probe came back empty: this broadcast has no DVR to use.
+    Absent,
+    /// The playlist's URL is known; no timeline has been parsed from it yet.
+    Found,
+    /// The newest timeline.
+    Ready(Rc<DvrTimeline>),
 }
 
 /// The discovered DVR playlist shared by the refresh task, the media lane and
 /// the disk output.
 pub struct Dvr {
-    state: Watch<DvrState>,
+    variant: LiveVariant,
+    /// The mock edge's playlist, which needs no discovery.
+    fixed_url: Option<String>,
+    source: Watch<DvrSource>,
     /// Set when the daemon drops the stream: the refresh task exits instead of
     /// polling a playlist nobody consumes.
     stop: Cell<bool>,
 }
 
 impl Dvr {
-    /// `url` is supplied in debug mode; otherwise the background task discovers
-    /// it from the channel login.
+    /// The DVR of `variant`'s broadcast. `url` is supplied in debug mode;
+    /// otherwise the background task discovers it from the channel login.
     #[must_use]
-    pub fn new(url: Option<String>) -> Rc<Self> {
+    pub fn new(variant: &Variant, url: Option<String>) -> Rc<Self> {
+        let source = if url.is_some() {
+            DvrSource::Found
+        } else {
+            DvrSource::Undiscovered
+        };
+        Self::with_source(variant, url, source)
+    }
+
+    /// A DVR that is known not to exist, for a recording of the live side only.
+    #[must_use]
+    pub fn absent(variant: &Variant) -> Rc<Self> {
+        Self::with_source(variant, None, DvrSource::Absent)
+    }
+
+    fn with_source(variant: &Variant, fixed_url: Option<String>, source: DvrSource) -> Rc<Self> {
         Rc::new(Self {
-            state: Watch::new(DvrState {
-                source: url.map_or(DvrSource::Undiscovered, |url| DvrSource::Discovering {
-                    url,
-                }),
-                live_variant: None,
-            }),
+            variant: LiveVariant::new(variant),
+            fixed_url,
+            source: Watch::new(source),
             stop: Cell::new(false),
         })
     }
@@ -282,137 +264,65 @@ impl Dvr {
         self.stop.set(true);
     }
 
-    const fn stopped(&self) -> bool {
-        self.stop.get()
-    }
-
-    /// Subscribe to URL/timeline changes. Only the disk output needs this; the
-    /// media lane's seek path reads the current snapshot on demand.
+    /// Subscribe to source and timeline changes. Only the disk output needs
+    /// this; the media lane's seek path reads the current snapshot on demand.
     pub fn subscribe(&self, wake: &Rc<ConsumerWake>) {
-        self.state.subscribe(wake);
+        self.source.subscribe(wake);
     }
 
     /// Current change counter, for a watcher that does not need the value.
     #[must_use]
     pub const fn generation(&self) -> Generation {
-        self.state.generation()
+        self.source.generation()
     }
 
-    fn changed(&self) {
-        self.state.changed();
-    }
-
-    /// Record the live variant selected by the scheduler.
-    pub fn set_live_variant(&self, variant: &Variant) {
-        self.state.borrow_mut().live_variant = Some(LiveVariant {
-            id: variant.id.to_string(),
-            res: variant
-                .res
-                .map(|(width, height)| (width.get(), height.get())),
-        });
-    }
-
-    fn live_variant(&self) -> Option<LiveVariant> {
-        self.state.borrow().live_variant.clone()
-    }
-
-    /// The discovered playlist URL, once discovery succeeded.
+    /// Whether the playlist's URL is known.
     #[must_use]
-    pub fn url(&self) -> Option<String> {
-        self.state.borrow().source.url().map(str::to_owned)
+    pub fn is_found(&self) -> bool {
+        matches!(
+            *self.source.borrow(),
+            DvrSource::Found | DvrSource::Ready(_)
+        )
     }
 
-    fn set_url(&self, url: String) {
-        let mut state = self.state.borrow_mut();
-        if state.source.url() == Some(url.as_str()) {
-            return;
-        }
-        // A timeline belongs to the URL it was parsed from.
-        state.source = DvrSource::Discovering { url };
-        drop(state);
-        self.changed();
+    /// Whether discovery ended without finding a playlist.
+    #[must_use]
+    pub fn is_absent(&self) -> bool {
+        matches!(*self.source.borrow(), DvrSource::Absent)
+    }
+
+    fn set_source(&self, source: DvrSource) {
+        *self.source.borrow_mut() = source;
+        self.source.changed();
     }
 
     /// The current timeline snapshot. The refresh task replaces the `Rc` instead
     /// of mutating it, so a reader can hold one without blocking the refresh.
     #[must_use]
     pub fn snapshot(&self) -> Option<Rc<DvrTimeline>> {
-        self.state.borrow().source.timeline().cloned()
+        match &*self.source.borrow() {
+            DvrSource::Ready(timeline) => Some(Rc::clone(timeline)),
+            _ => None,
+        }
     }
 
-    /// Parse `text` into the shared timeline, replacing the previous snapshot.
-    /// Ignored when `base_url` is no longer the source's URL.
-    fn set_timeline(&self, base_url: &str, text: &str) {
-        let timeline = Rc::new(DvrTimeline::parse(base_url, text));
-        if !timeline.segments.is_empty() {
-            debug!(segments = timeline.segments.len(), "dvr: playlist ready");
-        }
-        let mut state = self.state.borrow_mut();
-        if state.source.url() != Some(base_url) {
-            debug!(%base_url, "dvr: dropping a timeline for a stale URL");
+    /// Replace the timeline. A refresh that brought nothing new is not a change:
+    /// the disk output counts changes as progress.
+    pub(crate) fn set_timeline(&self, timeline: DvrTimeline) {
+        if self.snapshot().is_some_and(|current| *current == timeline) {
             return;
         }
-        state.source = DvrSource::Ready {
-            url: base_url.to_owned(),
-            timeline,
-        };
-        drop(state);
-        self.changed();
+        debug!(segments = timeline.segments.len(), "dvr: playlist updated");
+        self.set_source(DvrSource::Ready(Rc::new(timeline)));
     }
 
     /// The chunk that holds `position_ms`, or the first one after it.
     #[must_use]
     pub fn chunk_at(&self, position_ms: u64) -> Option<DvrChunk> {
-        let state = self.state.borrow();
-        let segments = &state.source.timeline()?.segments;
+        let timeline = self.snapshot()?;
+        let segments = &timeline.segments;
         let index = segments.partition_point(|segment| segment.meta.end_ms().get() <= position_ms);
         segments.get(index).cloned()
-    }
-
-    /// URL, playlist start and duration of the segment at `position_ms`.
-    ///
-    /// The playlist is replaced by the refresh task while VOD is playing, so a
-    /// positional index is not stable. Look the segment up by its broadcast
-    /// time instead. If the position falls before the timeline (the DVR window
-    /// moved past it) or in a gap, use the first segment starting after it;
-    /// returning `None` means the live edge has been reached.
-    #[must_use]
-    pub fn segment_at(&self, position_ms: u64) -> Option<(String, u64, u64)> {
-        let state = self.state.borrow();
-        let timeline = state.source.timeline()?;
-        let index = timeline.find(position_ms).or_else(|| {
-            let index = timeline
-                .segments
-                .partition_point(|segment| segment.meta.start_ms.get() < position_ms);
-            (index < timeline.segments.len()).then_some(index)
-        })?;
-        let segment = timeline.segments.get(index)?;
-        Some((
-            segment.url.clone(),
-            segment.meta.start_ms.get(),
-            segment.meta.duration_ms,
-        ))
-    }
-
-    /// Whether no timeline has been published yet (discovery still running, or
-    /// the DVR playlist was empty on every attempt).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.state
-            .borrow()
-            .source
-            .timeline()
-            .is_none_or(|timeline| timeline.segments.is_empty())
-    }
-
-    /// End of the newest known DVR segment, in broadcast milliseconds.
-    #[must_use]
-    pub fn end_ms(&self) -> u64 {
-        self.state
-            .borrow()
-            .source
-            .timeline()
-            .map_or(0, |timeline| timeline.end_ms)
     }
 }
 
@@ -421,61 +331,52 @@ impl Dvr {
 /// good timeline.
 pub fn spawn(client: Rc<Client>, channel: Option<String>, dvr: Rc<Dvr>) {
     compio::runtime::spawn(async move {
-        let mut url = dvr.url();
-        let spawned = Instant::now();
-        let mut probes = DISCOVERY_PROBES.into_iter();
-        loop {
-            if dvr.stopped() {
-                debug!("dvr: stopped");
-                return;
+        let url = match (&dvr.fixed_url, &channel) {
+            (Some(url), _) => Some(url.clone()),
+            (None, Some(channel)) => probe(&client, channel, &dvr).await,
+            (None, None) => None,
+        };
+        let Some(url) = url else {
+            if !dvr.stop.get() {
+                debug!("dvr: no playlist after the last probe; giving up");
+                dvr.set_source(DvrSource::Absent);
             }
-            if url.is_none() {
-                let Some(channel) = channel.as_deref() else {
-                    return;
-                };
-                let Some(probe) = probes.next() else {
-                    debug!("dvr: no playlist after the last probe; giving up");
-                    return;
-                };
-                // Waiting for a probe is not a retry: the outcome cannot change
-                // before the DVR's first chunk exists.
-                if let Some(wait) = (spawned + probe).checked_duration_since(Instant::now()) {
-                    compio::time::sleep(wait).await;
-                }
-                let Some(discovered) = discover(&client, channel).await else {
-                    debug!(?probe, "dvr: no playlist found");
-                    continue;
-                };
-                let Some(discovered) = resolve_discovery(discovered, &dvr).await else {
-                    debug!(?probe, "dvr: no matching variant in the archive");
-                    continue;
-                };
-                debug!("dvr: playlist discovered");
-                dvr.set_url(discovered.clone());
-                url = Some(discovered);
-            }
-
-            let Some(current) = url.as_deref() else {
-                continue;
-            };
-            if let Some(text) = fetch_text(&client, current, MAX_VOD_MANIFEST).await {
-                dvr.set_timeline(current, &text);
+            return;
+        };
+        while !dvr.stop.get() {
+            if let Some(text) = fetch_text(&client, &url, MAX_VOD_MANIFEST).await {
+                dvr.set_timeline(DvrTimeline::parse(&url, &text));
             } else {
                 debug!("dvr: playlist refresh failed");
             }
-
             compio::time::sleep(REFRESH).await;
         }
+        debug!("dvr: stopped");
     })
     .detach();
 }
 
-enum Discovery {
-    /// Private DVR: one media playlist, no variant choice involved.
-    Media(String),
-    /// Public archive: a master playlist plus its media playlists. The master
-    /// URL carries the playback signature; the media playlist URLs do not.
-    Master(Vec<DvrVariant>),
+/// Look for the playlist at each of [`DISCOVERY_PROBES`]. `None` when none of
+/// them found one, or the DVR was stopped.
+async fn probe(client: &Client, channel: &str, dvr: &Dvr) -> Option<String> {
+    let spawned = Instant::now();
+    for probe in DISCOVERY_PROBES {
+        // Waiting for a probe is not a retry: the outcome cannot change before
+        // the DVR's first chunk exists.
+        if let Some(wait) = (spawned + probe).checked_duration_since(Instant::now()) {
+            compio::time::sleep(wait).await;
+        }
+        if dvr.stop.get() {
+            return None;
+        }
+        if let Some(url) = discover(client, channel, &dvr.variant).await {
+            debug!("dvr: playlist discovered");
+            dvr.set_source(DvrSource::Found);
+            return Some(url);
+        }
+        debug!(?probe, "dvr: no playlist found");
+    }
+    None
 }
 
 struct DvrVariant {
@@ -483,35 +384,8 @@ struct DvrVariant {
     /// from the live one.
     id: Option<String>,
     /// `RESOLUTION`, which both masters publish identically.
-    res: Option<(u16, u16)>,
+    res: Option<(NonZeroU16, NonZeroU16)>,
     url: String,
-}
-
-/// Pick the media playlist matching the live variant, or the first one when the
-/// choice is unknown or absent from the archive.
-async fn resolve_discovery(discovery: Discovery, dvr: &Dvr) -> Option<String> {
-    match discovery {
-        Discovery::Media(url) => Some(url),
-        Discovery::Master(variants) => {
-            let live = wait_live_variant(dvr).await;
-            let Some(chosen) = choose_variant(&variants, live.as_ref()) else {
-                debug!(
-                    live_variant = live.as_ref().map_or("<unknown>", |live| live.id.as_str()),
-                    live_res = ?live.as_ref().and_then(|live| live.res),
-                    "dvr: archive master has no variant of this orientation; not using it"
-                );
-                return None;
-            };
-            debug!(
-                live_variant = live.as_ref().map_or("<unknown>", |live| live.id.as_str()),
-                live_res = ?live.as_ref().and_then(|live| live.res),
-                archive_variant = chosen.id.as_deref().unwrap_or("<unknown>"),
-                archive_res = ?chosen.res,
-                "dvr: archive variant selected"
-            );
-            Some(chosen.url.clone())
-        }
-    }
 }
 
 /// Match the live variant in the archive master: by `STABLE-VARIANT-ID` first,
@@ -530,48 +404,23 @@ async fn resolve_discovery(discovery: Discovery, dvr: &Dvr) -> Option<String> {
 /// dual-orientation broadcast has both orientations in the archive, so falling
 /// back to the first variant would silently pick the wrong one; the resolution
 /// is what the two masters agree on.
-fn choose_variant<'a>(
-    variants: &'a [DvrVariant],
-    live: Option<&LiveVariant>,
-) -> Option<&'a DvrVariant> {
-    let by_id = live.and_then(|live| {
-        variants
-            .iter()
-            .find(|variant| variant.id.as_deref() == Some(live.id.as_str()))
-    });
-    by_id.or_else(|| {
-        live.and_then(|live| {
-            live.res
-                .and_then(|res| variants.iter().find(|variant| variant.res == Some(res)))
+fn choose_variant<'a>(variants: &'a [DvrVariant], live: &LiveVariant) -> Option<&'a DvrVariant> {
+    variants
+        .iter()
+        .find(|variant| variant.id.as_deref() == Some(&*live.id))
+        .or_else(|| {
+            let res = live.res?;
+            variants.iter().find(|variant| variant.res == Some(res))
         })
-    })
 }
 
-/// Wait briefly for the scheduler to finish picking its live variant. The
-/// archive master was already fetched in parallel; only this choice is deferred.
-async fn wait_live_variant(dvr: &Dvr) -> Option<LiveVariant> {
-    let deadline = Instant::now() + VARIANT_WAIT;
-    loop {
-        if let Some(id) = dvr.live_variant() {
-            return Some(id);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        compio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
-async fn discover(client: &Client, channel: &str) -> Option<Discovery> {
+/// The URL of `live`'s DVR playlist, if the broadcast has published one.
+async fn discover(client: &Client, channel: &str, live: &LiveVariant) -> Option<String> {
     let data = gql(
         client,
-        sonic_rs::json!({
-            "operationName": "StreamMetadata",
-            "variables": { "channelLogin": channel, "includeIsDJ": false },
-            "extensions": {
-                "persistedQuery": { "version": 1, "sha256Hash": STREAM_METADATA_HASH }
-            }
-        }),
+        "StreamMetadata",
+        &sonic_rs::json!({ "channelLogin": channel, "includeIsDJ": false }),
+        STREAM_METADATA_HASH,
     )
     .await?;
 
@@ -585,13 +434,27 @@ async fn discover(client: &Client, channel: &str) -> Option<Discovery> {
     let created_at = stream.pointer(pointer!["createdAt"])?.as_str()?;
     let created_ms = parse_iso8601_millis(created_at)?;
 
-    if let Some(master) = public_vod(client, channel, &user_id, created_ms).await {
-        return Some(Discovery::Master(master));
+    if let Some(variants) = public_vod(client, channel, &user_id, created_ms).await {
+        let chosen = choose_variant(&variants, live);
+        debug!(
+            live_variant = &*live.id,
+            live_res = ?live.res,
+            archive_variant = ?chosen.map(|chosen| chosen.id.as_deref()),
+            "dvr: matched the live variant against the archive master"
+        );
+        if let Some(chosen) = chosen {
+            return Some(chosen.url.clone());
+        }
     }
 
-    private_dvr(client, channel, &stream_id, created_ms.div_euclid(1_000))
-        .await
-        .map(Discovery::Media)
+    private_dvr(
+        client,
+        channel,
+        &stream_id,
+        created_ms.div_euclid(1_000),
+        live.private_dir(),
+    )
+    .await
 }
 
 /// Public VOD: the current broadcast's archive master, fetched through usher.
@@ -606,13 +469,9 @@ async fn public_vod(
 ) -> Option<Vec<DvrVariant>> {
     let data = gql(
         client,
-        sonic_rs::json!({
-            "operationName": "FFZ_RecentBroadcasts",
-            "variables": { "id": user_id, "type": "ARCHIVE", "sort": "TIME", "limit": 1 },
-            "extensions": {
-                "persistedQuery": { "version": 1, "sha256Hash": RECENT_BROADCASTS_HASH }
-            }
-        }),
+        "FFZ_RecentBroadcasts",
+        &sonic_rs::json!({ "id": user_id, "type": "ARCHIVE", "sort": "TIME", "limit": 1 }),
+        RECENT_BROADCASTS_HASH,
     )
     .await?;
 
@@ -628,20 +487,16 @@ async fn public_vod(
 
     let data = gql(
         client,
-        sonic_rs::json!({
-            "operationName": "PlaybackAccessToken",
-            "variables": {
-                "isLive": false,
-                "login": "",
-                "isVod": true,
-                "vodID": broadcast_id,
-                "playerType": "site",
-                "platform": "web"
-            },
-            "extensions": {
-                "persistedQuery": { "version": 1, "sha256Hash": PLAYBACK_TOKEN_HASH }
-            }
+        "PlaybackAccessToken",
+        &sonic_rs::json!({
+            "isLive": false,
+            "login": "",
+            "isVod": true,
+            "vodID": broadcast_id,
+            "playerType": "site",
+            "platform": "web"
         }),
+        PLAYBACK_TOKEN_HASH,
     )
     .await?;
 
@@ -703,7 +558,7 @@ async fn public_vod(
 /// `STABLE-VARIANT-ID` values that do **not** always match the live master's, so
 /// the resolution is kept as the real matching key.
 fn parse_master(text: &str) -> Vec<DvrVariant> {
-    crate::variant::log_unavailable_media(text, "archive");
+    crate::variant::log_unavailable_media(&unavailable_media(text), "archive");
 
     let mut variants = Vec::new();
     let mut stream_inf = None;
@@ -718,10 +573,7 @@ fn parse_master(text: &str) -> Vec<DvrVariant> {
         {
             variants.push(DvrVariant {
                 id: attribute(attributes, "STABLE-VARIANT-ID").map(str::to_owned),
-                res: attribute(attributes, "RESOLUTION").and_then(|res| {
-                    let (width, height) = res.split_once('x')?;
-                    Some((width.parse().ok()?, height.parse().ok()?))
-                }),
+                res: attribute(attributes, "RESOLUTION").and_then(parse_resolution),
                 url: line.to_owned(),
             });
         }
@@ -737,11 +589,12 @@ async fn private_dvr(
     channel: &str,
     stream_id: &str,
     start_secs: i64,
+    rendition: &str,
 ) -> Option<String> {
     for offset in [0i64, -1, 1] {
         let (hash, vod_path) = dvr_path(channel, stream_id, start_secs, offset);
         for domain in VOD_DOMAINS {
-            let url = format!("{domain}/{hash}_{vod_path}/chunked/index-dvr.m3u8");
+            let url = format!("{domain}/{hash}_{vod_path}/{rendition}/index-dvr.m3u8");
             if let Ok(response) = client.head(&url).await
                 && response.status.is_success()
             {
@@ -760,24 +613,22 @@ fn dvr_path(channel: &str, stream_id: &str, start_secs: i64, offset: i64) -> (St
     (hash, vod_path)
 }
 
-async fn gql(client: &Client, query: sonic_rs::Value) -> Option<sonic_rs::Value> {
-    let body = sonic_rs::to_vec(&sonic_rs::json!([query])).ok()?;
-    let mut response = client
-        .post(
-            TWITCH_GQL_ENDPOINT,
-            "text/plain;charset=UTF-8",
-            &body,
-            &[("Client-Id", DEFAULT_CLIENT_ID)],
-        )
-        .await
-        .ok()?;
-    if !response.status.is_success() {
-        return None;
-    }
-
-    let payload = response.body.read_to_end(MAX_JSON).await.ok()?;
+/// One persisted query as the signed-out web client: its `data`.
+async fn gql(
+    client: &Client,
+    name: &str,
+    variables: &sonic_rs::Value,
+    hash: &str,
+) -> Option<sonic_rs::Value> {
+    let body = sonic_rs::to_vec(&sonic_rs::json!({
+        "operationName": name,
+        "variables": variables,
+        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } }
+    }))
+    .ok()?;
+    let payload = gql::post_anonymous(client, &body).await.ok()?;
     let value: sonic_rs::Value = sonic_rs::from_slice(&payload).ok()?;
-    value.pointer(pointer![0, "data"]).cloned()
+    value.pointer(pointer!["data"]).cloned()
 }
 
 async fn fetch_text(client: &Client, url: &str, limit: usize) -> Option<String> {
@@ -815,6 +666,18 @@ pub fn resolve_url(base_url: &str, uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn res(width: u16, height: u16) -> Option<(NonZeroU16, NonZeroU16)> {
+        NonZeroU16::new(width).zip(NonZeroU16::new(height))
+    }
+
+    fn live(id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> LiveVariant {
+        LiveVariant {
+            id: id.into(),
+            res,
+            landscape_source: false,
+        }
+    }
 
     const DVR: &str = "\
 #EXTM3U
@@ -859,29 +722,15 @@ https://cdn/audio_only/index-dvr.m3u8
                 Some("audio_only")
             ]
         );
-        let by_id = LiveVariant {
-            id: "720p60".to_owned(),
-            res: None,
-        };
         assert_eq!(
-            choose_variant(&variants, Some(&by_id)).map(|variant| variant.url.as_str()),
+            choose_variant(&variants, &live("720p60", None)).map(|variant| variant.url.as_str()),
             Some("https://cdn/720p60/index-dvr.m3u8")
         );
         // No id and no resolution: refuse rather than record another
         // orientation's archive.
-        let unknown = LiveVariant {
-            id: "480p30".to_owned(),
-            res: None,
-        };
-        assert!(choose_variant(&variants, Some(&unknown)).is_none());
-        assert!(choose_variant(&variants, None).is_none());
-
+        assert!(choose_variant(&variants, &live("480p30", None)).is_none());
         // A live resolution the archive does not have is refused the same way.
-        let absent = LiveVariant {
-            id: "1080p60".to_owned(),
-            res: Some((1080, 1920)),
-        };
-        assert!(choose_variant(&variants, Some(&absent)).is_none());
+        assert!(choose_variant(&variants, &live("1080p60", res(1080, 1920))).is_none());
     }
 
     /// Twitch does not keep `STABLE-VARIANT-ID` in sync between the live master
@@ -900,15 +749,11 @@ https://cdn/chunked/index-dvr.m3u8
 https://cdn/1080p-portrait/index-dvr.m3u8
 ";
         let variants = parse_master(MASTER);
-        assert_eq!(variants[0].res, Some((1920, 1080)));
-        assert_eq!(variants[1].res, Some((1080, 1920)));
-
-        let live = LiveVariant {
-            id: "1920p".to_owned(),
-            res: Some((1080, 1920)),
-        };
+        assert_eq!(variants[0].res, res(1920, 1080));
+        assert_eq!(variants[1].res, res(1080, 1920));
         assert_eq!(
-            choose_variant(&variants, Some(&live)).map(|variant| variant.id.as_deref()),
+            choose_variant(&variants, &live("1920p", res(1080, 1920)))
+                .map(|variant| variant.id.as_deref()),
             Some(Some("1080p-portrait"))
         );
     }
@@ -937,27 +782,6 @@ https://cdn/1080p-portrait/index-dvr.m3u8
     }
 
     #[test]
-    fn find_covers_every_segment_and_rejects_the_edge() {
-        let timeline = DvrTimeline::parse("http://host/index-dvr.m3u8", DVR);
-        for (index, segment) in timeline.segments.iter().enumerate() {
-            for offset in [
-                0,
-                1,
-                segment.meta.duration_ms / 2,
-                segment.meta.duration_ms - 1,
-            ] {
-                let position = segment.meta.start_ms.get() + offset;
-                assert_eq!(timeline.find(position), Some(index), "position {position}");
-            }
-        }
-        assert_eq!(
-            timeline.find(timeline.end_ms),
-            None,
-            "the live edge is past the window"
-        );
-    }
-
-    #[test]
     fn tracks_map_changes() {
         const MAPS: &str = "\
 #EXTM3U
@@ -982,65 +806,61 @@ https://cdn/1080p-portrait/index-dvr.m3u8
         ));
     }
 
+    /// The private DVR has one directory per rendition; only the landscape source
+    /// is called `chunked`. Handing its playlist to any other rendition would
+    /// splice the source, or the other orientation, into the recording.
     #[test]
-    fn reloads_in_place() {
-        let mut timeline = DvrTimeline::parse("http://host/index-dvr.m3u8", DVR);
-        timeline.reload(
-            "http://host/index-dvr.m3u8",
-            "#EXTM3U\n#EXTINF:2.000,\nx.ts\n",
+    fn a_private_dvr_is_probed_at_the_live_renditions_own_directory() {
+        let variant = |id: &str, kind, source| Variant {
+            score: None,
+            url: "".into(),
+            id: id.into(),
+            kind,
+            res: None,
+            source,
+        };
+        let dir = |variant| LiveVariant::new(&variant).private_dir().to_owned();
+        assert_eq!(
+            dir(variant("1080p60", VariantKind::Landscape, true)),
+            "chunked"
         );
-        assert_eq!(timeline.segments.len(), 1);
-        assert_eq!(timeline.end_ms, 2000);
-        assert_eq!(timeline.segments[0].url, "http://host/x.ts");
+        assert_eq!(
+            dir(variant("720p60", VariantKind::Landscape, false)),
+            "720p60"
+        );
+        assert_eq!(
+            dir(variant("1080p60-portrait", VariantKind::Portrait, true)),
+            "1080p60-portrait"
+        );
     }
 
     #[test]
-    fn finds_the_containing_and_next_segment() {
-        let timeline = DvrTimeline::parse("http://host/index-dvr.m3u8", DVR);
-        assert_eq!(timeline.find(0), Some(0));
-        assert_eq!(timeline.find(15_000), Some(1));
-        assert_eq!(timeline.find(30_000), None);
-    }
+    fn chunks_are_found_by_time_and_an_unchanged_refresh_is_not_a_change() {
+        const URL: &str = "http://127.0.0.2:8000/index-dvr.m3u8";
+        let dvr = Dvr::new(
+            &crate::variant::debug_variant("http://127.0.0.2:8000"),
+            Some(URL.to_owned()),
+        );
+        assert!(dvr.is_found() && dvr.snapshot().is_none());
+        dvr.set_timeline(DvrTimeline::parse(URL, DVR));
+        let start = |position| {
+            dvr.chunk_at(position)
+                .map(|chunk| chunk.meta.start_ms.get())
+        };
+        assert_eq!(start(0), Some(0));
+        assert_eq!(start(15_000), Some(10_000));
+        assert_eq!(start(20_000), Some(20_000));
+        assert_eq!(
+            start(30_000),
+            None,
+            "past the published end is the live edge"
+        );
 
-    #[test]
-    fn segment_at_is_stable_across_playlist_refreshes() {
-        let dvr = Dvr::new(Some("http://127.0.0.2:8000/index-dvr.m3u8".to_owned()));
-        dvr.set_timeline("http://127.0.0.2:8000/index-dvr.m3u8", DVR);
-
-        let (url, start, duration) = dvr.segment_at(15_000).expect("segment");
-        assert_eq!(url, "http://127.0.0.2:8000/dvr/1.ts");
-        assert_eq!((start, duration), (10_000, 10_000));
-
-        // Before the DVR window: start at its front rather than refusing.
-        assert_eq!(dvr.segment_at(0).expect("front").1, 0);
-
-        // The next lookup is by broadcast time, so a playlist replacement
-        // cannot shift it onto a different segment.
-        let (url, start, _) = dvr.segment_at(20_000).expect("next");
-        assert_eq!(url, "http://127.0.0.2:8000/dvr/2.ts");
-        assert_eq!(start, 20_000);
-
-        // Past the published end: the live edge takes over.
-        assert_eq!(dvr.segment_at(30_000), None);
-    }
-
-    #[test]
-    fn a_url_change_drops_the_timeline_that_belonged_to_it() {
-        let dvr = Dvr::new(Some("http://host/a.m3u8".to_owned()));
-        dvr.set_timeline("http://host/a.m3u8", DVR);
-        assert!(dvr.snapshot().is_some());
-
-        dvr.set_url("http://host/b.m3u8".to_owned());
-        assert!(matches!(
-            dvr.state.borrow().source,
-            DvrSource::Discovering { .. }
-        ));
-        assert!(dvr.snapshot().is_none());
-        assert!(dvr.is_empty());
-
-        // A refresh for the old URL cannot resurrect its timeline.
-        dvr.set_timeline("http://host/a.m3u8", DVR);
-        assert!(dvr.snapshot().is_none());
+        let seen = dvr.generation();
+        dvr.set_timeline(DvrTimeline::parse(URL, DVR));
+        assert_eq!(dvr.generation(), seen);
+        dvr.set_timeline(DvrTimeline::parse(URL, &format!("{DVR}#EXT-X-ENDLIST\n")));
+        assert_ne!(dvr.generation(), seen);
     }
 
     #[test]

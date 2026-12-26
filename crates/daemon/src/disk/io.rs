@@ -1,6 +1,5 @@
 //! Writers, copies and the `EXT-X-MAP` fetch.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use compio::BufResult;
@@ -10,6 +9,7 @@ use compio::fs::File;
 use compio::fs::OpenOptions;
 use compio::io::AsyncReadAtExt;
 use compio::io::AsyncWriteAtExt;
+use compio::runtime::JoinHandle;
 use kanal::AsyncSender;
 use siphon_shared::riffle::FetchOutcome;
 use tracing::debug;
@@ -19,24 +19,23 @@ use xxhash_rust::xxh3::Xxh3;
 use xxhash_rust::xxh3::xxh3_128;
 
 use super::COPY_BLOCK;
-use super::Canonical;
+use super::CopyJob;
 use super::DiskOutputError;
 use super::Event;
 use super::MAX_INIT_BYTES;
+use super::Pair;
 use super::RunData;
 use super::block_take;
-use super::index::DISCONTINUITY_BODY;
-use super::index::DiscontinuityRecord;
-use super::index::INIT_BODY;
 use super::index::InitRecord;
 use super::index::Record;
-use super::index::SEGMENT_BODY;
 use super::index::SOURCE_LIVE;
 use super::index::SegmentRecord;
+use super::index::rebase_records;
 use super::plan::Clock;
 use super::plan::DiscontinuityMark;
+use super::plan::HolePlan;
 use crate::constants::DVR_SLOTS_MAX;
-use crate::downloader::ToDownloader;
+use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::media::dvr::DvrChunk;
 use crate::metrics::DiskMetrics;
@@ -48,8 +47,6 @@ use crate::spool::Reader;
 use crate::spool::Spool;
 use crate::spool::WakeSet;
 
-// Live writes and copying
-
 /// The smallest possible media fragment: a `moof` box header plus the `mdat`
 /// header is 24 bytes (a TS packet is 188). Twitch closes a live playlist with a
 /// `#EXTINF:1.000` entry whose body is a single 8-byte `skip` box carrying no
@@ -57,152 +54,144 @@ use crate::spool::WakeSet;
 /// not. Writing it would put a second in the index that no source can fill.
 const MIN_FRAGMENT_BYTES: u64 = 24;
 
-/// Append one live segment's bytes and its `Segment` record at the cursor.
+/// Append one live segment's bytes and its `Segment` record.
 /// Returns `None` when the segment is a failed download or an empty placeholder;
 /// the next timestamp gap then closes the run and the DVR fills the span.
 pub(super) async fn append_live_segment(
-    segs: &mut File,
-    index: &mut File,
-    segs_end: &mut u64,
-    index_end: &mut u64,
+    pair: &mut Pair,
     segment: LiveSegment,
     wake: &ConsumerWake,
     metrics: &DiskMetrics,
 ) -> Result<Option<SegmentRecord>, DiskOutputError> {
     let mut hasher = Xxh3::new();
-    let start = *segs_end;
     let mut reader = segment.reader;
-    let written = write_segment_body(segs, start, &mut reader, &mut hasher, wake).await?;
-    if written < MIN_FRAGMENT_BYTES {
+    let mut written = 0u64;
+    while let Some(view) = reader.next_view(wake).await {
+        let len = view.as_init().len() as u64;
+        hasher.update(view.as_init());
+        pair.segs
+            .write_all_at(view, pair.segs_end + written)
+            .await
+            .0?;
+        written += len;
+    }
+    if reader.is_failed() || written < MIN_FRAGMENT_BYTES {
         // The bytes were written past `segs_end` and are simply not indexed, so
         // the next segment overwrites them.
-        debug!(bytes = written, "disk: fragment carries no media, skipping");
+        debug!(
+            bytes = written,
+            failed = reader.is_failed(),
+            "disk: segment carries no complete media, skipping"
+        );
         return Ok(None);
     }
     let record = SegmentRecord::new(
         SOURCE_LIVE,
         &segment.meta,
-        start,
+        pair.segs_end,
         u32::try_from(written).unwrap_or(u32::MAX),
         hasher.digest128(),
     );
-    *segs_end += written;
+    pair.write_record(&Record::Segment(record.clone())).await?;
+    pair.segs_end += written;
     metrics.note_written(segment.meta.start_ms.get(), written);
-    write_record(index, *index_end, &Record::Segment(record.clone())).await?;
-    *index_end += u64::from(1 + SEGMENT_BODY);
     Ok(Some(record))
 }
 
-pub(super) async fn write_segment_body(
-    file: &mut File,
-    position: u64,
-    reader: &mut Reader,
-    hasher: &mut Xxh3,
-    wake: &ConsumerWake,
-) -> Result<u64, DiskOutputError> {
-    let mut written = 0u64;
-    let mut offset = position;
-    while let Some(view) = reader.next_view(wake).await {
-        let len = view.as_init().len() as u64;
-        hasher.update(view.as_init());
-        file.write_all_at(view, offset).await.0?;
-        offset += len;
-        written += len;
+impl Pair {
+    /// Append one record to the index. `segs` is the caller's: a record's bytes
+    /// go in first.
+    pub(super) async fn write_record(&mut self, record: &Record) -> Result<(), DiskOutputError> {
+        let mut buffer = Vec::with_capacity(record.encoded_len() as usize);
+        record.encode(&mut buffer);
+        self.index.write_all_at(buffer, self.index_end).await.0?;
+        self.index_end += u64::from(record.encoded_len());
+        Ok(())
     }
-    Ok(written)
-}
 
-#[allow(clippy::too_many_arguments)] // two files plus one cursor pair
-pub(super) async fn write_init(
-    segs: &mut File,
-    index: &mut File,
-    segs_end: &mut u64,
-    index_end: &mut u64,
-    init_counter: &mut u64,
-    source: u8,
-    reader: &mut Reader,
-    wake: &ConsumerWake,
-) -> Result<InitRecord, DiskOutputError> {
-    let mut hasher = Xxh3::new();
-    let start = *segs_end;
-    let written = write_segment_body(segs, start, reader, &mut hasher, wake).await?;
-    let record = InitRecord {
-        source,
-        counter: *init_counter,
-        byte_offset: start,
-        byte_length: u32::try_from(written).unwrap_or(u32::MAX),
-        hash: hasher.digest128(),
-    };
-    write_record(index, *index_end, &Record::Init(record.clone())).await?;
-    *segs_end += written;
-    *index_end += u64::from(1 + INIT_BODY);
-    *init_counter += 1;
-    Ok(record)
-}
-
-/// Write an init into the canonical unless the same map is already active.
-/// Returns whether bytes were written. The `segs` sync is what makes the init
-/// durable before the DVR is allowed to write past it.
-pub(super) async fn write_init_bytes(
-    canonical: &mut Canonical,
-    source: u8,
-    bytes: &[u8],
-) -> Result<bool, DiskOutputError> {
-    let hash = xxh3_128(bytes);
-    if canonical.active_init == Some(hash) {
-        return Ok(false);
+    /// Write an init unless the same map is already active; returns its record if
+    /// so. It is durable, bytes first, before any media that depends on it.
+    pub(super) async fn write_init(
+        &mut self,
+        source: u8,
+        bytes: Vec<u8>,
+    ) -> Result<Option<InitRecord>, DiskOutputError> {
+        let init = InitRecord {
+            source,
+            counter: self.init_counter,
+            byte_offset: self.segs_end,
+            byte_length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
+            hash: xxh3_128(&bytes),
+        };
+        if self.active_init == Some(init.hash) {
+            return Ok(None);
+        }
+        self.segs.write_all_at(bytes, init.byte_offset).await.0?;
+        self.segs.sync_data().await?;
+        self.write_record(&Record::Init(init.clone())).await?;
+        self.index.sync_data().await?;
+        self.segs_end += u64::from(init.byte_length);
+        self.init_counter += 1;
+        self.active_init = Some(init.hash);
+        Ok(Some(init))
     }
-    let start = canonical.segs_end;
-    let len = bytes.len() as u64;
-    canonical
-        .files
-        .segs
-        .write_all_at(bytes.to_vec(), start)
-        .await
-        .0?;
-    canonical.files.segs.sync_data().await?;
-    let record = InitRecord {
-        source,
-        counter: canonical.init_counter,
-        byte_offset: start,
-        byte_length: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        hash,
-    };
-    write_record(
-        &mut canonical.files.index,
-        canonical.index_end,
-        &Record::Init(record),
-    )
-    .await?;
-    canonical.segs_end += len;
-    canonical.index_end += u64::from(1 + INIT_BODY);
-    canonical.init_counter += 1;
-    canonical.active_init = Some(hash);
-    // The init record must be durable before any media record that depends on
-    // it, not just before the next fsync of the whole index.
-    canonical.files.index.sync_data().await?;
-    Ok(true)
+
+    pub(super) async fn sync(&self) -> Result<(), DiskOutputError> {
+        self.segs.sync_all().await?;
+        self.index.sync_all().await?;
+        Ok(())
+    }
 }
 
-pub(super) async fn read_reader_bytes(
-    reader: &mut Reader,
-    wake: &ConsumerWake,
-    limit: usize,
-) -> Result<Vec<u8>, DiskOutputError> {
+/// The whole of a live `EXT-X-MAP`, or `None` when its download failed or it is
+/// not a plausible init. The scheduler fetches a failed one again.
+pub(super) async fn read_init(reader: &mut Reader, wake: &ConsumerWake) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(view) = reader.next_view(wake).await {
         let bytes = view.as_init();
-        if out.len().saturating_add(bytes.len()) > limit {
-            return Err(DiskOutputError::Record("init segment is too large".into()));
+        if out.len().saturating_add(bytes.len()) > MAX_INIT_BYTES {
+            warn!("disk: ignoring an init segment that is too large");
+            return None;
         }
         out.extend_from_slice(bytes);
     }
-    Ok(out)
+    if reader.is_failed() || out.is_empty() {
+        warn!("disk: the live init segment did not arrive");
+        return None;
+    }
+    Some(out)
 }
 
-/// Read and verify a run's leading init from its own `segs` file.
-pub(super) async fn read_run_init(run: &RunData) -> Result<Option<Vec<u8>>, DiskOutputError> {
-    let Some(init) = &run.init else {
+/// The rebased records of a run's index range, for a place in `pair` where their
+/// media starts at its current end; `pair`'s init state moves past them.
+pub(super) async fn rebase_run_records(
+    pair: &mut Pair,
+    run: &RunData,
+    plan: &HolePlan,
+) -> Result<Vec<u8>, DiskOutputError> {
+    let index = OpenOptions::new().read(true).open(&run.paths.index).await?;
+    let len = usize::try_from(plan.record_len).unwrap_or(usize::MAX);
+    let bytes = read_exact_at(&index, plan.source_index_offset, len).await?;
+    let delta = pair
+        .segs_end
+        .wrapping_sub(plan.source_segs_offset)
+        .cast_signed();
+    let (rebased, active_init) = rebase_records(&bytes, delta, &mut pair.init_counter)
+        .ok_or_else(|| DiskOutputError::Record(format!("run {} is unreadable", run.number)))?;
+    pair.active_init = active_init.or(pair.active_init);
+    Ok(rebased)
+}
+
+/// Read and verify the map in effect at `byte_offset` of a run's own `segs`.
+pub(super) async fn read_run_init(
+    run: &RunData,
+    byte_offset: u64,
+) -> Result<Option<Vec<u8>>, DiskOutputError> {
+    let Some(init) = run
+        .inits
+        .iter()
+        .rfind(|init| init.byte_offset < byte_offset)
+    else {
         return Ok(None);
     };
     let file = OpenOptions::new().read(true).open(&run.paths.segs).await?;
@@ -221,6 +210,10 @@ pub(super) async fn read_run_init(run: &RunData) -> Result<Option<Vec<u8>>, Disk
     Ok(Some(bytes))
 }
 
+fn map_error(message: impl Into<String>) -> DiskOutputError {
+    DiskOutputError::Io(std::io::Error::other(message.into()))
+}
+
 pub async fn fetch_map(client: &Client, map: &InitMap) -> Result<Vec<u8>, DiskOutputError> {
     let range = map.byterange.map(|(offset, length)| {
         format!(
@@ -234,10 +227,7 @@ pub async fn fetch_map(client: &Client, map: &InitMap) -> Result<Vec<u8>, DiskOu
         client.get(&map.uri).await?
     };
     if !response.status.is_success() {
-        return Err(DiskOutputError::Io(std::io::Error::other(format!(
-            "map fetch returned {}",
-            response.status
-        ))));
+        return Err(map_error(format!("map fetch returned {}", response.status)));
     }
     let partial = response.status.as_u16() == 206;
     let body = response.body.read_to_end(MAX_INIT_BYTES).await?;
@@ -246,78 +236,43 @@ pub async fn fetch_map(client: &Client, map: &InitMap) -> Result<Vec<u8>, DiskOu
         // A 206 already contains exactly the requested range.
         Some((_, length)) if partial => {
             if u64::try_from(body.len()).unwrap_or(u64::MAX) != length {
-                return Err(DiskOutputError::Io(std::io::Error::other(
-                    "map byte range returned the wrong length",
-                )));
+                return Err(map_error("map byte range returned the wrong length"));
             }
             Ok(body)
         }
         // A server that ignored Range returned the whole object.
         Some((offset, length)) => {
-            let start = usize::try_from(offset).map_err(|_| {
-                DiskOutputError::Io(std::io::Error::other("map range offset is too large"))
-            })?;
-            let length = usize::try_from(length).map_err(|_| {
-                DiskOutputError::Io(std::io::Error::other("map range length is too large"))
-            })?;
+            let start =
+                usize::try_from(offset).map_err(|_| map_error("map range offset is too large"))?;
+            let length =
+                usize::try_from(length).map_err(|_| map_error("map range length is too large"))?;
             let end = start
                 .checked_add(length)
-                .ok_or_else(|| DiskOutputError::Io(std::io::Error::other("map range overflows")))?;
-            body.get(start..end).map(<[u8]>::to_vec).ok_or_else(|| {
-                DiskOutputError::Io(std::io::Error::other(
-                    "map byte range is outside the object",
-                ))
-            })
+                .ok_or_else(|| map_error("map range overflows"))?;
+            body.get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| map_error("map byte range is outside the object"))
         }
     }
 }
 
 /// Write a `Discontinuity` record for every mark the archive has reached.
 /// The record's position in the index is the information: everything before it
-/// belongs to the old timestamp domain. Its geometry fields are reserved (zero)
-/// until a demuxer has a reason to fill them.
+/// belongs to the old timestamp domain.
 pub(super) async fn write_discontinuities(
-    canonical: &mut Canonical,
+    canonical: &mut Pair,
     marks: &mut Vec<DiscontinuityMark>,
     upto: u64,
     clock: Clock,
     live_origin: Option<i64>,
 ) -> Result<(), DiskOutputError> {
-    let mut placed = 0;
-    while marks
-        .first()
-        .is_some_and(|mark| mark.time(clock, live_origin) <= upto)
-    {
-        write_record(
-            &mut canonical.files.index,
-            canonical.index_end,
-            &Record::Discontinuity(DiscontinuityRecord {
-                width: 0,
-                height: 0,
-                rate_num: 0,
-                rate_denom: 0,
-            }),
-        )
-        .await?;
-        canonical.index_end += u64::from(1 + DISCONTINUITY_BODY);
-        marks.remove(0);
-        placed += 1;
+    let reached = marks
+        .iter()
+        .take_while(|mark| mark.time(clock, live_origin) <= upto)
+        .count();
+    for _ in marks.drain(..reached) {
+        canonical.write_record(&Record::Discontinuity).await?;
     }
-    if placed > 0 {
-        canonical.files.index.sync_data().await?;
-    }
-    Ok(())
-}
-
-pub(super) async fn write_record(
-    file: &mut File,
-    position: u64,
-    record: &Record,
-) -> Result<(), DiskOutputError> {
-    let mut buffer =
-        Vec::with_capacity(usize::try_from(record.encoded_len()).unwrap_or(usize::MAX));
-    record.encode(&mut buffer);
-    file.write_all_at(buffer, position).await.0?;
     Ok(())
 }
 
@@ -477,59 +432,33 @@ fn splice_unavailable(error: &std::io::Error) -> bool {
         || error.raw_os_error() == Some(rustix::io::Errno::INVAL.raw_os_error())
 }
 
-/// Start the detached copy of one run's middle into its reserved hole. The
-/// destination handle is a clone of the canonical `segs`; the copy writes only
-/// inside the hole, while the DVR appends past it.
+/// Start the copy of one run's middle into its reserved hole. The destination
+/// handle is a clone of the canonical `segs`; the copy writes only inside the
+/// hole, while the DVR appends past it. Dropping the task cancels the copy.
 pub(super) fn spawn_copy(
-    run: u32,
-    segs_path: PathBuf,
-    source_offset: u64,
+    job: &CopyJob,
     mut destination: File,
-    destination_offset: u64,
-    len: u64,
     events: AsyncSender<Event>,
-) {
+) -> JoinHandle<()> {
+    let run = job.run;
+    let source = job.paths.segs.clone();
+    let (source_offset, offset, len) = (job.source_segs, job.dst_segs, job.segs_len);
     compio::runtime::spawn(async move {
-        let file = OpenOptions::new().read(true).open(&segs_path).await;
-        let Ok(file) = file else {
-            let _ = events
-                .send(Event::CopyFailed {
-                    run,
-                    error: "cannot open run segs".to_owned(),
-                })
-                .await;
-            return;
-        };
-        match copy_between(
-            &file,
-            source_offset,
-            &mut destination,
-            destination_offset,
-            len,
-        )
-        .await
-        {
-            Ok(()) => {
-                let _ = events.send(Event::CopyDone { run }).await;
-            }
-            Err(error) => {
-                let _ = events
-                    .send(Event::CopyFailed {
-                        run,
-                        error: error.to_string(),
-                    })
-                    .await;
-            }
+        let copied = async {
+            let source = OpenOptions::new().read(true).open(&source).await?;
+            copy_between(&source, source_offset, &mut destination, offset, len).await
         }
+        .await;
+        let error = copied.err().map(|error| error.to_string());
+        let _ = events.send(Event::CopyDone { run, error }).await;
     })
-    .detach();
 }
 
 pub(super) fn spawn_fetch(
     chunk: DvrChunk,
     arena: Rc<ArenaSet>,
     wakes: Rc<WakeSet>,
-    downloaders: AsyncSender<ToDownloader>,
+    downloaders: AsyncSender<FetchRequest>,
     events: AsyncSender<Event>,
 ) {
     compio::runtime::spawn(async move {
@@ -544,7 +473,7 @@ pub(super) fn spawn_fetch(
         let (done_tx, done_rx) = kanal::bounded(1);
         let span = debug_span!("dvr chunk", sequence = chunk.meta.sequence);
         let send = downloaders
-            .send(ToDownloader::FetchURL {
+            .send(FetchRequest {
                 url: chunk.url.into(),
                 writer,
                 span,
