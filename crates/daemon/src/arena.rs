@@ -81,6 +81,7 @@ impl SlotId {
     }
 
     #[must_use]
+    #[cfg(test)]
     fn refs(self) -> usize {
         self.owner().slot(self.index).refs.get()
     }
@@ -486,10 +487,10 @@ impl ArenaSet {
         self.count.get()
     }
 
-    /// Debug-only consistency check: the two lists, the free bitmaps, the per-arena
+    /// Consistency check: the two lists, the free bitmaps, the per-arena
     /// `used` counters and the global counters must all agree with the per-slot
     /// refcounts.
-    #[cfg(debug_assertions)]
+    #[cfg(test)]
     pub fn assert_invariants(&self) {
         let mut live = 0;
         let mut arenas = 0;
@@ -733,21 +734,6 @@ impl SlotView {
             range,
         }
     }
-
-    #[must_use]
-    pub const fn id(&self) -> SlotId {
-        self.id
-    }
-
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.range.len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.range.is_empty()
-    }
 }
 
 impl compio::buf::IoBuf for SlotView {
@@ -771,15 +757,6 @@ mod tests {
 
     fn set() -> Rc<ArenaSet> {
         Rc::new(ArenaSet::new())
-    }
-
-    /// `assert_invariants` only exists with debug assertions; release builds
-    /// (the fixture-backed tests included) skip the check.
-    fn check(set: &ArenaSet) {
-        #[cfg(debug_assertions)]
-        set.assert_invariants();
-        #[cfg(not(debug_assertions))]
-        let _ = set;
     }
 
     /// Allocate exactly `arenas` full arenas worth of slots, in allocation order.
@@ -834,7 +811,7 @@ mod tests {
 
         // The bitmap hands the same slot back.
         assert_eq!(set.alloc(), Some(id));
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -854,7 +831,7 @@ mod tests {
 
         set.release(b);
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -883,7 +860,7 @@ mod tests {
         drop(reader);
         drop(writer_b);
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -914,7 +891,7 @@ mod tests {
         set.release(b);
 
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -926,7 +903,7 @@ mod tests {
         assert_eq!(set.arena_count(), 2);
         assert_eq!(set.live_slots(), 2 * SLOTS_PER_ARENA);
         assert_ne!(ids[0].arena, ids[SLOTS_PER_ARENA].arena);
-        check(&set);
+        set.assert_invariants();
 
         for id in ids {
             set.release(id);
@@ -934,7 +911,7 @@ mod tests {
         // One empty arena survives as the spare.
         assert_eq!(set.arena_count(), 1);
         assert_eq!(set.live_slots(), 0);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -954,11 +931,11 @@ mod tests {
             assert_eq!(id.arena, arena);
             assert_eq!(id.index(), 0);
             assert_eq!(set.arena_count(), 1);
-            check(&set);
+            set.assert_invariants();
 
             set.release(id);
             assert_eq!(set.arena_count(), 1);
-            check(&set);
+            set.assert_invariants();
         }
     }
 
@@ -987,13 +964,13 @@ mod tests {
         }
         assert_eq!(set.arena_count(), 3);
         assert_eq!(set.live_slots(), 2);
-        check(&set);
+        set.assert_invariants();
 
         // Emptying the last arena retires the spare, which frees the middle node.
         set.release(ids[2 * SLOTS_PER_ARENA]);
         assert_eq!(set.arena_count(), 2);
         assert_eq!(set.live_slots(), 1);
-        check(&set);
+        set.assert_invariants();
 
         // The surviving arenas still allocate and release: the first arena is
         // free slots, so it is preferred over the spare.
@@ -1005,7 +982,7 @@ mod tests {
 
         assert_eq!(set.live_slots(), 0);
         assert_eq!(set.arena_count(), 1);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]
@@ -1027,7 +1004,7 @@ mod tests {
             "no growth while an arena has free slots"
         );
         assert!(more.iter().all(|id| id.arena == ids[0].arena));
-        check(&set);
+        set.assert_invariants();
 
         for id in more {
             set.release(id);
@@ -1038,7 +1015,7 @@ mod tests {
         }
         assert_eq!(set.live_slots(), 0);
         assert_eq!(set.arena_count(), 1);
-        check(&set);
+        set.assert_invariants();
     }
 
     #[test]

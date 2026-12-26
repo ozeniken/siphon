@@ -773,9 +773,6 @@ impl StreamScheduler {
                     debug!("new front {front}");
                     self.window.retain_from(front);
                 }
-                Event::ProgramDateTime(pdt_ms) => {
-                    debug!(pdt_ms, "new program date time");
-                }
                 Event::Init(init) => pending_init = Some(init.uri),
                 Event::Discontinuity => pending_discontinuity = true,
                 Event::Checkpoint { annotated, next } => last_checkpoint = Some((annotated, next)),

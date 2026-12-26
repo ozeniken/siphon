@@ -263,7 +263,6 @@ pub async fn fetch_variant_playlist(
     client_id: &str,
     auth_token: Option<&str>,
     device_id: Option<u128>,
-    low_latency: bool,
 ) -> Result<String, VariantPlaylistError> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "extensions": {
@@ -332,7 +331,7 @@ pub async fn fetch_variant_playlist(
         ("browser_version", "151.0"),
         ("cdm", "wv"),
         ("enable_score", "true"), // enables SCORE attribute in EXT-X-STREAM-INF
-        ("fast_bread", if low_latency { "true" } else { "false" }),
+        ("fast_bread", "true"),   // low latency: prefetch segments
         ("include_unavailable", "true"),
         ("lang", "en"),
         ("os_name", "Windows"),
@@ -629,19 +628,11 @@ pub async fn resolve_variants(
     auth_token: Option<&str>,
     device_id: Option<u128>,
     channel: &str,
-    low_latency: bool,
 ) -> Result<(Vec<Variant>, NonZeroU64, Vec<Unavailable>), VariantPlaylistError> {
     let client_id = choose_client_id(client, client_id, auth_token).await?;
 
-    let variant_playlist = fetch_variant_playlist(
-        client,
-        channel,
-        &client_id,
-        auth_token,
-        device_id,
-        low_latency,
-    )
-    .await?;
+    let variant_playlist =
+        fetch_variant_playlist(client, channel, &client_id, auth_token, device_id).await?;
     let withheld = unavailable_media(&variant_playlist);
     log_unavailable_media(&withheld, "live");
 

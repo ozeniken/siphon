@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 23; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 24; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -226,6 +226,20 @@ pub struct Channel {
     pub id: u64,
     pub display_name: Option<String>,
     pub record: bool,
+    pub presence: Presence,
+}
+
+/// Whether Twitch still knows a followed channel. Siphon never removes one by
+/// itself: a banned or deleted channel can come back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Presence {
+    #[default]
+    Found,
+    /// Twitch stopped returning it, and the user has not said what to do.
+    Missing,
+    /// The user keeps it, so they are not asked again until it was back.
+    Kept,
 }
 
 /// Reads what [`ser_opt_u128_id`] writes. A JSON file may also carry a plain
@@ -564,6 +578,9 @@ pub struct ChannelView {
     /// connection): the row draws a warning when it is set. Pipeline and disk
     /// failures are carried by their own entities and merged in the UI.
     pub error: Option<String>,
+    /// Twitch no longer returns this channel: the row offers to remove or keep
+    /// it.
+    pub missing: bool,
     pub record: bool,
     /// Watchpoints standing for this channel, when the daemon has any:
     /// its streak count, whether the streak needs progress today,
@@ -1101,6 +1118,8 @@ pub enum Request {
         login: String,
     },
     RemoveChannel(u64),
+    /// Keep a channel that is [`Presence::Missing`].
+    KeepChannel(u64),
     /// Point new recordings at this directory; `None` disables recording.
     /// Recordings already running keep writing where they started.
     SetRecordDir(Option<String>),

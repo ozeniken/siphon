@@ -530,7 +530,7 @@ impl Session {
         })
         .detach();
 
-        let metrics = Rc::new(DiskMetrics::new());
+        let metrics = Rc::new(DiskMetrics::default());
         let (register, registered) = kanal::unbounded();
         let wakes = SPOOLS.with(|(_, wakes)| Rc::clone(wakes));
         let output = spawn_disk_output(

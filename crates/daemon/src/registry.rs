@@ -103,7 +103,6 @@ pub struct Options {
     /// token lives here: playback rides the TV access token the app
     /// loop pushes in via `set_playback_auth`, or stays anonymous.
     pub device_id: Option<u128>,
-    pub low_latency: bool,
     /// Recording settings at startup. The live values are on the registry,
     /// because the UI can change them while the daemon runs.
     pub recording: Recording,
@@ -174,7 +173,6 @@ pub struct Registry {
     playback_token: RefCell<Option<String>>,
     /// The stable per-install device id for playback requests.
     playback_device_id: RefCell<Option<u128>>,
-    low_latency: bool,
     notify: Option<Notifier>,
     keep_runs: bool,
     /// The live recording settings: the UI can change them while the daemon
@@ -611,7 +609,6 @@ impl Registry {
         let Options {
             client_id,
             device_id,
-            low_latency,
             recording,
             notify,
             keep_runs,
@@ -623,7 +620,6 @@ impl Registry {
             client_id,
             playback_token: RefCell::new(None),
             playback_device_id: RefCell::new(device_id),
-            low_latency,
             notify,
             keep_runs,
             recording: RefCell::new(recording),
@@ -910,7 +906,6 @@ impl Registry {
         let login = row.login.clone();
         let title = row.title.clone().unwrap_or_else(|| login.clone());
         let (client_id, auth_token, device_id) = self.playback_auth();
-        let low_latency = self.low_latency;
         let token = self.playback_token.borrow().clone();
         async move {
             let resolved = resolve_variants(
@@ -919,7 +914,6 @@ impl Registry {
                 auth_token.as_deref(),
                 device_id,
                 &login,
-                low_latency,
             )
             .await;
             let data = match resolved {
@@ -1094,7 +1088,7 @@ impl Registry {
             return;
         };
         runtime.ensure_dvr();
-        let metrics = Rc::new(DiskMetrics::new());
+        let metrics = Rc::new(DiskMetrics::default());
         let disk = Rc::new(crate::disk::spawn_disk_output(
             DiskOptions {
                 output,
@@ -1675,7 +1669,7 @@ impl Registry {
         PipelineView {
             key: runtime.key.clone(),
             title: runtime.data.title.clone(),
-            variant: metrics.variant(),
+            variant: metrics.variant.clone(),
             state,
             recording: recording.is_some(),
             live_edge_ms,
@@ -1891,7 +1885,6 @@ mod tests {
                 Options {
                     client_id: None,
                     device_id: None,
-                    low_latency: true,
                     recording: Recording {
                         output: Some(output.clone()),
                         dual_format: false,

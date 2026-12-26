@@ -1119,7 +1119,6 @@ mod tests {
             RegistryOptions {
                 client_id: None,
                 device_id: None,
-                low_latency: true,
                 recording: crate::registry::Recording {
                     output,
                     dual_format: false,
@@ -1149,6 +1148,7 @@ mod tests {
                     id: 7,
                     display_name: Some("Sunnys".to_owned()),
                     record: false,
+                    ..Channel::default()
                 }],
                 ..Config::default()
             },

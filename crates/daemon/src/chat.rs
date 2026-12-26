@@ -1387,7 +1387,7 @@ impl App {
             ),
             _ => (text.to_owned(), ChatKind::Normal, text.to_owned()),
         };
-        let nonce = self.rng.nano_id().to_string();
+        let nonce = crate::utils::NanoId::random().to_string();
         let line = build_send_line(&nonce, &login, &body, reply_to);
         let own = ChatMsg {
             id: format!("local:{nonce}"),
@@ -1972,7 +1972,11 @@ impl App {
                 "that prediction is not accepting bets".to_owned(),
             ));
         }
-        let transaction_id = format!("{}-{}", self.rng.nano_id(), self.rng.nano_id());
+        let transaction_id = format!(
+            "{}-{}",
+            crate::utils::NanoId::random(),
+            crate::utils::NanoId::random()
+        );
         let query = format!(
             "mutation {{ makePrediction(input: {{eventID: {}, outcomeID: {}, points: {points}, transactionID: {}}}) {{ __typename error }} }}",
             gql_quote(prediction_id),

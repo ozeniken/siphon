@@ -2768,6 +2768,19 @@ fn ChannelRow(
         move |()| remove_channel(Rc::clone(&intents), &channel.get_untracked(), toasts)
     });
     let start_watch = view.start_watch;
+    let missing = Signal::derive_local(move || channel.with(|c| c.missing));
+    let missing_remove = {
+        let intents = Rc::clone(&view.intents);
+        move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::RemoveChannel(id));
+        }
+    };
+    let missing_keep = {
+        let intents = Rc::clone(&view.intents);
+        move |_: &mut EventCx<'_, events::Click>| {
+            intents.send(Request::KeepChannel(id));
+        }
+    };
 
     view! {
         ContextMenu {
@@ -2866,6 +2879,27 @@ fn ChannelRow(
                         on:click = remove_click
                     ) {
                         text {"×"}
+                    }
+                }
+                if move || missing.get() {
+                    row(class = "ch-missing") {
+                        text(class = "ch-missing__text") {
+                            "Twitch no longer finds this channel. It may be banned or deleted."
+                        }
+                        control(
+                            class = "btn",
+                            tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = move || format!("Remove {}", display_name.get()),
+                            on:click = missing_remove.clone()
+                        ) {"Remove"}
+                        control(
+                            class = "btn btn-dark",
+                            tabindex = Focus::Sequential,
+                            a11y:role = Role::Button,
+                            a11y:label = move || format!("Keep {}", display_name.get()),
+                            on:click = missing_keep.clone()
+                        ) {"Keep"}
                     }
                 }
             }

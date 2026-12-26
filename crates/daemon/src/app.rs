@@ -27,6 +27,7 @@ use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
@@ -43,17 +44,16 @@ use siphon_shared::riffle::quic::PairingWindow;
 use siphon_shared::riffle::quic::Peers;
 use siphon_shared::riffle::quic::SharedTrust;
 use siphon_shared::riffle::quic::Trust;
+use siphon_shared::store;
+use siphon_shared::store::StoreError;
 use tracing::info;
 use tracing::warn;
 
 use crate::bus::Bus;
-use crate::config;
-use crate::config::ConfigError;
 use crate::gql;
 use crate::gql::Baseline;
 use crate::gql::GqlError;
 use crate::hermes::BaselineOutcome;
-use crate::hermes::ConnectOutcome;
 use crate::hermes::SubState;
 use crate::hermes::Topic;
 use crate::http::Client;
@@ -69,9 +69,9 @@ use crate::riffle::LaneRequest;
 use crate::riffle::LaneWork;
 use crate::time::now_ms;
 use crate::update;
-use crate::utils::CheapRng;
 use crate::utils::Generation;
 use crate::utils::NanoId;
+
 /// One Hermes socket read outcome, tagged with the socket it came from so
 /// the make-before-break overlap can keep both serviced until the swap.
 enum SocketRead {
@@ -126,6 +126,16 @@ fn read_op(conn: usize, (reader, buf): (riffle::AdminReader, Vec<u8>)) -> Op {
 
 fn write_op(conn: usize, writer: riffle::AdminWriter, buf: Vec<u8>) -> Op {
     Box::pin(async move { Event::Conn(riffle::write(conn, writer, buf).await) })
+}
+
+/// The next text frame of one socket, or never when there is no socket.
+async fn next_or_pending(
+    socket: Option<&mut WsStream>,
+) -> Result<Option<String>, crate::http::Error> {
+    match socket {
+        Some(socket) => socket.next_text().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn bus_op(bus: Rc<Bus>) -> Op {
@@ -201,11 +211,11 @@ pub enum JobDone {
         Option<String>,
         Result<crate::watchpoints::ClaimOutcome, String>,
     ),
-    SaveFinished(Result<(), ConfigError>),
+    SaveFinished(Result<(), StoreError>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
     SubscribeCheckDue(Topic, NanoId, Generation),
-    ConnectFinished(Box<ConnectOutcome>),
+    ConnectFinished(Option<Box<WsStream>>),
     /// A make-before-break replacement socket finished connecting (or
     /// failed, `None`); the epoch says which attempt it belongs to.
     PendingConnectFinished(Generation, Option<WsStream>),
@@ -238,7 +248,6 @@ pub enum JobDone {
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
     ChatCosmetics(Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>),
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
-    /// A room's pin snapshot fetch finished.
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
     /// A prediction snapshot fetch finished.
@@ -285,7 +294,7 @@ const LANE_WAITING_MAX: usize = 64;
 ///
 /// `Running { dirty }` means the write is in flight and `dirty` says whether a
 /// change arrived after it started; that change starts the next write when this
-/// one finishes. The old pair of booleans allowed "running and not running".
+/// one finishes.
 enum Save {
     Idle,
     Running { dirty: bool },
@@ -316,8 +325,7 @@ impl Save {
     }
 }
 
-/// One in-flight job. `!Send` is fine: everything stays on the reactor thread.
-#[allow(clippy::struct_excessive_bools)]
+/// All daemon state, owned by the one loop.
 pub struct App {
     pub(crate) config: Config,
     pub(crate) config_path: PathBuf,
@@ -354,7 +362,6 @@ pub struct App {
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
-    pub(crate) rng: CheapRng,
 
     /// The update subsystem's state (offer, job in flight, next check);
     /// its handlers live in `update.rs`.
@@ -390,9 +397,6 @@ impl App {
             trust,
             trust_shared,
         } = init;
-        // Hermes is wanted whenever there is a channel to watch; the endpoint is
-        // whatever the edge is (Twitch, or the mock under `--debug`).
-        let hermes_enabled = !config.channels.is_empty();
         let conn = if config.channels.is_empty() {
             ConnHealth::NoChannels
         } else {
@@ -429,7 +433,10 @@ impl App {
         // Chat seeds its identity from the config cache before the move.
         let chat_account_login = config.account.as_ref().map(|account| account.login.clone());
         let chat_account_id = config.account.as_ref().map_or(0, |account| account.user_id);
-        let app = Self {
+        // A stored TV credential is validated once at startup (the loop's
+        // first pass spawns it, via `refresh_due`), so the socket
+        // authenticates and points can credit from the first cycle.
+        Self {
             config,
             config_path,
             client,
@@ -448,6 +455,7 @@ impl App {
                 by_id: HashMap::new(),
                 avatars_pending: HashSet::new(),
                 pending: Vec::new(),
+                unseen: HashSet::new(),
                 baseline: Baseline::Due { at: Instant::now() },
             },
             conn,
@@ -466,10 +474,11 @@ impl App {
                 last_message_id: None,
                 envelopes: crate::hermes::EnvelopeCache::new(),
                 retries: HashMap::new(),
+                transitions: HashMap::new(),
+                baseline_epoch: Generation::default(),
                 sub_ids: HashMap::new(),
                 sub_gen: Generation::default(),
                 pending_unsubscribes: Vec::new(),
-                enabled: hermes_enabled,
             },
             login_state: crate::login::LoginState {
                 flow: crate::login::LoginFlow::Idle,
@@ -484,13 +493,6 @@ impl App {
             },
             chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
             watchpoints: crate::watchpoints::Watchpoints::default(),
-            rng: CheapRng::new(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0x853c_49e6_748f_ea9b, |elapsed| {
-                        u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
-                    }),
-            ),
             updates: update::Updates::default(),
             last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
@@ -500,13 +502,7 @@ impl App {
                 refresh_at: Instant::now(),
             },
             media_wake: Rc::new(crate::media::lane::PipeSignal::default()),
-        };
-        // A stored TV credential is validated once at startup (the
-        // loop's first pass spawns it, via `tv_refresh_due`), so the
-        // socket authenticates and points can credit from the first
-        // cycle; a definitively dead one transitions to "log in again"
-        // exactly once.
-        app
+        }
     }
 
     pub async fn run(mut self) {
@@ -531,6 +527,7 @@ impl App {
             }
 
             let deadline = self.next_deadline(&conns);
+            let due = Instant::now() + deadline;
             // An owned clone, so the select does not borrow `self` twice.
             let media_wake = Rc::clone(&self.media_wake);
             let event = {
@@ -549,58 +546,22 @@ impl App {
                 let chat_events_socket = &mut self.chat.events.socket;
                 let chat_bttv_socket = &mut self.chat.bttv.socket;
                 let pending_hermes = &mut self.hermes_state.pending;
-                let pending_epoch = match &*pending_hermes {
-                    Some(pending @ crate::hermes::PendingConnection::Connected(_)) => {
-                        Some(pending.epoch())
-                    }
-                    _ => None,
-                };
-                let socket_fut = async {
-                    match hermes.socket_mut() {
-                        Some(socket) => SocketRead::Active(socket.next_text().await),
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse();
+                let socket_fut = next_or_pending(hermes.socket_mut())
+                    .map(SocketRead::Active)
+                    .fuse();
                 let pending_fut = async {
-                    match pending_epoch {
-                        Some(epoch) => {
-                            let socket = match pending_hermes {
-                                Some(pending) if pending.epoch() == epoch => pending.socket_mut(),
-                                _ => None,
-                            };
-                            match socket {
-                                Some(socket) => {
-                                    SocketRead::Pending(epoch, socket.next_text().await)
-                                }
-                                None => std::future::pending().await,
-                            }
-                        }
+                    match pending_hermes {
+                        Some(pending) => SocketRead::Pending(
+                            pending.epoch(),
+                            next_or_pending(pending.socket_mut()).await,
+                        ),
                         None => std::future::pending().await,
                     }
                 }
                 .fuse();
-                let chat_fut = async {
-                    match chat_socket.socket_mut() {
-                        Some(socket) => socket.next_text().await,
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse();
-                let chat_events_fut = async {
-                    match chat_events_socket.socket_mut() {
-                        Some(socket) => socket.next_text().await,
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse();
-                let chat_bttv_fut = async {
-                    match chat_bttv_socket.socket_mut() {
-                        Some(socket) => socket.next_text().await,
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse();
+                let chat_fut = next_or_pending(chat_socket.socket_mut()).fuse();
+                let chat_events_fut = next_or_pending(chat_events_socket.socket_mut()).fuse();
+                let chat_bttv_fut = next_or_pending(chat_bttv_socket.socket_mut()).fuse();
                 let ops_fut = ops.next().fuse();
                 let media_fut = media_wake.wait().fuse();
                 let timer = compio::time::sleep(deadline).fuse();
@@ -703,14 +664,14 @@ impl App {
                 Event::Bus => ops.push(bus_op(Rc::clone(&self.bus))),
                 // The frames are already queued: `flush_bus` below arms the
                 // write that carries them.
-                Event::Media => {}
-                Event::Deadline => {
-                    self.on_tick().await;
-                    // The tick is what wakes the loop for both: a handshake that
-                    // ran out of time, and a trust file that changed.
-                    self.expire_conns(&mut conns);
-                    self.drop_revoked(&mut conns);
-                }
+                Event::Media | Event::Deadline => {}
+            }
+            // Whichever event won the pass: a busy loop would otherwise never
+            // let the timer win, and no deadline would be kept.
+            if Instant::now() >= due {
+                self.on_tick().await;
+                self.expire_conns(&mut conns);
+                self.drop_revoked(&mut conns);
             }
 
             self.chat_maintain().await;
@@ -721,17 +682,26 @@ impl App {
         }
     }
 
+    /// When the next Hermes connect is due, if one is wanted. It waits for a
+    /// resolved channel to subscribe to, and a make-before-break candidate is
+    /// already the reconnect in flight.
+    fn reconnect_at(&self) -> Option<Instant> {
+        match self.hermes_state.socket {
+            crate::hermes::Hermes::Down { retry_at, .. }
+                if self.hermes_state.pending.is_none()
+                    && !self.config.channels.is_empty()
+                    && !self.channels_state.by_id.is_empty() =>
+            {
+                Some(retry_at)
+            }
+            _ => None,
+        }
+    }
+
     /// Starts a Hermes connection if one is due. Called once per loop pass; it
     /// is cheap and makes the reconnect deadline a plain deadline.
     fn maybe_reconnect(&mut self) {
-        // A pending make-before-break candidate is already the reconnect in
-        // flight; starting a plain one beside it would race its completion.
-        if self.hermes_state.enabled
-            && self.hermes_state.pending.is_none()
-            && !self.config.channels.is_empty()
-            && let crate::hermes::Hermes::Down { retry_at, .. } = &self.hermes_state.socket
-            && Instant::now() >= *retry_at
-        {
+        if self.reconnect_at().is_some_and(|at| Instant::now() >= at) {
             self.start_connect();
         }
     }
@@ -747,25 +717,11 @@ impl App {
         {
             at = at.min(due);
         }
-        match &self.hermes_state.socket {
-            crate::hermes::Hermes::Down { retry_at, .. }
-                if self.hermes_state.enabled && !self.config.channels.is_empty() =>
-            {
-                at = at.min(*retry_at);
-            }
-            crate::hermes::Hermes::Open(open) => {
-                let alive = if open.welcomed {
-                    Duration::from_secs(
-                        open.keepalive
-                            .as_secs()
-                            .saturating_mul(crate::constants::HERMES_KEEPALIVE_MISSES),
-                    )
-                } else {
-                    crate::constants::HERMES_WELCOME_TIMEOUT
-                };
-                at = at.min(open.last_message + alive);
-            }
-            crate::hermes::Hermes::Connecting { .. } | crate::hermes::Hermes::Down { .. } => {}
+        if let Some(due) = self.reconnect_at() {
+            at = at.min(due);
+        }
+        if let Some(open) = self.hermes_state.socket.open() {
+            at = at.min(open.dead_at());
         }
         if self.login_state.access.is_some() {
             at = at.min(self.watchpoints.next_cycle());
@@ -835,7 +791,7 @@ impl App {
         if let Some(crate::hermes::PendingConnection::Connected(pending)) =
             &self.hermes_state.pending
         {
-            at = at.min(pending.last_message + crate::constants::HERMES_WELCOME_TIMEOUT);
+            at = at.min(pending.open.dead_at());
         }
         at = at.min(self.updates.check_at);
         if conns.values().any(riffle::Conn::is_ready) {
@@ -1055,18 +1011,10 @@ impl App {
                         break;
                     }
                     info!(%app_version, "rpc: client connected");
-                    // A fresh connection starts with no lanes; this only ever
-                    // carries the snapshot's own (empty) set.
-                    let snapshot = self.snapshot(&conn.lanes);
-                    let queued = conn.push(&ServerMessage::Welcome {
-                        protocol: siphon_shared::riffle::PROTOCOL_VERSION,
-                        server_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    }) && conn.push(&ServerMessage::Snapshot(Box::new(snapshot)));
-                    if !queued {
+                    if !self.welcome(conn) {
                         close = true;
                         break;
                     }
-                    conn.mark_ready();
                 }
                 Ok(siphon_shared::riffle::ClientMessage::Request { .. }) if !conn.is_ready() => {
                     warn!(target: "rpc", "rpc: a client sent a request before its hello");
@@ -1106,6 +1054,20 @@ impl App {
         if close {
             self.close_conn(conns, id);
         }
+    }
+
+    /// Queues the welcome and the snapshot, after which the connection is
+    /// served. `false` closes it.
+    fn welcome(&self, conn: &mut riffle::Conn) -> bool {
+        let snapshot = self.snapshot(&conn.lanes);
+        let queued = conn.push(&ServerMessage::Welcome {
+            protocol: siphon_shared::riffle::PROTOCOL_VERSION,
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+        }) && conn.push(&ServerMessage::Snapshot(Box::new(snapshot)));
+        if queued {
+            conn.mark_ready();
+        }
+        queued
     }
 
     /// Answers one `PairConfirm`. `false` closes the connection.
@@ -1161,13 +1123,8 @@ impl App {
 
         conn.clear_provisional();
         conn.peer = Some(spki);
-        let snapshot = self.snapshot(&conn.lanes);
-        let queued = conn.push(&ServerMessage::Welcome {
-            protocol: siphon_shared::riffle::PROTOCOL_VERSION,
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
-        }) && conn.push(&ServerMessage::Snapshot(Box::new(snapshot)));
+        let queued = self.welcome(conn);
         if queued {
-            conn.mark_ready();
             // The window has done its job: nothing else may be admitted with an
             // unknown key.
             if let Err(error) = PairingWindow::close_async(trust.pairing()).await {
@@ -1330,6 +1287,8 @@ impl App {
                 }
                 if owed {
                     self.queue_save();
+                } else if let Some(installer) = self.updates.ready.take() {
+                    self.launch_installer(&installer);
                 }
             }
             JobDone::UpdateCheckFinished(result) => self.on_update_check_finished(result),
@@ -1343,21 +1302,17 @@ impl App {
                             && entry.state == SubState::Pending
                 );
                 if unconfirmed {
-                    // A live socket with a dead topic never heals on its own:
-                    // run it through the socket reconnect so backoff and the
-                    // welcome replay retry the topic.
+                    // A live socket with a dead topic never heals on its own,
+                    // and resuming its session would bring the topic back as
+                    // dead: start a fresh one.
                     tracing::info!(
                         target: "hermes",
                         "subscription to {topic} not confirmed, reconnecting"
                     );
-                    if self.hermes_state.socket.open().is_some() {
-                        self.on_disconnect("subscription-unconfirmed").await;
-                    }
+                    self.end_session("subscription-unconfirmed").await;
                 }
             }
-            JobDone::ConnectFinished(outcome) => {
-                self.complete_connect(*outcome).await;
-            }
+            JobDone::ConnectFinished(socket) => self.complete_connect(socket).await,
             JobDone::PendingConnectFinished(epoch, socket) => {
                 self.complete_pending_connect(epoch, socket).await;
             }
@@ -1407,20 +1362,12 @@ impl App {
                     self.start_prediction_snapshot(channel);
                 }
                 Err(error) => {
-                    tracing::info!(target: "chat", "bet in {channel}: {error}");
-                    self.bus.publish(Update::ChatNotice {
-                        channel,
-                        message: error,
-                    });
+                    self.chat_notice(channel, "bet", error);
                 }
             },
             JobDone::ChatPinActionDone(channel, result) => {
                 if let Err(error) = result {
-                    tracing::info!(target: "chat", "pin action in {channel}: {error}");
-                    self.bus.publish(Update::ChatNotice {
-                        channel,
-                        message: error,
-                    });
+                    self.chat_notice(channel, "pin action", error);
                 }
             }
             JobDone::ChatEventsConnectFinished(generation, outcome) => {
@@ -1441,6 +1388,14 @@ impl App {
         }
     }
 
+    fn chat_notice(&self, channel: u64, what: &str, error: String) {
+        tracing::info!(target: "chat", "{what} in {channel}: {error}");
+        self.bus.publish(Update::ChatNotice {
+            channel,
+            message: error,
+        });
+    }
+
     /// Answers one request. `None` when the answer follows later, from
     /// [`Self::complete_lane_work`].
     async fn handle_request(
@@ -1455,13 +1410,20 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::RemoveChannel(channel) => self.apply_remove_channel(channel),
+            Request::KeepChannel(channel) => self.apply_keep_channel(channel),
             Request::SetRecordDir(dir) => {
                 // An empty path is how a settings field clears itself.
                 let dir = dir.filter(|dir| !dir.trim().is_empty());
                 self.config.record_dir.clone_from(&dir);
+                let enabled = dir.is_some();
                 self.registry.set_output(dir.map(PathBuf::from));
                 self.publish_config();
                 self.queue_save();
+                if enabled {
+                    // Channels that were set to record while there was nowhere
+                    // to record to.
+                    self.monitor_live_channels();
+                }
                 Ok(Response::Ack)
             }
             Request::SetRecordDualFormat(value) => {
@@ -2023,34 +1985,39 @@ impl App {
     /// `lanes` is the asking connection's own set: lanes are per connection, so
     /// there is no global list to read here.
     #[must_use]
+    /// The row of a followed channel, also before Twitch has described it.
+    pub(crate) fn channel_view(&self, channel: &siphon_shared::riffle::Channel) -> ChannelView {
+        if let Some(detail) = self.channels_state.by_id.get(&channel.id) {
+            return detail.view(Some(channel));
+        }
+        ChannelView {
+            id: channel.id,
+            login: channel.login.clone(),
+            display_name: channel
+                .display_name
+                .clone()
+                .unwrap_or_else(|| channel.login.clone()),
+            chat_color: gql::fallback_color(channel.id),
+            avatar: None,
+            live: false,
+            title: None,
+            game: None,
+            viewers: None,
+            collaboration_viewers: None,
+            stream_start_ms: None,
+            last_live_ms: None,
+            stream_id: None,
+            error: None,
+            missing: channel.presence == Presence::Missing,
+            record: channel.record,
+            points: None,
+        }
+    }
+
     pub fn snapshot(&self, lanes: &Lanes) -> Snapshot {
         let mut channels = Vec::with_capacity(self.config.channels.len());
         for channel in &self.config.channels {
-            let view = self.channels_state.by_id.get(&channel.id).map_or_else(
-                || ChannelView {
-                    id: channel.id,
-                    login: channel.login.clone(),
-                    display_name: channel
-                        .display_name
-                        .clone()
-                        .unwrap_or_else(|| channel.login.clone()),
-                    chat_color: gql::fallback_color(channel.id),
-                    avatar: None,
-                    live: false,
-                    title: None,
-                    game: None,
-                    viewers: None,
-                    collaboration_viewers: None,
-                    stream_start_ms: None,
-                    last_live_ms: None,
-                    stream_id: None,
-                    error: None,
-                    record: channel.record,
-                    points: None,
-                },
-                |detail| detail.view(Some(channel)),
-            );
-            channels.push(view);
+            channels.push(self.channel_view(channel));
         }
         Snapshot {
             config: self.config.clone(),
@@ -2128,13 +2095,14 @@ impl App {
         // The tick can be much faster than a second (a live connection's
         // keepalive and telemetry deadlines are shorter), so the snapshot has
         // its own due time rather than being re-read on every deadline.
-        if self.trust_state.trust.is_none() || Instant::now() < self.trust_state.refresh_at {
-            return;
-        }
-        self.trust_state.refresh_at = Instant::now() + crate::constants::TRUST_REFRESH;
+        let now = Instant::now();
         let Some(trust) = self.trust_state.trust.as_ref() else {
             return;
         };
+        if now < self.trust_state.refresh_at {
+            return;
+        }
+        self.trust_state.refresh_at = now + crate::constants::TRUST_REFRESH;
         match trust.refresh(&self.trust_state.shared).await {
             Ok(true) => info!(target: "rpc", "quic: the trust snapshot changed"),
             Ok(false) => {}
@@ -2197,10 +2165,17 @@ impl App {
         }
     }
 
+    /// Whether a config save is still running or owed.
+    pub(crate) const fn saving(&self) -> bool {
+        matches!(self.save, Save::Running { .. })
+    }
+
     fn spawn_save(&self) {
         let config = self.config.clone();
         let path = self.config_path.clone();
-        self.spawn_job(async move { JobDone::SaveFinished(config::save(&config, &path).await) });
+        self.spawn_job(
+            async move { JobDone::SaveFinished(store::write_async(&path, &config).await) },
+        );
     }
 
     /// Publishes one transition, with the row as it stands.
@@ -2224,11 +2199,11 @@ impl App {
 
     /// Validates an add request and queues the single resolve. Duplicates,
     /// in-flight resolves and empty input are ignored without touching disk.
-    pub fn request_add_login(&mut self, login: &str) -> Option<String> {
+    pub fn request_add_login(&mut self, login: &str) {
         let login = login.trim().to_lowercase();
         if login.chars().count() > 25 {
             self.set_error("a Twitch login is at most 25 characters");
-            return None;
+            return;
         }
         if login.is_empty()
             || self
@@ -2242,19 +2217,17 @@ impl App {
                 .iter()
                 .any(|pending| pending.eq_ignore_ascii_case(&login))
         {
-            return None;
+            return;
         }
         self.channels_state.pending.push(login.clone());
         self.clear_error();
         self.publish_pending();
         let client = Rc::clone(&self.client);
         let client_id = self.client_id.clone();
-        let job_login = login.clone();
         self.spawn_job(async move {
-            let result = gql::fetch_channel(&client, client_id.as_deref(), &job_login).await;
-            JobDone::AddResolved(job_login, Box::new(result))
+            let result = gql::fetch_channel(&client, client_id.as_deref(), &login).await;
+            JobDone::AddResolved(login, Box::new(result))
         });
-        Some(login)
     }
 
     pub(crate) async fn complete_add_login(
@@ -2305,6 +2278,7 @@ impl App {
                         id,
                         display_name: Some(user.display_name.clone()),
                         record: false,
+                        presence: Presence::Found,
                     });
                     self.publish_config();
                     self.track_channel(user);
@@ -2346,6 +2320,7 @@ impl App {
             "channel",
             format!("removed {} ({})", removed.login, removed.id),
         );
+        self.channels_state.unseen.remove(&channel);
         let removed = self.drop_channel(channel);
         self.hermes_state.pending_unsubscribes.extend(removed);
         self.publish_config();
@@ -2354,38 +2329,30 @@ impl App {
         Ok(Response::Ack)
     }
 
-    /// Drops ids that no longer resolve (deleted/renamed): they disappear from
-    /// the persisted list with an error instead of lingering.
-    pub fn apply_prune_ids(&mut self, ids: &[u64]) {
-        let pruned: Vec<String> = self
-            .config
-            .channels
-            .iter()
-            .filter(|channel| ids.contains(&channel.id))
-            .map(|channel| {
-                channel
-                    .display_name
-                    .clone()
-                    .unwrap_or_else(|| channel.login.clone())
-            })
-            .collect();
-        if pruned.is_empty() {
-            return;
-        }
-        for id in ids {
-            self.drop_channel(*id);
-        }
-        self.config
-            .channels
-            .retain(|channel| !ids.contains(&channel.id));
-        self.publish_config();
-        self.queue_save();
-        let names = pruned.join(", ");
-        if pruned.len() == 1 {
-            self.set_error(format!("{names} no longer resolves and was removed"));
+    /// The user keeps a channel Twitch no longer returns.
+    fn apply_keep_channel(&mut self, channel: u64) -> Result<Response, RpcError> {
+        if self.set_presence(channel, Presence::Kept) {
+            Ok(Response::Ack)
         } else {
-            self.set_error(format!("{names} no longer resolve and were removed"));
+            Err(RpcError::NotFound)
         }
+    }
+
+    /// Stores whether Twitch knows a followed channel and publishes its row.
+    /// `false` when the channel is not followed.
+    pub(crate) fn set_presence(&mut self, id: u64, presence: Presence) -> bool {
+        let Some(channel) = self.config.channels.iter_mut().find(|c| c.id == id) else {
+            return false;
+        };
+        if channel.presence != presence {
+            channel.presence = presence;
+            let channel = channel.clone();
+            let view = self.channel_view(&channel);
+            self.publish_config();
+            self.bus.publish(Update::ChannelUpsert(Box::new(view)));
+            self.queue_save();
+        }
+        true
     }
 
     fn apply_record_once(
@@ -2411,7 +2378,7 @@ impl App {
     }
 
     /// Mirrors the persisted follow list onto the registry's channel table.
-    fn sync_channels(&self) {
+    pub(crate) fn sync_channels(&self) {
         self.registry.sync_channels(&self.config.channels);
     }
 
@@ -2438,14 +2405,12 @@ impl App {
                 if record { "enabled" } else { "disabled" }
             ),
         );
-        if record {
-            if self.registry.can_record() {
-                self.registry.set_record(&login, true);
-            } else {
-                self.set_error("recording needs an output directory");
-            }
+        if record && !self.registry.can_record() {
+            // The preference is kept, and choosing a directory starts it.
+            self.sync_channels();
+            self.set_error("recording needs an output directory");
         } else {
-            self.registry.set_record(&login, false);
+            self.registry.set_record(&login, record);
         }
         Ok(Response::Ack)
     }
@@ -2507,7 +2472,6 @@ fn quic_without_datagrams() -> RpcError {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use std::path::PathBuf;
 
     use super::*;
     use crate::arena::ArenaSet;
@@ -2521,7 +2485,7 @@ mod tests {
         let (jobs_tx, jobs_rx) = kanal::unbounded();
         App::new(AppInit {
             config: Config::default(),
-            config_path: PathBuf::from("config.json"),
+            config_path: std::env::temp_dir().join("siphon-test-config.json"),
             client: Rc::new(Client::new()),
             registry: Registry::new(
                 Rc::new(Client::new()),
@@ -2530,7 +2494,6 @@ mod tests {
                 RegistryOptions {
                     client_id: None,
                     device_id: None,
-                    low_latency: true,
                     recording: Recording {
                         output: None,
                         dual_format: false,
@@ -2641,7 +2604,6 @@ mod tests {
     #[test]
     fn the_hermes_phase_walks_down_connecting_open_down() {
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            use crate::hermes::ConnectOutcome;
             use crate::hermes::Hermes;
 
             let mut app = app();
@@ -2650,10 +2612,7 @@ mod tests {
 
             app.hermes_state.socket = Hermes::Connecting { attempt: 2 };
             let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(ConnectOutcome {
-                socket: Some(socket),
-            })
-            .await;
+            app.complete_connect(Some(Box::new(socket))).await;
             let Hermes::Open(open) = &app.hermes_state.socket else {
                 panic!("a live socket opens the phase");
             };
@@ -2665,6 +2624,245 @@ mod tests {
                 panic!("a disconnect backs off");
             };
             assert_eq!(attempt, 3, "a short-lived socket advances the attempt");
+        });
+    }
+
+    /// An app that follows one channel, with its row resolved.
+    fn following(login: &str, record: bool) -> App {
+        let mut app = app();
+        app.config.channels.push(siphon_shared::riffle::Channel {
+            login: login.to_owned(),
+            id: 1,
+            display_name: None,
+            record,
+            presence: Presence::Found,
+        });
+        app.sync_channels();
+        app.channels_state.by_id.insert(1, channel(1, login));
+        app
+    }
+
+    const fn broadcast(id: u64) -> Option<std::num::NonZeroU64> {
+        std::num::NonZeroU64::new(id)
+    }
+
+    /// Hands the app the answer to a baseline it starts now, after `meanwhile`
+    /// happened to the app while the request was out.
+    async fn baseline(app: &mut App, users: Vec<ChannelDetail>, meanwhile: impl FnOnce(&mut App)) {
+        let started = Instant::now();
+        let epoch = app.hermes_state.baseline_epoch.bump();
+        meanwhile(app);
+        app.complete_baseline(BaselineOutcome {
+            epoch,
+            started,
+            ids: vec![1],
+            result: Ok(gql::FetchedChannels {
+                users,
+                impossibles: Vec::new(),
+            }),
+        })
+        .await;
+    }
+
+    fn notify(app: &mut App, kind: &str) {
+        app.on_video_playback(1, &sonic_rs::json!({ "type": kind }));
+    }
+
+    fn run(test: impl Future<Output = ()>) {
+        compio::runtime::Runtime::new().unwrap().block_on(test);
+    }
+
+    /// A daemon started with an empty list used to stay off Hermes until it was
+    /// restarted, whatever was added later.
+    #[test]
+    fn the_first_channel_added_while_running_starts_hermes() {
+        let mut app = app();
+        assert!(app.reconnect_at().is_none(), "nothing to watch");
+        app = following("one", false);
+        assert!(app.reconnect_at().is_some());
+        app.channels_state.by_id.clear();
+        assert!(
+            app.reconnect_at().is_none(),
+            "a socket without a resolved channel has nothing to subscribe to"
+        );
+    }
+
+    /// The switch was saved but never reached the registry, so nothing recorded
+    /// until the next restart.
+    #[cfg(unix)]
+    #[test]
+    fn recording_enabled_without_a_directory_starts_once_one_is_chosen() {
+        run(async {
+            let mut app = following("one", false);
+            app.channels_state.by_id.get_mut(&1).unwrap().live = true;
+            let variants = vec![crate::variant::debug_variant("mock")];
+            app.registry
+                .seed_channel("one", 1, false, variants, broadcast(7).unwrap());
+            app.apply_set_record(1, true).unwrap();
+            assert!(app.error.is_some());
+            assert!(app.registry.views().is_empty(), "nowhere to record");
+
+            let output = std::env::temp_dir().join(format!("siphon-dir-{}", std::process::id()));
+            let (server, _client) = std::os::unix::net::UnixStream::pair().unwrap();
+            let server = compio::net::UnixStream::from_std(server).unwrap();
+            let mut conn = riffle::Conn::new(riffle::AdminStream::pipe(server));
+            app.handle_request(
+                Request::SetRecordDir(Some(output.to_string_lossy().into_owned())),
+                &mut conn,
+                Asker {
+                    conn: 0,
+                    request: 0,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(app.registry.views()[0].recording);
+            std::fs::remove_dir_all(&output).ok();
+        });
+    }
+
+    /// One answer that leaves a channel out used to delete it from the config.
+    #[test]
+    fn the_user_is_asked_about_a_channel_two_baselines_miss() {
+        run(async {
+            let mut app = following("one", true);
+            let presence = |app: &App| app.config.channels[0].presence;
+            let others = || vec![channel(2, "other")];
+            baseline(&mut app, others(), |_| {}).await;
+            assert_eq!(presence(&app), Presence::Found, "one odd answer");
+            assert!(matches!(app.channels_state.baseline, Baseline::Due { .. }));
+            baseline(&mut app, others(), |_| {}).await;
+            assert_eq!(presence(&app), Presence::Missing);
+            assert!(matches!(app.channels_state.baseline, Baseline::Idle));
+            assert!(app.snapshot(&Lanes::default()).channels[0].missing);
+
+            app.apply_keep_channel(1).unwrap();
+            for _ in 0..2 {
+                baseline(&mut app, others(), |_| {}).await;
+            }
+            assert_eq!(presence(&app), Presence::Kept, "not asked again");
+            assert!(app.config.channels[0].record);
+
+            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            assert_eq!(presence(&app), Presence::Found);
+        });
+    }
+
+    #[test]
+    fn the_only_channel_can_be_missing_too() {
+        run(async {
+            let mut app = following("one", false);
+            for _ in 0..2 {
+                baseline(&mut app, Vec::new(), |_| {}).await;
+            }
+            assert_eq!(app.config.channels[0].presence, Presence::Missing);
+        });
+    }
+
+    #[test]
+    fn a_renamed_channel_is_followed_under_its_new_login() {
+        run(async {
+            let mut app = following("one", false);
+            app.channels_state.by_id.get_mut(&1).unwrap().points_due = true;
+            baseline(&mut app, vec![channel(1, "renamed")], |_| {}).await;
+            assert_eq!(app.config.channels[0].login, "renamed");
+            assert!(
+                app.channels_state.by_id[&1].points_due,
+                "points are not part of the answer that replaced the row"
+            );
+        });
+    }
+
+    /// Missed while the socket was down: without a stream-down the row stayed
+    /// live and its recording never ended.
+    #[test]
+    fn a_baseline_that_finds_a_broadcast_over_takes_the_channel_offline() {
+        run(async {
+            let mut app = following("one", false);
+            let row = app.channels_state.by_id.get_mut(&1).unwrap();
+            row.live = true;
+            row.live_announced = true;
+            row.stream_id = broadcast(7);
+            row.announced_stream_id = broadcast(7);
+            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            assert!(!app.channels_state.by_id[&1].live);
+            assert!(!app.channels_state.by_id[&1].live_announced);
+        });
+    }
+
+    #[test]
+    fn a_baseline_does_not_undo_a_notification_newer_than_it() {
+        run(async {
+            let mut app = following("one", false);
+            baseline(&mut app, vec![channel(1, "one")], |app| {
+                notify(app, "stream-up");
+            })
+            .await;
+            assert!(app.channels_state.by_id[&1].live);
+            // GQL names a new broadcast late, so an offline answer that was
+            // asked for after the notification does not end it either.
+            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            assert!(app.channels_state.by_id[&1].live);
+
+            let mut live = channel(1, "one");
+            live.live = true;
+            live.stream_id = broadcast(7);
+            baseline(&mut app, vec![live.clone()], |app| {
+                notify(app, "stream-down");
+            })
+            .await;
+            assert!(!app.channels_state.by_id[&1].live);
+            app.complete_live_refresh(
+                1,
+                Ok(gql::FetchedChannels {
+                    users: vec![live],
+                    impossibles: Vec::new(),
+                }),
+            );
+            assert!(
+                !app.channels_state.by_id[&1].live,
+                "a refresh the stream-down overtook"
+            );
+        });
+    }
+
+    #[test]
+    fn a_resumed_session_resends_only_what_was_never_confirmed() {
+        run(async {
+            let mut app = following("one", false);
+            app.ensure_subs(1);
+            let [confirmed, unsent] = Topic::for_channel(1);
+            app.hermes_state.sub_ids.get_mut(&confirmed).unwrap().state = SubState::Accepted;
+            app.hermes_state.session_id = Some("s".to_owned());
+            app.hermes_state.authenticated = true;
+            app.hermes_state.socket = crate::hermes::Hermes::Connecting { attempt: 0 };
+            let (socket, _server) = crate::http::ws::test_loopback().await;
+            app.complete_connect(Some(Box::new(socket))).await;
+            let before = app.hermes_state.sub_ids[&confirmed].sub_id;
+
+            let welcome = |session: &str| {
+                format!(
+                    r#"{{"type":"welcome","welcome":{{"keepaliveSec":15,"sessionId":"{session}","recoveryUrl":"wss://r"}}}}"#
+                )
+            };
+            app.handle_message(&welcome("s"), crate::hermes::SocketSource::Active)
+                .await;
+            let entry = |app: &App, topic| app.hermes_state.sub_ids[&topic];
+            assert!(entry(&app, confirmed).state == SubState::Accepted);
+            assert_ne!(entry(&app, unsent).attempt, Generation::default());
+            assert!(app.hermes_state.authenticated, "the session kept it");
+
+            // Ending the session leaves nothing to resume.
+            app.end_session("logout").await;
+            assert!(app.hermes_state.recovery_url.is_none());
+            assert!(!app.hermes_state.authenticated);
+            app.hermes_state.socket = crate::hermes::Hermes::Connecting { attempt: 0 };
+            let (socket, _server) = crate::http::ws::test_loopback().await;
+            app.complete_connect(Some(Box::new(socket))).await;
+            app.handle_message(&welcome("t"), crate::hermes::SocketSource::Active)
+                .await;
+            assert!(entry(&app, confirmed).sub_id != before);
+            assert!(entry(&app, confirmed).state == SubState::Pending);
         });
     }
 
@@ -2698,9 +2896,6 @@ mod tests {
         };
         assert!(at >= Instant::now() + Duration::from_secs(59));
         assert!(at <= Instant::now() + Duration::from_secs(61));
-        // A failure does not discharge the owe: the retry must end in a
-        // successful fetch, even while a Hermes socket is up.
-        assert!(!matches!(app.channels_state.baseline, Baseline::Idle));
     }
 
     /// Spawned tasks publish `Error` straight onto the bus without setting

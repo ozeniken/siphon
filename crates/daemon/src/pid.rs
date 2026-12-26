@@ -1,8 +1,6 @@
 //! PID file for the UI's process-level restart.
-//!
-//! The UI cannot rely on RPC to restart a daemon that is frozen, so it records
-//! the PID here at startup and terminates the process directly.
 
+/// Records this process at [`siphon_shared::riffle::pid_path`].
 pub fn write(app_id: &str) -> std::io::Result<()> {
     let path = siphon_shared::riffle::pid_path(app_id);
     if let Some(parent) = path.parent() {

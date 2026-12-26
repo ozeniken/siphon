@@ -39,11 +39,11 @@ use crate::playlist::InitMap;
 use crate::playlist::Playlist;
 use crate::sha1;
 use crate::spool::ConsumerWake;
+use crate::time::parse_iso_ms;
 use crate::utils::Generation;
 use crate::utils::attribute;
 use crate::utils::base64_encode;
 use crate::utils::hex;
-use crate::utils::parse_iso8601_millis;
 use crate::utils::query_string;
 use crate::utils::random_id;
 use crate::variant::Variant;
@@ -432,7 +432,7 @@ async fn discover(client: &Client, channel: &str, live: &LiveVariant) -> Option<
     }
     let stream_id = stream.pointer(pointer!["id"])?.as_str()?.to_owned();
     let created_at = stream.pointer(pointer!["createdAt"])?.as_str()?;
-    let created_ms = parse_iso8601_millis(created_at)?;
+    let created_ms = parse_iso_ms(created_at)?;
 
     if let Some(variants) = public_vod(client, channel, &user_id, created_ms).await {
         let chosen = choose_variant(&variants, live);
@@ -481,7 +481,7 @@ async fn public_vod(
     }
     let broadcast_id = broadcast.pointer(pointer!["id"])?.as_str()?.to_owned();
     let broadcast_created = broadcast.pointer(pointer!["createdAt"])?.as_str()?;
-    if stream_created_ms > parse_iso8601_millis(broadcast_created)? {
+    if stream_created_ms > parse_iso_ms(broadcast_created)? {
         return None;
     }
 
@@ -758,6 +758,8 @@ https://cdn/1080p-portrait/index-dvr.m3u8
         );
     }
 
+    // Miri cannot call into AWS-LC.
+    #[cfg(not(miri))]
     #[test]
     fn builds_the_private_dvr_path() {
         let (hash, path) = dvr_path("sunnys", "123", 1_794_119_852, 0);

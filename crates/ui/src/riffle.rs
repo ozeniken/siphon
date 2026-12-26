@@ -1786,6 +1786,7 @@ mod tests {
             last_live_ms: None,
             stream_id: None,
             error: None,
+            missing: false,
             record: false,
             points: None,
         }

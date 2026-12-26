@@ -16,17 +16,6 @@ use siphon_shared::riffle::Network;
 use siphon_shared::riffle::WatchpointsState;
 use siphon_shared::store;
 use siphon_shared::store::StoreError;
-use thiserror::Error;
-
-#[derive(Debug, Error)]
-pub enum ConfigError {
-    #[error("io: {0}")]
-    Io(#[from] std::io::Error),
-    #[error(transparent)]
-    Store(#[from] StoreError),
-    #[error("{0}")]
-    Invalid(String),
-}
 
 /// The `recordDir` field as a file states it, in the three forms it can
 /// take: never written (a file that predates the default), an explicit
@@ -73,17 +62,30 @@ pub fn default_path(app_id: &str) -> PathBuf {
     store::path(app_id, "config.json")
 }
 
-/// Loads and migrates a config. Any failure starts from a fresh default: a
-/// corrupt file must never keep the daemon from running.
+/// Loads and migrates a config, or a fresh default when there is none.
+///
+/// A file that cannot be used must not keep the daemon from running, but the
+/// next save would destroy it: it is moved aside first, and the message says
+/// where it went.
 #[must_use]
-pub fn load(path: &Path) -> Config {
-    match load_versioned(path) {
-        Ok(config) => config,
-        Err(error) => {
-            tracing::info!(target: "config", "starting with fresh config: {error}");
-            fresh_config()
-        }
-    }
+pub fn load(path: &Path) -> (Config, Option<String>) {
+    // The parser's message goes on for several lines with an excerpt.
+    let error = match read(path) {
+        Ok(Some(config)) => return (config, None),
+        Ok(None) => return (fresh_config(), None),
+        Err(error) => error.lines().next().unwrap_or_default().to_owned(),
+    };
+    let kept = path.with_extension("json.bad");
+    let message = match std::fs::rename(path, &kept) {
+        Ok(()) => format!(
+            "config.json could not be used ({error}); it was kept as {} and Siphon started with a new one",
+            kept.display()
+        ),
+        Err(rename) => format!(
+            "config.json could not be used ({error}) and could not be moved aside ({rename})"
+        ),
+    };
+    (fresh_config(), Some(message))
 }
 
 /// A brand-new config (no file, or an unreadable one): recording defaults
@@ -127,27 +129,18 @@ pub fn default_record_dir() -> Option<String> {
     )
 }
 
-fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
-    let raw: RawConfig = store::read(path)?
-        .ok_or_else(|| ConfigError::Invalid(format!("no config at {}", path.display())))?;
+/// Reads the config without touching the file: `None` when there is none.
+pub fn read(path: &Path) -> Result<Option<Config>, String> {
+    let Some(raw) =
+        store::read::<RawConfig>(path).map_err(|error: StoreError| error.to_string())?
+    else {
+        return Ok(None);
+    };
     let from = raw.version.unwrap_or(0);
     if from > Config::VERSION {
-        return Err(ConfigError::Invalid(format!(
-            "ignoring config version {from}"
-        )));
+        return Err(format!("version {from} is from a newer Siphon"));
     }
-    // v2 -> v3: `Channel::record` is missing from older files and serde
-    // defaults it to false. v4 -> v5: `recordDir` and `recordDualFormat` are
-    // new; recording stays off until a directory is set, and the second
-    // orientation is opt-in. v5 -> v6: the notification switches, the word
-    // filter and the per-channel notify switches move to the client's settings
-    // file, and `account` and `network` are new. v6 -> v7: `deviceId` and
-    // `watchpoints` are new; the device id is generated once here and
-    // stored explicitly on the next save. v7 -> v8: `chatThirdPartyEmotes`
-    // is new, defaulting on. v8 -> v9: `watchpointsActive` is new,
-    // defaulting on. Nothing here reads the old
-    // fields: serde ignores what it is not told to keep, and a client's first
-    // run after the move starts with the defaults.
+    // A missing field takes its default, and one that is gone is ignored.
     // The recording directory: a stored path wins, an explicit null (or an
     // empty string from a hand-edited file) stays disabled, and a file
     // that never had the field gets the resolved default.
@@ -186,7 +179,7 @@ fn load_versioned(path: &Path) -> Result<Config, ConfigError> {
             Config::VERSION
         );
     }
-    Ok(config)
+    Ok(Some(config))
 }
 
 /// A fresh stable device id for `X-Device-Id`: time-and-pid mixed into
@@ -200,25 +193,13 @@ pub fn generate_device_id() -> u128 {
     nanos ^ (u128::from(std::process::id()) << 64) ^ (nanos >> 64)
 }
 
-/// Writes the config atomically enough for this app: one async write on the
-/// work thread, never on the reactor's blocking path.
-pub async fn save(config: &Config, path: &Path) -> Result<(), ConfigError> {
-    if let Some(parent) = path.parent() {
-        compio::fs::create_dir_all(parent)
-            .await
-            .map_err(ConfigError::Io)?;
-    }
-    let json = store::to_json(config)?;
-    compio::fs::write(path, json)
-        .await
-        .0
-        .map_err(ConfigError::Io)?;
-    Ok(())
-}
-
 #[cfg(all(test, not(miri)))]
 mod tests {
     use super::*;
+
+    fn load(path: &Path) -> Config {
+        super::load(path).0
+    }
 
     fn scratch_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("siphon-config-{name}-{}.json", std::process::id()))
@@ -251,21 +232,22 @@ mod tests {
         }
     }
 
+    /// A typo, a torn write or a rollback must not cost the channel list: the
+    /// daemon starts, and the next save cannot reach the original.
     #[test]
-    fn load_discards_newer_version_for_fresh_default() {
-        let path = scratch_path("newer");
-        std::fs::write(
-            &path,
-            format!(
-                r#"{{"version":{},"channels":[{{"login":"alice","id":7}}]}}"#,
-                Config::VERSION + 1
-            ),
-        )
-        .unwrap();
-        let config = load(&path);
-        assert_eq!(config.version, Config::VERSION);
-        assert!(config.channels.is_empty());
-        std::fs::remove_file(&path).ok();
+    fn an_unusable_config_is_kept_beside_the_fresh_one() {
+        let newer = format!(r#"{{"version":{}}}"#, Config::VERSION + 1);
+        for (name, body) in [("newer", newer.as_str()), ("torn", r#"{"channels":[{"lo"#)] {
+            let path = scratch_path(name);
+            std::fs::write(&path, body).unwrap();
+            let (config, problem) = super::load(&path);
+            assert!(config.channels.is_empty(), "{name}");
+            assert!(problem.is_some(), "{name}");
+            assert!(!path.exists(), "{name}");
+            let kept = path.with_extension("json.bad");
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), body, "{name}");
+            std::fs::remove_file(&kept).ok();
+        }
     }
 
     #[test]
@@ -374,7 +356,7 @@ mod tests {
         // Saving stores it explicitly; the next load keeps the same id
         // instead of minting a new one per start.
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            save(&first, &path).await.unwrap();
+            store::write_async(&path, &first).await.unwrap();
         });
         assert_eq!(load(&path).device_id, Some(generated));
         std::fs::remove_file(&path).ok();
@@ -389,6 +371,7 @@ mod tests {
                 id: 7,
                 display_name: Some("Alice".to_owned()),
                 record: true,
+                ..Channel::default()
             }],
             account: Some(Account {
                 login: "alice".to_owned(),
@@ -398,7 +381,7 @@ mod tests {
             ..Config::default()
         };
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            save(&config, &path).await.unwrap();
+            store::write_async(&path, &config).await.unwrap();
         });
         let loaded = load(&path);
         assert_eq!(loaded.channels.len(), 1);

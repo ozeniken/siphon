@@ -14,6 +14,7 @@ use serde::Deserializer;
 use serde::de::Visitor;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatColor;
+use siphon_shared::riffle::Presence;
 use thiserror::Error;
 
 use crate::constants::DEFAULT_CLIENT_ID;
@@ -52,6 +53,9 @@ pub struct Channels {
     /// Avatar downloads in flight, so a refresh does not start a second one.
     pub avatars_pending: HashSet<u64>,
     pub pending: Vec<String>,
+    /// Followed channels the last baseline did not return. The user is asked
+    /// about one only when the next misses it too.
+    pub unseen: HashSet<u64>,
     /// The GQL baseline: owed at startup and after every welcome,
     /// retried on a minute clock until it succeeds, and never fetched
     /// twice at once.
@@ -200,6 +204,7 @@ impl ChannelDetail {
             last_live_ms: self.last_live,
             stream_id: self.stream_id,
             error: self.error.clone(),
+            missing: channel.is_some_and(|channel| channel.presence == Presence::Missing),
             record: channel.is_some_and(|channel| channel.record),
             points: (self.points_streak.is_some()
                 || self.points_due

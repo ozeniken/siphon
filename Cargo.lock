@@ -1011,7 +1011,6 @@ dependencies = [
  "compio-macros",
  "compio-net",
  "compio-runtime",
- "compio-signal",
 ]
 
 [[package]]
@@ -1197,19 +1196,6 @@ checksum = "fa4a63ae089032966c7eb5411267dd14524fb249e6833818b2d6d9d9548bf504"
 dependencies = [
  "cfg-if",
  "loom",
-]
-
-[[package]]
-name = "compio-signal"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dd55e0727d2782a9b74c26e7aabd79bdcfe9ff68e69d401e7e9ba45996e1d5a2"
-dependencies = [
- "nix",
- "once_cell",
- "slab",
- "synchrony",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1458,18 +1444,15 @@ dependencies = [
  "memchr",
  "mimalloc",
  "rand",
- "rcgen",
  "rustix 1.1.6",
  "rustls",
  "rustls-platform-verifier",
  "semver",
  "serde",
  "siphon-shared",
- "socket2",
  "sonic-rs",
  "thiserror 2.0.21",
  "tracing",
- "tracing-subscriber",
  "windows-sys 0.101.0",
  "winreg",
  "xxhash-rust",
@@ -3120,18 +3103,6 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
-
-[[package]]
-name = "nix"
-version = "0.31.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bc81ce8148d3b4f3274da811f11cdd824ae661ee4ef732cdb229825cf5be7f7"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "cfg_aliases",
- "libc",
-]
 
 [[package]]
 name = "nom"
@@ -4811,6 +4782,7 @@ dependencies = [
  "sonic-rs",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.101.0",
 ]
 
@@ -4836,7 +4808,6 @@ dependencies = [
  "siphon-shared",
  "tauri-winrt-notification",
  "tracing",
- "tracing-subscriber",
  "ureq",
  "windows 0.101.0",
  "windows-core 0.101.0",
