@@ -908,12 +908,16 @@ fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f3
 /// damage-driven) UI draw, and only a draw maps the slot's newest frame. At the
 /// idle 250 ms cadence a 60 fps stream presents at ~4 fps no matter how fast
 /// the decoder puts.
+///
+/// The timer only borrows the slot its handle is in. ZGUI drops a closing
+/// window's timers while it holds their list, so a timer that owned a handle
+/// would cancel into that list and panic.
 fn arm_watch(
     context: Rc<WatchContext>,
     slot: &Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
     delay: Duration,
 ) {
-    let next = Rc::clone(slot);
+    let next = Rc::downgrade(slot);
     let handle = set_timeout(delay, move || {
         context.tick();
         let delay = if context.watch.borrow().is_some() {
@@ -921,7 +925,9 @@ fn arm_watch(
         } else {
             Duration::from_millis(250)
         };
-        arm_watch(context, &next, delay);
+        if let Some(slot) = next.upgrade() {
+            arm_watch(context, &slot, delay);
+        }
     });
     *slot.borrow_mut() = Some(handle);
 }
@@ -1869,11 +1875,9 @@ fn App(
         let watch = Rc::clone(&watch);
         move |delta: i64| watch.seek_by(delta)
     });
-    arm_watch(
-        watch,
-        &Rc::new(RefCell::new(None)),
-        Duration::from_millis(250),
-    );
+    let watch_timer = Rc::new(RefCell::new(None));
+    arm_watch(watch, &watch_timer, Duration::from_millis(250));
+    let _watch_timer = StoredValue::new_local(watch_timer);
 
     let view_state = ViewState {
         intents: Rc::clone(&intents),
