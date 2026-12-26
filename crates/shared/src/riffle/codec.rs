@@ -12,17 +12,13 @@
 //! `Object::decode_datagram` reads as it is; the pipe and the QUIC control
 //! stream use the same frame, so a media lane needs no second transport.
 //!
-//! The class byte is a framing change and not a message change, so
-//! [`PROTOCOL_VERSION`](crate::riffle::protocol::PROTOCOL_VERSION) stays where
-//! it is: both ends of a connection are one build, and a stale one is refused by
-//! the handshake either way.
-//!
 //! Each class has its own ceiling — [`MAX_FRAME`] for control,
 //! [`MAX_OBJECT`](crate::riffle::object::MAX_OBJECT) for media. The length is
 //! checked against the widest ceiling as soon as it arrives, and against the
 //! frame's own ceiling as soon as its class byte does, so a bad peer can make
 //! the connection fail but never make the process grow past one object.
 
+use compio::BufResult;
 use compio::io::AsyncRead;
 use compio::io::AsyncWrite;
 use compio::io::AsyncWriteExt as _;
@@ -108,15 +104,6 @@ pub enum CodecError {
     Postcard(#[from] postcard::Error),
 }
 
-impl CodecError {
-    /// Whether the connection could still be used. A framing error means the
-    /// stream position is unknown, so anything but a clean EOF is terminal.
-    #[must_use]
-    pub const fn is_terminal(&self) -> bool {
-        !matches!(self, Self::Eof)
-    }
-}
-
 /// Turns a message into one complete control frame.
 pub fn encode<T: Serialize>(message: &T, out: &mut Vec<u8>) -> Result<(), CodecError> {
     let payload = postcard::to_allocvec(message)?;
@@ -130,16 +117,13 @@ pub fn encode_media(datagram: &[u8], out: &mut Vec<u8>) -> Result<(), CodecError
 
 fn encode_payload(class: FrameClass, payload: &[u8], out: &mut Vec<u8>) -> Result<(), CodecError> {
     let cap = class.cap();
-    if payload.len() > cap {
-        return Err(CodecError::Oversize {
+    let length = u32::try_from(payload.len())
+        .ok()
+        .filter(|_| payload.len() <= cap)
+        .ok_or(CodecError::Oversize {
             len: payload.len(),
             cap,
-        });
-    }
-    let length = u32::try_from(payload.len()).map_err(|_| CodecError::Oversize {
-        len: payload.len(),
-        cap,
-    })?;
+        })?;
     out.reserve(FRAME_PREFIX + payload.len());
     out.extend_from_slice(&length.to_be_bytes());
     out.push(class.as_u8());
@@ -172,22 +156,6 @@ impl RiffleFrame {
     pub fn payload(&self) -> &[u8] {
         &self.payload
     }
-
-    /// The payload, handed over without a copy.
-    #[must_use]
-    pub fn into_payload(self) -> Vec<u8> {
-        self.payload
-    }
-
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.payload.len()
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.payload.is_empty()
-    }
 }
 
 /// Incremental decoder over already-read bytes.
@@ -211,14 +179,6 @@ impl FrameDecoder {
     fn payload_len(&self) -> Option<usize> {
         let header: [u8; 4] = self.buffer.get(..4)?.try_into().ok()?;
         usize::try_from(u32::from_be_bytes(header)).ok()
-    }
-
-    /// Whether a complete frame is buffered.
-    #[must_use]
-    pub fn has_frame(&self) -> bool {
-        self.payload_len().is_some_and(|len| {
-            self.buffer.get(4).is_some() && self.buffer.len() >= FRAME_PREFIX + len
-        })
     }
 
     /// Pops one frame; `None` means more bytes are needed.
@@ -251,12 +211,6 @@ impl FrameDecoder {
         // The rest stays buffered with the capacity it already has.
         self.buffer.drain(..total);
         Ok(Some(RiffleFrame { class, payload }))
-    }
-
-    /// Bytes buffered but not yet consumed, for diagnostics and tests.
-    #[must_use]
-    pub const fn buffered(&self) -> usize {
-        self.buffer.len()
     }
 }
 
@@ -294,10 +248,8 @@ impl FrameReader {
             chunk.clear();
             // A completion read learns its capacity from the buffer.
             chunk.reserve(READ_BUFFER);
-            let buffer = chunk;
-            let result = reader.read(buffer).await;
-            let read = result.0;
-            self.spare = result.1;
+            let BufResult(read, chunk) = reader.read(chunk).await;
+            self.spare = chunk;
             let read = read?;
             if read == 0 {
                 return Err(CodecError::Eof);
@@ -329,8 +281,7 @@ pub async fn write<T: Serialize, W: AsyncWrite + Unpin>(
 ) -> Result<(), CodecError> {
     let mut frame = Vec::new();
     encode(message, &mut frame)?;
-    let result = writer.write_all(frame).await.0;
-    result?;
+    writer.write_all(frame).await.0?;
     Ok(())
 }
 
@@ -443,23 +394,11 @@ mod tests {
             FrameClass::Media
         );
         assert!(decoder.next_frame().unwrap().is_none());
-        assert_eq!(decoder.buffered(), 0);
+        assert_eq!(decoder.buffer.len(), 0);
     }
 
     /// The cap is checked from the class byte alone: the decoder must not wait
     /// for — let alone allocate — a payload it has already refused.
-    #[test]
-    fn an_over_cap_media_frame_is_rejected_before_the_payload_arrives() {
-        let len = MAX_OBJECT as usize + 1;
-        let mut decoder = FrameDecoder::new();
-        decoder.push(&u32::try_from(len).unwrap().to_be_bytes());
-        decoder.push(&[FrameClass::Media.as_u8()]);
-        assert!(matches!(
-            decoder.next_frame(),
-            Err(CodecError::Oversize { len: at, cap }) if at == len && cap == MAX_OBJECT as usize
-        ));
-    }
-
     #[test]
     fn an_over_cap_control_frame_is_rejected_before_the_payload_arrives() {
         let len = MAX_FRAME + 1;
@@ -481,7 +420,7 @@ mod tests {
         decoder.push(&u32::try_from(len).unwrap().to_be_bytes());
         assert!(matches!(
             decoder.next_frame(),
-            Err(CodecError::Oversize { .. })
+            Err(CodecError::Oversize { len: at, cap }) if at == len && cap == MAX_OBJECT as usize
         ));
     }
 
@@ -508,15 +447,12 @@ mod tests {
 
         let mut decoder = FrameDecoder::new();
         decoder.push(&frame[..2]);
-        assert!(!decoder.has_frame());
         assert!(decoder.next_frame().unwrap().is_none());
         decoder.push(&frame[2..6]);
-        assert!(!decoder.has_frame());
         assert!(decoder.next_frame().unwrap().is_none());
         decoder.push(&frame[6..]);
-        assert!(decoder.has_frame());
         assert!(decoder.next_frame().unwrap().is_some());
-        assert_eq!(decoder.buffered(), 0);
+        assert_eq!(decoder.buffer.len(), 0);
     }
 
     #[test]

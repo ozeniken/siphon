@@ -8,7 +8,10 @@ use crate::media::WallMs;
 use crate::media::dvr::DvrChunk;
 use crate::media::dvr::DvrTimeline;
 
-// Clock and hole arithmetic
+/// How far two playlists' clocks may disagree about the same instant. Each side
+/// rounds its own times to milliseconds; anything well under a segment's length
+/// is the same edge.
+pub(super) const SEAM_MS: u64 = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Clock {
@@ -25,21 +28,30 @@ pub(super) struct Resume {
     pub(super) clock: Option<Clock>,
 }
 
-/// The `time` of a live record in the selected clock.
-pub(super) fn record_time(record: &SegmentRecord, clock: Clock, live_origin: Option<i64>) -> u64 {
+/// A source's time in the selected clock. Without a program date time of its own
+/// the elapsed time is moved onto that clock by the source's origin.
+fn time_in(clock: Clock, pdt: Option<u64>, elapsed: u64, origin: Option<i64>) -> u64 {
     match clock {
-        Clock::Pdt => record.pdt().unwrap_or_else(|| {
-            live_origin.map_or_else(
-                || record.elapsed_ms.into(),
-                |origin| add_signed_signed(record.elapsed_ms.into(), origin),
-            )
-        }),
-        Clock::Elapsed => record.elapsed_ms.into(),
+        Clock::Pdt => pdt
+            .or_else(|| origin.map(|origin| add_signed(elapsed, origin)))
+            .unwrap_or(elapsed),
+        Clock::Elapsed => elapsed,
     }
 }
 
-pub(super) fn add_signed_signed(value: u64, delta: i64) -> u64 {
-    add_signed(value, delta)
+/// The `time` of a live record in the selected clock.
+pub(super) fn record_time(record: &SegmentRecord, clock: Clock, live_origin: Option<i64>) -> u64 {
+    time_in(clock, record.pdt(), record.elapsed_ms.into(), live_origin)
+}
+
+/// Whether media at `(pdt, elapsed)` starts before `last` ends, i.e. it is a
+/// replay of what `last` closed.
+pub(super) fn is_recorded(last: &SegmentRecord, pdt: Option<u64>, elapsed: u64) -> bool {
+    let (end, start) = match (last.pdt(), pdt) {
+        (Some(last), Some(pdt)) => (last, pdt),
+        _ => (last.elapsed_ms.into(), elapsed),
+    };
+    start.saturating_add(SEAM_MS) < end.saturating_add(record_duration(last))
 }
 
 pub(super) fn record_duration(record: &SegmentRecord) -> u64 {
@@ -50,8 +62,9 @@ pub(super) fn origin_of(pdt: Option<WallMs>, elapsed: BroadcastMs) -> Option<i64
     Some(pdt?.as_i64() - i64::try_from(elapsed.get()).ok()?)
 }
 
-/// Start of the DVR chunk containing `time`, i.e. where the DVR resumes after a
-/// run so that the chunk crossing the run's end is written whole.
+/// Where the DVR resumes after a run that ends at `time`: the start of the chunk
+/// that contains it, so that chunk is written whole. A run that outlasts a
+/// finished DVR has no such chunk, and its hole reaches the run's own end.
 pub(super) fn hole_end(
     timeline: &DvrTimeline,
     time: u64,
@@ -59,29 +72,38 @@ pub(super) fn hole_end(
     dvr_origin: Option<i64>,
 ) -> Option<u64> {
     let chunk_time = |chunk: &DvrChunk| chunk_time_of(chunk, clock, dvr_origin);
+    if timeline.ended
+        && timeline_end(timeline, clock, dvr_origin)
+            .is_some_and(|end| time > end.saturating_add(SEAM_MS))
+    {
+        return Some(time);
+    }
     let index = timeline
         .segments
         .partition_point(|chunk| chunk_time(chunk) <= time);
-    if index == 0 {
-        timeline.segments.first().map(chunk_time)
-    } else {
-        Some(chunk_time(&timeline.segments[index - 1]))
-    }
+    timeline
+        .segments
+        .get(index.saturating_sub(1))
+        .map(chunk_time)
+}
+
+/// End of the newest chunk in the selected clock.
+pub(super) fn timeline_end(
+    timeline: &DvrTimeline,
+    clock: Clock,
+    dvr_origin: Option<i64>,
+) -> Option<u64> {
+    let last = timeline.segments.last()?;
+    Some(chunk_time_of(last, clock, dvr_origin).saturating_add(last.meta.duration_ms))
 }
 
 pub(super) fn chunk_time_of(chunk: &DvrChunk, clock: Clock, dvr_origin: Option<i64>) -> u64 {
-    match clock {
-        Clock::Pdt => chunk.meta.pdt_ms.map_or_else(
-            || {
-                dvr_origin.map_or_else(
-                    || chunk.meta.start_ms.get(),
-                    |origin| add_signed(chunk.meta.start_ms.get(), origin),
-                )
-            },
-            WallMs::get,
-        ),
-        Clock::Elapsed => chunk.meta.start_ms.get(),
-    }
+    time_in(
+        clock,
+        chunk.meta.pdt_ms.map(WallMs::get),
+        chunk.meta.start_ms.get(),
+        dvr_origin,
+    )
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -94,8 +116,6 @@ pub(super) struct HolePlan {
     pub(super) source_index_offset: u64,
     /// Bytes reserved for the rebased records.
     pub(super) record_len: u64,
-    /// Number of kept records.
-    pub(super) records: usize,
 }
 
 /// Pick the run records that the DVR's whole-chunk edges do not already cover.
@@ -107,38 +127,32 @@ pub(super) fn plan_hole(
     clock: Clock,
     live_origin: Option<i64>,
 ) -> HolePlan {
+    let kept = |meta: &RunRecordMeta| {
+        let time = record_time(&meta.value, clock, live_origin);
+        let end = time.saturating_add(record_duration(&meta.value));
+        time.saturating_add(SEAM_MS) >= hole_start && end <= hole_end.saturating_add(SEAM_MS)
+    };
     if hole_end <= hole_start {
         return HolePlan::default();
     }
-
-    let mut first = None;
-    let mut last = None;
-    let mut segs_len = 0u64;
-    let mut record_len = 0u64;
-    for (index, meta) in records.iter().enumerate() {
-        let time = record_time(&meta.value, clock, live_origin);
-        let end = time.saturating_add(record_duration(&meta.value));
-        if time >= hole_start && end <= hole_end {
-            first.get_or_insert(index);
-            last = Some(index);
-            segs_len += u64::from(meta.value.byte_length);
-            record_len += meta.len;
-        }
-    }
-
-    let (Some(first), Some(last)) = (first, last) else {
+    let (Some(first), Some(last)) = (
+        records.iter().find(|meta| kept(meta)),
+        records.iter().rfind(|meta| kept(meta)),
+    ) else {
         return HolePlan::default();
     };
+    span(first, last)
+}
 
-    debug_assert!(first <= last);
-    let source_segs_offset = records[first].value.byte_offset;
-    let source_index_offset = records[first].offset;
+/// The range from `first` to `last`. It is not the sum of the records: a promoted
+/// file that became a run can carry an init between two segments, and the copy
+/// moves the whole range.
+pub(super) fn span(first: &RunRecordMeta, last: &RunRecordMeta) -> HolePlan {
     HolePlan {
-        source_segs_offset,
-        segs_len,
-        source_index_offset,
-        record_len,
-        records: last - first + 1,
+        source_segs_offset: first.value.byte_offset,
+        segs_len: last.value.byte_end() - first.value.byte_offset,
+        source_index_offset: first.offset,
+        record_len: last.offset + last.len - first.offset,
     }
 }
 
@@ -156,13 +170,6 @@ pub(super) struct DiscontinuityMark {
 
 impl DiscontinuityMark {
     pub(super) fn time(self, clock: Clock, live_origin: Option<i64>) -> u64 {
-        match clock {
-            Clock::Pdt => self.pdt_ms.unwrap_or_else(|| {
-                live_origin.map_or(self.elapsed_ms, |origin| {
-                    add_signed(self.elapsed_ms, origin)
-                })
-            }),
-            Clock::Elapsed => self.elapsed_ms,
-        }
+        time_in(clock, self.pdt_ms, self.elapsed_ms, live_origin)
     }
 }

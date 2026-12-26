@@ -1,11 +1,19 @@
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use compio::buf::BufResult;
 use compio::io::AsyncRead;
 use compio::io::AsyncWriteExt;
 use compio::net::TcpStream;
+use compio::net::ToSocketAddrsAsync;
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use rustls::ClientConfig;
 
+use crate::constants::CONNECT_STAGGER;
 use crate::constants::CONNECT_TIMEOUT;
 use crate::constants::IO_TIMEOUT;
 use crate::constants::READ_BUFFER;
@@ -23,78 +31,126 @@ pub struct Carry {
 
 impl Carry {
     pub fn serve(&mut self, dst: &mut [u8]) -> usize {
-        let available = self.data.len() - self.off;
-        let take = available.min(dst.len());
-        if take == 0 {
-            return 0;
-        }
-        dst[..take].copy_from_slice(&self.data[self.off..self.off + take]);
-        self.off += take;
+        let pending = self.pending();
+        let take = pending.len().min(dst.len());
+        dst[..take].copy_from_slice(&pending[..take]);
+        self.consume(take);
+        take
+    }
+
+    /// What is left to hand out.
+    pub fn pending(&self) -> &[u8] {
+        &self.data[self.off..]
+    }
+
+    /// Drops `len` pending bytes, and rewinds once nothing is left.
+    pub fn consume(&mut self, len: usize) {
+        self.off += len;
         if self.off == self.data.len() {
             self.data.clear();
             self.off = 0;
         }
-        take
-    }
-
-    pub const fn is_empty(&self) -> bool {
-        self.off == self.data.len()
     }
 }
 
-pub struct TcpConn {
+type SocketOp = Pin<Box<dyn Future<Output = BufResult<usize, Vec<u8>>>>>;
+
+/// The raw TCP socket under both kinds of connection.
+///
+/// Its reads and writes are owned by the socket, not by the future that waits
+/// for them. Dropping that future only stops the waiting: the next call picks
+/// the same operation up again. The event loop drops a WebSocket read whenever
+/// another branch wins, and a completion operation dropped in flight takes the
+/// bytes it already received with it, which under TLS breaks the record stream.
+pub struct Socket {
     stream: TcpStream,
-    carry: Carry,
+    read: Option<SocketOp>,
+    /// Reused staging buffer for the next read.
+    read_buf: Vec<u8>,
+    write: Option<SocketOp>,
+    /// Bytes accepted by [`Self::queue`] that no write covers yet.
+    queued: Vec<u8>,
     /// Per-read deadline. `None` waits indefinitely, which is what a WebSocket
     /// needs: its peer may legitimately stay silent for the whole keepalive
     /// interval. Writes always keep `IO_TIMEOUT`.
     read_timeout: Option<Duration>,
 }
 
-impl TcpConn {
-    const fn new(stream: TcpStream) -> Self {
+impl Socket {
+    pub const fn new(stream: TcpStream) -> Self {
         Self {
             stream,
-            carry: Carry {
-                data: Vec::new(),
-                off: 0,
-            },
+            read: None,
+            read_buf: Vec::new(),
+            write: None,
+            queued: Vec::new(),
             read_timeout: Some(IO_TIMEOUT),
         }
     }
 
-    async fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
-        let served = self.carry.serve(dst);
-        if served > 0 || dst.is_empty() {
-            return Ok(served);
-        }
-
-        let mut buf = std::mem::take(&mut self.carry.data);
-        buf.clear();
-        // A completion read learns its capacity from the buffer, and a fresh `Vec`
-        // has none: reserve before handing it over.
-        buf.reserve(READ_BUFFER);
-        let read_timeout = self.read_timeout;
-        let result = match read_timeout {
-            Some(limit) => timeout(limit, self.stream.read(buf)).await?,
-            None => self.stream.read(buf).await,
+    /// Appends the next bytes the peer sent to `out`. `Ok(0)` is EOF.
+    pub async fn read(&mut self, out: &mut Vec<u8>) -> Result<usize, Error> {
+        let read = self.read.get_or_insert_with(|| {
+            let mut stream = self.stream.clone();
+            let mut buf = std::mem::take(&mut self.read_buf);
+            buf.clear();
+            // A completion read learns its capacity from the buffer, and a fresh
+            // `Vec` has none: reserve before handing it over.
+            buf.reserve(READ_BUFFER);
+            Box::pin(async move { stream.read(buf).await })
+        });
+        let BufResult(result, buf) = match self.read_timeout {
+            Some(limit) => timeout(limit, read).await?,
+            None => read.await,
         };
-        self.carry.data = result.1;
-        let read = result.0?;
-        self.carry.off = 0;
-        if read == 0 {
-            return Ok(0);
-        }
-
-        let served = self.carry.serve(dst);
-        debug_assert!(served > 0, "read returned data but nothing was served");
-        Ok(served)
+        self.read = None;
+        self.read_buf = buf;
+        let len = result?;
+        out.extend_from_slice(&self.read_buf[..len]);
+        Ok(len)
     }
 
-    async fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
-        let buf = data.to_vec();
-        timeout(IO_TIMEOUT, self.stream.write_all(buf)).await?.0?;
-        Ok(())
+    /// Accepts bytes for sending without waiting; [`Self::flush`] sends them.
+    pub fn queue(&mut self, data: &[u8]) {
+        self.queued.extend_from_slice(data);
+    }
+
+    /// Sends everything queued, first finishing a write an earlier call left.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        loop {
+            if self.write.is_none() {
+                if self.queued.is_empty() {
+                    return Ok(());
+                }
+                let mut stream = self.stream.clone();
+                let data = std::mem::take(&mut self.queued);
+                self.write = Some(Box::pin(async move {
+                    let len = data.len();
+                    let BufResult(result, data) = stream.write_all(data).await;
+                    BufResult(result.map(|()| len), data)
+                }));
+            }
+            let Some(write) = &mut self.write else {
+                return Ok(());
+            };
+            let BufResult(result, _) = timeout(IO_TIMEOUT, write).await?;
+            self.write = None;
+            result?;
+        }
+    }
+}
+
+pub struct TcpConn {
+    socket: Socket,
+    carry: Carry,
+}
+
+impl TcpConn {
+    async fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
+        if self.carry.pending().is_empty() && !dst.is_empty() {
+            self.socket.read(&mut self.carry.data).await?;
+        }
+        Ok(self.carry.serve(dst))
     }
 }
 
@@ -110,30 +166,44 @@ impl Conn {
     /// Fails on DNS, TCP, or TLS handshake failure, or when the connect timeout
     /// expires.
     pub async fn connect(key: &PoolKey, config: &Arc<ClientConfig>) -> Result<Self, Error> {
-        let addr = (key.host.as_str(), key.port);
-        let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await??;
+        let addrs = timeout(
+            CONNECT_TIMEOUT,
+            (key.host.as_str(), key.port).to_socket_addrs_async(),
+        )
+        .await??;
+        let stream = connect_any(addrs.collect()).await?;
         stream.set_nodelay(true)?;
+        let socket = Socket::new(stream);
 
         if key.tls {
             Ok(Self::Tls(Box::new(
-                TlsConn::connect(stream, Arc::clone(config), &key.host).await?,
+                TlsConn::connect(socket, Arc::clone(config), &key.host).await?,
             )))
         } else {
-            Ok(Self::Tcp(TcpConn::new(stream)))
+            Ok(Self::Tcp(TcpConn {
+                socket,
+                carry: Carry::default(),
+            }))
+        }
+    }
+
+    const fn socket_mut(&mut self) -> &mut Socket {
+        match self {
+            Self::Tcp(conn) => &mut conn.socket,
+            Self::Tls(conn) => conn.socket_mut(),
         }
     }
 
     /// Changes the per-read deadline for later reads. The handshake and every
     /// HTTP request keep `IO_TIMEOUT`; only a long-lived WebSocket turns this
     /// off and lets the event loop enforce liveness from `last_message`.
-    pub fn set_read_timeout(&mut self, limit: Option<Duration>) {
-        match self {
-            Self::Tcp(conn) => conn.read_timeout = limit,
-            Self::Tls(conn) => conn.set_read_timeout(limit),
-        }
+    pub const fn set_read_timeout(&mut self, limit: Option<Duration>) {
+        self.socket_mut().read_timeout = limit;
     }
 
     /// Read up to `dst.len()` bytes. `Ok(0)` is EOF.
+    ///
+    /// Dropping the future loses nothing the peer sent; the next call resumes it.
     pub async fn read_into(&mut self, dst: &mut [u8]) -> Result<usize, Error> {
         match self {
             Self::Tcp(conn) => conn.read_into(dst).await,
@@ -141,14 +211,79 @@ impl Conn {
         }
     }
 
-    pub async fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
+    /// Accepts `data` for sending without waiting for the socket.
+    pub fn queue(&mut self, data: &[u8]) -> Result<(), Error> {
         match self {
-            Self::Tcp(conn) => conn.write_all(data).await,
-            Self::Tls(conn) => conn.write_all(data).await,
+            Self::Tcp(conn) => {
+                conn.socket.queue(data);
+                Ok(())
+            }
+            Self::Tls(conn) => conn.queue(data),
         }
     }
 
-    pub const fn is_tls(&self) -> bool {
-        matches!(self, Self::Tls(_))
+    /// Sends everything queued. Dropping the future does not cancel the write;
+    /// the next call finishes it.
+    pub async fn flush(&mut self) -> Result<(), Error> {
+        self.socket_mut().flush().await
+    }
+
+    pub async fn write_all(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.queue(data)?;
+        self.flush().await
+    }
+}
+
+/// Connects to whichever address answers first.
+///
+/// Each address gets its own `CONNECT_TIMEOUT`, and the next one starts when an
+/// attempt fails or after `CONNECT_STAGGER`. One address that drops every packet,
+/// typically IPv6 behind a broken route, then costs the stagger instead of the
+/// whole budget.
+async fn connect_any(addrs: Vec<SocketAddr>) -> Result<TcpStream, Error> {
+    let mut addrs = addrs.into_iter();
+    let mut attempts = FuturesUnordered::new();
+    let mut failure = Error::Io(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable));
+    loop {
+        if let Some(addr) = addrs.next() {
+            attempts.push(timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)));
+        }
+        let finished = if addrs.len() == 0 {
+            attempts.next().await
+        } else {
+            match timeout(CONNECT_STAGGER, attempts.next()).await {
+                Ok(finished) => finished,
+                Err(_) => continue,
+            }
+        };
+        match finished {
+            Some(Ok(Ok(stream))) => return Ok(stream),
+            Some(Ok(Err(error))) => failure = error.into(),
+            Some(Err(error)) => failure = error,
+            None => return Err(failure),
+        }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use super::*;
+
+    /// A refused address does not stop the next one from being tried.
+    #[test]
+    fn a_dead_address_falls_through_to_the_next() {
+        compio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(async {
+                let dead = std::net::TcpListener::bind("127.0.0.1:0")
+                    .and_then(|listener| listener.local_addr())
+                    .expect("a port nobody listens on");
+                let live = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+                let live_addr = live.local_addr().expect("addr");
+                let stream = connect_any(vec![dead, live_addr]).await.expect("connect");
+                assert_eq!(stream.peer_addr().expect("peer"), live_addr);
+                assert!(connect_any(vec![dead]).await.is_err());
+                assert!(connect_any(Vec::new()).await.is_err());
+            });
     }
 }

@@ -1,7 +1,6 @@
 # The native Linux build: the daemon and the ZGUI window, linked against
-# nixpkgs' libplacebo. This is the same binary `cargo build -p siphon-ui -p
-# daemon` produces on a Fedora box with the -devel packages installed; the
-# point of the derivation is that it needs none of them.
+# nixpkgs' libplacebo, with the `video` feature on. The point of the derivation
+# is that it needs none of the distribution's -devel packages.
 #
 # Three derivations, so that editing one crate does not redo the others:
 # the dependency layer, `siphon` on top of it, and `siphon-daemon` on top of
@@ -11,6 +10,7 @@
   cargoLib,
   rustPlatform,
   pkg-config,
+  cacert,
   clang,
   symlinkJoin,
   libplacebo,
@@ -60,8 +60,8 @@ let
     inherit version;
     src = cargoSrc;
 
-    # The tests bind loopback sockets and read the built `captures/servermock`
-    # fixtures, neither of which exists in the sandbox.
+    # The tests have a derivation of their own (`tests` below), so a failing one
+    # does not take the packages down with it.
     doCheck = false;
 
     inherit nativeBuildInputs buildInputs;
@@ -85,7 +85,10 @@ let
     };
   };
 
-  deps = cargoLib.mkDeps commonArgs;
+  deps = cargoLib.mkDeps {
+    inherit commonArgs;
+    tests = true;
+  };
 
   # Select the same package set the dependency layer was built from. Cargo
   # unifies features per invocation, so `-p siphon-ui` alone would resolve a
@@ -137,5 +140,23 @@ in
   clippy = cargoLib.mkClippy {
     inherit commonArgs deps;
     pname = "siphon";
+  };
+
+  # The same lint without `video`: what a plain `cargo build` compiles, and the
+  # only build of the stub in `decode/mod.rs`.
+  clippyNoVideo = cargoLib.mkClippy {
+    inherit deps;
+    commonArgs = commonArgs // {
+      cargoExtraArgs = "--locked";
+    };
+    pname = "siphon-no-video";
+  };
+
+  tests = cargoLib.mkTests {
+    inherit commonArgs deps;
+    pname = "siphon";
+    # Every TLS client the daemon builds loads the system's CA certificates,
+    # even one that only talks to a server on localhost, and the sandbox has none.
+    env.SSL_CERT_FILE = "${cacert}/etc/ssl/certs/ca-bundle.crt";
   };
 }

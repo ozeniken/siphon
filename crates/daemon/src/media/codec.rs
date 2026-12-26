@@ -6,7 +6,6 @@
 //! init segment, the TS demuxer builds it from the SPS/PPS and ADTS header.
 
 use siphon_shared::riffle::AudioConfig;
-use siphon_shared::riffle::VideoCodec;
 use siphon_shared::riffle::VideoConfig;
 
 /// A track's codec record: exactly one of the two shared configs.
@@ -26,15 +25,6 @@ impl CodecConfig {
         match self {
             Self::Video(config) => config.timescale,
             Self::Audio(config) => config.timescale,
-        }
-    }
-
-    /// The codec of a video track, `None` for audio.
-    #[must_use]
-    pub const fn codec(&self) -> Option<VideoCodec> {
-        match self {
-            Self::Video(config) => Some(config.codec),
-            Self::Audio(_) => None,
         }
     }
 

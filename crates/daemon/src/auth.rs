@@ -1,18 +1,15 @@
 //! The Twitch tokens on disk: `auth.json` in the state directory. One file
-//! holds both credentials the daemon can hold:
+//! holds every credential the daemon can hold:
 //!
 //! - `token`: the Twitch website's session bearer, sent as `OAuth <token>`.
-//!   Long-lived, no refresh path. Used for Hermes `authenticate`, streak
-//!   reads, telemetry and playback-token requests.
-//! - `tvRefresh`: the TV device-flow refresh token, added in schema v2 for
-//!   the claim mutations the web client now gates behind an integrity token
-//!   (`notes/points-and-drops.md`). Absent in every v1 file.
-//! - `tvAccess`: the TV device-flow access token itself, stored because
-//!   this client cannot be refreshed without its client secret (the token
-//!   endpoint answers `missing client secret` to the refresh grant, while
-//!   the device-code exchange needs none) and these access tokens are
-//!   long-lived (`expires_in` 0 at validate). Startup validates and reuses
-//!   it; the refresh grant is only attempted when it is definitively dead.
+//!   Long-lived, no refresh path. Only the ad-hoc `record` command uses it, for
+//!   its playback token; the daemon merely carries it along.
+//! - `tvAccess`: the TV device-flow access token, which is what the daemon signs
+//!   in with everywhere (`notes/points-and-drops.md`). Long-lived (`expires_in`
+//!   0 at validate), so startup validates and reuses it.
+//! - `tvRefresh`: the TV device-flow refresh token, added in schema v2 and
+//!   absent in every v1 file. It is spent only when Twitch rejects the access
+//!   token.
 //!
 //! The login and user id that go with the web token are cached in
 //! `config.json` (`account`) because they are not secret and a few queries
@@ -25,12 +22,18 @@
 //! parse as v2 with `tvRefresh` absent, and the next save of either
 //! credential rewrites the file at v2.
 
+use std::path::Path;
 use std::path::PathBuf;
 
+use compio::io::AsyncWriteAtExt as _;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::config::APP_ID;
+use crate::constants::TV_CLIENT_ID;
+use crate::utils::base64_decode;
+use crate::utils::base64_encode;
+use crate::utils::query_string;
 
 /// The file under the state directory.
 pub const FILE: &str = "auth.json";
@@ -66,65 +69,58 @@ struct Stored {
     tv_access: Option<String>,
 }
 
+/// Every credential in the file, each `None` when there is no usable one.
+#[derive(Debug, Default)]
+struct Tokens {
+    web: Option<String>,
+    tv_refresh: Option<String>,
+    tv_access: Option<String>,
+}
+
 /// Where the token lives: per-machine state, never a roaming config directory.
 #[must_use]
 pub fn path() -> PathBuf {
     siphon_shared::riffle::state_dir(APP_ID).join(FILE)
 }
 
-/// Reads both credentials, each `None` when there is no usable one.
+/// The credentials in what a read of the file gave.
 ///
 /// Missing, unreadable, unparseable, or newer than this build are the same
-/// answer for both: ask for new credentials. A blob DPAPI refuses loses
+/// answer for all of them: ask for new credentials. A blob DPAPI refuses loses
 /// only its own credential. The daemon still starts and serves everything
 /// that does not need Twitch.
-fn load_both() -> (Option<String>, Option<String>, Option<String>) {
-    let path = path();
-    let stored: Stored = match siphon_shared::store::read(&path) {
+fn unseal(read: Result<Option<Stored>, siphon_shared::store::StoreError>) -> Tokens {
+    let stored = match read {
         Ok(Some(stored)) => stored,
-        Ok(None) => return (None, None, None),
+        Ok(None) => return Tokens::default(),
         Err(error) => {
             tracing::info!(target: "auth", "no token: {error}");
-            return (None, None, None);
+            return Tokens::default();
         }
     };
-    unseal(stored)
-}
-
-/// The reactor's `load_both`: the file read goes through compio; the
-/// DPAPI unseal itself is a synchronous Win32 call with no async form,
-/// but it is microseconds on a few hundred bytes.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn load_both_async() -> (Option<String>, Option<String>, Option<String>) {
-    let path = path();
-    let stored: Stored = match siphon_shared::store::read_async(&path).await {
-        Ok(Some(stored)) => stored,
-        Ok(None) => return (None, None, None),
-        Err(error) => {
-            tracing::info!(target: "auth", "no token: {error}");
-            return (None, None, None);
-        }
-    };
-    unseal(stored)
-}
-
-fn unseal(stored: Stored) -> (Option<String>, Option<String>, Option<String>) {
     if stored.version > VERSION {
         tracing::info!(target: "auth", "ignoring token file version {}", stored.version);
-        return (None, None, None);
+        return Tokens::default();
     }
-    let protection = stored.protection;
-    let tv_refresh = stored
-        .tv_refresh
-        .and_then(|value| unwrap(protection, value));
-    let tv_access = stored.tv_access.and_then(|value| unwrap(protection, value));
-    (unwrap(protection, stored.token), tv_refresh, tv_access)
+    // DPAPI is a synchronous Win32 call with no async form, but it is
+    // microseconds on a few hundred bytes, unlike the file IO around it.
+    let open = |value| unwrap(stored.protection, value);
+    Tokens {
+        web: open(stored.token),
+        tv_refresh: stored.tv_refresh.and_then(open),
+        tv_access: stored.tv_access.and_then(open),
+    }
+}
+
+async fn load() -> Tokens {
+    unseal(siphon_shared::store::read_async(&path()).await)
 }
 
 fn unwrap(protection: Protection, value: String) -> Option<String> {
     let token = match protection {
         Protection::None => value,
-        Protection::Dpapi => decode(&value)
+        Protection::Dpapi => base64_decode(&value)
+            .ok_or(StoreError::Undecodable)
             .and_then(|blob| unprotect(&blob))
             .and_then(|bytes| String::from_utf8(bytes).map_err(|_| StoreError::Undecodable))
             .inspect_err(|error| {
@@ -135,134 +131,166 @@ fn unwrap(protection: Protection, value: String) -> Option<String> {
     (!token.trim().is_empty()).then_some(token)
 }
 
-/// Reads the web session token, or `None` when there is no usable one.
-#[must_use]
-pub fn load() -> Option<String> {
-    load_both().0
-}
-
 /// Both TV credentials in one read (access first): the startup seed
-/// reads the file once and the app owns the pair from there.
+/// reads the file once and the app owns the pair from there. Synchronous
+/// because it runs before the reactor does.
 #[must_use]
 pub fn load_tv() -> (Option<String>, Option<String>) {
-    let (_, refresh, access) = load_both();
-    (access, refresh)
+    let tokens = unseal(siphon_shared::store::read(&path()));
+    (tokens.tv_access, tokens.tv_refresh)
 }
 
-/// Writes both credentials, wrapping each with DPAPI where that exists.
-/// An empty web token stores an empty field (a TV-only file); an absent
-/// TV refresh stays absent.
+/// The file's form of `tokens`. An absent web token is stored as an empty field.
 ///
-/// A failure is returned so the caller can say so; a daemon that cannot write
-/// a credential still runs with the one it was given.
-fn stored(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Stored {
-    // Sealing is DPAPI — a synchronous Win32 call with no async form.
-    // It runs inline wherever this is called; on a few hundred bytes it
-    // is far below a frame's budget, unlike the file IO around it.
-    let seal = |value: &str| match protect(value.as_bytes()) {
-        Ok(blob) => (Protection::Dpapi, encode(&blob)),
-        Err(error) => {
-            tracing::info!(target: "auth", "storing a credential unwrapped: {error}");
-            (Protection::None, value.to_owned())
-        }
+/// The whole file has one `protection`, so either every value is wrapped or none
+/// is: one that could not be is reason enough to wrap nothing.
+fn seal(tokens: &Tokens) -> Stored {
+    let wrap = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(|value| protect(value.as_bytes()).map(|blob| base64_encode(&blob)))
+            .transpose()
     };
-    let (protection, token) = seal(web);
-    Stored {
-        version: VERSION,
-        protection,
-        token,
-        tv_refresh: tv_refresh.map(|value| seal(value).1),
-        tv_access: tv_access.map(|value| seal(value).1),
-    }
+    let wrapped = || {
+        std::io::Result::Ok(Stored {
+            version: VERSION,
+            protection: Protection::Dpapi,
+            token: wrap(&tokens.web)?.unwrap_or_default(),
+            tv_refresh: wrap(&tokens.tv_refresh)?,
+            tv_access: wrap(&tokens.tv_access)?,
+        })
+    };
+    wrapped().unwrap_or_else(|error| {
+        tracing::info!(target: "auth", "storing the credentials unwrapped: {error}");
+        Stored {
+            version: VERSION,
+            protection: Protection::None,
+            token: tokens.web.clone().unwrap_or_default(),
+            tv_refresh: tokens.tv_refresh.clone(),
+            tv_access: tokens.tv_access.clone(),
+        }
+    })
 }
 
-fn write(web: &str, tv_refresh: Option<&str>, tv_access: Option<&str>) -> Result<(), StoreError> {
-    let stored = stored(web, tv_refresh, tv_access);
+/// Replaces the file. A failure is returned so the caller can say so; a daemon
+/// that cannot write a credential still runs with the one it was given.
+async fn save(tokens: &Tokens) -> Result<(), StoreError> {
     let path = path();
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(StoreError::Io)?;
-    }
-    siphon_shared::store::write(&path, &stored)?;
-    #[cfg(unix)]
-    restrict(&path).map_err(StoreError::Io)?;
+    let json = siphon_shared::store::to_json(&seal(tokens))?;
+    write_private(&path, json.into_bytes()).await?;
     tracing::info!(target: "auth", "stored credentials at {}", path.display());
     Ok(())
 }
 
-/// The reactor's persist: sealing inline (see `stored`), the read-modify
-/// and the write through compio so the file IO never blocks the loop.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-async fn write_stored_async(stored: &Stored) -> Result<(), StoreError> {
-    let path = path();
-    siphon_shared::store::write_async(&path, stored).await?;
+/// Writes a file only its owner can read, through a temporary name so a reader
+/// never sees half of it.
+///
+/// The temporary file is created with those permissions: narrowing them
+/// afterwards would leave the tokens readable until then, or for good after a
+/// crash in between. Windows has no mode bits to narrow; the tokens are wrapped
+/// with DPAPI there and the profile's ACLs are the outer layer.
+async fn write_private(path: &Path, bytes: Vec<u8>) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        compio::fs::create_dir_all(parent).await?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    // A leftover from a crash would keep the mode it was created with.
+    match compio::fs::remove_file(&temporary).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    let mut options = compio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    restrict(&path).map_err(StoreError::Io)?;
-    tracing::info!(target: "auth", "stored credentials at {}", path.display());
-    Ok(())
+    options.mode(0o600);
+    let mut file = options.open(&temporary).await?;
+    file.write_all_at(bytes, 0).await.0?;
+    file.close().await?;
+    compio::fs::rename(&temporary, path).await
 }
 
-/// Writes the web session token, preserving any stored TV credentials.
-pub fn save(token: &str) -> Result<(), StoreError> {
-    let (_, tv_refresh, tv_access) = load_both();
-    write(token, tv_refresh.as_deref(), tv_access.as_deref())
+/// `None` for a token that is only whitespace.
+fn usable(token: &str) -> Option<String> {
+    (!token.trim().is_empty()).then(|| token.to_owned())
 }
 
 /// Writes both halves of a TV enrollment at once, preserving the web
 /// session token. An empty refresh token stores no refresh credential.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn save_tv_async(access: &str, refresh: &str) -> Result<(), StoreError> {
-    let (web, _, _) = load_both_async().await;
-    let tv_refresh = (!refresh.trim().is_empty()).then_some(refresh);
-    let tv_access = (!access.trim().is_empty()).then_some(access);
-    let stored = stored(web.as_deref().unwrap_or(""), tv_refresh, tv_access);
-    write_stored_async(&stored).await
+pub async fn save_tv(access: &str, refresh: &str) -> Result<(), StoreError> {
+    save(&Tokens {
+        web: load().await.web,
+        tv_refresh: usable(refresh),
+        tv_access: usable(access),
+    })
+    .await
 }
 
-/// Writes the TV access token, preserving the refresh token.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn save_tv_access_async(access: &str) -> Result<(), StoreError> {
-    let (web, tv_refresh, _) = load_both_async().await;
-    let tv_access = (!access.trim().is_empty()).then_some(access);
-    let stored = stored(
-        web.as_deref().unwrap_or(""),
-        tv_refresh.as_deref(),
-        tv_access,
-    );
-    write_stored_async(&stored).await
+/// Writes the TV access token, preserving the others.
+pub async fn save_tv_access(access: &str) -> Result<(), StoreError> {
+    save(&Tokens {
+        tv_access: usable(access),
+        ..load().await
+    })
+    .await
 }
 
 /// Clears both TV credentials, preserving the web session token. Only for
 /// a credential Twitch itself definitively rejected — clearing on a
 /// transient or client-configuration failure would destroy a login a
 /// relaunch could still have reused.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn clear_tv_async() -> Result<(), StoreError> {
-    let (web, _, _) = load_both_async().await;
-    let stored = stored(web.as_deref().unwrap_or(""), None, None);
-    write_stored_async(&stored).await
+pub async fn clear_tv() -> Result<(), StoreError> {
+    save(&Tokens {
+        web: load().await.web,
+        ..Tokens::default()
+    })
+    .await
 }
 
-/// The token an ad-hoc run (`play`, `record`) should use: the flag wins and is
-/// written to the store, so a later daemon start does not need it; otherwise
-/// the file is the source.
+/// Clears every stored credential: logout. The file stays, holding none.
+pub async fn clear() -> Result<(), StoreError> {
+    save(&Tokens::default()).await
+}
+
+/// The token an ad-hoc `record` run should use: the flag wins and is written to
+/// the store, so a later run does not need it; otherwise the file is the source.
 ///
-/// Only those two subcommands have the flag. `daemon` never takes a token on
-/// the command line — a startup entry would carry it — so it calls [`load`].
-/// An unreadable or missing file is `None`, not an error: the daemon serves
-/// everything that does not need Twitch, and the UI says the token is absent.
-#[must_use]
-pub fn resolve(flag: Option<String>) -> Option<String> {
-    let Some(token) = flag else {
-        return load();
+/// Only that subcommand has the flag. `daemon` never takes a token on the
+/// command line, because a startup entry would carry it.
+pub async fn resolve(flag: Option<String>) -> Option<String> {
+    let stored = load().await;
+    let Some(token) = flag.as_deref().map(str::trim).and_then(usable) else {
+        return stored.web;
     };
-    let token = token.trim().to_owned();
-    if token.is_empty() {
-        return load();
-    }
-    if let Err(error) = save(&token) {
+    let tokens = Tokens {
+        web: Some(token.clone()),
+        ..stored
+    };
+    if let Err(error) = save(&tokens).await {
         tracing::info!(target: "auth", "could not persist the token: {error}");
     }
     Some(token)
+}
+
+/// Why Twitch's OAuth endpoints did not vouch for, or renew, a token. The
+/// difference decides whether a stored login survives, so it is never guessed
+/// from the text of a transport error.
+#[derive(Debug, thiserror::Error)]
+pub enum TokenError {
+    /// Twitch answered that this very token is not valid.
+    #[error("{0}")]
+    Dead(String),
+    /// Twitch refused for another reason, such as a client-configuration answer.
+    #[error("{0}")]
+    Refused(String),
+    /// No usable answer: a transport failure or a server error.
+    #[error("{0}")]
+    Unanswered(String),
+}
+
+impl From<String> for TokenError {
+    fn from(error: String) -> Self {
+        Self::Unanswered(error)
+    }
 }
 
 /// What `/oauth2/validate` answered: who the token belongs to, and the
@@ -278,7 +306,7 @@ pub struct Validation {
 /// `GET /oauth2/validate` with `Authorization: OAuth <token>`; it answers with
 /// the login and the user id. Failure is not fatal: the id is a convenience,
 /// and the token itself is untouched.
-pub async fn validate(client: &crate::http::Client, token: &str) -> Result<Validation, String> {
+pub async fn validate(client: &crate::http::Client, token: &str) -> Result<Validation, TokenError> {
     use sonic_rs::JsonContainerTrait as _;
     use sonic_rs::JsonValueTrait as _;
 
@@ -297,7 +325,14 @@ pub async fn validate(client: &crate::http::Client, token: &str) -> Result<Valid
     .map_err(|_| "validate timed out".to_owned())?
     .map_err(|error| error.to_string())?;
     if !response.status.is_success() {
-        return Err(format!("validate returned {}", response.status));
+        let message = format!("validate returned {}", response.status);
+        return Err(
+            if response.status == crate::http::StatusCode::UNAUTHORIZED {
+                TokenError::Dead(message)
+            } else {
+                TokenError::Unanswered(message)
+            },
+        );
     }
     let body = crate::http::timeout(TIMEOUT, response.body.read_to_end(MAX_BODY))
         .await
@@ -306,12 +341,12 @@ pub async fn validate(client: &crate::http::Client, token: &str) -> Result<Valid
     let value: sonic_rs::Value = sonic_rs::from_slice(&body).map_err(|error| error.to_string())?;
     let login = value["login"]
         .as_str()
-        .ok_or("validate has no login")?
+        .ok_or_else(|| "validate has no login".to_owned())?
         .to_owned();
     let user_id = value["user_id"]
         .as_u64()
         .or_else(|| value["user_id"].as_str().and_then(|text| text.parse().ok()))
-        .ok_or("validate has no user id")?;
+        .ok_or_else(|| "validate has no user id".to_owned())?;
     let scopes = value["scopes"].as_array().map_or_else(Vec::new, |list| {
         list.iter()
             .filter_map(|scope| scope.as_str().map(str::to_owned))
@@ -327,14 +362,6 @@ pub async fn validate(client: &crate::http::Client, token: &str) -> Result<Valid
     })
 }
 
-/// Clears both stored credentials: logout, or a TV refresh token Twitch
-/// has rejected for good. The file stays, holding two empty values.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn clear_async() -> Result<(), StoreError> {
-    let stored = stored("", None, None);
-    write_stored_async(&stored).await
-}
-
 /// What the device endpoint answered: the code to poll with and the code
 /// to show the user.
 #[derive(Debug, Clone)]
@@ -346,17 +373,13 @@ pub struct DeviceCodeGrant {
     pub interval: u64,
 }
 
-/// One token endpoint answer: the access token, its rotated refresh
-/// token when Twitch issued a new one, and the validity window.
+/// One token endpoint answer: the access token, and its rotated refresh
+/// token when Twitch issued a new one. Its `expires_in` is not kept: TV tokens
+/// report 0, and refresh is driven by rejection rather than a clock.
 #[derive(Debug, Clone)]
 pub struct TokenGrant {
     pub access_token: String,
     pub refresh_token: Option<String>,
-    /// Seconds until the access token expires (0 when Twitch says so —
-    /// TV tokens report `expires_in: 0` at validate; refresh is driven
-    /// by rejection, not this clock, until points scheduling reads it).
-    #[allow(dead_code)]
-    pub expires_in: u64,
     /// Scopes the grant carries when the endpoint lists them (`scope` as a
     /// space-delimited string or array). `None` when absent: callers keep
     /// the scopes they already recorded.
@@ -392,24 +415,16 @@ async fn post_form(
     fields: &[(&str, &str)],
     device_id: u128,
 ) -> Result<(u16, sonic_rs::Value), String> {
-    let mut body = String::new();
-    for (index, (key, value)) in fields.iter().enumerate() {
-        if index > 0 {
-            body.push('&');
-        }
-        body.push_str(&crate::hermes::percent_encode(key));
-        body.push('=');
-        body.push_str(&crate::hermes::percent_encode(value));
-    }
+    let body = query_string(fields);
     let device_header = format!("{device_id:032x}");
     let headers: [(&str, &str); 3] = [
-        ("Client-ID", crate::constants::TV_CLIENT_ID),
+        ("Client-ID", TV_CLIENT_ID),
         ("X-Device-Id", &device_header),
         ("User-Agent", DEVICE_USER_AGENT),
     ];
     let mut response = crate::http::timeout(
         TOKEN_TIMEOUT,
-        client.post(
+        client.post_once(
             url,
             "application/x-www-form-urlencoded",
             body.as_bytes(),
@@ -457,7 +472,6 @@ fn token_grant(value: &sonic_rs::Value) -> Result<TokenGrant, String> {
     Ok(TokenGrant {
         access_token,
         refresh_token: value["refresh_token"].as_str().map(str::to_owned),
-        expires_in: value["expires_in"].as_u64().unwrap_or(0),
         scopes,
     })
 }
@@ -486,33 +500,33 @@ fn poll_error(status: u16, value: &sonic_rs::Value) -> LoginPollError {
     }
 }
 
+/// What a refused OAuth request said, or `fallback` when it said nothing.
+fn error_detail(value: &sonic_rs::Value, fallback: &str) -> String {
+    use sonic_rs::JsonValueTrait as _;
+
+    value["message"]
+        .as_str()
+        .or_else(|| value["error"].as_str())
+        .unwrap_or(fallback)
+        .to_owned()
+}
+
 /// Starts a device-flow login: asks the device endpoint for a code pair.
 /// No client secret: this is a public-client flow, like the miners'.
 pub async fn request_device_code(
     client: &crate::http::Client,
-    client_id: &str,
     device_id: u128,
-    scopes: &str,
 ) -> Result<DeviceCodeGrant, String> {
     use sonic_rs::JsonValueTrait as _;
 
-    let mut fields: Vec<(&str, &str)> = vec![("client_id", client_id)];
-    if !scopes.is_empty() {
-        fields.push(("scopes", scopes));
-    }
-    let (status, value) = post_form(
-        client,
-        crate::constants::device_endpoint(),
-        &fields,
-        device_id,
-    )
-    .await?;
+    let fields = [
+        ("client_id", TV_CLIENT_ID),
+        ("scopes", crate::constants::TV_SCOPES),
+    ];
+    let url = crate::constants::device_endpoint();
+    let (status, value) = post_form(client, url, &fields, device_id).await?;
     if status != 200 {
-        let detail = value["message"]
-            .as_str()
-            .or_else(|| value["error"].as_str())
-            .unwrap_or("device request rejected");
-        return Err(detail.to_owned());
+        return Err(error_detail(&value, "device request rejected"));
     }
     let text = |key: &str| {
         value[key]
@@ -534,23 +548,16 @@ pub async fn request_device_code(
 /// are the loop's normal answers; anything else ends the attempt.
 pub async fn poll_device_token(
     client: &crate::http::Client,
-    client_id: &str,
     device_id: u128,
     device_code: &str,
 ) -> Result<TokenGrant, LoginPollError> {
-    let fields: Vec<(&str, &str)> = vec![
-        ("client_id", client_id),
+    let fields = [
+        ("client_id", TV_CLIENT_ID),
         ("device_code", device_code),
         ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
     ];
-    match post_form(
-        client,
-        crate::constants::token_endpoint(),
-        &fields,
-        device_id,
-    )
-    .await
-    {
+    let url = crate::constants::token_endpoint();
+    match post_form(client, url, &fields, device_id).await {
         Ok((200, value)) => token_grant(&value).map_err(LoginPollError::Other),
         Ok((status, value)) => Err(poll_error(status, &value)),
         Err(error) => Err(LoginPollError::Other(error)),
@@ -562,32 +569,38 @@ pub async fn poll_device_token(
 /// itself is a secret: it never appears in errors.
 pub async fn refresh_tv_token(
     client: &crate::http::Client,
-    client_id: &str,
     device_id: u128,
     refresh_token: &str,
-) -> Result<TokenGrant, String> {
-    let fields: Vec<(&str, &str)> = vec![
-        ("client_id", client_id),
+) -> Result<TokenGrant, TokenError> {
+    let fields = [
+        ("client_id", TV_CLIENT_ID),
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
     ];
-    let (status, value) = post_form(
-        client,
-        crate::constants::token_endpoint(),
-        &fields,
-        device_id,
-    )
-    .await?;
+    let url = crate::constants::token_endpoint();
+    let (status, value) = post_form(client, url, &fields, device_id).await?;
     if status != 200 {
-        use sonic_rs::JsonValueTrait as _;
-
-        let detail = value["message"]
-            .as_str()
-            .or_else(|| value["error"].as_str())
-            .unwrap_or("refresh rejected");
-        return Err(detail.to_owned());
+        return Err(refresh_error(status, &value));
     }
-    token_grant(&value)
+    Ok(token_grant(&value)?)
+}
+
+/// Only a 400 or 401 that names the refresh token itself says the stored login
+/// is dead. `invalid client` or `missing client secret` is about this build, and
+/// a fixed one could still use the token.
+fn refresh_error(status: u16, value: &sonic_rs::Value) -> TokenError {
+    let detail = error_detail(value, &format!("the token endpoint returned {status}"));
+    match status {
+        400 | 401
+            if detail
+                .to_ascii_lowercase()
+                .contains("invalid refresh token") =>
+        {
+            TokenError::Dead(detail)
+        }
+        400..500 if status != 408 && status != 429 => TokenError::Refused(detail),
+        _ => TokenError::Unanswered(detail),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -598,19 +611,6 @@ pub enum StoreError {
     Store(#[from] siphon_shared::store::StoreError),
     #[error("the stored token cannot be decoded")]
     Undecodable,
-}
-
-/// Owner-only permissions on the platforms that have them.
-///
-/// Windows has no mode bits to narrow: the token is wrapped with DPAPI there
-/// (`protect`) and the profile's ACLs are the outer layer. The function is
-/// `cfg(unix)` rather than a no-op `Ok(())` so that callers are not handed a
-/// result that cannot fail.
-#[cfg(unix)]
-fn restrict(path: &std::path::Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(windows)]
@@ -701,75 +701,49 @@ const fn unprotect(_blob: &[u8]) -> Result<Vec<u8>, StoreError> {
     Err(StoreError::Undecodable)
 }
 
-const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let second = chunk.get(1).copied().unwrap_or(0);
-        let third = chunk.get(2).copied().unwrap_or(0);
-        let packed = (u32::from(chunk[0]) << 16) | (u32::from(second) << 8) | u32::from(third);
-        out.push(char::from(ALPHABET[((packed >> 18) & 63) as usize]));
-        out.push(char::from(ALPHABET[((packed >> 12) & 63) as usize]));
-        out.push(if chunk.len() > 1 {
-            char::from(ALPHABET[((packed >> 6) & 63) as usize])
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            char::from(ALPHABET[(packed & 63) as usize])
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "the shift leaves at most seven bits, so the cast is the low byte"
-)]
-fn decode(text: &str) -> Result<Vec<u8>, StoreError> {
-    let mut out = Vec::with_capacity(text.len() / 4 * 3);
-    let mut accumulator = 0u32;
-    let mut bits = 0u32;
-    for byte in text.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            b' ' | b'\n' | b'\r' | b'\t' => continue,
-            _ => return Err(StoreError::Undecodable),
-        };
-        accumulator = (accumulator << 6) | u32::from(value);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((accumulator >> bits) as u8);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Only Twitch naming the refresh token itself may cost the stored login.
     #[test]
-    fn base64_round_trips_every_length() {
-        for length in 0..=32u8 {
-            let bytes: Vec<u8> = (0..length).map(|value| value.wrapping_mul(7)).collect();
-            let text = encode(&bytes);
-            assert_eq!(decode(&text).expect("decode"), bytes, "length {length}");
+    fn only_an_invalid_refresh_token_is_dead() {
+        let answer = |status, body: &str| {
+            let value = sonic_rs::from_slice(body.as_bytes()).unwrap_or_default();
+            refresh_error(status, &value)
+        };
+        assert!(matches!(
+            answer(400, r#"{"status":400,"message":"Invalid refresh token"}"#),
+            TokenError::Dead(_)
+        ));
+        for message in ["invalid client", "missing client secret"] {
+            let body = format!(r#"{{"message":"{message}"}}"#);
+            assert!(matches!(answer(400, &body), TokenError::Refused(_)));
+        }
+        for status in [429, 500, 503] {
+            assert!(matches!(answer(status, "busy"), TokenError::Unanswered(_)));
         }
     }
 
+    /// The tokens are never readable by anyone else, not even in the temporary
+    /// file, and not when a crash left a readable one behind.
+    #[cfg(unix)]
     #[test]
-    fn base64_rejects_a_foreign_byte() {
-        assert!(decode("AAAA*").is_err());
+    fn a_private_file_is_never_world_readable() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("siphon-auth-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join(FILE);
+        std::fs::write(path.with_extension("json.tmp"), b"leftover").expect("leftover");
+        compio::runtime::Runtime::new()
+            .expect("runtime")
+            .block_on(write_private(&path, b"secret".to_vec()))
+            .expect("write");
+        assert_eq!(std::fs::read(&path).expect("read"), b"secret");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[cfg(not(windows))]

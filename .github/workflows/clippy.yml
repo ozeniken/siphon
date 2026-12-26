@@ -1,13 +1,14 @@
 name: clippy
 
-# Lint the whole workspace natively and for the Windows target on every branch
-# push. Both jobs build a check from the flake, so they use the same rust
-# toolchain, MSVC CRT/SDK and libplacebo prefix the packages build with,
-# and they reuse the dependency layer the binaries are built from (`cargoClippy`
-# on `cargoArtifacts`) instead of recompiling it.
+# Lint the whole workspace natively and for the Windows target, and run the
+# tests natively, on every branch push; `release.yml` calls this too, so a
+# release waits for it. Every step builds a check from the flake, so the jobs use
+# the same rust toolchain, MSVC CRT/SDK and libplacebo prefix the packages build
+# with, and they reuse the dependency layer the binaries are built from instead
+# of recompiling it.
 #
 # A docs-only push is skipped. A new push to the same ref cancels the previous
-# clippy run; it is a check, not a release.
+# run; it is a check, not a release.
 on:
   push:
     branches: ["**"]
@@ -18,6 +19,7 @@ on:
       - "todo.md"
       - ".opencode/**"
       - "LICENSE-*"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -34,72 +36,28 @@ env:
   CACHE_VERSION: v2
 
 jobs:
-  linux:
-    name: Linux
-    runs-on: ubuntu-26.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: cachix/install-nix-action@v32
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-
-      # The layer's own derivation names exactly the inputs that matter: the
-      # dependency set, the toolchain and the build environment. Hashing the
-      # lockfile instead would also hash the workspace version, which
-      # `depsSrc` deliberately keeps out of the layer.
-      #
-      # The restore below checkpoints Nix's database, and fails the job with
-      # "database is locked" if the daemon is still closing it after this
-      # evaluation. Checkpointing it here, with a timeout, waits that out.
-      - name: dependency layer key
-        id: deps
-        run: |
-          set -euo pipefail
-          drv="$(nix eval --raw .#linux-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
-          echo "key=nix-clippy-linux-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
-          sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
-            'PRAGMA wal_checkpoint(TRUNCATE);'
-
-      - name: restore the dependency layer
-        id: cache
-        uses: nix-community/cache-nix-action/restore@v7
-        with:
-          primary-key: ${{ steps.deps.outputs.key }}
-          restore-prefixes-first-match: nix-clippy-linux-${{ env.CACHE_VERSION }}-
-
-      # `inputDerivation` is the layer's build inputs as one store path: the
-      # toolchain, the vendored crates and the C libraries nothing at run time
-      # refers to. The two result links make both GC roots, so the save below
-      # keeps them and drops everything else.
-      - name: build the dependency layer
-        if: steps.cache.outputs.hit-primary-key != 'true'
-        run: |
-          nix build .#linux-deps .#linux-deps.inputDerivation \
-            --out-link "$RUNNER_TEMP/layer"
-
-      # Saved before the workspace is compiled, so a commit that fails below
-      # does not throw the layer away.
-      - name: save the dependency layer
-        if: steps.cache.outputs.hit-primary-key != 'true'
-        uses: nix-community/cache-nix-action/save@v7
-        with:
-          primary-key: ${{ steps.deps.outputs.key }}
-          gc-max-store-size-linux: 0
-
-      - name: clippy
-        run: nix build .#linux-clippy
-
-  windows:
-    name: Windows x64
+  check:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            target: linux
+            key: nix-clippy-linux
+            lints: .#linux-clippy .#linux-clippy-no-video .#checks.x86_64-linux.format
+          - name: Windows x64
+            target: windows
+            key: nix-deps
+            lints: .#windows-clippy
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: cachix/install-nix-action@v32
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -116,17 +74,17 @@ jobs:
         id: deps
         run: |
           set -euo pipefail
-          drv="$(nix eval --raw .#windows-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
-          echo "key=nix-deps-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
+          drv="$(nix eval --raw .#${{ matrix.target }}-deps.drvPath | sed 's|/nix/store/||; s|-.*||')"
+          echo "key=${{ matrix.key }}-${{ env.CACHE_VERSION }}-$drv" >> "$GITHUB_OUTPUT"
           sudo sqlite3 -cmd '.timeout 60000' /nix/var/nix/db/db.sqlite \
             'PRAGMA wal_checkpoint(TRUNCATE);'
 
       - name: restore the dependency layer
         id: cache
-        uses: nix-community/cache-nix-action/restore@v7
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: ${{ steps.deps.outputs.key }}
-          restore-prefixes-first-match: nix-deps-${{ env.CACHE_VERSION }}-
+          restore-prefixes-first-match: ${{ matrix.key }}-${{ env.CACHE_VERSION }}-
 
       # `inputDerivation` is the layer's build inputs as one store path: the
       # toolchain, the vendored crates and the C libraries nothing at run time
@@ -135,18 +93,23 @@ jobs:
       - name: build the dependency layer
         if: steps.cache.outputs.hit-primary-key != 'true'
         run: |
-          nix build .#windows-deps .#windows-deps.inputDerivation \
+          nix build .#${{ matrix.target }}-deps .#${{ matrix.target }}-deps.inputDerivation \
             --out-link "$RUNNER_TEMP/layer"
 
       # Saved before the workspace is compiled, so a commit that fails below
       # does not throw the layer away.
       - name: save the dependency layer
         if: steps.cache.outputs.hit-primary-key != 'true'
-        uses: nix-community/cache-nix-action/save@v7
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
           primary-key: ${{ steps.deps.outputs.key }}
           gc-max-store-size-linux: 0
 
-      # The cross build; `CARGO_BUILD_TARGET` comes from the check's env.
-      - name: clippy
-        run: nix build .#windows-clippy
+      - name: lint
+        run: nix build --keep-going --no-link ${{ matrix.lints }}
+
+      # Only natively: nothing here can run a Windows binary. A lint failure does
+      # not hide the test result.
+      - name: test
+        if: ${{ !cancelled() && matrix.target == 'linux' }}
+        run: nix build -L --no-link .#linux-tests

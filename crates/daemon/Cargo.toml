@@ -16,7 +16,7 @@ path = "src/main.rs"
 [dependencies]
 aws-lc-rs = { workspace = true }
 clap = { version = "4.6.6", features = ["derive"] }
-compio = { workspace = true, features = ["macros", "net", "fs", "time", "signal"] }
+compio = { workspace = true, features = ["macros", "net", "fs", "time"] }
 dirs = { workspace = true }
 eros = { workspace = true, features = ["alloc"] }
 flate2 = { workspace = true }
@@ -37,11 +37,9 @@ rustls = { workspace = true, features = [
 semver = "1"
 serde = { workspace = true }
 siphon-shared = { path = "../shared" }
-socket2 = "0.6"
 sonic-rs = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["json"] }
 rustls-platform-verifier = "0.7"
 xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 
