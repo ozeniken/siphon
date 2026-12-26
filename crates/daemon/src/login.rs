@@ -7,15 +7,15 @@
 //! generation is epoch-tagged so a cancel really cancels — a late
 //! completion from a superseded attempt changes nothing. Both halves
 //! of the TV credential are stored (in `auth.json`, via `auth`):
-//! startup validates and reuses the stored access token, because this
-//! client cannot be refreshed without its client secret (probed live:
-//! the refresh grant answers `missing client secret`, the device-code
-//! exchange does not). The refresh grant is attempted only when the
-//! stored access token is definitively rejected, so a client that
-//! gains a secret later still works (see `request_startup_tv_token`).
+//! startup validates and reuses the stored access token, which is
+//! long-lived, and spends the refresh token only when Twitch rejects
+//! that access token (see `check_credential`). A check that gets no
+//! answer is repeated with backoff, because until one succeeds the
+//! session has a token but none of what depends on its scopes.
 
 use std::rc::Rc;
 use std::time::Duration;
+use std::time::Instant;
 
 use siphon_shared::riffle::Account;
 use siphon_shared::riffle::AuthView;
@@ -104,12 +104,19 @@ pub struct LoginState {
     /// The stored TV refresh token. Seeded with `access` at startup so
     /// no reactor path re-reads the file to refresh.
     pub refresh: Option<String>,
+    /// Which credential `access` and `refresh` are: bumped when an
+    /// enrollment replaces them and when a logout drops them, so an answer
+    /// about the previous one is ignored.
+    pub credential: Generation,
     /// A TV refresh/validation exchange is in flight.
     pub refreshing: bool,
-    /// A stored TV credential is owed its startup validation; the loop
-    /// spawns it on its first pass (spawning in `App::new` would panic
-    /// outside a runtime, and tests construct `App` directly).
-    pub refresh_due: bool,
+    /// When the stored TV credential is due its next check: at once on
+    /// startup (the loop's first pass, because spawning in `App::new` would
+    /// panic outside a runtime, and tests construct `App` directly), later
+    /// after a check that got no answer, `None` once it is settled.
+    pub check_at: Option<Instant>,
+    /// Checks in a row that got no answer.
+    pub check_attempt: u32,
     /// The stored account has no resolvable avatar picture yet; the loop
     /// resolves one on its first pass, like the startup validation.
     pub avatar_due: bool,
@@ -131,11 +138,6 @@ pub struct Enrollment {
     pub(crate) scopes: Vec<String>,
 }
 
-/// Exchanges an approved device code's grant for the account: validate
-/// the access token, then best-effort resolve the avatar through the
-/// existing GQL user fetch and avatar cache. Any failure before the
-/// account resolves fails the enrollment — the device code is spent
-/// either way, so signing in half-way helps nobody.
 /// Best-effort: resolves the account's profile picture through the GQL
 /// user fetch and caches it. Leaves `avatar` untouched on any failure.
 async fn resolve_account_avatar(client: &crate::http::Client, account: &mut Account) {
@@ -155,11 +157,17 @@ async fn resolve_account_avatar(client: &crate::http::Client, account: &mut Acco
     }
 }
 
+/// Exchanges an approved device code's grant for the account: validates
+/// the access token, then resolves the avatar if it can. Any failure before
+/// that fails the enrollment — the device code is spent either way, so
+/// signing in half-way helps nobody.
 async fn enroll(
     client: &crate::http::Client,
     grant: auth::TokenGrant,
 ) -> Result<Enrollment, String> {
-    let validated = auth::validate(client, &grant.access_token).await?;
+    let validated = auth::validate(client, &grant.access_token)
+        .await
+        .map_err(|error| error.to_string())?;
     let mut account = validated.account;
     resolve_account_avatar(client, &mut account).await;
     let refresh = grant
@@ -196,13 +204,7 @@ impl App {
         let client = Rc::clone(&self.client);
         let device_id = self.ensure_device_id();
         self.spawn_job(async move {
-            let result = auth::request_device_code(
-                &client,
-                crate::constants::TV_CLIENT_ID,
-                device_id,
-                crate::constants::TV_SCOPES,
-            )
-            .await;
+            let result = auth::request_device_code(&client, device_id).await;
             JobDone::LoginDeviceFinished(epoch, result)
         });
     }
@@ -227,15 +229,18 @@ impl App {
         self.login_state.access = None;
         self.login_state.refresh = None;
         self.registry.set_playback_auth(None);
-        self.login_state.refreshing = false;
+        self.replace_credential();
         self.login_state.view.login_again = false;
         self.login_state.view.account = None;
         self.login_state.scopes.clear();
         self.config.account = None;
         self.chat_on_logout().await;
         self.drop_oauth_subs();
-        if let Err(error) = auth::clear_async().await {
-            tracing::error!(target: "auth", "could not clear stored credentials: {error}");
+        if let Err(error) = auth::clear().await {
+            self.set_error(format!(
+                "Signed out, but the stored login could not be deleted ({error}). \
+                 The next start may sign in again."
+            ));
         }
         self.publish_auth();
         self.publish_config();
@@ -244,6 +249,30 @@ impl App {
         if self.hermes_state.socket.open().is_some() {
             self.on_disconnect("logout").await;
         }
+    }
+
+    /// Ends every check of the credential held so far; its successor, if there
+    /// is one, starts out settled.
+    const fn replace_credential(&mut self) {
+        self.login_state.credential.bump();
+        self.login_state.refreshing = false;
+        self.settle_credential();
+    }
+
+    const fn settle_credential(&mut self) {
+        self.login_state.check_at = None;
+        self.login_state.check_attempt = 0;
+    }
+
+    /// A check got no answer, so it says nothing about the credential: ask
+    /// again later. Autostart can easily run before the network is up.
+    fn retry_credential_check(&mut self) {
+        let attempt = self.login_state.check_attempt;
+        let delay = Duration::from_secs(5)
+            .saturating_mul(1 << attempt.min(6))
+            .min(Duration::from_mins(5));
+        self.login_state.check_attempt = attempt.saturating_add(1);
+        self.login_state.check_at = Some(Instant::now() + delay);
     }
 
     /// The device code arrived (or the request failed): arm the poll
@@ -304,13 +333,7 @@ impl App {
         let client = Rc::clone(&self.client);
         let device_id = self.ensure_device_id();
         self.spawn_job(async move {
-            let result = auth::poll_device_token(
-                &client,
-                crate::constants::TV_CLIENT_ID,
-                device_id,
-                &device_code,
-            )
-            .await;
+            let result = auth::poll_device_token(&client, device_id, &device_code).await;
             JobDone::LoginPollFinished(epoch, result)
         });
     }
@@ -379,12 +402,11 @@ impl App {
         }
         match result {
             Ok(enrollment) => {
-                if let Err(error) =
-                    auth::save_tv_async(&enrollment.access, &enrollment.refresh).await
-                {
+                if let Err(error) = auth::save_tv(&enrollment.access, &enrollment.refresh).await {
                     self.fail_login(format!("could not store the login credential: {error}"));
                     return;
                 }
+                self.replace_credential();
                 self.login_state.access = Some(enrollment.access.clone());
                 self.login_state.refresh = Some(enrollment.refresh);
                 self.login_state.scopes = enrollment.scopes;
@@ -421,7 +443,7 @@ impl App {
         if account
             .avatar
             .as_ref()
-            .is_some_and(|id| crate::avatar::cached(*id))
+            .is_some_and(|id| crate::avatar::CACHE.cached(*id))
         {
             return;
         }
@@ -442,92 +464,79 @@ impl App {
     /// and publish, so a connected UI fetches it through the usual avatar
     /// path instead of showing the initial.
     pub(crate) fn on_account_avatar_resolved(&mut self, user_id: u64, avatar: Option<u128>) {
-        if self
+        let Some(account) = self
             .config
             .account
-            .as_ref()
-            .is_none_or(|account| account.user_id != user_id)
-        {
-            return;
-        }
-        let Some(avatar) = avatar else {
-            // Still no picture: drop a stored id whose file is gone so
-            // the account stops advertising a picture that cannot be
-            // served. The next startup retries the resolution.
-            let stale = self.config.account.as_ref().is_some_and(|account| {
-                account
-                    .avatar
-                    .as_ref()
-                    .is_some_and(|id| !crate::avatar::cached(*id))
-            });
-            if stale {
-                if let Some(account) = self.config.account.as_mut() {
-                    account.avatar = None;
-                }
-                self.login_state.view.account = self.config.account.clone();
-                self.publish_auth();
-                self.publish_config();
-                self.queue_save();
-            }
+            .as_mut()
+            .filter(|account| account.user_id == user_id)
+        else {
             return;
         };
-        if let Some(account) = self.config.account.as_mut() {
-            account.avatar = Some(avatar);
+        // Still no picture: drop a stored id whose file is gone so the account
+        // stops advertising a picture that cannot be served. The next startup
+        // retries the resolution.
+        let avatar =
+            avatar.or_else(|| account.avatar.filter(|id| crate::avatar::CACHE.cached(*id)));
+        if account.avatar == avatar {
+            return;
         }
-        if self
+        account.avatar = avatar;
+        // Without a credential there is no published account, and a picture is
+        // no reason to show one as signed in.
+        if let Some(account) = self
             .login_state
             .view
             .account
-            .as_ref()
-            .is_some_and(|account| account.user_id == user_id)
+            .as_mut()
+            .filter(|account| account.user_id == user_id)
         {
-            if let Some(account) = self.login_state.view.account.as_mut() {
-                account.avatar = Some(avatar);
-            }
-        } else {
-            self.login_state.view.account = self.config.account.clone();
+            account.avatar = avatar;
+            self.publish_auth();
         }
-        self.publish_auth();
         self.publish_config();
         self.queue_save();
     }
 
-    /// Startup credential: validate and reuse the stored access token.
-    /// These tokens are long-lived and this client cannot be refreshed
-    /// without its client secret (see the module doc), so the refresh
-    /// grant is the fallback for a definitively rejected access token,
-    /// not the normal path. Installs from before access tokens were
-    /// stored have only a refresh token and go straight there.
-    pub(crate) fn request_startup_tv_token(&mut self) {
+    /// Checks the stored credential: validates the access token when there is
+    /// one. These tokens are long-lived, so the refresh grant is the fallback
+    /// for a rejected one, not the normal path. Installs from before access
+    /// tokens were stored have only a refresh token and go straight there.
+    pub(crate) fn check_credential(&mut self) {
+        self.login_state.check_at = None;
         if self.login_state.refreshing {
             return;
         }
-        if let Some(access) = self.login_state.access.clone() {
-            self.login_state.refreshing = true;
-            let client = Rc::clone(&self.client);
-            self.spawn_job(async move {
-                let result = auth::validate(&client, &access).await;
-                JobDone::TvAccessValidated(access, result)
-            });
-        } else {
+        let Some(access) = self.login_state.access.clone() else {
             self.request_tv_refresh();
-        }
+            return;
+        };
+        self.login_state.refreshing = true;
+        let credential = self.login_state.credential;
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = auth::validate(&client, &access).await;
+            JobDone::TvAccessValidated(credential, access, result)
+        });
     }
 
-    /// The startup validation landed. Success adopts the token (and the
+    /// The validation landed. Success adopts the token (and the
     /// identity validate reports, merging any cached avatar) exactly as
-    /// an enrollment would. A 401 means the stored access token is dead:
-    /// try the refresh grant when one is stored, else sign out and clear.
-    /// Any other failure (transport, 5xx) keeps the stored credentials —
-    /// the next relaunch retries from the same place.
+    /// an enrollment would. A rejection means the stored access token is
+    /// dead: try the refresh grant when one is stored, else sign out and
+    /// clear. No answer keeps the stored credentials and asks again.
     pub(crate) async fn on_tv_access_validated(
         &mut self,
+        credential: Generation,
         access: String,
-        result: Result<auth::Validation, String>,
+        result: Result<auth::Validation, auth::TokenError>,
     ) {
+        if credential != self.login_state.credential {
+            return;
+        }
         self.login_state.refreshing = false;
         match result {
             Ok(validated) => {
+                self.settle_credential();
                 self.login_state.scopes = validated.scopes;
                 let mut account = validated.account;
                 if self
@@ -558,38 +567,28 @@ impl App {
                 self.send_authenticate().await;
                 self.request_account_avatar_backfill();
             }
-            Err(error) => {
-                if error.contains("401") {
-                    if self.login_state.refresh.is_some() {
-                        self.request_tv_refresh();
-                    } else {
-                        self.mark_login_again("the stored TV access token was rejected", true)
-                            .await;
-                    }
+            Err(auth::TokenError::Dead(error)) => {
+                if self.login_state.refresh.is_some() {
+                    // Nothing else may keep using it while the refresh runs.
+                    self.login_state.access = None;
+                    self.request_tv_refresh();
                 } else {
-                    tracing::warn!(
-                        target: "auth",
-                        "stored TV access token could not be validated ({error}); \
-                         keeping the stored credentials for the next relaunch"
-                    );
+                    self.mark_login_again(&error, true).await;
                 }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "auth",
+                    "stored TV access token could not be validated ({error}); retrying"
+                );
+                self.retry_credential_check();
             }
         }
     }
 
-    /// Whether a token-endpoint failure definitively kills the stored
-    /// credential (Twitch saying the refresh token itself is invalid),
-    /// as opposed to a client-configuration answer like `missing client
-    /// secret` or a transport failure, after which the stored login may
-    /// still be usable by a fixed client or on a healthier network.
-    fn definitive_tv_rejection(error: &str) -> bool {
-        error.to_ascii_lowercase().contains("invalid")
-    }
-
     /// Refreshes the TV access token from the stored refresh token.
-    /// Deduped: concurrent callers (startup, auth rejection mid-flight)
-    /// share the one exchange in flight.
-    pub(crate) fn request_tv_refresh(&mut self) {
+    /// Both callers are the startup check, so at most one exchange runs.
+    fn request_tv_refresh(&mut self) {
         if self.login_state.refreshing {
             return;
         }
@@ -599,31 +598,35 @@ impl App {
         self.login_state.refreshing = true;
         let client = Rc::clone(&self.client);
         let device_id = self.ensure_device_id();
+        let credential = self.login_state.credential;
         self.spawn_job(async move {
-            let result = auth::refresh_tv_token(
-                &client,
-                crate::constants::TV_CLIENT_ID,
-                device_id,
-                &refresh,
-            )
-            .await;
-            JobDone::TvRefreshed(result)
+            let result = auth::refresh_tv_token(&client, device_id, &refresh).await;
+            JobDone::TvRefreshed(credential, result)
         });
     }
 
     /// The refresh exchange landed. Success rotates the stored token
     /// when Twitch issued a new one and re-authenticates Hermes;
-    /// failure is the one-way transition into "log in again".
-    pub(crate) async fn on_tv_refreshed(&mut self, result: Result<auth::TokenGrant, String>) {
+    /// a refusal is the one-way transition into "log in again", and no answer
+    /// is asked for again later.
+    pub(crate) async fn on_tv_refreshed(
+        &mut self,
+        credential: Generation,
+        result: Result<auth::TokenGrant, auth::TokenError>,
+    ) {
+        if credential != self.login_state.credential {
+            return;
+        }
         self.login_state.refreshing = false;
         match result {
             Ok(grant) => {
+                self.settle_credential();
                 // Persist the minted pair either way: the access token is
                 // what startup reuses, and a rotated refresh replaces the
                 // stored one when Twitch issues it.
                 let stored = match &grant.refresh_token {
-                    Some(rotated) => auth::save_tv_async(&grant.access_token, rotated).await,
-                    None => auth::save_tv_access_async(&grant.access_token).await,
+                    Some(rotated) => auth::save_tv(&grant.access_token, rotated).await,
+                    None => auth::save_tv_access(&grant.access_token).await,
                 };
                 if let Err(error) = stored {
                     tracing::error!(
@@ -650,9 +653,16 @@ impl App {
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
             }
+            Err(auth::TokenError::Unanswered(error)) => {
+                tracing::warn!(
+                    target: "auth",
+                    "the TV token could not be refreshed ({error}); retrying"
+                );
+                self.retry_credential_check();
+            }
             Err(error) => {
-                let dead = Self::definitive_tv_rejection(&error);
-                self.mark_login_again(&error, dead).await;
+                let dead = matches!(error, auth::TokenError::Dead(_));
+                self.mark_login_again(&error.to_string(), dead).await;
             }
         }
     }
@@ -669,6 +679,14 @@ impl App {
     pub(crate) async fn mark_login_again(&mut self, reason: &str, clear_tokens: bool) {
         self.login_state.access = None;
         self.registry.set_playback_auth(None);
+        // Before the return below: Hermes may already have caused the
+        // transition without knowing that the stored tokens are dead too.
+        if clear_tokens {
+            self.login_state.refresh = None;
+            if let Err(error) = auth::clear_tv().await {
+                tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
+            }
+        }
         if self.login_state.view.login_again {
             return;
         }
@@ -677,12 +695,6 @@ impl App {
         self.login_state.scopes.clear();
         self.chat_on_logout().await;
         self.drop_oauth_subs();
-        if clear_tokens {
-            self.login_state.refresh = None;
-        }
-        if clear_tokens && let Err(error) = auth::clear_tv_async().await {
-            tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
-        }
         self.publish_auth();
         let message = format!("TV login no longer works ({reason}); log in again");
         tracing::error!(target: "auth", "{message}");

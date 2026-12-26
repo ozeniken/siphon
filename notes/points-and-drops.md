@@ -105,9 +105,11 @@ mint, prompt for, or depend on it.
   shows `expires_in: 0` with a refresh token issued, and its heartbeat credits
   points — so Hermes authenticates with the TV credential: refresh once on
   auth failure, and on continued failure fall back to public topics only
-  until the user logs in again. The access token itself is runtime-only
-  (exchanged from the stored refresh token at daemon start and on expiry);
-  only the refresh token persists, in `auth.json`.
+  until the user logs in again. Both tokens persist in `auth.json`. The daemon
+  validates the stored access token at start and spends the refresh token only
+  when Twitch rejects it. A check that gets no answer (autostart before the
+  network is up) is repeated with backoff, and only Twitch naming the refresh
+  token itself as invalid clears the stored login.
   This is the route the vendor
   Channel Points Miner v2 and the current miners converged on after Kasada
   made web-client claims require a browser-minted token (minting from Node
@@ -128,11 +130,12 @@ mint, prompt for, or depend on it.
 **One file, migrated schema.** The TV refresh token lives in `auth.json` —
 there is no second credential file, and no web token is ever written there
 again. `auth.rs` schema v1 (`{version, protection, token}`) became v2 by
-adding `tvRefresh` (additive: v1 files parse as v2 with it absent, next
-save rewrites at v2; the legacy `token` field is retained in the format
+adding `tvRefresh` and `tvAccess` (additive: v1 files parse as v2 with them
+absent, next save rewrites at v2; the legacy `token` field is retained in the format
 only so v1 files load, and new saves write it empty). Each value keeps its
 own DPAPI wrapping (0600 fallback) under the file-wide `protection` flag,
-so one unreadable blob loses only its own credential, and saving the TV
+so one unreadable blob loses only its own credential (if DPAPI refuses to wrap
+one value, the save wraps none, because the flag covers them all), and saving the TV
 token preserves whatever legacy web token an old file carried. This
 storage half is implemented; the device-flow enrollment behind the UI
 login button (below) is phase-1 work.
