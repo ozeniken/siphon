@@ -3931,7 +3931,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
             }
             if move || drops.with(|drops| drops.is_some()) {
                 control(
-                    class = "pb-open pb-drops",
+                    class = "pb-open",
                     tabindex = Focus::Sequential,
                     a11y:label = move || format!("{}, open them on Home", drops.with(|drops| drops::tab_label(drops.as_deref()))),
                     on:click = move |_| {
@@ -4482,9 +4482,9 @@ fn ChatCardBody(
                 }
             }
             if move || open.get() == Some(Card::HypeTrain) {
-                box(class = "outcome-track") {
+                box(class = "hype-track") {
                     box(
-                        class = "outcome-fill",
+                        class = "hype-fill",
                         style:width = move || room.with(|room| {
                             let train = room.train.as_ref()?;
                             Some(format!("{}%", percent(train.progress, train.goal).min(100)))

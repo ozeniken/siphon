@@ -703,7 +703,6 @@ fn ChannelSettings(
                     Subhead(name = "Points", place = Place::Daemon)
                     SettingSwitch(name = "Claim bonus chests", sub = "", checked = claim_chests, last = true)
                     Subhead(name = "Video", place = Place::ThisPc)
-                    PlannedRow(name = "Preset", value = "Same as everywhere", last = false)
                     PlannedRow(name = "Watch quality", value = "Default: Auto", last = true)
                 }
                 ListThumb()
