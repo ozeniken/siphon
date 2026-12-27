@@ -384,7 +384,7 @@ exactly like a channel row:
 ### Raids, hype trains, shared chat and own bans
 
 `chat/live.rs` reads four Hermes topics. Raid and hype train payloads were
-recorded live on 2026-12-27; no train was seen ending, and shared chat and
+recorded live on 2026-12-27; shared chat and own
 moderation payloads are known only from Twitch's own script.
 
 - Raids (`raid.<channel>`): `raid_update_v2` every second or so while it
