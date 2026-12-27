@@ -3572,10 +3572,6 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 6px;
 }
-.pin-by {
-    font-size: 12px;
-    color: var(--ink-3);
-}
 .card-btn {
     height: 24px;
     font-size: 12px;
@@ -3652,6 +3648,17 @@ pub const SHEET: &str = css!(
     font-size: 12px;
     color: var(--ink-2);
     white-space: nowrap;
+}
+.hype-track {
+    height: 5px;
+    border-radius: 3px;
+    background-color: var(--raised);
+    overflow: hidden;
+}
+.hype-fill {
+    height: 100%;
+    background-color: oklch(0.55 0.22 295);
+    border-radius: 3px;
 }
 .outcome-track {
     position: absolute;

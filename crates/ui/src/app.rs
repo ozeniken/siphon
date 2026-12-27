@@ -28,6 +28,7 @@ use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
@@ -244,6 +245,23 @@ impl Tile {
             .position()
             .and_then(|ms| u64::try_from(ms).ok())
             .or_else(|| self.player.last_put_pts())
+    }
+
+    /// The seek that puts this stream's successor where it was. Live needs
+    /// none: that is where a stream opens.
+    fn resume(&self, now: std::time::Instant) -> Option<WantedSeek> {
+        let target = self
+            .wanted_seek
+            .map(|wanted| wanted.target)
+            .or(self.pending_seek)
+            .or_else(|| {
+                self.sought_back
+                    .then(|| self.position_ms().map(PendingSeek::Precise))
+                    .flatten()
+            });
+        target
+            .filter(|target| *target != PendingSeek::LiveEdge)
+            .map(|target| WantedSeek { target, due: now })
     }
 }
 
@@ -561,7 +579,12 @@ impl WatchContext {
     fn close_tile(&self, key: StreamKey, mut tile: Tile) {
         tile.player.close();
         self.state.unregister_feed(&key);
-        self.wall.taps.borrow_mut().remove(&key.channel);
+        // The same channel in another quality may have put its own there.
+        let tap = tile.player.tap();
+        self.wall
+            .taps
+            .borrow_mut()
+            .retain(|_, current| !Arc::ptr_eq(current, &tap));
         self.wall.invalidate_member(key.channel);
         lock(&self.video_slot).remove(&key);
         self.intents.send(Request::StreamClose { key });
@@ -569,12 +592,12 @@ impl WatchContext {
 
     /// Watches a stream: it becomes the wall's anchor, and starts now if no
     /// tile shows it yet. Audio routing stays with each stream's Mute and Solo
-    /// toggles, and no quality is named: the daemon resolves its best variant.
+    /// toggles.
     fn start(&self, id: u64) {
         let channels = self.state.channels.get_untracked();
         self.wall.promote(&channels, id);
         self.mode.set(Mode::Watch);
-        let key = StreamKey::new(id, None);
+        let key = self.wall.stream_key(id);
         tracing::info!(target: "media", channel = key.channel, "watch start requested");
         let mut guard = self.watch.borrow_mut();
         let current = guard.get_or_insert_with(WatchState::new);
@@ -781,13 +804,15 @@ impl WatchContext {
     /// Matches the players to the wall: every live member (the anchor and the
     /// first others, capped at [`MAX_DECODERS`]) gets one, and one whose channel left the
     /// wall or whose lane ended is closed. An ended lane is opened again after
-    /// [`REOPEN_DELAY`] for as long as its channel stays on the wall.
+    /// [`REOPEN_DELAY`] for as long as its channel stays on the wall. A stream
+    /// whose quality was changed is opened in the new one before the old one
+    /// closes: the daemon forgets a channel nobody watches.
     fn reconcile(&self, current: &mut WatchState, members: &[u64]) {
         let now = std::time::Instant::now();
         let anchor = focused(members, self.wall.anchor.get_untracked());
         let desired: Vec<StreamKey> = decoded(members, anchor)
             .into_iter()
-            .map(|id| StreamKey::new(id, None))
+            .map(|id| self.wall.stream_key(id))
             .collect();
         let audible = audible_ids(&self.wall, members);
         let lanes = self.state.lanes.get_untracked();
@@ -802,8 +827,17 @@ impl WatchContext {
                 closing.push((key.clone(), ended));
             }
         }
+        let mut replaced = Vec::new();
         for (key, ended) in closing {
             if let Some(tile) = current.tiles.remove(&key) {
+                if ended.is_none() && desired.iter().any(|other| other.channel == key.channel) {
+                    replaced.push((key, tile));
+                    continue;
+                }
+                // Another broadcast need not have the quality that was picked.
+                if ended.is_some() && !tile.saw_lane {
+                    self.wall.set_quality(key.channel, None);
+                }
                 let failure = tile.player.error().or_else(|| ended.map(str::to_owned));
                 self.close_tile(key.clone(), tile);
                 if let Some(failure) = failure {
@@ -813,13 +847,17 @@ impl WatchContext {
         }
         current.retry_at.retain(|_, at| *at > now);
         current.failures.retain(|id, _| members.contains(id));
-        current.anchor = anchor.map(|id| StreamKey::new(id, None));
+        current.anchor = anchor.map(|id| self.wall.stream_key(id));
 
         for key in &desired {
             let audible = audible.contains(&key.channel);
             if !current.tiles.contains_key(key) && !current.retry_at.contains_key(key) {
                 match self.open_tile(key, audible) {
-                    Ok(tile) => {
+                    Ok(mut tile) => {
+                        tile.wanted_seek = replaced
+                            .iter()
+                            .find(|(old, _)| old.channel == key.channel)
+                            .and_then(|(_, old)| old.resume(now));
                         current.tiles.insert(key.clone(), tile);
                     }
                     Err(failure) => current.fail(key, failure),
@@ -830,6 +868,10 @@ impl WatchContext {
                 tile.player.set_gain(self.wall.gain_for(key.channel));
                 tile.player.set_pan(self.wall.pan_for(key.channel));
             }
+        }
+
+        for (key, tile) in replaced {
+            self.close_tile(key, tile);
         }
 
         let watching = current
@@ -1211,6 +1253,9 @@ struct Wall {
     tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
     /// The streams kept at the live edge by playing them faster.
     catch_up: RwSignal<HashSet<u64>, LocalStorage>,
+    /// The quality picked for each stream, by its id at Twitch. One without an
+    /// entry plays the best there is.
+    quality: RwSignal<HashMap<u64, Box<str>>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
     playback: RwSignal<Rc<HashMap<u64, Playback>>, LocalStorage>,
@@ -1258,6 +1303,7 @@ impl Wall {
             keys_used: RwSignal::new_local(false),
             tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
             catch_up: RwSignal::new_local(HashSet::new()),
+            quality: RwSignal::new_local(HashMap::new()),
             playback: RwSignal::new_local(Rc::new(HashMap::new())),
             frame_pulse: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
@@ -1373,6 +1419,30 @@ impl Wall {
             self.toggle_mute(id);
         }
         self.set_gain(id, gain);
+    }
+
+    /// The stream a channel's tile plays: the channel in the picked quality.
+    fn stream_key(&self, id: u64) -> StreamKey {
+        let quality = self
+            .quality
+            .with_untracked(|picked| picked.get(&id).cloned());
+        StreamKey::new(id, quality.map(QualityRef::Exact))
+    }
+
+    /// Picks a stream's quality; `None` is the best there is. The tick opens it.
+    fn set_quality(&self, id: u64, quality: Option<Box<str>>) {
+        if self
+            .quality
+            .with_untracked(|picked| picked.get(&id) == quality.as_ref())
+        {
+            return;
+        }
+        self.quality.update(|picked| {
+            match quality {
+                Some(quality) => picked.insert(id, quality),
+                None => picked.remove(&id),
+            };
+        });
     }
 
     fn toggle_catch_up(&self, id: u64) {
@@ -3024,7 +3094,7 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             let quality = if typed.is_empty() {
                 settings.get_untracked().preferred_quality.quality_ref()
             } else {
-                Some(siphon_shared::riffle::QualityRef::exact(&typed))
+                Some(QualityRef::exact(&typed))
             };
             intents.send(Request::RecordOnce { login, quality });
             login_draft.set(String::new());
@@ -3881,7 +3951,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
             }
             if move || drops.with(|drops| drops.is_some()) {
                 control(
-                    class = "pb-open pb-drops",
+                    class = "pb-open",
                     tabindex = Focus::Sequential,
                     a11y:label = move || format!("{}, open them on Home", drops.with(|drops| drops::tab_label(drops.as_deref()))),
                     on:click = move |_| {
@@ -4432,9 +4502,9 @@ fn ChatCardBody(
                 }
             }
             if move || open.get() == Some(Card::HypeTrain) {
-                box(class = "outcome-track") {
+                box(class = "hype-track") {
                     box(
-                        class = "outcome-fill",
+                        class = "hype-fill",
                         style:width = move || room.with(|room| {
                             let train = room.train.as_ref()?;
                             Some(format!("{}%", percent(train.progress, train.goal).min(100)))

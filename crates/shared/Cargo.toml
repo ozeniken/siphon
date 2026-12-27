@@ -9,6 +9,11 @@ authors = ["Ozeniken"]
 license.workspace = true
 publish = false
 
+[features]
+# Gives a release build the debug app id, so an optimized build runs beside the
+# installed app. Never part of a package: `nix/windows-installer.nix` refuses it.
+debug-id = []
+
 [dependencies]
 aws-lc-rs = { workspace = true }
 compio = { workspace = true, features = ["fs", "net", "time"] }

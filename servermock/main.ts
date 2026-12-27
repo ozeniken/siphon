@@ -923,8 +923,6 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
       if (!channel) return { data: { community: null } };
       const availableClaim =
         !mockClaimed && totalMinuteWatched() >= 3 ? { id: "mock-claim-1" } : null;
-      const login = String(variables?.channelLogin ?? "").toLowerCase();
-      const channel = MOCK_USERS.find((c) => c.login === login) ?? MOCK_PRIMARY;
       return {
         data: {
           community: {

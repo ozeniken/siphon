@@ -185,7 +185,10 @@ in `app.rs`.
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
   that several can be compared. The controls stay on screen while it is open. It
-  holds the sync group (from two streams on), volume up to 150% and balance.
+  holds the quality, the sync group (from two streams on), volume up to 150% and
+  balance. Quality lists what Twitch offers for this broadcast and lasts until the
+  window closes. A change keeps the place in the broadcast and shows the starting
+  picture for a moment.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
   beside its name, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).
@@ -205,9 +208,11 @@ in `app.rs`.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
   background under the pointer with Reply, Thread and Pin floating at the right.
   Name colors are lightened to 4.5:1 against the dock, and a chatter without one
-  gets one of Twitch's fifteen defaults by name. Pins, polls and predictions are
-  cards above the list, and the last two fold. Points and the bonus chest sit
-  under the composer. Scrolling up pauses the list and offers a way back.
+  gets one of Twitch's fifteen defaults by name. One bar above the list shows one
+  card at a time (pin, poll, prediction, raid, hype train, shared chat; see
+  `chat.md`), with a chevron on each side and one that hides the body. Bits,
+  points, the bonus chest and the Drops button sit under the composer. Scrolling
+  up pauses the list and offers a way back.
 - A link opens in the browser on a click. An emote or badge under the pointer
   shows larger with its name, on one card the whole dock shares
   (`app/hover.rs`). Message text can be selected, and each message has a copy
@@ -231,6 +236,11 @@ in `app.rs`.
 - Do not animate `scale()` on glyphs; status pulses are on drawn boxes, and
   title motion is translation-only. The old hover-scroll title marquee is not
   part of this port.
+- A smooth animation that never ends redraws the whole window every frame.
+  Loops use `steps()` on opacity or color; anything smooth must be a transition
+  that finishes.
+- Every set of tabs uses `app/tabs.rs`: one pill that slides to the chosen tab
+  in 180ms. New tabs use `TabBar`, or `TabPill` when they need their own markup.
 - The channel row status ball, settings switches, selects, tooltips and
   context menus come from zgui-ui; their overrides are scoped with `.app ...`
   and the toast overrides use the portal's class directly.
