@@ -24,7 +24,6 @@ use zgui_ui_primitives::Side;
 use super::ChannelAvatarProps;
 use super::ChatDockBodyProps;
 use super::ChatPillProps;
-use super::GroupChipProps;
 use super::ICON_CHAT;
 use super::ICON_CLOSE;
 use super::ICON_FS_COMPRESS;
@@ -32,24 +31,23 @@ use super::ICON_FS_EXPAND;
 use super::ICON_SPEAKER;
 use super::ICON_SPEAKER_MUTED;
 use super::PendingSeek;
-use super::SyncGroup;
 use super::TILE_GAP;
 use super::ViewState;
 use super::WALL_CAP;
 use super::Wall;
-use super::WallChipProps;
 use super::WallLayout;
-use super::begin_listening;
 use super::channel_display_name;
 use super::chat_hue;
 use super::compute_wall_members;
 use super::find_channel;
 use super::focused;
 use super::grid_dims;
-use super::group_color_signal;
 use super::hue_signal;
 use super::name_signal;
+use super::player_menu::PlayerMenuProps;
 use super::seek_target;
+use super::sync::SYNC_COLORS;
+use super::sync::sync_color_of;
 use super::tile_gradient;
 use super::unread_since;
 use crate::format::format_count;
@@ -83,6 +81,8 @@ pub(super) struct Playback {
     pub(super) playing: bool,
     position_ms: Option<u64>,
     edge_ms: Option<u64>,
+    /// How far behind live it is, to a tenth of a second.
+    lag_ms: Option<u64>,
     speed: f32,
     pub(super) failure: Option<String>,
     sought_back: bool,
@@ -93,6 +93,7 @@ impl Playback {
         playing: bool,
         position_ms: Option<u64>,
         edge_ms: Option<u64>,
+        lag_ms: Option<u64>,
         speed: f32,
         failure: Option<String>,
     ) -> Self {
@@ -101,6 +102,7 @@ impl Playback {
             playing,
             position_ms: position_ms.map(round),
             edge_ms: edge_ms.max(position_ms).map(round),
+            lag_ms: lag_ms.map(|ms| ms / 100 * 100),
             speed: (speed * 100.0).round() / 100.0,
             failure,
             sought_back: false,
@@ -113,9 +115,9 @@ impl Playback {
         self
     }
 
-    /// How far behind the live edge it is, or `None` at it.
+    /// How far behind the live edge it is, or `None` where that reads as live.
     fn behind_ms(&self) -> Option<u64> {
-        let behind = self.edge_ms?.saturating_sub(self.position_ms?);
+        let behind = self.lag_ms?;
         let live_within = if self.sought_back {
             CAUGHT_UP_WITHIN_MS
         } else {
@@ -132,6 +134,15 @@ impl Playback {
             (Some(position), Some(edge)) if edge > 0 => (position as f64 / edge as f64).min(1.0),
             _ => 1.0,
         }
+    }
+}
+
+/// A delay behind live as the controls show it: `-4.2s`, then `-02:36`.
+fn lag_label(lag_ms: u64) -> String {
+    if lag_ms < 60_000 {
+        format!("-{}.{}s", lag_ms / 1000, lag_ms % 1000 / 100)
+    } else {
+        format!("-{}", format_duration_ms(lag_ms))
     }
 }
 
@@ -506,6 +517,7 @@ fn WallTile(
     let playing = Signal::derive_local(move || playback.with(|playback| playback.playing));
     let failure = Signal::derive_local(move || playback.with(|playback| playback.failure.clone()));
     let behind = Signal::derive_local(move || playback.with(Playback::behind_ms));
+    let lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms));
     let alone = Signal::derive_local(move || layout.get().cols == 1);
     // Every tile binds its own surface handle from the wall registry;
     // the tick publishes each tile's bounds for the renderer's
@@ -519,13 +531,21 @@ fn WallTile(
             tile_gradient(hue.get())
         }
     });
-    let group_color = group_color_signal(wall.groups, id);
+    let groups = wall.groups;
+    let group_color = Signal::derive_local(move || {
+        let color = groups.with(|groups| sync_color_of(groups, id))?;
+        Some(SYNC_COLORS[color].1.to_owned())
+    });
 
     let hovered = RwSignal::new_local(false);
+    let menu_open = RwSignal::new_local(false);
     let shown = Signal::derive_local({
         let idle = wall.controls_idle;
         let keys = wall.keys_used;
-        move || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
+        move || {
+            menu_open.get()
+                || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
+        }
     });
 
     let muted_sig = wall.muted;
@@ -595,6 +615,8 @@ fn WallTile(
     let fullscreen_button = fullscreen.clone();
     let wall_pointer = wall.clone();
     let bar_view = view.clone();
+    let menu_view = view.clone();
+    let menu_state = state.clone();
 
     view! {
         column(
@@ -678,28 +700,30 @@ fn WallTile(
                     )
                     if move || !alone.get() {
                         control(
-                            class = "text-btn",
+                            class = "text-btn tile-solo",
                             class:on = move || soloed.get(),
                             tabindex = Focus::Sequential,
                             a11y:label = move || if soloed.get() { "Hear every stream" } else { "Hear only this stream" },
                             on:click = toggle_solo
                         ) {"Solo"}
                     }
-                    if move || behind.get().is_some() {
-                        text(class = "tile-behind") {
-                            {move || behind.get().map_or_else(String::new, |ms| format!("-{}", format_duration_ms(ms)))}
+                    if move || playing.get() && behind.get().is_none() {
+                        row(class = "tile-live") {
+                            box(class = "tile-live__dot") {}
+                            text(class = "tile-live__word") {"LIVE"}
                         }
+                    }
+                    if move || playing.get() && lag.get().is_some() {
+                        text(class = "tile-behind") {
+                            {move || lag.get().map_or_else(String::new, lag_label)}
+                        }
+                    }
+                    if move || behind.get().is_some() {
                         control(
                             class = "text-btn",
                             tabindex = Focus::Sequential,
                             on:click = move |_| seek_live.run(id)
                         ) {"Skip to live"}
-                    }
-                    if move || playing.get() && behind.get().is_none() {
-                        row(class = "tile-live") {
-                            box(class = "tile-live__dot") {}
-                            text {"LIVE"}
-                        }
                     }
                     spacer()
                     control(
@@ -726,6 +750,7 @@ fn WallTile(
                             vector(class = "icon", prop:svg = ICON_CHAT)
                         }
                     }
+                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, open = menu_open)
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,
@@ -841,10 +866,7 @@ fn StreamBar(
 ) -> impl IntoView {
     let channels = state.channels;
     let now = view.now;
-    let several = Signal::derive_local(move || members.get().len() > 1);
     let info_state = StoredValue::new_local(state.clone());
-    let audio_state = StoredValue::new_local(state.clone());
-    let audio_view = StoredValue::new_local(view.clone());
     let list_state = state.clone();
     let list_view = view.clone();
 
@@ -867,14 +889,6 @@ fn StreamBar(
                 }
             }
             spacer()
-            if move || several.get() {
-                Popover {
-                    PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Mix and sync"}
-                    PopoverContent(class = "audio-pop", placement = Placement::new(Side::Top, Align::End)) {
-                        AudioPanel(state = audio_state.get_value(), view = audio_view.get_value(), members = members)
-                    }
-                }
-            }
             Popover {
                 PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
                 PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {
@@ -1028,79 +1042,6 @@ fn StreamPicker(
     }
 }
 
-/// The mixer and the sync groups, for a wall of several streams.
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn AudioPanel(
-    state: UiState,
-    view: ViewState,
-    members: Signal<Vec<u64>, LocalStorage>,
-) -> impl IntoView {
-    let wall = view.wall.clone();
-    let channels = state.channels;
-    let timers = Timers::current();
-    let groups = wall.groups;
-    let selected = wall.group_sel;
-    let editing = wall.editing;
-    let last_action = wall.last_action;
-    let syncing = Signal::derive_local(move || {
-        groups.with(|groups| groups.iter().any(|group| group.syncing.is_some()))
-    });
-    let sync_disabled = Signal::derive_local(move || selected.with(Vec::len) < 2 || syncing.get());
-    let commit = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let list = channels.get_untracked();
-            if let Some(id) = wall.commit_group(&list) {
-                begin_listening(&wall, channels, id, timers.clone());
-            }
-        }
-    };
-    let clear = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.clear_selection()
-    };
-    let chip_state = state.clone();
-    let chip_view = view.clone();
-
-    view! {
-        column(class = "audio-panel") {
-            for id in move || members.get(), key = |id: &u64| *id {
-                WallChip(id = id, state = chip_state.clone(), view = chip_view.clone())
-            }
-            row(class = "audio-actions") {
-                box(class = "audio-status") {
-                    text {{move || last_action.get()}}
-                }
-                control(
-                    class = "btn-ghost-dark",
-                    class:hidden = move || selected.with(Vec::is_empty),
-                    tabindex = Focus::Sequential,
-                    on:click = clear
-                ) {"Clear"}
-                control(
-                    class = "btn-sync",
-                    class:disabled = move || sync_disabled.get(),
-                    tabindex = Focus::Sequential,
-                    on:click = commit
-                ) {
-                    text {{move || if editing.get().is_some() { "Update group" } else { "Sync audio" }}}
-                }
-            }
-            if move || syncing.get() {
-                box(class = "sync-progress") {
-                    box(class = "sync-progress__i") {}
-                }
-            }
-            for group in move || groups.get(), key = |group: &SyncGroup| {
-                (group.id, group.synced, group.syncing.is_some(), group.members.clone())
-            } {
-                GroupChip(group = group, state = state.clone(), view = view.clone())
-            }
-        }
-    }
-}
-
 const ICON_CHAT_HIDE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 6l6 6-6 6M12 6l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
 #[cfg(test)]
@@ -1108,7 +1049,15 @@ mod tests {
     use super::*;
 
     fn at(position_ms: u64, edge_ms: u64) -> Playback {
-        Playback::new(true, Some(position_ms), Some(edge_ms), 1.0, None)
+        let lag_ms = edge_ms.saturating_sub(position_ms);
+        Playback::new(
+            true,
+            Some(position_ms),
+            Some(edge_ms),
+            Some(lag_ms),
+            1.0,
+            None,
+        )
     }
 
     #[test]
@@ -1119,6 +1068,13 @@ mod tests {
         assert_eq!(Playback::default().behind_ms(), None);
         let sought = at(590_000, 600_000).sought_back(true);
         assert_eq!(sought.behind_ms(), Some(10_000), "but not once sought back");
+    }
+
+    #[test]
+    fn the_delay_shows_tenths_under_a_minute() {
+        assert_eq!(lag_label(600), "-0.6s");
+        assert_eq!(lag_label(12_340), "-12.3s");
+        assert_eq!(lag_label(156_000), "-02:36");
     }
 
     #[test]
