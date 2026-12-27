@@ -1091,10 +1091,21 @@ fn video_settings(state: &UiState) -> impl IntoView {
             toasts.push(Toast::new(message));
         }
     });
+    let library = Rc::clone(&state.presets);
+    let hdr_now = move || match (library.hdr(), settings.with(|settings| settings.hdr)) {
+        (None, _) => "",
+        (Some(true), _) => "This window is in HDR now.",
+        (Some(false), HdrMode::Off) => "This window is in SDR now.",
+        (Some(false), _) if cfg!(windows) => {
+            "This window is in SDR now, because its display is not in HDR."
+        }
+        (Some(false), _) => "This window is in SDR now. Siphon has HDR only on Windows.",
+    };
     view! {
         row(class = "setting-row") {
             column(class = "s-label") {
                 text(class = "s-label__name") {"HDR"}
+                text(class = "s-sub") {{hdr_now}}
             }
             NativeSelect(value = hdr_value, class = "setting-select", a11y:label = "HDR") {
                 for option in move || HdrMode::OPTIONS.to_vec(), key = |option: &(HdrMode, &'static str)| option.1 {

@@ -94,7 +94,7 @@ pub struct Library {
     /// The channel whose stream gets the main preset.
     main: Cell<Option<u64>>,
     /// Whether the window is in HDR, as far as the renderer has said.
-    hdr: Cell<bool>,
+    hdr: Cell<Option<bool>>,
     /// Watches for as long as it is held.
     _watcher: Option<notify::RecommendedWatcher>,
 }
@@ -134,7 +134,7 @@ impl Library {
             news: Cell::new(false),
             changed: Arc::new(AtomicBool::new(false)),
             main: Cell::new(None),
-            hdr: Cell::new(true),
+            hdr: Cell::new(None),
             _watcher: None,
         }
     }
@@ -171,7 +171,7 @@ impl Library {
         self.revision.get();
         let built = self.get(preset);
         let mut problems = built.problems.clone();
-        if built.needs_hdr() && !self.hdr.get() {
+        if built.needs_hdr() && self.hdr.get() == Some(false) {
             problems.push("made for HDR, and this window is not in HDR".to_owned());
         }
         if let Some(shaders) = self.shader_problems.borrow().get(preset) {
@@ -227,10 +227,16 @@ impl Library {
         }
     }
 
+    /// Whether the window is in HDR, or `None` before its first frame.
+    pub fn hdr(&self) -> Option<bool> {
+        self.revision.get();
+        self.hdr.get()
+    }
+
     /// Says whether the window is in HDR, which some presets need.
     #[cfg(video_backend)]
     pub fn set_hdr(&self, hdr: bool) {
-        if self.hdr.replace(hdr) != hdr {
+        if self.hdr.replace(Some(hdr)) != Some(hdr) {
             self.news.set(true);
         }
     }
@@ -1325,6 +1331,7 @@ mod tests {
         folder.write("dim", "target-peak=100\n");
         let library = Library::open(folder.0.clone());
         let problems = |name: &str| library.problems(&PresetRef::from(name.to_owned())).len();
+        assert_eq!((library.hdr(), problems("bright")), (None, 0));
         library.set_hdr(true);
         assert_eq!((problems("bright"), problems("dim")), (0, 0));
         library.set_hdr(false);

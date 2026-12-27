@@ -54,12 +54,15 @@ and the player presents single frames), `vf` and everything NVIDIA.
 SDR as HDR, for a display that is in HDR:
 
 ```
-profile-desc="SDR as HDR"
+profile-desc="SDR as HDR, full range"
 tone-mapping=bt.2446a
 inverse-tone-mapping=yes
-target-peak=600
-hdr-reference-white=320
 ```
+
+The inverse of BT.2446a goes by the peak alone: its output is a fraction of
+`target-peak`, whatever `hdr-reference-white` is. Mid grey comes out at 8% of the
+peak, so a low peak darkens the picture. With Windows' SDR white at 480 nits,
+mid grey is 91 nits without a preset, 46 with `target-peak=600` and 107 at 1400.
 
 ## Following changes
 
