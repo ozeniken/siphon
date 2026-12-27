@@ -2249,7 +2249,7 @@ impl App {
             return Err(RpcError::NotFound);
         };
         let removed = self.config.channels.remove(index);
-        self.registry.set_record(&removed.login, false);
+        self.registry.set_record(removed.id, false);
         self.sync_channels();
         self.bus.log(
             LogLevel::Info,
@@ -2346,7 +2346,7 @@ impl App {
             self.sync_channels();
             self.set_error("recording needs an output directory");
         } else {
-            self.registry.set_record(&login, record);
+            self.registry.set_record(channel, record);
         }
         Ok(Response::Ack)
     }
@@ -2407,7 +2407,7 @@ fn quic_without_datagrams() -> RpcError {
 }
 
 #[cfg(all(test, not(miri)))]
-mod tests {
+pub mod tests {
 
     use super::*;
     use crate::arena::ArenaSet;
@@ -2415,7 +2415,7 @@ mod tests {
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Recording;
 
-    fn app() -> App {
+    pub fn app() -> App {
         let (downloaders, _downloaders_rx) = kanal::bounded(1);
         let (_accept, accept_rx) = kanal::unbounded();
         let (jobs_tx, jobs_rx) = kanal::unbounded();
@@ -3010,7 +3010,7 @@ mod tests {
             }
 
             go_live(&app);
-            let found = || LaneFound::Channel(LIVE, app.registry.seeded("sunnys"));
+            let found = || LaneFound::Channel(LIVE, app.registry.seeded(7));
             let (stale, found) = (found(), found());
             for (request, found) in [(9, stale), (10, found)] {
                 assert_eq!(answers(&conns[&1]).len(), 0, "another request's answer");

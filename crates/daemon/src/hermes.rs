@@ -635,21 +635,11 @@ impl App {
         if !self.registry.can_record() {
             return;
         }
-        let live_logins: Vec<String> = self
-            .config
-            .channels
-            .iter()
-            .filter(|channel| channel.record)
-            .filter(|channel| {
-                self.channels_state
-                    .by_id
-                    .get(&channel.id)
-                    .is_some_and(|detail| detail.live)
-            })
-            .map(|channel| channel.login.clone())
-            .collect();
-        for login in live_logins {
-            self.registry.monitor_live(&login);
+        for channel in &self.config.channels {
+            let detail = self.channels_state.by_id.get(&channel.id);
+            if channel.record && detail.is_some_and(|detail| detail.live) {
+                self.registry.monitor_live(channel.id);
+            }
         }
     }
 
@@ -1820,15 +1810,10 @@ impl App {
                     self.publish_event(StreamEventKind::Live, None, view);
                 }
                 self.publish_conn_health();
-                self.bus.log_channel(
-                    LogLevel::Info,
-                    "hermes",
-                    "is live",
-                    Some(login.clone()),
-                    stream_id,
-                );
+                self.bus
+                    .log_channel(LogLevel::Info, "hermes", "is live", Some(login), stream_id);
                 if channel.as_ref().is_some_and(|channel| channel.record) {
-                    self.registry.monitor_live(&login);
+                    self.registry.monitor_live(id);
                 }
                 self.hermes_state.transitions.insert(id, Instant::now());
                 // Present from the start, so "GQL still owes this broadcast its
@@ -1900,11 +1885,11 @@ impl App {
             LogLevel::Info,
             "hermes",
             "went offline",
-            Some(login.clone()),
+            Some(login),
             stream_id,
         );
         self.hermes_state.retries.remove(&id);
-        self.registry.stream_down(&login);
+        self.registry.stream_down(id);
     }
 
     /// Starts one GQL fetch for a channel `stream-up` just announced (or a
@@ -2036,7 +2021,6 @@ impl App {
                 let record = self
                     .channel_config(id)
                     .is_some_and(|channel| channel.record);
-                let login = user.login.clone();
                 // `track_channel` publishes the Live event when this fetch
                 // carries a broadcast id we have not announced yet, including
                 // first sight of a channel that was already live at startup.
@@ -2055,7 +2039,7 @@ impl App {
                     // offline and given up. The detail is in hand now; trying
                     // again is idempotent and is what makes a fresh broadcast
                     // record from its first segment.
-                    self.registry.monitor_live(&login);
+                    self.registry.monitor_live(id);
                 }
             }
             Err(error) => {

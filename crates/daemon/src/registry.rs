@@ -213,10 +213,10 @@ struct Writing {
 /// broadcast data every quality of that channel shares.
 #[derive(Clone)]
 struct Channel {
+    /// Twitch channel id: what a row and its streams are keyed by. The login
+    /// can change under it.
+    id: u64,
     login: String,
-    /// Twitch channel id: what a stream is keyed by. Known from the follow list,
-    /// or learned from GQL for a channel a stream request pulled in.
-    id: Option<u64>,
     /// Display name, from the follow list or GQL.
     title: Option<String>,
     /// The persisted "record when live" preference, mirrored from the config.
@@ -234,10 +234,10 @@ struct Channel {
 }
 
 impl Channel {
-    fn new(login: &str) -> Self {
+    fn new(id: u64, login: &str) -> Self {
         Self {
+            id,
             login: login.to_owned(),
-            id: None,
             title: None,
             record: false,
             stopped: None,
@@ -701,20 +701,24 @@ impl Registry {
     }
 
     /// Mirrors the persisted follow list onto the channel table. Called at
-    /// startup and whenever the UI adds, removes or toggles a channel.
+    /// startup, whenever the UI adds, removes or toggles a channel, and when one
+    /// was renamed on Twitch.
     pub fn sync_channels(&self, channels: &[siphon_shared::riffle::Channel]) {
         for channel in channels {
-            self.ensure_row(&channel.login);
+            self.ensure_row(channel.id, &channel.login);
         }
         for row in &mut *self.channels.borrow_mut() {
-            let Some(channel) = channels.iter().find(|c| c.login == row.login) else {
+            let Some(channel) = channels.iter().find(|c| c.id == row.id) else {
                 row.followed = false;
                 row.record = false;
                 continue;
             };
             row.followed = true;
             row.record = channel.record;
-            row.id = Some(channel.id);
+            if row.login != channel.login {
+                row.login.clone_from(&channel.login);
+                row.data = None;
+            }
             row.title = Some(
                 channel
                     .display_name
@@ -735,9 +739,8 @@ impl Registry {
         variants: Vec<Variant>,
         broadcast_id: NonZeroU64,
     ) {
-        self.ensure_row(login);
-        self.update_row(login, |row| {
-            row.id = Some(id);
+        self.ensure_row(id, login);
+        self.update_row(id, |row| {
             row.title = Some(login.to_owned());
             row.record = record;
             row.followed = true;
@@ -756,17 +759,14 @@ impl Registry {
     /// Seeds a followed channel nothing is known about yet.
     #[cfg(test)]
     pub fn seed_unresolved(&self, login: &str, id: u64) {
-        self.ensure_row(login);
-        self.update_row(login, |row| {
-            row.id = Some(id);
-            row.followed = true;
-        });
+        self.ensure_row(id, login);
+        self.update_row(id, |row| row.followed = true);
     }
 
     /// The answer to a resolve of a channel that [`Self::seed_channel`] seeded.
     #[cfg(test)]
-    pub fn seeded(&self, login: &str) -> Resolved {
-        let data = self.channel_row(login).and_then(|row| row.data);
+    pub fn seeded(&self, channel: u64) -> Resolved {
+        let data = self.channel_row(channel).and_then(|row| row.data);
         Resolved {
             data: Ok(data.expect("seeded")),
             token: None,
@@ -829,46 +829,27 @@ impl Registry {
     }
 
     /// Builds the channel row when there is none. Followed channels have one.
-    fn ensure_row(&self, login: &str) {
+    fn ensure_row(&self, channel: u64, login: &str) {
         let mut rows = self.channels.borrow_mut();
-        if !rows.iter().any(|row| row.login == login) {
-            rows.push(Channel::new(login));
+        if !rows.iter().any(|row| row.id == channel) {
+            rows.push(Channel::new(channel, login));
         }
     }
 
-    fn channel_row(&self, login: &str) -> Option<Channel> {
+    fn channel_row(&self, channel: u64) -> Option<Channel> {
         self.channels
             .borrow()
             .iter()
-            .find(|row| row.login == login)
+            .find(|row| row.id == channel)
             .cloned()
     }
 
-    fn update_row(&self, login: &str, f: impl FnOnce(&mut Channel)) {
+    fn update_row(&self, channel: u64, f: impl FnOnce(&mut Channel)) {
         if let Some(row) = self
             .channels
             .borrow_mut()
             .iter_mut()
-            .find(|row| row.login == login)
-        {
-            f(row);
-        }
-    }
-
-    fn row_by_id(&self, channel: u64) -> Option<Channel> {
-        self.channels
-            .borrow()
-            .iter()
-            .find(|row| row.id == Some(channel))
-            .cloned()
-    }
-
-    fn update_row_by_id(&self, channel: u64, f: impl FnOnce(&mut Channel)) {
-        if let Some(row) = self
-            .channels
-            .borrow_mut()
-            .iter_mut()
-            .find(|row| row.id == Some(channel))
+            .find(|row| row.id == channel)
         {
             f(row);
         }
@@ -890,11 +871,11 @@ impl Registry {
         self.runtime(key).filter(|runtime| !runtime.ended.get())
     }
 
-    fn runtimes_of(&self, login: &str) -> Vec<Rc<StreamRuntime>> {
+    fn runtimes_of(&self, channel: u64) -> Vec<Rc<StreamRuntime>> {
         self.streams
             .borrow()
             .iter()
-            .filter(|runtime| runtime.data.login == login)
+            .filter(|runtime| runtime.data.id == channel)
             .cloned()
             .collect()
     }
@@ -954,7 +935,7 @@ impl Registry {
     /// without video is still filling up, so it is asked for again.
     fn keep_data(&self, data: &Rc<ChannelData>) {
         if has_video(&data.variants) {
-            self.update_row_by_id(data.id, |row| row.data = Some(Rc::clone(data)));
+            self.update_row(data.id, |row| row.data = Some(Rc::clone(data)));
         }
     }
 
@@ -1213,33 +1194,21 @@ impl Registry {
         }
     }
 
-    /// The user's persisted record preference for a followed channel.
-    fn wanted(&self, login: &str) -> bool {
-        self.channel_row(login).is_some_and(|row| row.record)
-    }
-
     /// Record toggled for a channel. Turning it off keeps a watched pipeline.
-    pub fn set_record(&self, login: &str, record: bool) {
-        self.ensure_row(login);
-        self.update_row(login, |row| row.record = record);
+    pub fn set_record(&self, channel: u64, record: bool) {
+        self.update_row(channel, |row| row.record = record);
         if record {
-            self.update_row(login, |row| row.stopped = None);
-            self.monitor_live(login);
+            self.update_row(channel, |row| row.stopped = None);
+            self.monitor_live(channel);
         } else {
-            self.monitor_clear(login);
+            self.monitor_clear(channel);
         }
     }
 
     /// A live broadcast of a wanted channel: attach recording now, or start the
     /// pipeline when it is not running yet.
-    pub fn monitor_live(&self, login: &str) {
-        if !self.wanted(login) {
-            return;
-        }
-        let Some(row) = self.channel_row(login) else {
-            return;
-        };
-        let Some(channel) = row.id else {
+    pub fn monitor_live(&self, channel: u64) {
+        let Some(row) = self.channel_row(channel).filter(|row| row.record) else {
             return;
         };
         let key = StreamKey::new(channel, None);
@@ -1300,7 +1269,7 @@ impl Registry {
     /// for.
     fn resolve_and_record(&self, request: RecordRequest) {
         let channel = request.key.channel;
-        let Some(row) = self.row_by_id(channel) else {
+        let Some(row) = self.channel_row(channel) else {
             return;
         };
         if !request.once && !row.record {
@@ -1336,7 +1305,7 @@ impl Registry {
         request: RecordRequest,
         resolved: Result<Rc<ChannelData>, ResolveError>,
     ) {
-        let Some(row) = self.row_by_id(request.key.channel) else {
+        let Some(row) = self.channel_row(request.key.channel) else {
             return;
         };
         if !request.once && !row.record {
@@ -1411,7 +1380,7 @@ impl Registry {
             runtime.consumers.borrow_mut().attach();
             return Ok(Some(runtime));
         }
-        let row = self.row_by_id(key.channel).ok_or(RpcError::NotFound)?;
+        let row = self.channel_row(key.channel).ok_or(RpcError::NotFound)?;
         row.data
             .as_ref()
             .map(|data| self.attach_new(key, &row, data))
@@ -1421,7 +1390,7 @@ impl Registry {
     /// Asks Twitch about `channel`, for a lane. `None` when there is no such
     /// channel.
     pub fn resolve_channel(&self, channel: u64) -> Option<impl Future<Output = Resolved> + use<>> {
-        self.row_by_id(channel)
+        self.channel_row(channel)
             .map(|row| self.resolve(channel, &row))
     }
 
@@ -1437,7 +1406,7 @@ impl Registry {
             runtime.consumers.borrow_mut().attach();
             return Ok(runtime);
         }
-        let row = self.row_by_id(key.channel).ok_or(RpcError::NotFound)?;
+        let row = self.channel_row(key.channel).ok_or(RpcError::NotFound)?;
         let data = data.map_err(|error| RpcError::Failed(error.describe(&row.login)))?;
         self.attach_new(key, &row, &data)
     }
@@ -1501,8 +1470,8 @@ impl Registry {
     }
 
     /// Recording was turned off for a channel: stop the disk, keep viewers.
-    pub fn monitor_clear(&self, login: &str) {
-        for runtime in self.runtimes_of(login) {
+    pub fn monitor_clear(&self, channel: u64) {
+        for runtime in self.runtimes_of(channel) {
             self.stop_recording(&runtime);
             // The recording is what a monitor owns; a lane is another consumer
             // and keeps the runtime until it detaches.
@@ -1512,10 +1481,10 @@ impl Registry {
 
     /// Hermes `stream-down`. Recording runtimes stop through the scheduler's
     /// `ENDLIST` so the tail is not cut; watched ones stay for their viewers.
-    pub fn stream_down(&self, login: &str) {
+    pub fn stream_down(&self, channel: u64) {
         // The broadcast is over; its variants and id are stale.
-        self.update_row(login, |row| row.data = None);
-        for runtime in self.runtimes_of(login) {
+        self.update_row(channel, |row| row.data = None);
+        for runtime in self.runtimes_of(channel) {
             self.release_if_unused(&runtime);
         }
     }
@@ -1529,7 +1498,7 @@ impl Registry {
             return;
         };
         let stopped = Some(runtime.data.broadcast_id);
-        self.update_row_by_id(key.channel, |row| row.stopped = stopped);
+        self.update_row(key.channel, |row| row.stopped = stopped);
         self.stop_recording(&runtime);
         if force {
             self.remove_runtime(&runtime);
@@ -1541,7 +1510,7 @@ impl Registry {
     /// A playlist ended. The runtime stays while its recorder copies the end of
     /// the broadcast from the DVR, but the channel can go live again meanwhile.
     fn broadcast_ended(&self, serial: u64, channel: u64, broadcast_id: NonZeroU64) {
-        self.update_row_by_id(channel, |row| {
+        self.update_row(channel, |row| {
             row.ended = Some((broadcast_id, Instant::now()));
             if row
                 .data
@@ -1625,21 +1594,21 @@ impl Registry {
         );
         self.bus
             .publish(Update::PipelineRemove(runtime.key.clone()));
-        self.prune_channel(&runtime.data.login);
+        self.prune_channel(runtime.data.id);
     }
 
     /// The channel's last pipeline is gone. What it was broadcasting may change
     /// from here on without anyone telling the registry, so it is asked again
     /// next time; a channel nobody follows goes altogether.
-    fn prune_channel(&self, login: &str) {
-        if !self.runtimes_of(login).is_empty() {
+    fn prune_channel(&self, channel: u64) {
+        if !self.runtimes_of(channel).is_empty() {
             return;
         }
         self.channels.borrow_mut().retain_mut(|row| {
-            if row.login == login {
+            if row.id == channel {
                 row.data = None;
             }
-            row.followed || row.login != login
+            row.followed || row.id != channel
         });
     }
 
@@ -1906,7 +1875,7 @@ mod tests {
 
         /// The channel is live with `broadcast`, and the registry knows it.
         fn live(&self, broadcast: NonZeroU64) {
-            let record = self.registry.wanted("sunnys");
+            let record = self.registry.channel_row(7).is_some_and(|row| row.record);
             let variants = vec![debug_variant("mock"), debug_portrait_variant("mock")];
             self.registry
                 .seed_channel("sunnys", 7, record, variants, broadcast);
@@ -1917,7 +1886,7 @@ mod tests {
             let resolved = resolved.map(|broadcast| {
                 self.live(broadcast);
                 self.registry
-                    .channel_row("sunnys")
+                    .channel_row(7)
                     .and_then(|row| row.data)
                     .expect("seeded")
             });
@@ -1981,7 +1950,7 @@ mod tests {
         run(async {
             let harness = Harness::new();
             harness.live(OLD);
-            harness.registry.set_record("sunnys", true);
+            harness.registry.set_record(7, true);
             let pending = harness.bus.take_pending();
             assert!(
                 pending.iter().any(|broadcast| matches!(
@@ -2000,9 +1969,7 @@ mod tests {
     fn an_offline_channel_fails_a_one_shot_recording_only() {
         run(async {
             let harness = Harness::new();
-            harness
-                .registry
-                .update_row("sunnys", |row| row.record = true);
+            harness.registry.update_row(7, |row| row.record = true);
             harness.resolved(false, Err(ResolveError::Offline));
             assert_eq!(harness.errors(), Vec::<String>::new());
 
@@ -2025,7 +1992,7 @@ mod tests {
             run(async {
                 let harness = Harness::new();
                 harness.live(OLD);
-                harness.registry.update_row("sunnys", |row| {
+                harness.registry.update_row(7, |row| {
                     let data = row.data.as_mut().and_then(Rc::get_mut).expect("seeded");
                     data.authenticated = authenticated;
                     data.unavailable = vec![Unavailable {
@@ -2038,7 +2005,7 @@ mod tests {
                         reasons: "FR_EXAMPLE".to_owned(),
                     }];
                 });
-                harness.registry.set_record("sunnys", true);
+                harness.registry.set_record(7, true);
                 let logged = harness
                     .bus
                     .take_pending()
@@ -2073,7 +2040,7 @@ mod tests {
             assert!(matches!(registry.attach(&key), Ok(None)), "not resolved");
 
             harness.live(OLD);
-            let (one, two) = (registry.seeded("sunnys"), registry.seeded("sunnys"));
+            let (one, two) = (registry.seeded(7), registry.seeded(7));
             let first = registry.attach_resolved(&key, one).expect("attach");
             let second = registry.attach_resolved(&key, two).expect("attach");
             assert!(Rc::ptr_eq(&first, &second));
@@ -2116,14 +2083,14 @@ mod tests {
             let harness = Harness::new();
             let registry = &harness.registry;
             harness.live(OLD);
-            registry.set_record("sunnys", true);
+            registry.set_record(7, true);
             let key = StreamKey::new(7, None);
             attached(registry, &key);
 
             registry.stop_pipeline(&key, false);
             assert_eq!(registry.views().len(), 1, "the viewer keeps it");
             // A second announcement of the broadcast the user stopped.
-            registry.monitor_live("sunnys");
+            registry.monitor_live(7);
             assert!(!harness.is_recording(OLD), "stopped means stopped");
 
             registry.detach(&key);
@@ -2140,7 +2107,7 @@ mod tests {
             let harness = Harness::new();
             let registry = &harness.registry;
             harness.live(OLD);
-            registry.set_record("sunnys", true);
+            registry.set_record(7, true);
             let old = harness.runtime(OLD).expect("recording");
 
             harness.end(&old);
@@ -2167,6 +2134,35 @@ mod tests {
         });
     }
 
+    /// The row under the old login used to stay and answer for the channel, so
+    /// Twitch was asked about a name that no longer exists. A pipeline that was
+    /// running under it still belongs to the channel.
+    #[test]
+    fn a_renamed_channel_is_recorded_under_its_new_login() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            registry.set_record(7, true);
+            assert!(harness.is_recording(OLD));
+
+            registry.sync_channels(&[siphon_shared::riffle::Channel {
+                id: 7,
+                login: "sunnys2x".to_owned(),
+                record: true,
+                ..Default::default()
+            }]);
+            assert_eq!(registry.channels.borrow().len(), 1, "no row is left behind");
+            let row = registry.channel_row(7).expect("followed");
+            assert_eq!(row.login, "sunnys2x");
+            assert!(row.record);
+            assert!(row.data.is_none(), "resolved under the old login");
+
+            registry.set_record(7, false);
+            assert!(registry.views().is_empty(), "the switch still stops it");
+        });
+    }
+
     /// Off and on again: the stopped recorder is still closing its files, so the
     /// next one waits instead of writing over them.
     #[test]
@@ -2175,12 +2171,12 @@ mod tests {
             let harness = Harness::new();
             let registry = &harness.registry;
             harness.live(OLD);
-            registry.set_record("sunnys", true);
-            registry.set_record("sunnys", false);
+            registry.set_record(7, true);
+            registry.set_record(7, false);
             assert_eq!(registry.views().len(), 0);
 
             harness.live(OLD);
-            registry.set_record("sunnys", true);
+            registry.set_record(7, true);
             assert_eq!(registry.views().len(), 1, "it waits for its turn");
             assert!(!harness.is_recording(OLD));
 
@@ -2203,7 +2199,7 @@ mod tests {
         run(async {
             let harness = Harness::new();
             let registry = &harness.registry;
-            registry.update_row("sunnys", |row| row.record = true);
+            registry.update_row(7, |row| row.record = true);
             let audio = Variant {
                 id: "audio_only".into(),
                 kind: VariantKind::Audio,
@@ -2211,10 +2207,10 @@ mod tests {
             };
             registry.seed_channel("sunnys", 7, true, vec![audio], OLD);
             let data = registry
-                .channel_row("sunnys")
+                .channel_row(7)
                 .and_then(|row| row.data)
                 .expect("seeded");
-            registry.update_row("sunnys", |row| row.data = None);
+            registry.update_row(7, |row| row.data = None);
             let answer = |attempt| Job::Resolved {
                 request: RecordRequest {
                     key: StreamKey::new(7, None),
@@ -2230,7 +2226,7 @@ mod tests {
             assert_eq!(registry.views().len(), 0);
             assert!(
                 registry
-                    .channel_row("sunnys")
+                    .channel_row(7)
                     .is_some_and(|row| row.data.is_none()),
                 "and it is not kept for a viewer either"
             );
@@ -2249,7 +2245,7 @@ mod tests {
             let registry = &harness.registry;
             let known = || {
                 registry
-                    .channel_row("sunnys")
+                    .channel_row(7)
                     .is_some_and(|row| row.data.is_some())
             };
             harness.live(OLD);
@@ -2279,7 +2275,7 @@ mod tests {
             let registry = &harness.registry;
             harness.live(OLD);
             registry.set_dual_format(true);
-            registry.set_record("sunnys", true);
+            registry.set_record(7, true);
             let recording = |registry: &Registry| {
                 registry
                     .views()

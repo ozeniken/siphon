@@ -40,6 +40,8 @@ use sonic_rs::JsonValueTrait as _;
 
 use crate::app::App;
 use crate::app::JobDone;
+use crate::constants::CHAT_JOIN_TIMEOUT;
+use crate::constants::CHAT_JOIN_TIMEOUT_MAX;
 use crate::constants::CHAT_RING_CAP;
 use crate::constants::CHAT_ROOM_LIMIT;
 use crate::constants::CHAT_SNAPSHOT_RECENT;
@@ -171,9 +173,32 @@ impl ChatState {
 pub struct Irc {
     /// `001` arrived, so `JOIN`s may go out.
     welcomed: bool,
-    /// Rooms a `JOIN` has been sent for on this socket, with the login it
-    /// named: a channel removed from the config still has to be parted.
-    joined: HashMap<u64, String>,
+    /// Rooms a `JOIN` has been sent for on this socket.
+    joined: HashMap<u64, Join>,
+}
+
+/// The last `JOIN` sent for a room.
+struct Join {
+    /// The login it named: a channel removed from the config still has to be
+    /// parted.
+    login: String,
+    /// The unanswered ones before it.
+    unanswered: u32,
+    /// When to send another, if the room is still joining by then.
+    retry_at: Instant,
+}
+
+impl Join {
+    fn new(login: String, unanswered: u32, now: Instant) -> Self {
+        let wait = CHAT_JOIN_TIMEOUT
+            .saturating_mul(1 << unanswered.min(10))
+            .min(CHAT_JOIN_TIMEOUT_MAX);
+        Self {
+            login,
+            unanswered,
+            retry_at: now + wait,
+        }
+    }
 }
 
 /// One room's daemon-side state. `ChatMsg` keeps the raw text and Twitch
@@ -652,6 +677,7 @@ impl App {
             // Only a live socket can flush queued sends.
             Some(open) => iter::once(open.check_at())
                 .chain(self.chat.send_gate.next_due())
+                .chain(self.unanswered_joins(open).map(|(_, join)| join.retry_at))
                 .min(),
             None => self.chat.socket.retry_at(),
         });
@@ -709,7 +735,7 @@ impl App {
         if open.take_ping(now) && !self.chat_send_line("PING :siphon").await {
             return;
         }
-        self.chat_sync_joins().await;
+        self.chat_sync_joins(now).await;
         self.chat_flush_sends().await;
     }
 
@@ -726,20 +752,45 @@ impl App {
         false
     }
 
+    /// The `JOIN`s Twitch has not answered yet.
+    fn unanswered_joins<'a>(
+        &'a self,
+        open: &'a Open<Irc>,
+    ) -> impl Iterator<Item = (u64, &'a Join)> {
+        open.state
+            .joined
+            .iter()
+            .map(|(&channel, join)| (channel, join))
+            .filter(|(channel, _)| {
+                self.chat
+                    .rooms
+                    .get(channel)
+                    .is_some_and(|room| room.status == ChatRoomStatus::Joining)
+            })
+    }
+
     /// Sends the `PART`s and `JOIN`s that bring the live socket to the open
-    /// rooms.
-    async fn chat_sync_joins(&mut self) {
+    /// rooms. A room whose `JOIN` went unanswered is parted and joined again:
+    /// Twitch may ignore a second `JOIN` for a room it thinks we are in.
+    async fn chat_sync_joins(&mut self, now: Instant) {
         let Some(open) = self.chat.socket.open() else {
             return;
         };
+        let overdue: BTreeMap<u64, (String, u32)> = self
+            .unanswered_joins(open)
+            .filter(|(_, join)| now >= join.retry_at)
+            .map(|(channel, join)| (channel, (join.login.clone(), join.unanswered + 1)))
+            .collect();
         let parts: BTreeMap<u64, String> = open
             .state
             .joined
             .iter()
-            .filter(|(channel, _)| !self.chat.rooms.contains_key(channel))
-            .map(|(&channel, login)| (channel, login.clone()))
+            .filter(|(channel, _)| {
+                !self.chat.rooms.contains_key(channel) || overdue.contains_key(channel)
+            })
+            .map(|(&channel, join)| (channel, join.login.clone()))
             .collect();
-        let joins: BTreeMap<u64, String> = self
+        let mut joins: BTreeMap<u64, (String, u32)> = self
             .chat
             .rooms
             .iter()
@@ -747,8 +798,14 @@ impl App {
                 !open.state.joined.contains_key(channel)
                     && !matches!(room.status, ChatRoomStatus::Failed(_))
             })
-            .filter_map(|(&channel, _)| Some((channel, self.room_login(channel)?)))
+            .filter_map(|(&channel, _)| Some((channel, (self.room_login(channel)?, 0))))
             .collect();
+        for (channel, (login, unanswered)) in overdue {
+            tracing::info!(target: "chat", "JOIN #{login} unanswered ({unanswered}); joining again");
+            // The channel may have been renamed since.
+            let login = self.room_login(channel).unwrap_or(login);
+            joins.insert(channel, (login, unanswered));
+        }
         for (channel, login) in parts {
             if !self.chat_send_line(&format!("PART #{login}")).await {
                 return;
@@ -757,12 +814,13 @@ impl App {
                 open.state.joined.remove(&channel);
             }
         }
-        for (channel, login) in joins {
+        for (channel, (login, unanswered)) in joins {
             if !self.chat_send_line(&format!("JOIN #{login}")).await {
                 return;
             }
             if let Some(open) = self.chat.socket.open_mut() {
-                open.state.joined.insert(channel, login);
+                let join = Join::new(login, unanswered, now);
+                open.state.joined.insert(channel, join);
             }
         }
     }
@@ -2278,6 +2336,8 @@ impl App {
         if !self.chat.rooms.contains_key(&channel) {
             return;
         }
+        // Only a joined room gets messages, whatever became of the answer.
+        self.mark_joined(channel);
         let id = line.tag("id").unwrap_or_default().to_owned();
         if id.is_empty() {
             return;
@@ -3161,6 +3221,86 @@ mod tests {
         assert!(!gate.due(now));
         assert_eq!(gate.next_due(), Some(due));
         assert!(gate.due(due));
+    }
+
+    #[test]
+    fn unanswered_joins_wait_longer_up_to_the_limit() {
+        let now = Instant::now();
+        let waits: Vec<u64> = [0, 1, 2, 3, 4, 5, u32::MAX]
+            .into_iter()
+            .map(|unanswered| (Join::new(String::new(), unanswered, now).retry_at - now).as_secs())
+            .collect();
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
+    }
+
+    /// The lines the client sent, one per frame. They are all short.
+    #[cfg(not(miri))]
+    async fn sent_lines(server: &mut compio::net::TcpStream) -> Vec<String> {
+        use compio::io::AsyncRead as _;
+
+        let compio::buf::BufResult(read, bytes) = server.read(Vec::with_capacity(4096)).await;
+        let mut bytes = &bytes[..read.expect("read")];
+        let mut lines = Vec::new();
+        while let [_, len, a, b, c, d, rest @ ..] = bytes {
+            let (payload, next) = rest.split_at(usize::from(len & 0x7F));
+            let mask = [a, b, c, d];
+            let line = payload.iter().zip(mask.iter().cycle());
+            lines.push(line.map(|(byte, mask)| char::from(byte ^ **mask)).collect());
+            bytes = next;
+        }
+        lines
+    }
+
+    /// One room stayed on "joining" for good while another on the same socket
+    /// worked.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_room_whose_join_goes_unanswered_is_joined_again() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = crate::app::tests::app();
+            app.config.chat_third_party_emotes = false;
+            for (id, login) in [(1, "nas"), (2, "sunny")] {
+                app.config.channels.push(siphon_shared::riffle::Channel {
+                    login: login.to_owned(),
+                    id,
+                    display_name: None,
+                    record: false,
+                    presence: siphon_shared::riffle::Presence::Found,
+                });
+                app.chat
+                    .rooms
+                    .insert(id, Room::new(ChatRoomStatus::Joining));
+            }
+            app.login_state.access = Some("token".to_owned());
+            app.chat.account_login = Some("me".to_owned());
+            let generation = app.chat.socket.begin(Instant::now()).expect("due");
+            let (socket, mut server) = crate::http::ws::test_loopback().await;
+            app.complete_chat_connect(generation, Some(Box::new(socket)));
+            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
+
+            let now = Instant::now();
+            app.chat_sync_joins(now).await;
+            assert_eq!(sent_lines(&mut server).await, ["JOIN #nas", "JOIN #sunny"]);
+            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas")
+                .await;
+            let due = now + CHAT_JOIN_TIMEOUT;
+            assert_eq!(app.chat_deadline(), Some(due), "the loop wakes for it");
+
+            app.chat_sync_joins(due).await;
+            assert_eq!(
+                sent_lines(&mut server).await,
+                ["PART #sunny", "JOIN #sunny"]
+            );
+            assert_eq!(
+                app.chat.socket.open().expect("open").state.joined[&2].retry_at,
+                due + CHAT_JOIN_TIMEOUT * 2
+            );
+
+            app.handle_chat_text("@id=m1;user-id=7 :a!a@a.tmi.twitch.tv PRIVMSG #sunny :hi")
+                .await;
+            assert_eq!(app.chat.rooms[&2].status, ChatRoomStatus::Joined);
+            assert!(app.chat_deadline().expect("quiet check") > due + CHAT_JOIN_TIMEOUT * 2);
+        });
     }
 
     #[test]
