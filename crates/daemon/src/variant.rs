@@ -571,12 +571,8 @@ pub fn mock_dvr_url(variant: &Variant) -> Option<String> {
     if !variant.url.starts_with(base) || std::env::var_os("NO_DVR").is_some() {
         return None;
     }
-    let file = if variant.kind == VariantKind::Portrait {
-        "portrait-dvr.m3u8"
-    } else {
-        "index-dvr.m3u8"
-    };
-    Some(format!("{base}/{file}"))
+    let playlist = variant.url.strip_suffix(".m3u8")?;
+    Some(format!("{playlist}-dvr.m3u8"))
 }
 
 #[cfg(not(debug_assertions))]
