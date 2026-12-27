@@ -5,7 +5,6 @@
 //! BTTV only announces channel emote changes; the docs say the events miss
 //! some edits, so a channel event triggers a refetch of that channel's set.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -16,7 +15,7 @@ use sonic_rs::Value;
 use sonic_rs::json;
 
 use super::emote;
-use super::emote::EmoteDef;
+use super::emote::EmoteMap;
 use super::link::Link;
 
 pub const SOCKET_URL: &str = "wss://sockets.betterttv.net/ws";
@@ -38,7 +37,7 @@ pub enum Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserLookup {
     pub twitch_id: u64,
-    pub emotes: HashMap<String, EmoteDef>,
+    pub emotes: EmoteMap,
 }
 
 /// Parses one JSON text frame from the BTTV socket.
@@ -199,8 +198,8 @@ mod tests {
         let UserLookup { twitch_id, emotes } = *lookup;
         assert_eq!(twitch_id, 38_974_721);
         assert_eq!(
-            emotes["COPIUM"].url,
-            "https://cdn.betterttv.net/emote/61f013ba06fd6a9f5be219f3/2x.webp"
+            emotes["COPIUM"].image,
+            "https://cdn.betterttv.net/emote/61f013ba06fd6a9f5be219f3/2x.webp".into()
         );
         assert_eq!(
             parse_frame(r#"{"name":"lookup_user","data":{"providerId":"1","channel":"twitch:2"}}"#)

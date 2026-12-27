@@ -7,6 +7,7 @@
 //! personal emote sets).
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -39,7 +40,7 @@ pub enum EventSub {
     Entitlements(u64),
     /// `emote_set.update` by object id: a channel's active 7TV set or a
     /// personal emote set.
-    Set(String),
+    Set(Rc<str>),
 }
 
 impl EventSub {
@@ -53,7 +54,7 @@ impl EventSub {
                     "id": channel.to_string(),
                 }),
             ),
-            Self::Set(set_id) => ("emote_set.update", json!({ "object_id": set_id })),
+            Self::Set(set_id) => ("emote_set.update", json!({ "object_id": &**set_id })),
         }
     }
 
@@ -324,7 +325,7 @@ mod tests {
         assert_eq!(frame["d"]["condition"]["platform"].as_str(), Some("TWITCH"));
         assert_eq!(frame["d"]["condition"]["id"].as_str(), Some("936171791"));
 
-        let set = EventSub::Set("01SET".to_owned());
+        let set = EventSub::Set("01SET".into());
         let frame: Value = sonic_rs::from_str(&set.unsubscribe_frame()).expect("json");
         assert_eq!(frame["op"].as_u64(), Some(36));
         assert_eq!(frame["d"]["type"].as_str(), Some("emote_set.update"));

@@ -468,6 +468,9 @@ Images go through a picture cache mirroring avatars: daemon downloads once
 into `emotes/img/` named by xxh3-128 of the bytes (URL marker beside it),
 protocol carries the `u128` id, UI fetches with `Request::GetEmoteImage`
 (cap 960 KiB, `Response::EmoteImage`) and caches locally like avatars.
+Inside the daemon a picture is an `ImageKey` (`chat/image.rs`): a Twitch emote
+by its id, a Twitch badge by the UUID in its URL (badges have no numeric id),
+anything else by its URL.
 Extract the shared cache core from `avatar.rs` into `picture.rs` rather
 than copying it. The daemon asks for each provider's animated rendition; one
 over the cap falls back to the first-frame rendition (`emote::still_url`).
