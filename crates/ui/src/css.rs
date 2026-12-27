@@ -2308,13 +2308,13 @@ pub const SHEET: &str = css!(
 .pb-open.open {
     background-color: var(--raised);
 }
-.pb-bits,
-.rewards-bits {
+.pb-bits {
     color: oklch(0.78 0.13 300);
     font-size: 13px;
 }
 .rewards {
-    flex: none;
+    flex: 0 1 auto;
+    min-height: 120px;
     max-height: 60%;
     display: flex;
     flex-direction: column;
@@ -2340,6 +2340,10 @@ pub const SHEET: &str = css!(
     flex: 1 1 auto;
     min-height: 0;
     max-height: 340px;
+}
+.rewards-scroll .zui-scroll-area__viewport,
+.reward-emotes .zui-scroll-area__viewport {
+    overflow-x: hidden;
     overflow-y: auto;
 }
 .rewards-empty {
@@ -2395,7 +2399,7 @@ pub const SHEET: &str = css!(
 .reward-name {
     display: block;
     width: 100%;
-    max-height: 32px;
+    max-height: 48px;
     overflow: hidden;
     font-size: 12px;
     line-height: 16px;
@@ -2436,8 +2440,7 @@ pub const SHEET: &str = css!(
 }
 .reward-emotes {
     max-height: 170px;
-    min-height: 0;
-    overflow-y: auto;
+    min-height: 40px;
 }
 .reward-emote-grid,
 .reward-modifiers {

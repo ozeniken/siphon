@@ -164,7 +164,6 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
     let ui = view.wall.rewards;
     let channels = state.channels;
     let all = state.rewards;
-    let bits = state.bits;
     let now = view.now;
     let active = room.active;
     let intents = Rc::clone(&view.intents);
@@ -229,9 +228,6 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
                 }
                 text(class = "rewards-title") {"Rewards"}
                 spacer()
-                if move || bits.get().is_some() {
-                    text(class = "rewards-bits") {{move || format!("◆ {} Bits", format_balance(bits.get().unwrap_or_default()))}}
-                }
                 control(
                     class = "card-btn",
                     tabindex = Focus::Sequential,

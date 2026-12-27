@@ -789,7 +789,12 @@ const MOCK_BITS = 1250;
 /** What a channel offers for its points, in the shape of Twitch's answer: a
  * reward of every kind, and one in every state that stops a redemption. */
 function mockRewards(channelId: string) {
-  const automatic = (type: string, defaultCost: number, defaultBackgroundColor: string) => ({
+  const image = (name: string) => ({
+    url: `https://static-cdn.jtvnw.net/${name}-1.png`,
+    url2x: `https://static-cdn.jtvnw.net/${name}-2.png`,
+    url4x: `https://static-cdn.jtvnw.net/${name}-4.png`,
+  });
+  const automatic = (type: string, defaultCost: number, defaultBackgroundColor: string, picture: string) => ({
     id: `${channelId}:${type}`,
     type,
     cost: null,
@@ -797,7 +802,7 @@ function mockRewards(channelId: string) {
     backgroundColor: null,
     defaultBackgroundColor,
     image: null,
-    defaultImage: null,
+    defaultImage: image(`automatic-reward-images/${picture}`),
     isEnabled: true,
     isHiddenForSubs: false,
     isInStock: true,
@@ -811,7 +816,7 @@ function mockRewards(channelId: string) {
     prompt: null,
     backgroundColor: ["#00C7AC", "#FA1ED2", "#1E69FF", "#BD0078", "#FF6905"][index % 5],
     image: null,
-    defaultImage: null,
+    defaultImage: image("custom-reward-images/default"),
     isEnabled: true,
     isPaused: false,
     isInStock: true,
@@ -834,12 +839,12 @@ function mockRewards(channelId: string) {
   return {
     isEnabled: true,
     automaticRewards: [
-      automatic("SEND_HIGHLIGHTED_MESSAGE", 20, "#FF6905"),
-      automatic("SINGLE_MESSAGE_BYPASS_SUB_MODE", 30, "#9146FF"),
-      automatic("RANDOM_SUB_EMOTE_UNLOCK", 40, "#8205B4"),
-      automatic("CHOSEN_SUB_EMOTE_UNLOCK", 60, "#00C8AF"),
-      automatic("CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK", 70, "#00FA05"),
-      { ...automatic("SEND_GIGANTIFIED_EMOTE", 0, "#69B6FF"), pricingType: "BITS" },
+      automatic("SEND_HIGHLIGHTED_MESSAGE", 20, "#FF6905", "highlight"),
+      automatic("SINGLE_MESSAGE_BYPASS_SUB_MODE", 30, "#9146FF", "comments"),
+      automatic("RANDOM_SUB_EMOTE_UNLOCK", 40, "#8205B4", "random-emote"),
+      automatic("CHOSEN_SUB_EMOTE_UNLOCK", 60, "#00C8AF", "choose-emote"),
+      automatic("CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK", 70, "#00FA05", "modify-emote"),
+      { ...automatic("SEND_GIGANTIFIED_EMOTE", 0, "#69B6FF", "emote_add"), pricingType: "BITS" },
     ],
     customRewards: [
       custom(1, "Hydrate!", 25, { prompt: "Makes me take a sip of water." }),
