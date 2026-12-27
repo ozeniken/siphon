@@ -6,6 +6,7 @@
 //! the shape and the frame codec.
 
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 
 use serde::Deserialize;
@@ -15,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 31; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 32; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -996,6 +997,14 @@ pub enum ChatKind {
     },
     /// A message the chatter paid channel points to have stand out.
     Highlighted,
+    /// A message the chatter paid to have its last emote drawn large.
+    GiantEmote,
+    /// Emotes the channel added or removed. The row's text is their codes, and
+    /// it has no sender.
+    EmoteChange {
+        provider: EmoteProvider,
+        added: bool,
+    },
     /// A channel-points reward someone redeemed, from Hermes. One that takes
     /// a message is followed by that message over IRC.
     Redemption { reward: String, cost: u64 },
@@ -1091,6 +1100,14 @@ pub struct ReplyRef {
     pub body: String,
 }
 
+impl ReplyRef {
+    /// The first message of the thread this answers in.
+    #[must_use]
+    pub fn root(&self) -> &str {
+        self.thread_root_id.as_deref().unwrap_or(&self.parent_id)
+    }
+}
+
 /// Where a shared-chat message came from: the other room it was sent in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSource {
@@ -1119,6 +1136,9 @@ pub struct ChatMessageView {
     /// placeholder, never silently vanished.
     pub deleted: bool,
     pub source: Option<SharedSource>,
+    /// It names the signed-in account, or answers it, or is new in a thread
+    /// that is followed.
+    pub mention: bool,
 }
 
 /// The channel's pinned message, from the Hermes pin topic (seeded by the
@@ -1247,14 +1267,72 @@ pub enum OwnBan {
     Banned,
 }
 
+/// Who a room's followers-only mode keeps out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowersOnly {
+    #[default]
+    Off,
+    /// Any follower may chat.
+    Any,
+    /// Only who has followed for this long.
+    Minutes(NonZeroU32),
+}
+
 /// A room's `ROOMSTATE` modes, as the composer hints read them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomModes {
     pub slow_seconds: Option<u32>,
     pub emote_only: bool,
-    pub followers_only: Option<u32>,
+    pub followers_only: FollowersOnly,
     pub subs_only: bool,
     pub r9k: bool,
+}
+
+/// Where an emote comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteProvider {
+    SevenTv,
+    Bttv,
+    Ffz,
+}
+
+impl EmoteProvider {
+    /// In rising priority, for a code more than one has.
+    pub const ALL: [Self; 3] = [Self::SevenTv, Self::Bttv, Self::Ffz];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SevenTv => "7TV",
+            Self::Bttv => "BTTV",
+            Self::Ffz => "FFZ",
+        }
+    }
+}
+
+/// Who an emote group belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteScope {
+    /// The signed-in account, which can use it in every chat.
+    Own,
+    Channel,
+    Global,
+}
+
+/// One emote somebody can type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedEmote {
+    pub code: String,
+    /// Fetched like any emote's picture; `None` until the daemon has it.
+    pub image: Option<u128>,
+}
+
+/// Emotes that belong together, by code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteGroup {
+    pub provider: EmoteProvider,
+    pub scope: EmoteScope,
+    pub emotes: Vec<ListedEmote>,
 }
 
 /// One joined (or joining, or unavailable) chat room.
@@ -1264,8 +1342,6 @@ pub enum ChatRoomStatus {
     Joined,
     /// The room could not be joined; the string is the reason.
     Failed(String),
-    /// Chat is signed out, so no room is joined.
-    SignedOut,
 }
 
 /// One chat room as a snapshot carries it: status, modes, the pin/prediction/
@@ -1284,6 +1360,8 @@ pub struct ChatRoomView {
     pub own_ban: Option<OwnBan>,
     /// The other channels in this room's shared chat, by name.
     pub shared_with: Vec<String>,
+    /// The first messages of the threads followed here.
+    pub followed: Vec<String>,
     /// The channel's own points icon, fetched like an emote's picture.
     pub points_icon: Option<u128>,
     pub pinned: Option<PinnedChatView>,
@@ -1453,7 +1531,13 @@ pub enum Update {
         own_vip: bool,
         own_ban: Option<OwnBan>,
         shared_with: Vec<String>,
+        followed: Vec<String>,
         points_icon: Option<u128>,
+    },
+    /// A room's emotes changed, or more of their pictures arrived: what
+    /// [`Request::GetChatEmotes`] answered is out of date.
+    ChatEmotesChanged {
+        channel: u64,
     },
     /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
     /// Append-only, like a log line.
@@ -1625,6 +1709,18 @@ pub enum Request {
     SetWatchpointsActive(bool),
     /// Claim finished drops without being asked (see [`Config::claim_drops`]).
     SetClaimDrops(bool),
+    /// The third-party emotes that can be typed in a room, for
+    /// [`Response::ChatEmotes`].
+    GetChatEmotes {
+        channel: u64,
+    },
+    /// Count new replies in a thread as mentions, or stop. `root` is the
+    /// thread's first message. Answering in a thread follows it too.
+    ChatFollowThread {
+        channel: u64,
+        root: String,
+        follow: bool,
+    },
     /// Fetch one emote's bytes by content id (see
     /// [`ChatSegment::Emote`]); at most [`MAX_EMOTE_IMAGE`].
     GetEmoteImage {
@@ -1650,6 +1746,7 @@ pub enum Response {
     /// The image bytes for a [`Request::GetEmoteImage`], at most
     /// [`MAX_EMOTE_IMAGE`].
     EmoteImage(Vec<u8>),
+    ChatEmotes(Vec<EmoteGroup>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
     Preview(Vec<u8>),
 }
@@ -1871,7 +1968,7 @@ mod tests {
             room_state: RoomModes {
                 slow_seconds: Some(30),
                 emote_only: true,
-                followers_only: None,
+                followers_only: FollowersOnly::Any,
                 subs_only: false,
                 r9k: false,
             },

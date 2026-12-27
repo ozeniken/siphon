@@ -194,7 +194,7 @@ impl App {
         match answer {
             SetAnswer::Stored(set) | SetAnswer::Fetched(set) => {
                 tracing::info!(target: "chat", "emote set {key:?}: {} emotes", set.emotes.len());
-                self.adopt_set(&key, set);
+                self.adopt_set(&key, set, !stored);
             }
             SetAnswer::Failed => {
                 tracing::info!(target: "chat", "emote set {key:?} unavailable, trying again later");
@@ -216,7 +216,8 @@ impl App {
             }
     }
 
-    fn adopt_set(&mut self, key: &SetKey, set: EmoteSet) {
+    fn adopt_set(&mut self, key: &SetKey, set: EmoteSet, fetched: bool) {
+        self.preload(&set.emotes);
         match key {
             SetKey::Global(provider) => {
                 if *provider == Provider::Ffz {
@@ -233,9 +234,13 @@ impl App {
                         self.note_ffz_supporter(owner, &login);
                     }
                 }
-                self.chat.globals.sets.replace(*provider, set.emotes);
+                self.chat
+                    .globals
+                    .sets
+                    .replace(*provider, set.emotes, fetched);
                 for channel in self.room_ids() {
                     self.republish_room_messages(channel, None);
+                    self.publish_emotes_changed(channel);
                 }
             }
             SetKey::Room(channel, provider) => {
@@ -245,12 +250,19 @@ impl App {
                 if *provider == Provider::SevenTv {
                     room.emotes.seven_tv_set_id = set.seven_tv_id;
                 }
-                room.emotes.sets.replace(*provider, set.emotes);
+                let change = room.emotes.sets.replace(*provider, set.emotes, fetched);
                 self.republish_room_messages(*channel, None);
+                self.publish_emotes_changed(*channel);
+                self.tell_emote_change(*channel, *provider, &change);
             }
             SetKey::Personal(id) => {
                 for owner in self.chat.personal.set_loaded(id, set.emotes) {
                     self.republish_owner_messages(owner);
+                    if owner == self.chat.account_id {
+                        for channel in self.room_ids() {
+                            self.publish_emotes_changed(channel);
+                        }
+                    }
                 }
             }
         }

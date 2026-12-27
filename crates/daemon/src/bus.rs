@@ -163,6 +163,7 @@ enum Key {
     ChatRaid(u64),
     ChatHypeTrain(u64),
     ChatRoom(u64),
+    ChatEmotes(u64),
     Bits,
     Rewards(u64),
 }
@@ -190,6 +191,7 @@ impl Key {
             Update::ChatRaid { channel, .. } => Some(Self::ChatRaid(*channel)),
             Update::ChatHypeTrain { channel, .. } => Some(Self::ChatHypeTrain(*channel)),
             Update::ChatRoomState { channel, .. } => Some(Self::ChatRoom(*channel)),
+            Update::ChatEmotesChanged { channel } => Some(Self::ChatEmotes(*channel)),
             Update::Bits(_) => Some(Self::Bits),
             Update::Rewards { channel, .. } => Some(Self::Rewards(*channel)),
             // The event log and stream events are append-only; coalescing would lose
@@ -312,6 +314,7 @@ mod tests {
             first_msg: false,
             deleted: false,
             source: None,
+            mention: false,
         };
         let bus = Bus::new();
         bus.publish(Update::ChatMessage(Box::new(message("a", "1"))));
@@ -341,6 +344,7 @@ mod tests {
             own_vip: false,
             own_ban: None,
             shared_with: Vec::new(),
+            followed: Vec::new(),
             points_icon: None,
         });
         bus.publish(Update::ChatNotice {

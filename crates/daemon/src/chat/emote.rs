@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::EmotePicture;
+pub use siphon_shared::riffle::EmoteProvider as Provider;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
@@ -37,18 +38,6 @@ use crate::chat::sets::SetKey;
 use crate::chat::twitch_art::TwitchArt;
 use crate::http::Client;
 
-/// A third-party emote provider, in rising priority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Provider {
-    SevenTv,
-    Bttv,
-    Ffz,
-}
-
-impl Provider {
-    pub const ALL: [Self; 3] = [Self::SevenTv, Self::Bttv, Self::Ffz];
-}
-
 /// Emotes by code. The merged maps hold the same emotes again, so copying an
 /// entry copies no text.
 pub type EmoteMap = HashMap<Rc<str>, EmoteDef>;
@@ -57,17 +46,55 @@ pub type EmoteMap = HashMap<Rc<str>, EmoteDef>;
 #[derive(Debug, Default)]
 pub struct ProviderSets {
     sets: [EmoteMap; Provider::ALL.len()],
+    /// Which of them the provider answered itself, rather than the disk.
+    fetched: [bool; Provider::ALL.len()],
     /// The sets merged, so that a token costs one lookup.
     merged: EmoteMap,
 }
 
 impl ProviderSets {
-    pub fn replace(&mut self, provider: Provider, emotes: EmoteMap) {
-        self.sets[provider as usize] = emotes;
+    pub fn of(&self, provider: Provider) -> &EmoteMap {
+        &self.sets[provider as usize]
+    }
+
+    /// Takes a provider's new set. Returns what the provider changed since it
+    /// last answered: a copy from the disk may be days old.
+    pub fn replace(&mut self, provider: Provider, emotes: EmoteMap, fetched: bool) -> SetChange {
+        let slot = provider as usize;
+        let known = std::mem::replace(&mut self.fetched[slot], fetched) && fetched;
+        let old = std::mem::replace(&mut self.sets[slot], emotes);
+        let change = if known {
+            SetChange::between(&old, &self.sets[slot])
+        } else {
+            SetChange::default()
+        };
         self.merged = HashMap::with_capacity(self.sets.iter().map(HashMap::len).sum());
         for set in &self.sets {
             self.merged
                 .extend(set.iter().map(|(code, def)| (code.clone(), def.clone())));
+        }
+        change
+    }
+}
+
+/// The codes a provider added to a set and took out of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SetChange {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl SetChange {
+    fn between(old: &EmoteMap, new: &EmoteMap) -> Self {
+        let missing = |from: &EmoteMap, other: &EmoteMap| {
+            let codes = from.keys().filter(|code| !other.contains_key(*code));
+            let mut codes: Vec<String> = codes.map(ToString::to_string).collect();
+            codes.sort_unstable();
+            codes
+        };
+        Self {
+            added: missing(new, old),
+            removed: missing(old, new),
         }
     }
 }
@@ -314,6 +341,18 @@ impl PersonalEmotes {
             self.merged.remove(&owner);
         } else {
             self.merged.insert(owner, merged);
+        }
+    }
+
+    /// The signed-in account's own sets from one provider.
+    pub fn own_from(&self, provider: Provider) -> Vec<&EmoteMap> {
+        match provider {
+            Provider::SevenTv => {
+                let ids = self.by_owner.get(&self.own).into_iter().flatten();
+                ids.filter_map(|id| self.sets.get(id)).collect()
+            }
+            Provider::Bttv => self.bttv_personal.get(&self.own).into_iter().collect(),
+            Provider::Ffz => self.ffz_personal.get(&self.own).into_iter().collect(),
         }
     }
 
@@ -1357,7 +1396,7 @@ mod tests {
         }
         let mut sets = ProviderSets::default();
         for (provider, emotes) in by_provider {
-            sets.replace(provider, emotes);
+            sets.replace(provider, emotes, false);
         }
         sets
     }
@@ -1398,7 +1437,7 @@ mod tests {
             (Provider::SevenTv, "7tv-channel"),
         ] {
             assert_eq!(url(&room, &global, None).as_deref(), Some(expected));
-            room.sets.replace(provider, HashMap::new());
+            room.sets.replace(provider, HashMap::new(), false);
         }
         for (provider, expected) in [
             (Provider::Ffz, "ffz-global"),
@@ -1406,9 +1445,28 @@ mod tests {
             (Provider::SevenTv, "7tv-global"),
         ] {
             assert_eq!(url(&room, &global, None).as_deref(), Some(expected));
-            global.sets.replace(provider, HashMap::new());
+            global.sets.replace(provider, HashMap::new(), false);
         }
         assert_eq!(url(&room, &global, None), None);
+    }
+
+    #[test]
+    fn a_set_change_counts_from_the_providers_last_answer() {
+        let set = |codes: &[&str]| -> EmoteMap {
+            codes.iter().map(|code| def(code, "picture")).collect()
+        };
+        let mut sets = ProviderSets::default();
+        let nothing = SetChange::default();
+        let provider = Provider::SevenTv;
+        assert_eq!(sets.replace(provider, set(&["old"]), false), nothing);
+        assert_eq!(sets.replace(provider, set(&["A", "B"]), true), nothing);
+        assert_eq!(
+            sets.replace(provider, set(&["B", "D", "C"]), true),
+            SetChange {
+                added: vec!["C".to_owned(), "D".to_owned()],
+                removed: vec!["A".to_owned()],
+            }
+        );
     }
 
     #[test]
