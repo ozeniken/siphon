@@ -1,13 +1,22 @@
 //! The Settings page: a list of sections on the left, one section on the
 //! right.
 //!
+//! Some settings belong to the daemon and hold for every window that uses it,
+//! the rest only to this window's computer. A [`Place`] tag says which. A change
+//! to a daemon setting is shown at once, and the daemon's answer then says the
+//! same.
+//!
 //! Rows marked "Planned" show where a setting will go. They have no control,
 //! because nothing reads a value for them yet.
 
 use std::rc::Rc;
 
+use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::Config;
+use siphon_shared::riffle::Keep;
 use siphon_shared::riffle::LoginPhase;
+use siphon_shared::riffle::RecordingRules;
 use siphon_shared::riffle::Request;
 use siphon_shared::settings::ChannelPrefs;
 use siphon_shared::settings::ClientSettings;
@@ -28,7 +37,7 @@ use super::click;
 use super::enter;
 use super::matches_filter;
 use super::on_enter;
-use super::priorities::Priorities;
+use super::priorities::Earning;
 use super::priorities::PrioritiesPageProps;
 use super::priorities::standing;
 use super::send;
@@ -71,9 +80,61 @@ impl Page {
         }
     }
 
+    /// Who keeps the settings of this section, when one place keeps them all.
+    const fn place(self) -> Option<Place> {
+        match self {
+            Self::Notifications | Self::Video => Some(Place::ThisPc),
+            Self::Priorities
+            | Self::Channels
+            | Self::Recording
+            | Self::Chat
+            | Self::Connections => None,
+        }
+    }
+
     /// Whether a gap separates this section from the one above it.
     const fn starts_group(self) -> bool {
         matches!(self, Self::Recording | Self::Connections)
+    }
+}
+
+/// Who keeps a setting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    Daemon,
+    ThisPc,
+}
+
+impl Place {
+    const ALL: [Self; 2] = [Self::Daemon, Self::ThisPc];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Daemon => "Daemon",
+            Self::ThisPc => "This PC",
+        }
+    }
+
+    const fn meaning(self) -> &'static str {
+        match self {
+            Self::Daemon => "Saved by the daemon, for every window that connects to it.",
+            Self::ThisPc => "Saved here, only for this window.",
+        }
+    }
+
+    pub(super) fn tag(self) -> impl IntoView {
+        view! { text(class = "tag tag-place") {{self.label()}} }
+    }
+}
+
+/// A heading over settings that share a place.
+#[component]
+fn Subhead(name: &'static str, place: Place) -> impl IntoView {
+    view! {
+        row(class = "settings-subhead") {
+            text {{name}}
+            {place.tag()}
+        }
     }
 }
 
@@ -83,7 +144,8 @@ pub(super) struct SettingsView {
     page: RwSignal<Page, LocalStorage>,
     channel: RwSignal<Option<u64>, LocalStorage>,
     filter: RwSignal<String, LocalStorage>,
-    pub(super) priorities: Priorities,
+    /// The priority list a window too narrow for both shows.
+    pub(super) earning: RwSignal<Earning, LocalStorage>,
 }
 
 impl SettingsView {
@@ -92,7 +154,7 @@ impl SettingsView {
             page: RwSignal::new_local(Page::Priorities),
             channel: RwSignal::new_local(None),
             filter: RwSignal::new_local(String::new()),
-            priorities: Priorities::new(),
+            earning: RwSignal::new_local(Earning::Streaks),
         }
     }
 
@@ -121,6 +183,13 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
                         on:click = move |_| page.set(item)
                     ) {{item.label()}}
                 }
+                spacer()
+                for place in move || Place::ALL.to_vec(), key = |place: &Place| place.label() {
+                    column(class = "place-key") {
+                        {place.tag()}
+                        text(class = "s-sub") {{place.meaning()}}
+                    }
+                }
             }
             for item in move || [page.get()], key = |item: &Page| item.label() {
                 SettingsSection(page = item, state = state.clone(), view = view.clone())
@@ -138,16 +207,19 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
         _ => AnyView::new(view! {
             ScrollArea(class = "scrollable settings-page") {
                 column(class = "settings-body") {
-                    text(class = "settings-title") {{page.label()}}
+                    row(class = "settings-title-line") {
+                        text(class = "settings-title") {{page.label()}}
+                        {page.place().map_or_else(|| AnyView::new(()), |place| AnyView::new(place.tag()))}
+                    }
                     {match page {
                         Page::Recording => AnyView::new(view! { RecordingSettings(state = state, view = view) }),
                         Page::Notifications => AnyView::new(view! { NotificationSettings(state = state, view = view) }),
                         Page::Video => AnyView::new(video_settings(state.settings)),
                         Page::Chat => AnyView::new(view! { ChatSettings(state = state, view = view) }),
                         _ => AnyView::new(view! {
-                            text(class = "settings-subhead") {"Twitch account"}
+                            Subhead(name = "Twitch account", place = Place::Daemon)
                             AccountSettings(state = state.clone(), view = view.clone())
-                            text(class = "settings-subhead") {"Remote daemon"}
+                            Subhead(name = "Remote daemon", place = Place::ThisPc)
                             RemoteDaemon(
                                 intents = Rc::clone(&view.intents),
                                 phase = state.pair,
@@ -166,19 +238,118 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
 }
 
 /// How one channel differs from a channel that was just added.
-fn changes(record: bool, prefs: ChannelPrefs) -> Vec<&'static str> {
+fn changes(record: bool, rules: &ChannelRules, prefs: ChannelPrefs) -> Vec<&'static str> {
     let default = ChannelPrefs::default();
     [
         (record, "Recorded"),
+        (rules.quality.is_some(), "Own quality"),
+        (rules.vertical_copy == Some(true), "Vertical copy on"),
+        (rules.vertical_copy == Some(false), "Vertical copy off"),
+        (rules.keep.is_some(), "Own keep time"),
+        (rules.folder.is_some(), "Own folder"),
         (prefs.notify_live != default.notify_live, "Live alert off"),
         (
             prefs.notify_titles != default.notify_titles,
             "Title alert off",
         ),
+        (prefs.sound != default.sound, "Silent"),
+        (!rules.claim_chests, "Chests off"),
     ]
     .into_iter()
     .filter_map(|(changed, label)| changed.then_some(label))
     .collect()
+}
+
+/// The daemon's rules for one channel.
+pub(super) fn channel_rules(config: &Config, id: u64) -> ChannelRules {
+    config
+        .channels
+        .iter()
+        .find(|channel| channel.id == id)
+        .map_or_else(ChannelRules::default, |channel| channel.rules.clone())
+}
+
+/// Changes one channel's rules here and in the daemon.
+fn set_rules(
+    config: RwSignal<Config, LocalStorage>,
+    intents: &IntentSender,
+    id: u64,
+    change: impl FnOnce(&mut ChannelRules),
+) {
+    let mut rules = config.with_untracked(|config| channel_rules(config, id));
+    change(&mut rules);
+    config.update(|config| {
+        if let Some(channel) = config.channels.iter_mut().find(|channel| channel.id == id) {
+            channel.rules.clone_from(&rules);
+        }
+    });
+    intents.send(Request::SetChannelRules { channel: id, rules });
+}
+
+/// Changes the recording rules for all channels here and in the daemon.
+fn set_recording(
+    config: RwSignal<Config, LocalStorage>,
+    intents: &IntentSender,
+    change: impl FnOnce(&mut RecordingRules),
+) {
+    config.update(|config| change(&mut config.recording));
+    intents.send(Request::SetRecordingRules(
+        config.with_untracked(|config| config.recording),
+    ));
+}
+
+/// What a channel's select calls following the setting for all channels.
+fn default_label(value: &str) -> String {
+    format!("Default ({value})")
+}
+
+fn quality_labels() -> Vec<String> {
+    PreferredQuality::OPTIONS
+        .iter()
+        .map(|(_, label)| (*label).to_owned())
+        .collect()
+}
+
+fn keep_labels() -> Vec<String> {
+    Keep::ALL
+        .iter()
+        .map(|keep| keep.label().to_owned())
+        .collect()
+}
+
+fn keep_from_label(label: &str) -> Option<Keep> {
+    Keep::ALL.into_iter().find(|keep| keep.label() == label)
+}
+
+/// The amounts of free space the recording page offers, in GB. `0` never stops.
+const FREE_SPACE: [u32; 7] = [0, 10, 25, 50, 100, 250, 500];
+
+/// The mute times after a stream the notifications page offers, in seconds.
+const MUTE_TIMES: [u64; 5] = [0, 300, 600, 1800, 3600];
+
+fn free_space_label(gb: u32) -> String {
+    match gb {
+        0 => "Off".to_owned(),
+        gb => format!("{gb} GB"),
+    }
+}
+
+fn mute_label(secs: u64) -> String {
+    match secs {
+        0 => "Off".to_owned(),
+        3600 => "1 hour".to_owned(),
+        secs if secs % 60 == 0 => format!("{} minutes", secs / 60),
+        secs => format!("{secs} seconds"),
+    }
+}
+
+/// `offered`, with `current` in its place where the file holds another number.
+fn with_current<T: Copy + Ord>(offered: &[T], current: T) -> Vec<T> {
+    let mut all = offered.to_vec();
+    if let Err(at) = all.binary_search(&current) {
+        all.insert(at, current);
+    }
+    all
 }
 
 #[component]
@@ -250,9 +421,11 @@ fn ChannelPick(
 ) -> impl IntoView {
     let id = channel.with_untracked(|c| c.id);
     let settings = state.settings;
+    let config = state.config;
     let sub = Signal::derive_local(move || {
         let prefs = settings.with(|settings| settings.channel(id));
-        changes(channel.with(|c| c.record), prefs).join(" · ")
+        let rules = config.with(|config| channel_rules(config, id));
+        changes(channel.with(|c| c.record), &rules, prefs).join(" · ")
     });
     let on = Signal::derive_local(move || {
         shown
@@ -288,7 +461,7 @@ fn ChannelSettings(
     let config = state.config;
     let settings = state.settings;
     let page = view.settings.page;
-    let priorities = view.settings.priorities;
+    let rules = Signal::derive_local(move || config.with(|config| channel_rules(config, id)));
     let prefs = Signal::derive_local(move || settings.with(|settings| settings.channel(id)));
     let recorded = Signal::derive_local(move || channel.with(|c| c.record));
     let record = Binding::controlled(recorded, {
@@ -309,7 +482,117 @@ fn ChannelSettings(
             let state = state.clone();
             move |on: bool| state.set_channel_prefs(id, |prefs| prefs.notify_titles = on)
         });
-    let unchanged = Signal::derive_local(move || changes(recorded.get(), prefs.get()).is_empty());
+    let sound = Binding::controlled(Signal::derive_local(move || prefs.get().sound), {
+        let state = state.clone();
+        move |on: bool| state.set_channel_prefs(id, |prefs| prefs.sound = on)
+    });
+    let quality_default = Signal::derive_local(move || {
+        default_label(config.with(|config| config.recording.quality.label()))
+    });
+    let quality = Binding::controlled(
+        Signal::derive_local(move || {
+            rules.get().quality.map_or_else(
+                || quality_default.get(),
+                |quality| quality.label().to_owned(),
+            )
+        }),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |label: String| {
+                set_rules(config, &intents, id, |rules| {
+                    rules.quality = PreferredQuality::from_label(&label);
+                });
+            }
+        },
+    );
+    let quality_options = Signal::derive_local(move || {
+        let mut options = quality_labels();
+        options.insert(0, quality_default.get());
+        options
+    });
+    let vertical_copy = Binding::controlled(
+        Signal::derive_local(move || {
+            rules
+                .get()
+                .vertical_copy
+                .unwrap_or_else(|| config.with(|config| config.record_dual_format))
+        }),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |on: bool| {
+                // The same as every channel is no rule of its own.
+                let own = on != config.with_untracked(|config| config.record_dual_format);
+                set_rules(config, &intents, id, |rules| {
+                    rules.vertical_copy = own.then_some(on);
+                });
+            }
+        },
+    );
+    let keep_default = Signal::derive_local(move || {
+        default_label(config.with(|config| config.recording.keep.label()))
+    });
+    let keep = Binding::controlled(
+        Signal::derive_local(move || {
+            rules
+                .get()
+                .keep
+                .map_or_else(|| keep_default.get(), |keep| keep.label().to_owned())
+        }),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |label: String| {
+                set_rules(config, &intents, id, |rules| {
+                    rules.keep = keep_from_label(&label);
+                });
+            }
+        },
+    );
+    let keep_options = Signal::derive_local(move || {
+        let mut options = keep_labels();
+        options.insert(0, keep_default.get());
+        options
+    });
+    let claim_chests =
+        Binding::controlled(Signal::derive_local(move || rules.get().claim_chests), {
+            let intents = Rc::clone(&view.intents);
+            move |on: bool| set_rules(config, &intents, id, |rules| rules.claim_chests = on)
+        });
+    let folder_note = Signal::derive_local(move || {
+        rules.get().folder.unwrap_or_else(|| {
+            config
+                .with(|config| config.record_dir.clone())
+                .filter(|dir| !dir.is_empty())
+                .map_or_else(
+                    || "Default (recording directory, not set)".to_owned(),
+                    |dir| default_label(&dir),
+                )
+        })
+    });
+    let folder_edit = RwSignal::new_local(false);
+    let folder_draft = RwSignal::new_local(String::new());
+    let change_folder = move |_: &mut EventCx<'_, events::Click>| {
+        folder_draft.set(rules.get_untracked().folder.unwrap_or_default());
+        folder_edit.set(true);
+    };
+    let save_folder: Rc<dyn Fn()> = {
+        let intents = Rc::clone(&view.intents);
+        Rc::new(move || {
+            let folder = folder_draft.get_untracked().trim().to_owned();
+            set_rules(config, &intents, id, |rules| {
+                rules.folder = (!folder.is_empty()).then_some(folder);
+            });
+            folder_edit.set(false);
+        })
+    };
+    let default_folder: Rc<dyn Fn()> = {
+        let intents = Rc::clone(&view.intents);
+        Rc::new(move || {
+            set_rules(config, &intents, id, |rules| rules.folder = None);
+            folder_edit.set(false);
+        })
+    };
+    let unchanged =
+        Signal::derive_local(move || changes(recorded.get(), &rules.get(), prefs.get()).is_empty());
     let reset = {
         let state = state.clone();
         let intents = Rc::clone(&view.intents);
@@ -320,10 +603,15 @@ fn ChannelSettings(
                     record: false,
                 });
             }
+            folder_edit.set(false);
+            set_rules(config, &intents, id, |rules| {
+                *rules = ChannelRules::default();
+            });
             let default = ChannelPrefs::default();
             state.set_channel_prefs(id, |prefs| {
                 prefs.notify_live = default.notify_live;
                 prefs.notify_titles = default.notify_titles;
+                prefs.sound = default.sound;
             });
         }
     };
@@ -344,14 +632,14 @@ fn ChannelSettings(
             }
             ScrollArea(class = "scrollable") {
                 column(class = "chan-body") {
-                    text(class = "settings-subhead") {"Priorities"}
+                    Subhead(name = "Priorities", place = Place::Daemon)
                     row(class = "setting-row last") {
                         column(class = "s-label") {
                             text(class = "s-label__name") {
-                                {move || format!("Watch streaks: number {}", standing(priorities.streaks, config, id).unwrap_or_default())}
+                                {move || format!("Watch streaks: number {}", config.with(|config| standing(Earning::Streaks, config, id)))}
                             }
                             text(class = "s-label__name") {
-                                {move || format!("Channel points: number {}", standing(priorities.points, config, id).unwrap_or_default())}
+                                {move || format!("Channel points: number {}", config.with(|config| standing(Earning::Points, config, id)))}
                             }
                         }
                         control(
@@ -360,19 +648,56 @@ fn ChannelSettings(
                             on:click = move |_| page.set(Page::Priorities)
                         ) {"Change order"}
                     }
-                    text(class = "settings-subhead") {"Recording"}
+                    Subhead(name = "Recording", place = Place::Daemon)
                     SettingSwitch(name = "Record when live", sub = "", checked = record, last = false)
-                    PlannedRow(name = "Quality", value = "Default: Source", last = false)
-                    PlannedSwitch(name = "Vertical copy", on = false, last = false)
-                    PlannedRow(name = "Keep", value = "Default: Forever", last = false)
-                    PlannedRow(name = "Folder", value = "Default: recording directory", last = true)
-                    text(class = "settings-subhead") {"Notifications"}
+                    SettingSelect(name = "Quality", sub = "", value = quality, options = quality_options, last = false)
+                    SettingSwitch(
+                        name = "Vertical copy",
+                        sub = "Also save the 9:16 picture when the stream sends one.",
+                        checked = vertical_copy,
+                        last = false
+                    )
+                    SettingSelect(
+                        name = "Keep",
+                        sub = "Recordings older than this are deleted.",
+                        value = keep,
+                        options = keep_options,
+                        last = false
+                    )
+                    row(class = "setting-row last") {
+                        column(class = "s-label") {
+                            text(class = "s-label__name") {"Folder"}
+                            text(class = "s-sub") {{move || folder_note.get()}}
+                        }
+                        control(class = "btn", tabindex = Focus::Sequential, on:click = change_folder) {"Change"}
+                    }
+                    if move || folder_edit.get() {
+                        row(class = "setting-edit last") {
+                            Input(
+                                value = folder_draft,
+                                placeholder = "Path for this channel",
+                                class = "setting-edit__input",
+                                on:key_down = enter(&save_folder)
+                            )
+                            control(
+                                class = "btn btn-dark",
+                                tabindex = Focus::Sequential,
+                                on:click = click(&save_folder)
+                            ) {"Save"}
+                            control(
+                                class = "btn",
+                                tabindex = Focus::Sequential,
+                                on:click = click(&default_folder)
+                            ) {"Use default"}
+                        }
+                    }
+                    Subhead(name = "Notifications", place = Place::ThisPc)
                     SettingSwitch(name = "Goes live", sub = "", checked = notify_live, last = false)
                     SettingSwitch(name = "Title or game changes", sub = "", checked = notify_titles, last = false)
-                    PlannedSwitch(name = "Sound", on = true, last = true)
-                    text(class = "settings-subhead") {"Points"}
-                    PlannedSwitch(name = "Claim bonus chests", on = true, last = true)
-                    text(class = "settings-subhead") {"Video"}
+                    SettingSwitch(name = "Sound", sub = "", checked = sound, last = true)
+                    Subhead(name = "Points", place = Place::Daemon)
+                    SettingSwitch(name = "Claim bonus chests", sub = "", checked = claim_chests, last = true)
+                    Subhead(name = "Video", place = Place::ThisPc)
                     PlannedRow(name = "Preset", value = "Same as everywhere", last = false)
                     PlannedRow(name = "Watch quality", value = "Default: Auto", last = true)
                 }
@@ -445,10 +770,55 @@ fn RecordingSettings(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
+    let quality = Binding::controlled(
+        Signal::derive_local(move || {
+            config.with(|config| config.recording.quality.label().to_owned())
+        }),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |label: String| {
+                if let Some(quality) = PreferredQuality::from_label(&label) {
+                    set_recording(config, &intents, |rules| rules.quality = quality);
+                }
+            }
+        },
+    );
+    let keep = Binding::controlled(
+        Signal::derive_local(move || {
+            config.with(|config| config.recording.keep.label().to_owned())
+        }),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |label: String| {
+                if let Some(keep) = keep_from_label(&label) {
+                    set_recording(config, &intents, |rules| rules.keep = keep);
+                }
+            }
+        },
+    );
+    let free_space =
+        Signal::derive_local(move || config.with(|config| config.recording.min_free_gb));
+    let free_spaces = Signal::derive_local(move || with_current(&FREE_SPACE, free_space.get()));
+    let min_free = Binding::controlled(
+        Signal::derive_local(move || free_space_label(free_space.get())),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |label: String| {
+                let picked = free_spaces
+                    .get_untracked()
+                    .into_iter()
+                    .find(|&gb| free_space_label(gb) == label);
+                if let Some(gb) = picked {
+                    set_recording(config, &intents, |rules| rules.min_free_gb = gb);
+                }
+            }
+        },
+    );
     let record_dir_draft = view.record_dir_draft;
     let edit = view.record_dir_edit;
 
     view! {
+        Subhead(name = "All channels", place = Place::Daemon)
         row(class = "setting-row") {
             column(class = "s-label") {
                 text(class = "s-label__name") {"Recording directory"}
@@ -482,20 +852,35 @@ fn RecordingSettings(state: UiState, view: ViewState) -> impl IntoView {
             checked = portrait,
             last = false
         )
-        row(class = "setting-row") {
-            column(class = "s-label") {
-                text(class = "s-label__name") {"Quality for Record once"}
-                text(class = "s-sub") {"A quality typed in the form overrides it."}
-            }
-            NativeSelect(value = preferred_quality, class = "setting-select", a11y:label = "Quality for Record once") {
-                for option in move || PreferredQuality::OPTIONS.to_vec(), key = |option: &(PreferredQuality, &'static str)| option.1 {
-                    NativeSelectOption(value = option.1) {{option.1}}
-                }
-            }
-        }
-        PlannedRow(name = "Quality for Record when live", value = "Source", last = false)
-        PlannedRow(name = "Keep", value = "Forever", last = false)
-        PlannedRow(name = "Stop when free space is below", value = "50 GB", last = true)
+        SettingSelect(
+            name = "Quality",
+            sub = "For channels that are recorded when live.",
+            value = quality,
+            options = Signal::derive_local(quality_labels),
+            last = false
+        )
+        SettingSelect(
+            name = "Keep",
+            sub = "Recordings older than this are deleted, except ones made before this setting existed.",
+            value = keep,
+            options = Signal::derive_local(keep_labels),
+            last = false
+        )
+        SettingSelect(
+            name = "Stop when free space is below",
+            sub = "Stops recording that stream, and shows an error.",
+            value = min_free,
+            options = Signal::derive_local(move || free_spaces.get().into_iter().map(free_space_label).collect()),
+            last = true
+        )
+        Subhead(name = "The Record button", place = Place::ThisPc)
+        SettingSelect(
+            name = "Quality",
+            sub = "A quality typed in the Record once form overrides it.",
+            value = preferred_quality,
+            options = Signal::derive_local(quality_labels),
+            last = true
+        )
     }
 }
 
@@ -512,6 +897,24 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
         settings,
         |settings| !settings.notifications.sound,
         |settings, on| settings.notifications.sound = !on,
+    );
+    let mute_secs = Signal::derive_local(move || {
+        settings.with(|settings| settings.notifications.mute_after_stream_down_secs)
+    });
+    let mute_times = Signal::derive_local(move || with_current(&MUTE_TIMES, mute_secs.get()));
+    let mute = Binding::controlled(
+        Signal::derive_local(move || mute_label(mute_secs.get())),
+        move |label: String| {
+            let picked = mute_times
+                .get_untracked()
+                .into_iter()
+                .find(|&secs| mute_label(secs) == label);
+            if let Some(secs) = picked {
+                crate::settings::update(settings, |settings| {
+                    settings.notifications.mute_after_stream_down_secs = secs;
+                });
+            }
+        },
     );
     let add_word: Rc<dyn Fn()> = {
         let state = state.clone();
@@ -539,7 +942,13 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
             checked = silent,
             last = false
         )
-        PlannedRow(name = "Ignore title changes after a stream ends", value = "10 minutes", last = true)
+        SettingSelect(
+            name = "Ignore title changes after a stream ends",
+            sub = "",
+            value = mute,
+            options = Signal::derive_local(move || mute_times.get().into_iter().map(mute_label).collect()),
+            last = true
+        )
         text(class = "settings-subhead") {"Hidden words"}
         column(class = "word-filter") {
             text(class = "filter-sub-inline") {"Notifications containing these words are hidden."}
@@ -639,12 +1048,14 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
         |settings, on| settings.chat.seven_tv_paints = on,
     );
     view! {
+        Subhead(name = "Emotes", place = Place::Daemon)
         SettingSwitch(
             name = "Third-party emotes",
             sub = "7TV, BTTV and FFZ.",
             checked = third_party_emotes,
-            last = false
+            last = true
         )
+        Subhead(name = "Look", place = Place::ThisPc)
         SettingSwitch(
             name = "7TV badges",
             sub = "",
@@ -795,6 +1206,32 @@ fn SettingSwitch(
     }
 }
 
+/// One choice out of a few words.
+#[component]
+fn SettingSelect(
+    name: &'static str,
+    sub: &'static str,
+    value: Binding<String>,
+    options: Signal<Vec<String>, LocalStorage>,
+    last: bool,
+) -> impl IntoView {
+    view! {
+        row(class = "setting-row", class:last = last) {
+            column(class = "s-label") {
+                text(class = "s-label__name") {{name}}
+                if move || !sub.is_empty() {
+                    text(class = "s-sub") {{sub}}
+                }
+            }
+            NativeSelect(value = value, class = "setting-select", a11y:label = name) {
+                for option in move || options.get(), key = |option: &String| option.clone() {
+                    NativeSelectOption(value = option.clone()) {{option}}
+                }
+            }
+        }
+    }
+}
+
 /// A setting that is not built yet, with the value it will start from.
 #[component]
 fn PlannedRow(name: &'static str, value: &'static str, last: bool) -> impl IntoView {
@@ -803,18 +1240,6 @@ fn PlannedRow(name: &'static str, value: &'static str, last: bool) -> impl IntoV
             text(class = "s-label") {{name}}
             text(class = "planned__value") {{value}}
             text(class = "tag tag-planned") {"Planned"}
-        }
-    }
-}
-
-/// An on/off setting that is not built yet.
-#[component]
-fn PlannedSwitch(name: &'static str, on: bool, last: bool) -> impl IntoView {
-    view! {
-        row(class = "setting-row planned", class:last = last) {
-            text(class = "s-label") {{name}}
-            text(class = "tag tag-planned") {"Planned"}
-            Switch(checked = Binding::controlled(Signal::derive_local(move || on), |_| {}), disabled = true, a11y:label = name)
         }
     }
 }
@@ -989,16 +1414,35 @@ mod tests {
     #[test]
     fn only_what_differs_from_a_new_channel_is_listed() {
         let default = ChannelPrefs::default();
-        assert_eq!(changes(false, default), [""; 0]);
+        assert_eq!(changes(false, &ChannelRules::default(), default), [""; 0]);
         let pinned = ChannelPrefs {
             pinned: true,
             ..default
         };
-        assert_eq!(changes(false, pinned), [""; 0], "a pin is not a setting");
+        assert_eq!(
+            changes(false, &ChannelRules::default(), pinned),
+            [""; 0],
+            "a pin is not a setting"
+        );
         let quiet = ChannelPrefs {
             notify_live: false,
             ..default
         };
-        assert_eq!(changes(true, quiet), ["Recorded", "Live alert off"]);
+        let rules = ChannelRules {
+            keep: Some(Keep::Month),
+            ..ChannelRules::default()
+        };
+        assert_eq!(
+            changes(true, &rules, quiet),
+            ["Recorded", "Own keep time", "Live alert off"]
+        );
+    }
+
+    #[test]
+    fn a_number_the_list_lacks_is_still_shown() {
+        assert_eq!(with_current(&[0, 300, 600], 300), [0, 300, 600]);
+        assert_eq!(with_current(&[0, 300, 600], 90), [0, 90, 300, 600]);
+        assert_eq!(MUTE_TIMES.map(mute_label)[4], "1 hour");
+        assert_eq!(mute_label(90), "90 seconds");
     }
 }

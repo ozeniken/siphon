@@ -1243,7 +1243,13 @@ pub const SHEET: &str = css!(
     width: auto;
     height: 30px;
 }
+.setting-edit.last {
+    border-bottom: 0;
+}
 .settings-subhead {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     padding: 10px 0 2px;
     font-size: 11px;
     font-variation-settings: "wght" 800, "wdth" 92;
@@ -1375,8 +1381,32 @@ pub const SHEET: &str = css!(
     font-size: 16px;
     color: var(--ink);
 }
-.settings-body .settings-title {
+.settings-title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     padding-bottom: 6px;
+}
+.tag-place {
+    background-color: transparent;
+    color: var(--ink-3);
+    border: 1px solid var(--line);
+    font-size: 10px;
+    letter-spacing: 0.02em;
+    padding: 1px 6px;
+    text-transform: none;
+}
+.place-key {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    padding: 0 10px 10px;
+}
+.earning__title-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
 }
 .settings-body .setting-row,
 .chan-body .setting-row {
@@ -1412,20 +1442,6 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
     gap: 10px;
-}
-.settings-notice {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-}
-.settings-notice__text {
-    font-size: 12.5px;
-    color: var(--ink-2);
-}
-.settings-notice .tag-planned {
-    color: var(--warn-fg);
-    border-color: var(--warn-fg);
 }
 .earning {
     flex: none;

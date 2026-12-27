@@ -1,7 +1,7 @@
 //! The two ranked lists that say which channels earn first.
 //!
-//! The lists are a preview: they live in the window and nothing reads them yet.
-//! The daemon still picks the two credited channels by itself.
+//! The daemon owns both lists and picks the credited channels from them. A move
+//! is shown at once, and the daemon's answer then says the same.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
+use siphon_shared::riffle::Priorities;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::ranked;
 use zgui::geom::DevicePx;
 use zgui::geom::Point;
 use zgui::prelude::*;
@@ -27,6 +29,8 @@ use super::ListThumbProps;
 use super::ViewState;
 use super::channel_display_name;
 use super::format_balance;
+use super::settings_page::Place;
+use crate::riffle::IntentSender;
 use crate::riffle::UiState;
 
 /// Row height in `.prio-row`, which a drag divides its travel by.
@@ -45,26 +49,37 @@ pub(super) enum Earning {
     Points,
 }
 
-/// One list: the order the user made, or nothing until they move a channel.
-#[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub(super) struct Order(Vec<u64>);
-
-impl Order {
-    /// Every followed channel in order. One this list has not seen yet comes
-    /// last, in the order the channels were added.
-    fn all(&self, followed: &[u64]) -> Vec<u64> {
-        let known = self.0.iter().filter(|id| followed.contains(id));
-        let new = followed.iter().filter(|id| !self.0.contains(id));
-        known.chain(new).copied().collect()
+impl Earning {
+    const fn list(self, priorities: &Priorities) -> &Vec<u64> {
+        match self {
+            Self::Streaks => &priorities.streaks,
+            Self::Points => &priorities.points,
+        }
     }
 
-    /// Moves one channel to a position of the whole list.
-    fn put(&mut self, followed: &[u64], id: u64, at: usize) {
-        let mut all = self.all(followed);
-        all.retain(|&other| other != id);
-        all.insert(at.min(all.len()), id);
-        self.0 = all;
+    /// Every followed channel, in the order of this list.
+    fn order(self, config: &Config) -> Vec<u64> {
+        ranked(self.list(&config.priorities), &followed(config))
     }
+}
+
+/// `order` with one channel moved to a position.
+fn moved(mut order: Vec<u64>, id: u64, at: usize) -> Vec<u64> {
+    order.retain(|&other| other != id);
+    order.insert(at.min(order.len()), id);
+    order
+}
+
+/// Changes the lists here and in the daemon.
+fn set_priorities(
+    config: RwSignal<Config, LocalStorage>,
+    intents: &IntentSender,
+    change: impl FnOnce(&mut Priorities),
+) {
+    config.update(|config| change(&mut config.priorities));
+    intents.send(Request::SetPriorities(
+        config.with_untracked(|config| config.priorities.clone()),
+    ));
 }
 
 /// The followed channels, in the order they were added.
@@ -117,27 +132,6 @@ impl Drag {
     }
 }
 
-/// The page's state, which lasts as long as the window.
-#[derive(Clone, Copy)]
-pub(super) struct Priorities {
-    pub(super) streaks: RwSignal<Order, LocalStorage>,
-    pub(super) points: RwSignal<Order, LocalStorage>,
-    watched_first: RwSignal<bool, LocalStorage>,
-    /// The list a window too narrow for both shows.
-    shown: RwSignal<Earning, LocalStorage>,
-}
-
-impl Priorities {
-    pub(super) fn new() -> Self {
-        Self {
-            streaks: RwSignal::new_local(Order::default()),
-            points: RwSignal::new_local(Order::default()),
-            watched_first: RwSignal::new_local(true),
-            shown: RwSignal::new_local(Earning::Streaks),
-        }
-    }
-}
-
 type Row = RwSignal<ChannelView, LocalStorage>;
 
 fn streak(channel: &ChannelView) -> u32 {
@@ -152,8 +146,7 @@ fn streak(channel: &ChannelView) -> u32 {
 pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
     let channels = state.channels;
     let config = state.config;
-    let priorities = view.settings.priorities;
-    let shown = priorities.shown;
+    let shown = view.settings.earning;
     let narrow = view.narrow;
     let active = Signal::derive_local(move || config.with(|config| config.watchpoints_active));
     let credited = Signal::derive_local(move || {
@@ -173,6 +166,8 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
             intents.send(Request::SetWatchpointsActive(on));
         }
     });
+    let streak_intents = Rc::clone(&view.intents);
+    let points_intents = Rc::clone(&view.intents);
     let earning_state = state.clone();
     let streak_state = state.clone();
     let points_state = state.clone();
@@ -181,7 +176,10 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
         column(class = "settings-page prio-page") {
             row(class = "panel earning") {
                 column(class = "earning__label") {
-                    text(class = "earning__title") {"Earning now"}
+                    row(class = "earning__title-line") {
+                        text(class = "earning__title") {"Earning now"}
+                        {Place::Daemon.tag()}
+                    }
                     text(class = "s-sub") {"Twitch counts two channels at a time."}
                 }
                 if move || credited.get().is_empty() {
@@ -196,12 +194,6 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
                 spacer()
                 text(class = "earning__switch") {"Earn points and streaks"}
                 Switch(checked = earn, a11y:label = "Earn points and streaks")
-            }
-            row(class = "settings-notice") {
-                text(class = "tag tag-planned") {"Preview"}
-                text(class = "settings-notice__text") {
-                    "Siphon does not use these lists yet, and closing the window clears them."
-                }
             }
             if move || narrow.get() {
                 row(class = "right-tabs", a11y:role = Role::TabList, a11y:label = "Priority list") {
@@ -225,14 +217,14 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
                 if move || !narrow.get() || shown.get() == Earning::Streaks {
                     PriorityList(
                         state = streak_state.clone(),
-                        priorities = priorities,
+                        intents = Rc::clone(&streak_intents),
                         earning = Earning::Streaks
                     )
                 }
                 if move || !narrow.get() || shown.get() == Earning::Points {
                     PriorityList(
                         state = points_state.clone(),
-                        priorities = priorities,
+                        intents = Rc::clone(&points_intents),
                         earning = Earning::Points
                     )
                 }
@@ -243,15 +235,21 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
 
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn PriorityList(state: UiState, priorities: Priorities, earning: Earning) -> impl IntoView {
-    let (order, title, sub) = match earning {
+fn PriorityList(state: UiState, intents: Rc<IntentSender>, earning: Earning) -> impl IntoView {
+    let config = state.config;
+    let watched_first = Binding::controlled(
+        Signal::derive_local(move || config.with(|config| config.priorities.watched_first)),
+        {
+            let intents = Rc::clone(&intents);
+            move |on: bool| set_priorities(config, &intents, |lists| lists.watched_first = on)
+        },
+    );
+    let (title, sub) = match earning {
         Earning::Streaks => (
-            priorities.streaks,
             "Watch streaks",
             "These go first. A streak needs a few minutes per stream.",
         ),
         Earning::Points => (
-            priorities.points,
             "Channel points",
             "These fill the places that streaks leave free.",
         ),
@@ -266,11 +264,11 @@ fn PriorityList(state: UiState, priorities: Priorities, earning: Earning) -> imp
             if move || earning == Earning::Points {
                 row(class = "prio-watched") {
                     text(class = "s-label") {"Channels I am watching go first"}
-                    Switch(size = SwitchSize::Sm, checked = priorities.watched_first)
+                    Switch(size = SwitchSize::Sm, checked = watched_first, a11y:label = "Channels I am watching go first")
                 }
             }
             ScrollArea(class = "scrollable") {
-                PriorityRows(state = state, order = order, earning = earning)
+                PriorityRows(state = state, intents = intents, earning = earning)
                 ListThumb()
             }
         }
@@ -280,18 +278,11 @@ fn PriorityList(state: UiState, priorities: Priorities, earning: Earning) -> imp
 /// The rows of one list, inside its scroll area.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn PriorityRows(
-    state: UiState,
-    order: RwSignal<Order, LocalStorage>,
-    earning: Earning,
-) -> impl IntoView {
+fn PriorityRows(state: UiState, intents: Rc<IntentSender>, earning: Earning) -> impl IntoView {
     let channels = state.channels;
     let config = state.config;
     let drag = RwSignal::new_local(None::<Drag>);
-    let ids = Signal::derive_local(move || {
-        let followed = config.with(followed);
-        order.with(|order| order.all(&followed))
-    });
+    let ids = Signal::derive_local(move || config.with(|config| earning.order(config)));
     let rows = Signal::derive_local(move || {
         let channels = channels.get();
         ids.get()
@@ -316,7 +307,7 @@ fn PriorityRows(
             for channel in move || rows.get(), key = |channel: &Row| channel.with_untracked(|c| c.id) {
                 PriorityRow(
                     state = state.clone(),
-                    order = order,
+                    intents = Rc::clone(&intents),
                     ids = ids,
                     drag = drag,
                     scroller = Rc::clone(&scroller),
@@ -372,7 +363,7 @@ fn follow_scroll(area: Option<ScrollAreaContext>, drag: RwSignal<Option<Drag>, L
 #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 fn PriorityRow(
     state: UiState,
-    order: RwSignal<Order, LocalStorage>,
+    intents: Rc<IntentSender>,
     ids: Signal<Vec<u64>, LocalStorage>,
     drag: RwSignal<Option<Drag>, LocalStorage>,
     scroller: Rc<RefCell<Option<IntervalHandle>>>,
@@ -420,10 +411,17 @@ fn PriorityRow(
         });
         (at + 1).to_string()
     });
-    let put = move |at: usize| {
-        let followed = config.with_untracked(followed);
-        order.update(|order| order.put(&followed, id, at));
+    let put = {
+        let intents = Rc::clone(&intents);
+        move |at: usize| {
+            let order = moved(ids.get_untracked(), id, at);
+            set_priorities(config, &intents, |lists| match earning {
+                Earning::Streaks => lists.streaks = order,
+                Earning::Points => lists.points = order,
+            });
+        }
     };
+    let step = put.clone();
     let let_go = {
         let scroller = Rc::clone(&scroller);
         move || {
@@ -443,8 +441,8 @@ fn PriorityRow(
             on:key_down = move |ev| {
                 let Some(at) = position.get_untracked() else { return };
                 match ev.key {
-                    Key::Named(NamedKey::ArrowUp) => put(at.saturating_sub(1)),
-                    Key::Named(NamedKey::ArrowDown) => put(at + 1),
+                    Key::Named(NamedKey::ArrowUp) if at > 0 => step(at - 1),
+                    Key::Named(NamedKey::ArrowDown) if at + 1 < count.get_untracked() => step(at + 1),
                     _ => return,
                 }
                 ev.prevent_default();
@@ -508,17 +506,12 @@ fn PriorityRow(
 }
 
 /// Where a channel stands in one list, counted from one.
-pub(super) fn standing(
-    order: RwSignal<Order, LocalStorage>,
-    config: RwSignal<Config, LocalStorage>,
-    id: u64,
-) -> Option<usize> {
-    let followed = config.with(followed);
-    order
-        .with(|order| order.all(&followed))
+pub(super) fn standing(earning: Earning, config: &Config, id: u64) -> usize {
+    earning
+        .order(config)
         .iter()
         .position(|&other| other == id)
-        .map(|at| at + 1)
+        .map_or(0, |at| at + 1)
 }
 
 #[cfg(test)]
@@ -526,15 +519,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn channels_stand_in_add_order_until_they_are_moved() {
-        let mut order = Order::default();
-        assert_eq!(order.all(&[1, 2, 3]), [1, 2, 3]);
-        order.put(&[1, 2, 3], 3, 0);
-        assert_eq!(order.all(&[1, 2, 3]), [3, 1, 2]);
-        assert_eq!(order.all(&[1, 2, 3, 4]), [3, 1, 2, 4], "a new one is last");
-        assert_eq!(order.all(&[2, 3]), [3, 2], "a removed one leaves");
-        order.put(&[1, 2, 3], 3, 9);
-        assert_eq!(order.all(&[1, 2, 3]), [1, 2, 3]);
+    fn a_moved_channel_takes_the_place_it_was_dropped_on() {
+        assert_eq!(moved(vec![1, 2, 3], 3, 0), [3, 1, 2]);
+        assert_eq!(moved(vec![1, 2, 3], 1, 1), [2, 1, 3]);
+        assert_eq!(moved(vec![1, 2, 3], 1, 9), [2, 3, 1]);
     }
 
     fn drag(from: usize, travel: f32) -> Drag {

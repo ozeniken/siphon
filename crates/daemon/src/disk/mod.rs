@@ -138,6 +138,7 @@ use crate::spool::ArenaSet;
 use crate::spool::ConsumerWake;
 use crate::spool::SlotView;
 use crate::spool::WakeSet;
+use crate::storage::About;
 use crate::utils::Generation;
 
 /// A jump larger than this between consecutive live records is a gap (an ad or
@@ -210,6 +211,9 @@ impl DiskOutputError {
 pub struct DiskOptions {
     pub output: PathBuf,
     pub broadcast_id: u64,
+    /// Whose broadcast it is, left beside the recording. Without it the
+    /// recording is never deleted for its age.
+    pub about: Option<About>,
     /// The variant being recorded, and the last path component: one broadcast
     /// can be recorded in both orientations, so the broadcast directory alone is
     /// not unique.
@@ -688,11 +692,15 @@ async fn run_disk(
     downloaders: &AsyncSender<FetchRequest>,
     live_wake: Rc<ConsumerWake>,
 ) -> Result<(), DiskOutputError> {
-    let dir = options
-        .output
-        .join(options.broadcast_id.to_string())
-        .join(&*options.variant);
+    let broadcast = options.output.join(options.broadcast_id.to_string());
+    let dir = broadcast.join(&*options.variant);
     compio::fs::create_dir_all(&dir).await?;
+    if let Some(about) = &options.about {
+        // The recording is worth having without it.
+        if let Err(error) = about.write(&broadcast).await {
+            warn!("disk: could not say whose recording this is: {error}");
+        }
+    }
 
     let (events_tx, events_rx) = kanal::bounded(EVENT_QUEUE);
     let events_tx = events_tx.to_async();

@@ -125,16 +125,25 @@ plain tool labels, no explanatory narration.
   order they were added until rows are dragged. A new channel goes last. The
   whole row drags, and the Up and Down keys move a focused one. Below 1020px
   one list shows at a time.
-  - The lists are a **preview**. They live in the window, are not saved, and
-    the daemon does not read them; the page says so. The daemon's own rule is
-    in `points-and-drops.md`.
+  - The lists are the daemon's (`Config.priorities`, `SetPriorities`); how it
+    earns by them is in `points-and-drops.md`. The page applies a change to its
+    own copy of the config first, so a dropped row does not jump back.
+- Some settings are the daemon's and some this window's (`config.json` and
+  `ui.json`). A small `Daemon` or `This PC` tag stands beside each heading, and
+  the bottom of the section list says what the two mean.
 - **Channels**: a filterable channel list with what differs from a new channel
-  under each name, and that channel's settings beside it. `Use defaults` turns
-  Record off and both notifications on.
+  under each name, and that channel's settings beside it: record when live,
+  quality, vertical copy, keep, folder (`SetChannelRules`), notifications and
+  their sound, claiming chests. A select follows the setting for all channels
+  as `Default (…)`; Vertical copy set to the same as all channels follows it
+  too. `Use defaults` undoes all of it. Undo after removing a channel brings
+  its rules back.
 - **Recording**: recording directory with inline edit + Save/Disable
-  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality for Record
-  once. **Notifications**: title and game changes, silent (inverse of the sound
-  switch), hidden words. **Video**: HDR Off/Auto/On. **Chat**: third-party
+  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality, keep and
+  the free space to stop at (`SetRecordingRules`), and the Record button's own
+  quality. **Notifications**: title and game changes, silent (inverse of the
+  sound switch), how long title changes are ignored after a stream, hidden
+  words. **Video**: HDR Off/Auto/On. **Chat**: third-party
   emotes, 7TV badges and paints, timestamps.
 
 ## Watch
