@@ -3046,10 +3046,7 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
         column(class = "right-tab-panel") {
             ScrollArea(class = "scrollable") {
                 column(class = "list") {
-                    for pipeline in move || recordings(&pipelines.get()), key = |pipeline: &RwSignal<PipelineView, LocalStorage>| {
-                        let key = pipeline.get_untracked().key;
-                        (key.channel, key.quality)
-                    } {
+                    for pipeline in move || recordings(&pipelines.get()), key = |pipeline: &RwSignal<PipelineView, LocalStorage>| pipeline.with_untracked(|pipeline| pipeline.key.clone()) {
                         RecordingRow(
                             state = row_state.clone(),
                             view = row_view.clone(),
