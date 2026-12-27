@@ -85,8 +85,6 @@ use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
-use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED;
@@ -96,7 +94,6 @@ use windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZING;
 use windows::Win32::UI::WindowsAndMessaging::WS_CHILD;
-use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
 use windows::core::GUID;
 use windows::core::HRESULT;
 use windows::core::IUnknown;
@@ -299,9 +296,6 @@ struct Drag {
     held: Cell<bool>,
     /// Posted by a step to itself, to let go of it once `WM_SIZE` has returned.
     release: u32,
-    /// Whether the window has a redirection bitmap, which steps have to be let
-    /// go of that late for.
-    bitmap: bool,
 }
 
 impl Drag {
@@ -338,10 +332,6 @@ impl Drag {
             held: Cell::new(false),
             // SAFETY: a plain registration of a constant name.
             release: unsafe { RegisterWindowMessageW(w!("SiphonLayoutCompleted")) },
-            // SAFETY: a plain query of our own window.
-            bitmap: unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32
-                & WS_EX_NOREDIRECTIONBITMAP.0
-                == 0,
         });
         // SAFETY: the pointer stays valid until `remove`, which takes the
         // subclass off before the chain lets go of its reference.
@@ -421,12 +411,12 @@ impl Drag {
         self.awaited.set(None);
         self.close_object();
         self.held.set(true);
-        // In a window with a redirection bitmap, a step completed inside
-        // `WM_SIZE` leaves its timeout running. That then fires in the first
-        // long pause and ends synchronization for the rest of the drag.
+        // Not from in here: this window has a redirection bitmap, and for such a
+        // window a step completed inside `WM_SIZE` leaves its timeout running.
+        // That then fires in the first long pause and ends synchronization for
+        // the rest of the drag.
         // SAFETY: a message of our own to our own window.
-        let posted = self.bitmap
-            && self.release != 0
+        let posted = self.release != 0
             && unsafe { PostMessageW(Some(hwnd), self.release, WPARAM(0), LPARAM(0)) }.is_ok();
         if !posted {
             self.complete(hwnd);

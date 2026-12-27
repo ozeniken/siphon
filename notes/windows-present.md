@@ -50,14 +50,14 @@ a new one per step, ikenaim's scripted drags cut no frames in SDR, and 3 in one
 left-edge drag in HDR. Two sets of buffers, their hand-over at both ends of a drag
 and the textures' reuse rules are gone with them.
 
-Each step is let go with `LayoutCompleted`. In a window with a redirection bitmap,
-doing that inside `WM_SIZE` leaves the step's one second timeout running. A pause
-in the drag then lets it fire, and the rest of the drag is not synchronized. So
-for such a window it is done from a message posted to the window, right after. With
-`WS_EX_NOREDIRECTIONBITMAP`, as in ikenaim, it is done inside `WM_SIZE`. ikenaim
-measured about twice the peak `WM_SIZE` rate without the bitmap. ZGUI has no
-option for it yet, and the style only works when a window is created;
-`composition.rs` looks at the window and does the right one.
+Each step is let go with `LayoutCompleted`, from a message posted to the window
+right after `WM_SIZE`. The window has a redirection bitmap, and for such a window
+doing it inside `WM_SIZE` leaves the step's one second timeout running. A pause in
+the drag then lets it fire, and the rest of the drag is not synchronized.
+
+ikenaim creates its window without that bitmap (`WS_EX_NOREDIRECTIONBITMAP`) and
+measured about twice the peak `WM_SIZE` rate. Siphon keeps the bitmap: the
+maintainer decided on 2026-12-27 that the difference is not worth a ZGUI change.
 
 The surface is set to premultiplied alpha during a drag. That keeps it off a
 display plane, where a present once got stuck when a drag started, and where one
