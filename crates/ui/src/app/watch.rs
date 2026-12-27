@@ -24,7 +24,6 @@ use zgui_ui_primitives::Side;
 use super::ChannelAvatarProps;
 use super::ChatDockBodyProps;
 use super::ChatPillProps;
-use super::GroupChipProps;
 use super::ICON_CHAT;
 use super::ICON_CLOSE;
 use super::ICON_FS_COMPRESS;
@@ -32,24 +31,23 @@ use super::ICON_FS_EXPAND;
 use super::ICON_SPEAKER;
 use super::ICON_SPEAKER_MUTED;
 use super::PendingSeek;
-use super::SyncGroup;
 use super::TILE_GAP;
 use super::ViewState;
 use super::WALL_CAP;
 use super::Wall;
-use super::WallChipProps;
 use super::WallLayout;
-use super::begin_listening;
 use super::channel_display_name;
 use super::chat_hue;
 use super::compute_wall_members;
 use super::find_channel;
 use super::focused;
 use super::grid_dims;
-use super::group_color_signal;
 use super::hue_signal;
 use super::name_signal;
+use super::player_menu::PlayerMenuProps;
 use super::seek_target;
+use super::sync::SYNC_COLORS;
+use super::sync::sync_color_of;
 use super::tile_gradient;
 use super::unread_since;
 use crate::format::format_count;
@@ -533,13 +531,21 @@ fn WallTile(
             tile_gradient(hue.get())
         }
     });
-    let group_color = group_color_signal(wall.groups, id);
+    let groups = wall.groups;
+    let group_color = Signal::derive_local(move || {
+        let color = groups.with(|groups| sync_color_of(groups, id))?;
+        Some(SYNC_COLORS[color].1.to_owned())
+    });
 
     let hovered = RwSignal::new_local(false);
+    let menu_open = RwSignal::new_local(false);
     let shown = Signal::derive_local({
         let idle = wall.controls_idle;
         let keys = wall.keys_used;
-        move || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
+        move || {
+            menu_open.get()
+                || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
+        }
     });
 
     let muted_sig = wall.muted;
@@ -609,6 +615,8 @@ fn WallTile(
     let fullscreen_button = fullscreen.clone();
     let wall_pointer = wall.clone();
     let bar_view = view.clone();
+    let menu_view = view.clone();
+    let menu_state = state.clone();
 
     view! {
         column(
@@ -742,6 +750,7 @@ fn WallTile(
                             vector(class = "icon", prop:svg = ICON_CHAT)
                         }
                     }
+                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, open = menu_open)
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,
@@ -857,10 +866,7 @@ fn StreamBar(
 ) -> impl IntoView {
     let channels = state.channels;
     let now = view.now;
-    let several = Signal::derive_local(move || members.get().len() > 1);
     let info_state = StoredValue::new_local(state.clone());
-    let audio_state = StoredValue::new_local(state.clone());
-    let audio_view = StoredValue::new_local(view.clone());
     let list_state = state.clone();
     let list_view = view.clone();
 
@@ -883,14 +889,6 @@ fn StreamBar(
                 }
             }
             spacer()
-            if move || several.get() {
-                Popover {
-                    PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Mix and sync"}
-                    PopoverContent(class = "audio-pop", placement = Placement::new(Side::Top, Align::End)) {
-                        AudioPanel(state = audio_state.get_value(), view = audio_view.get_value(), members = members)
-                    }
-                }
-            }
             Popover {
                 PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
                 PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {
@@ -1039,79 +1037,6 @@ fn StreamPicker(
                         }
                     }
                 }
-            }
-        }
-    }
-}
-
-/// The mixer and the sync groups, for a wall of several streams.
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn AudioPanel(
-    state: UiState,
-    view: ViewState,
-    members: Signal<Vec<u64>, LocalStorage>,
-) -> impl IntoView {
-    let wall = view.wall.clone();
-    let channels = state.channels;
-    let timers = Timers::current();
-    let groups = wall.groups;
-    let selected = wall.group_sel;
-    let editing = wall.editing;
-    let last_action = wall.last_action;
-    let syncing = Signal::derive_local(move || {
-        groups.with(|groups| groups.iter().any(|group| group.syncing.is_some()))
-    });
-    let sync_disabled = Signal::derive_local(move || selected.with(Vec::len) < 2 || syncing.get());
-    let commit = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let list = channels.get_untracked();
-            if let Some(id) = wall.commit_group(&list) {
-                begin_listening(&wall, channels, id, timers.clone());
-            }
-        }
-    };
-    let clear = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.clear_selection()
-    };
-    let chip_state = state.clone();
-    let chip_view = view.clone();
-
-    view! {
-        column(class = "audio-panel") {
-            for id in move || members.get(), key = |id: &u64| *id {
-                WallChip(id = id, state = chip_state.clone(), view = chip_view.clone())
-            }
-            row(class = "audio-actions") {
-                box(class = "audio-status") {
-                    text {{move || last_action.get()}}
-                }
-                control(
-                    class = "btn-ghost-dark",
-                    class:hidden = move || selected.with(Vec::is_empty),
-                    tabindex = Focus::Sequential,
-                    on:click = clear
-                ) {"Clear"}
-                control(
-                    class = "btn-sync",
-                    class:disabled = move || sync_disabled.get(),
-                    tabindex = Focus::Sequential,
-                    on:click = commit
-                ) {
-                    text {{move || if editing.get().is_some() { "Update group" } else { "Sync audio" }}}
-                }
-            }
-            if move || syncing.get() {
-                box(class = "sync-progress") {
-                    box(class = "sync-progress__i") {}
-                }
-            }
-            for group in move || groups.get(), key = |group: &SyncGroup| {
-                (group.id, group.synced, group.syncing.is_some(), group.members.clone())
-            } {
-                GroupChip(group = group, state = state.clone(), view = view.clone())
             }
         }
     }
