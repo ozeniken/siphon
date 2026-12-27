@@ -83,6 +83,8 @@ pub(super) struct Playback {
     pub(super) playing: bool,
     position_ms: Option<u64>,
     edge_ms: Option<u64>,
+    /// How far behind live it is, to a tenth of a second.
+    lag_ms: Option<u64>,
     speed: f32,
     pub(super) failure: Option<String>,
     sought_back: bool,
@@ -93,6 +95,7 @@ impl Playback {
         playing: bool,
         position_ms: Option<u64>,
         edge_ms: Option<u64>,
+        lag_ms: Option<u64>,
         speed: f32,
         failure: Option<String>,
     ) -> Self {
@@ -101,6 +104,7 @@ impl Playback {
             playing,
             position_ms: position_ms.map(round),
             edge_ms: edge_ms.max(position_ms).map(round),
+            lag_ms: lag_ms.map(|ms| ms / 100 * 100),
             speed: (speed * 100.0).round() / 100.0,
             failure,
             sought_back: false,
@@ -113,9 +117,9 @@ impl Playback {
         self
     }
 
-    /// How far behind the live edge it is, or `None` at it.
+    /// How far behind the live edge it is, or `None` where that reads as live.
     fn behind_ms(&self) -> Option<u64> {
-        let behind = self.edge_ms?.saturating_sub(self.position_ms?);
+        let behind = self.lag_ms?;
         let live_within = if self.sought_back {
             CAUGHT_UP_WITHIN_MS
         } else {
@@ -132,6 +136,15 @@ impl Playback {
             (Some(position), Some(edge)) if edge > 0 => (position as f64 / edge as f64).min(1.0),
             _ => 1.0,
         }
+    }
+}
+
+/// A delay behind live as the controls show it: `-4.2s`, then `-02:36`.
+fn lag_label(lag_ms: u64) -> String {
+    if lag_ms < 60_000 {
+        format!("-{}.{}s", lag_ms / 1000, lag_ms % 1000 / 100)
+    } else {
+        format!("-{}", format_duration_ms(lag_ms))
     }
 }
 
@@ -506,6 +519,7 @@ fn WallTile(
     let playing = Signal::derive_local(move || playback.with(|playback| playback.playing));
     let failure = Signal::derive_local(move || playback.with(|playback| playback.failure.clone()));
     let behind = Signal::derive_local(move || playback.with(Playback::behind_ms));
+    let lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms));
     let alone = Signal::derive_local(move || layout.get().cols == 1);
     // Every tile binds its own surface handle from the wall registry;
     // the tick publishes each tile's bounds for the renderer's
@@ -678,28 +692,30 @@ fn WallTile(
                     )
                     if move || !alone.get() {
                         control(
-                            class = "text-btn",
+                            class = "text-btn tile-solo",
                             class:on = move || soloed.get(),
                             tabindex = Focus::Sequential,
                             a11y:label = move || if soloed.get() { "Hear every stream" } else { "Hear only this stream" },
                             on:click = toggle_solo
                         ) {"Solo"}
                     }
-                    if move || behind.get().is_some() {
-                        text(class = "tile-behind") {
-                            {move || behind.get().map_or_else(String::new, |ms| format!("-{}", format_duration_ms(ms)))}
+                    if move || playing.get() && behind.get().is_none() {
+                        row(class = "tile-live") {
+                            box(class = "tile-live__dot") {}
+                            text(class = "tile-live__word") {"LIVE"}
                         }
+                    }
+                    if move || playing.get() && lag.get().is_some() {
+                        text(class = "tile-behind") {
+                            {move || lag.get().map_or_else(String::new, lag_label)}
+                        }
+                    }
+                    if move || behind.get().is_some() {
                         control(
                             class = "text-btn",
                             tabindex = Focus::Sequential,
                             on:click = move |_| seek_live.run(id)
                         ) {"Skip to live"}
-                    }
-                    if move || playing.get() && behind.get().is_none() {
-                        row(class = "tile-live") {
-                            box(class = "tile-live__dot") {}
-                            text {"LIVE"}
-                        }
                     }
                     spacer()
                     control(
@@ -1108,7 +1124,15 @@ mod tests {
     use super::*;
 
     fn at(position_ms: u64, edge_ms: u64) -> Playback {
-        Playback::new(true, Some(position_ms), Some(edge_ms), 1.0, None)
+        let lag_ms = edge_ms.saturating_sub(position_ms);
+        Playback::new(
+            true,
+            Some(position_ms),
+            Some(edge_ms),
+            Some(lag_ms),
+            1.0,
+            None,
+        )
     }
 
     #[test]
@@ -1119,6 +1143,13 @@ mod tests {
         assert_eq!(Playback::default().behind_ms(), None);
         let sought = at(590_000, 600_000).sought_back(true);
         assert_eq!(sought.behind_ms(), Some(10_000), "but not once sought back");
+    }
+
+    #[test]
+    fn the_delay_shows_tenths_under_a_minute() {
+        assert_eq!(lag_label(600), "-0.6s");
+        assert_eq!(lag_label(12_340), "-12.3s");
+        assert_eq!(lag_label(156_000), "-02:36");
     }
 
     #[test]
