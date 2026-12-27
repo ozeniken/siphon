@@ -505,18 +505,20 @@ pub fn qualities(variants: &[Variant]) -> Vec<QualityView> {
 /// The best variant at or below `height` pixels: the tallest such variant,
 /// ties broken by `SCORE`. When every variant is taller than the cap, the
 /// shortest one — the closest thing to what was asked for. Variants with no
-/// resolution (audio) never match a height.
+/// resolution (audio) never match a height, and neither does a picture in the
+/// other orientation than the best one's: a vertical copy counts more lines
+/// than the landscape picture it is a smaller version of.
 #[must_use]
 pub fn choose_variant_by_height(variants: &[Variant], height: u16) -> Option<&Variant> {
     let height_of = |variant: &Variant| variant.res.map(|(_, height)| height.get());
     let score_of = |variant: &Variant| variant.score.map_or(0, NonZeroU16::get);
-    variants
-        .iter()
+    let best = variants.iter().find(|variant| variant.res.is_some())?;
+    let pictures = || variants.iter().filter(|variant| variant.kind == best.kind);
+    pictures()
         .filter(|variant| height_of(variant).is_some_and(|h| h <= height))
         .max_by_key(|variant| (height_of(variant), score_of(variant)))
         .or_else(|| {
-            variants
-                .iter()
+            pictures()
                 .filter_map(|variant| height_of(variant).map(|h| (h, variant)))
                 .min_by_key(|(h, _)| *h)
                 .map(|(_, variant)| variant)
@@ -984,6 +986,23 @@ https://example/720p60.m3u8
         assert_eq!(ids, ["1080p", "480p30"]);
         assert_eq!(offered[1].bandwidth, Some(1_427_999));
         assert!(offered[0].source && !offered[1].source);
+    }
+
+    #[test]
+    fn a_height_never_chooses_the_vertical_copy() {
+        let variants = [
+            debug_variant("mock"),
+            Variant {
+                kind: VariantKind::Portrait,
+                ..variant_at("720p60-portrait", 720, 1280, 5)
+            },
+            variant_at("720p60", 1280, 720, 4),
+        ];
+        let chosen =
+            |height| choose_variant_by_height(&variants, height).map(|variant| &*variant.id);
+        assert_eq!(chosen(1440), Some("1080p"));
+        assert_eq!(chosen(720), Some("720p60"));
+        assert_eq!(chosen(480), Some("720p60"));
     }
 
     #[test]

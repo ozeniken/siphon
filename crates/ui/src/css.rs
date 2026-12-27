@@ -1466,22 +1466,6 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
 }
-.setting-row.planned {
-    color: var(--ink-3);
-}
-.setting-row.planned .s-label {
-    color: var(--ink-3);
-}
-.planned__value {
-    font-size: 12.5px;
-    color: var(--ink-3);
-}
-.tag-planned {
-    background-color: transparent;
-    color: var(--ink-3);
-    border: 1px solid var(--line);
-    letter-spacing: 0.02em;
-}
 
 /* Settings: priorities */
 .prio-page {

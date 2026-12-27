@@ -51,6 +51,7 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
+use siphon_shared::settings::ClientSettings;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -1218,8 +1219,6 @@ struct Wall {
     open_thread: RwSignal<Option<String>, LocalStorage>,
     /// Pin message id hidden for yourself (client-local; a new pin shows).
     hidden_pin: RwSignal<Option<String>, LocalStorage>,
-    /// The bar above the chat shows only its one line.
-    highlights_hidden: RwSignal<bool, LocalStorage>,
     /// Unread counts per non-active chat channel.
     unread: RwSignal<Rc<HashMap<u64, u32>>, LocalStorage>,
     /// The newest message seen per channel (id and time), for the unread effect.
@@ -1247,7 +1246,7 @@ struct Wall {
     /// The streams kept at the live edge by playing them faster.
     catch_up: RwSignal<HashSet<u64>, LocalStorage>,
     /// The quality picked for each stream, by its id at Twitch. One without an
-    /// entry plays the best there is.
+    /// entry plays in the default watch quality.
     quality: RwSignal<HashMap<u64, Box<str>>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
@@ -1260,10 +1259,11 @@ struct Wall {
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
     listen_seq: Rc<Cell<u64>>,
+    settings: RwSignal<ClientSettings, LocalStorage>,
 }
 
 impl Wall {
-    fn new() -> Self {
+    fn new(settings: RwSignal<ClientSettings, LocalStorage>) -> Self {
         Self {
             anchor: RwSignal::new_local(None),
             selected: RwSignal::new_local(Vec::new()),
@@ -1282,7 +1282,6 @@ impl Wall {
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
-            highlights_hidden: RwSignal::new_local(false),
             unread: RwSignal::new_local(Rc::new(HashMap::new())),
             seen_messages: Rc::new(RefCell::new(HashMap::new())),
             bet_outcome: RwSignal::new_local(None),
@@ -1300,6 +1299,7 @@ impl Wall {
             restore_maximized: Rc::new(Cell::new(false)),
             taps: Rc::new(RefCell::new(HashMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
+            settings,
         }
     }
 
@@ -1412,15 +1412,20 @@ impl Wall {
         self.set_gain(id, gain);
     }
 
-    /// The stream a channel's tile plays: the channel in the picked quality.
+    /// The stream a channel's tile plays: the channel in the picked quality, or
+    /// in the default one.
     fn stream_key(&self, id: u64) -> StreamKey {
         let quality = self
             .quality
             .with_untracked(|picked| picked.get(&id).cloned());
-        StreamKey::new(id, quality.map(QualityRef::Exact))
+        let default = || {
+            self.settings
+                .with_untracked(|settings| settings.watch_quality.quality_ref())
+        };
+        StreamKey::new(id, quality.map(QualityRef::Exact).or_else(default))
     }
 
-    /// Picks a stream's quality; `None` is the best there is. The tick opens it.
+    /// Picks a stream's quality; `None` is the default. The tick opens it.
     fn set_quality(&self, id: u64, quality: Option<Box<str>>) {
         if self
             .quality
@@ -1903,7 +1908,7 @@ fn App(
     });
     let _restore_effect = StoredValue::new_local(restore_effect);
     let record_dir_draft = RwSignal::new_local(String::new());
-    let wall = Wall::new();
+    let wall = Wall::new(state.settings);
 
     // Watching a lane: the player the Watch wall's anchor tile shows.
     // The signals and callbacks live here with the wall; `WatchContext` does
@@ -4356,7 +4361,9 @@ fn ChatHighlights(
     now: RwSignal<i64, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
-    let hidden = wall.highlights_hidden;
+    let settings = wall.settings;
+    let hidden =
+        Signal::derive_local(move || settings.with(|settings| settings.chat.bar_collapsed));
     let hidden_pin = wall.hidden_pin;
     let bet_outcome = wall.bet_outcome;
     let chosen = RwSignal::new_local(None::<Card>);
@@ -4422,7 +4429,9 @@ fn ChatHighlights(
                     class = "highlight-btn",
                     tabindex = Focus::Sequential,
                     a11y:label = move || if hidden.get() { "Show the card" } else { "Hide the card" },
-                    on:click = move |_| hidden.update(|hidden| *hidden = !*hidden)
+                    on:click = move |_| crate::settings::update(settings, |settings| {
+                        settings.chat.bar_collapsed = !settings.chat.bar_collapsed;
+                    })
                 ) {
                     if move || hidden.get() {
                         vector(class = "icon", prop:svg = ICON_CHEVRON_DOWN)

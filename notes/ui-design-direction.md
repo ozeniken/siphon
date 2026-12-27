@@ -124,9 +124,7 @@ plain tool labels, no explanatory narration.
   a 150px list of sections on the left, one section on the right. Sections:
   Priorities, Channels, then Recording, Notifications, Video, Chat, then
   Connections (Twitch account and remote daemon pairing).
-- A setting that is not built yet is a dim row with the value it will start
-  from and a `Planned` tag. It has no control, so nothing looks usable that is
-  not. When one is built, the row becomes a normal one in the same place.
+- A setting that is not built yet has no row.
 - **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that hold
   the two credited places, the `Earn points and streaks` and `Claim finished
   drops` switches, then two lists, Watch streaks and Channel points. Each holds every channel, in the
@@ -151,7 +149,9 @@ plain tool labels, no explanatory narration.
   the free space to stop at (`SetRecordingRules`), and the Record button's own
   quality. **Notifications**: title and game changes, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
-  words. **Video**: HDR Off/Auto/On. **Chat**: third-party
+  words. **Video**: HDR Off/Auto/On, and the watch quality a
+  stream plays in until its player picks another (`watchQuality`, never the
+  recording's). **Chat**: third-party
   emotes, 7TV badges and paints, timestamps.
 
 ## Watch
