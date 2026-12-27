@@ -2,7 +2,8 @@
 
 Status: points, watch streaks and bonus chests are implemented in
 `crates/daemon/src/watchpoints.rs`, redeeming rewards and the Bits balance in
-`crates/daemon/src/rewards.rs`, and Drops progress and claiming in
+`crates/daemon/src/rewards.rs` (with cheers in `cheers.rs` and the account's look
+in chat in `identity.rs`), and Drops progress and claiming in
 `crates/daemon/src/drops.rs`. Farming Drops on channels nobody watches is design
 only. The rules and constants are ported from measured behaviour.
 
@@ -224,7 +225,13 @@ read when the panel opens (`Request::GetRewards`) and kept current by the
 `custom-reward-*` and `automatic-reward-updated` messages on
 `community-points-channel-v1`. The Bits balance is read once after login and
 then follows `user-bits-updates-v1.<account>`. Bits are only shown: buying them
-stays on Twitch's website, and rewards priced in Bits are left out of the list.
+stays on Twitch's website.
+
+A reward that takes only a message is written in the chat box itself: the
+window shows a strip above the box (`ui/src/app/tray.rs`), and sending redeems.
+Cheers, a gigantified emote and the message effects go through the same strip.
+The strip works out the price or what is wrong; the daemon checks it again.
+On-screen celebrations are neither offered nor drawn.
 
 Every operation is Twitch's own persisted query, sent under the TV credential.
 Twitch's site only ships the query documents, so a hash is computed the way the
@@ -245,6 +252,32 @@ fragment left out answers `PersistedQueryNotFound`.
 Checked live on 2026-12-27, signed out: Twitch knows every one of these hashes
 under the TV client ID. Not checked: a real redemption, and a real
 `user-bits-updates-v1` message.
+
+### Rewards in chat
+
+A message sent with a reward names it in its IRC tags: `custom-reward-id`, or
+`msg-id` `highlighted-message`, `skip-subs-mode-message`,
+`gigantified-emote-message` or `animated-message` (with `animation-id`:
+`simmer` is Emote Party). The tags carry no title or price. Those come from the
+`reward-redeemed` push for a custom reward, in either order, and otherwise from
+the channel's reward list, which is read once when it is first needed and only
+while signed in. A push for a reward that took a message adds no row of its own.
+
+### Cheers, badges and emotes
+
+- `cheers.rs`: `BitsConfigContext_Global` and `BitsConfigContext_Channel` name
+  the cheermotes and the channel's minimums, `ChatInput_SendCheer` sends. A
+  typed `cheer100` is a cheer only while the strip says so; otherwise it is an
+  ordinary message and costs nothing.
+- `identity.rs`: `ChatSettings_Badges` and `ChatSettings_CurrentUser` read the
+  account's look in one channel, and five mutations change its name color and
+  badges. Everything is read again after a change.
+- `own_emotes.rs`: `AvailableEmotesForChannelPaginated` lists the Twitch emotes
+  the account can use in a channel, by id and name. The window asks for the
+  pictures it is about to draw (`Request::GetEmotePictures`).
+
+Not checked against real Twitch: a cheer, a power-up, and a change of color or
+badge. The payloads follow Twitch's own page.
 
 Known gap: the emote pickers also list emotes the account already has.
 

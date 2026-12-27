@@ -47,8 +47,6 @@ impl fmt::Display for TwitchEmoteId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ImageKey {
     TwitchEmote(TwitchEmoteId),
-    /// The same at the largest size there is.
-    GiantTwitchEmote(TwitchEmoteId),
     /// Badges have no numeric id, but each picture's URL has a UUID.
     TwitchBadge(u128),
     /// A picture that is only known by its URL: third-party emotes, cheers
@@ -64,6 +62,11 @@ impl ImageKey {
             .and_then(|rest| rest.strip_suffix(BADGE_SIZE))
             .and_then(uuid)
             .map_or_else(|| Self::from(url), Self::TwitchBadge)
+    }
+
+    /// The largest picture of a Twitch emote.
+    pub fn giant(id: &TwitchEmoteId) -> Self {
+        format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/3.0").into()
     }
 }
 
@@ -87,10 +90,6 @@ impl fmt::Display for ImageKey {
             Self::TwitchEmote(id) => write!(
                 f,
                 "https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/2.0"
-            ),
-            Self::GiantTwitchEmote(id) => write!(
-                f,
-                "https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/3.0"
             ),
             Self::TwitchBadge(id) => write!(
                 f,

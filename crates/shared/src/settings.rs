@@ -19,6 +19,7 @@ use sonic_rs::Deserialize;
 use sonic_rs::Serialize;
 
 use crate::riffle::protocol::QualityRef;
+use crate::riffle::protocol::QualityView;
 use crate::riffle::quic::Pin;
 use crate::store;
 
@@ -134,11 +135,28 @@ impl PreferredQuality {
         }
     }
 
-    /// The quality a record-once request asks for: the height cap, or
-    /// `None` for source (the daemon's own default).
+    /// The quality a request asks for: the height cap, or `None` for source
+    /// (the daemon's own default).
     #[must_use]
     pub fn quality_ref(self) -> Option<QualityRef> {
         self.height().map(QualityRef::Height)
+    }
+
+    /// The one of a broadcast's `offered` qualities the daemon chooses for
+    /// [`quality_ref`](Self::quality_ref): the best at or below the cap, or the
+    /// smallest when all are above it.
+    #[must_use]
+    pub fn choose(self, offered: &[QualityView]) -> Option<&QualityView> {
+        let Some(cap) = self.height() else {
+            return offered.first();
+        };
+        // The first of equals: `offered` is best first.
+        let tallest = offered
+            .iter()
+            .rev()
+            .filter(|quality| quality.height <= cap)
+            .max_by_key(|quality| quality.height);
+        tallest.or_else(|| offered.iter().min_by_key(|quality| quality.height))
     }
 }
 
@@ -388,6 +406,8 @@ pub struct ChatClientPrefs {
     pub hide_repeats: bool,
     /// Say which emotes a channel adds and removes.
     pub emote_changes: bool,
+    /// The bar above the chat shows only its one line.
+    pub bar_collapsed: bool,
 }
 
 impl Default for ChatClientPrefs {
@@ -399,6 +419,7 @@ impl Default for ChatClientPrefs {
             collapse_timeouts: true,
             hide_repeats: true,
             emote_changes: true,
+            bar_collapsed: false,
         }
     }
 }
@@ -417,8 +438,11 @@ pub struct ClientSettings {
     /// fixed-rate display it may tear; the frame the compositor is showing is
     /// the one that is torn, never a stale one.
     pub tearing: bool,
-    /// The default quality for ad-hoc recordings and watch lanes.
+    /// The quality the Record button and the Record once form ask for.
     pub preferred_quality: PreferredQuality,
+    /// The quality a stream plays in until another is picked on its player.
+    /// Never the quality of a recording.
+    pub watch_quality: PreferredQuality,
     /// How the main stream is drawn.
     pub video_preset: PresetRef,
     /// How the other tiles of a wall are drawn. A cheap one by default: there
@@ -426,6 +450,9 @@ pub struct ClientSettings {
     pub tile_preset: PresetRef,
     pub notifications: Notifications,
     pub chat: ChatClientPrefs,
+    /// The cheermote the cheer menu offers, by its prefix. `None` is Twitch's
+    /// own.
+    pub cheermote: Option<String>,
     /// Per-channel preferences, keyed by the channel id as text so the JSON
     /// object keys are what a person would write. Sparse: an entry exists only
     /// where this client deviates from [`ChannelPrefs::default`].
@@ -566,10 +593,12 @@ impl Default for ClientSettings {
             hdr: HdrMode::default(),
             tearing: false,
             preferred_quality: PreferredQuality::default(),
+            watch_quality: PreferredQuality::default(),
             video_preset: PresetRef::Default,
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
             chat: ChatClientPrefs::default(),
+            cheermote: None,
             channels: BTreeMap::new(),
             active_connection: *local.id(),
             connections: vec![local],
@@ -634,6 +663,25 @@ mod tests {
     }
 
     #[test]
+    fn a_default_quality_is_the_best_one_offered_below_it() {
+        let offered: Vec<QualityView> = [("chunked", 1080), ("720p60", 720), ("720p30", 720)]
+            .into_iter()
+            .map(|(id, height)| QualityView {
+                id: id.into(),
+                height: NonZeroU16::new(height).expect("height"),
+                bandwidth: None,
+                source: id == "chunked",
+            })
+            .collect();
+        let chosen = |quality: PreferredQuality| quality.choose(&offered).map(|view| &*view.id);
+        assert_eq!(chosen(PreferredQuality::Source), Some("chunked"));
+        assert_eq!(chosen(PreferredQuality::P1440), Some("chunked"));
+        assert_eq!(chosen(PreferredQuality::P720), Some("720p60"));
+        assert_eq!(chosen(PreferredQuality::P480), Some("720p60"));
+        assert_eq!(PreferredQuality::P480.choose(&[]), None);
+    }
+
+    #[test]
     fn a_preset_is_one_word_in_the_file() {
         let settings: ClientSettings =
             sonic_rs::from_slice(br#"{"videoPreset":"high-quality","tilePreset":"sharp"}"#)
@@ -652,6 +700,8 @@ mod tests {
         assert_eq!(settings.hdr, HdrMode::Auto);
         assert_eq!(settings.preferred_quality, PreferredQuality::Source);
         assert_eq!(settings.preferred_quality.height(), None);
+        assert_eq!(settings.watch_quality, PreferredQuality::Source);
+        assert!(!settings.chat.bar_collapsed);
         assert_eq!(settings.video_preset, PresetRef::Default);
         assert_eq!(settings.tile_preset, PresetRef::Fast);
         assert!(settings.tearing);
@@ -665,10 +715,12 @@ mod tests {
         let mut written = ClientSettings {
             tearing: true,
             preferred_quality: PreferredQuality::P720,
+            watch_quality: PreferredQuality::P480,
             video_preset: PresetRef::File("sharp".to_owned()),
             tile_preset: PresetRef::HighQuality,
             ..ClientSettings::default()
         };
+        written.chat.bar_collapsed = true;
         written.notifications.filtered_words = vec!["offline".to_owned(), "brb".to_owned()];
         written.set_channel(
             42,

@@ -1295,9 +1295,9 @@ mod tests {
             .iter()
             .map(|segment| match segment {
                 ChatSegment::Text(text) => text.clone(),
-                ChatSegment::Emote { picture, .. } | ChatSegment::Cheer { picture, .. } => {
-                    picture.code.clone()
-                }
+                ChatSegment::Emote { picture, .. }
+                | ChatSegment::GiantEmote(picture)
+                | ChatSegment::Cheer { picture, .. } => picture.code.clone(),
                 ChatSegment::Modifier { code, .. } => code.clone(),
                 ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
                 ChatSegment::Link { address } => address.clone(),

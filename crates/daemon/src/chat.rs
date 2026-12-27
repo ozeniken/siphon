@@ -23,6 +23,7 @@ use image::ImageKey;
 use image::TwitchEmoteId;
 use link::Link;
 use link::Open;
+use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
@@ -32,6 +33,8 @@ use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::HypeTrainView;
+use siphon_shared::riffle::IdentityView;
+use siphon_shared::riffle::MessageEffect;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
@@ -40,6 +43,7 @@ use siphon_shared::riffle::PredictionView;
 use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::ReplyRef;
 use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SharedSource;
@@ -92,6 +96,8 @@ pub struct ChatState {
     /// Whether the global badges and cheermotes are loaded or loading.
     art_requested: bool,
     cosmetics: cosmetics::Cosmetics,
+    /// The pictures behind an Emote Party message.
+    party: [ImageKey; 5],
     /// The IRC socket.
     pub socket: Link<Irc>,
     /// Desired rooms only, by channel id.
@@ -162,6 +168,7 @@ impl ChatState {
         Self {
             art_requested: false,
             cosmetics: cosmetics::Cosmetics::default(),
+            party: party_pictures(),
             socket: Link::new(Duration::from_secs(15)),
             rooms: HashMap::new(),
             conn_rooms: HashMap::new(),
@@ -248,6 +255,9 @@ pub struct Room {
     /// The first messages of the threads followed here.
     followed: HashSet<String>,
     pinned: Option<Pin>,
+    /// The title and price of the custom rewards redeemed with a message here,
+    /// by their id.
+    redeemed: HashMap<u128, (String, u64)>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
     raid: Option<RaidView>,
@@ -297,6 +307,7 @@ impl Room {
             shared_with: Vec::new(),
             followed: HashSet::new(),
             pinned: None,
+            redeemed: HashMap::new(),
             prediction: None,
             poll: None,
             raid: None,
@@ -375,6 +386,7 @@ impl ChatMsg {
         &'a self,
         room: &'a emote::RoomEmotes,
         global: &'a emote::GlobalEmotes,
+        party: &'a [ImageKey],
     ) -> impl Iterator<Item = &'a ImageKey> {
         let badges = self.sender.badges.iter().filter_map(|badge| {
             twitch_art::badge(&room.twitch, &global.twitch, &badge.set, &badge.version)
@@ -389,13 +401,23 @@ impl ChatMsg {
             .filter_map(|token| {
                 twitch_art::cheer(&room.twitch, &global.twitch, token).map(|(image, _)| image)
             });
-        badges.chain(cheers)
+        let falling = match &self.kind {
+            ChatKind::Effect {
+                effect: MessageEffect::EmoteParty,
+                ..
+            } => party,
+            _ => &[],
+        };
+        badges.chain(cheers).chain(falling)
     }
 
-    /// The emote the chatter paid to have drawn large: the last one.
-    fn giant(&self) -> Option<ImageKey> {
-        let (_, _, id) = self.twitch.last()?;
-        (self.kind == ChatKind::GiantEmote).then(|| ImageKey::GiantTwitchEmote(id.clone()))
+    /// The big picture of the emote the chatter paid to enlarge, and its code.
+    fn giant(&self) -> Option<(ImageKey, &str)> {
+        let (start, end, id) = self
+            .twitch
+            .last()
+            .filter(|_| self.kind == ChatKind::GiantEmote)?;
+        Some((ImageKey::giant(id), self.text.get(*start..*end)?))
     }
 
     /// A message with nothing but what every kind of row has.
@@ -535,21 +557,43 @@ impl App {
             segments =
                 twitch_art::apply_cheers(segments, &room.emotes.twitch, &global.twitch, images);
         }
-        // Until the large picture lands, the usual one is drawn large.
-        if let Some(giant) = msg.giant().and_then(|giant| images.get(&giant))
-            && let Some(picture) = segments.iter_mut().rev().find_map(|segment| match segment {
-                ChatSegment::Emote { picture, .. } => Some(picture),
-                _ => None,
-            })
+        if let Some((key, code)) = msg.giant() {
+            enlarge(&mut segments, code, images.get(&key));
+        }
+        let mut kind = msg.kind.clone();
+        if let ChatKind::Effect {
+            effect: MessageEffect::EmoteParty,
+            falling,
+        } = &mut kind
         {
-            *picture = giant.picture(&picture.code);
+            *falling = self
+                .chat
+                .party
+                .iter()
+                .filter_map(|key| Some(images.get(key)?.id))
+                .collect();
+        }
+        if let ChatKind::Redeemed {
+            reward,
+            title,
+            cost,
+        } = &mut kind
+        {
+            let seen = match reward {
+                RewardId::Custom(id) => room.redeemed.get(id),
+                RewardId::Automatic(_) => None,
+            };
+            (*title, *cost) = seen.map_or_else(
+                || self.reward_label(channel, *reward),
+                |(title, cost)| (Some(title.clone()), Some(*cost)),
+            );
         }
         let mut view = ChatMessageView {
             channel,
             id: msg.id.clone(),
             sender,
             sent_at_ms: msg.sent_at_ms,
-            kind: msg.kind.clone(),
+            kind,
             text: msg.text.clone(),
             segments,
             reply: msg.reply.clone(),
@@ -600,8 +644,10 @@ impl App {
         msg.twitch
             .iter()
             .any(|(_, _, id)| found(&ImageKey::TwitchEmote(id.clone())))
-            || msg.giant().is_some_and(|giant| found(&giant))
-            || msg.art(&room.emotes, &self.chat.globals).any(&mut found)
+            || msg.giant().is_some_and(|(key, _)| found(&key))
+            || msg
+                .art(&room.emotes, &self.chat.globals, &self.chat.party)
+                .any(&mut found)
             || (self.config.chat_third_party_emotes && {
                 let personal = self.chat.personal.for_owner(msg.sender.id);
                 msg.text.split_whitespace().any(|token| {
@@ -1092,6 +1138,7 @@ impl App {
         }
         self.chat.account_login = None;
         self.chat.account_id = 0;
+        self.own_emotes.clear();
         self.chat.personal.own = 0;
         // Queued sends belong to the signed-out session: drop them rather
         // than flush them on some later sign-in.
@@ -1174,10 +1221,13 @@ impl App {
             self.chat.images.insert(key.clone(), image);
         }
         self.on_preloaded(key);
+        self.on_reward_picture(key);
+        self.on_identity_picture(key);
+        self.on_cheer_picture(key);
+        self.on_own_emote_picture(key);
         if !awaited || cached.is_none() {
             return;
         }
-        self.on_reward_picture(key);
         for (&channel, room) in &self.chat.rooms {
             if room.emotes.twitch.points_icon.as_ref() == Some(key) {
                 self.publish_room_state(channel);
@@ -1531,6 +1581,7 @@ impl App {
         );
         let own = ChatMsg {
             reply,
+            twitch: self.own_emotes.ranges(channel, msg_text),
             ..ChatMsg::plain(
                 format!("local:{nonce}"),
                 ChatUserView {
@@ -1885,12 +1936,41 @@ impl App {
 
     /// One Hermes channel-points payload; only redemptions make a chat row.
     pub(crate) fn on_redemption(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        if let Some((reward, label)) = redeemed_with_message(pubsub) {
+            // The message itself comes over IRC, before or after this.
+            if let Some(room) = self.chat.rooms.get_mut(&channel)
+                && room.redeemed.insert(reward, label.clone()) != Some(label)
+            {
+                self.republish_redeemed(channel);
+            }
+            return;
+        }
         let Some(msg) = redemption_msg(pubsub) else {
             return;
         };
         let id = msg.id.clone();
         self.insert_chat_msg(channel, msg);
         self.publish_chat_message(channel, &id);
+    }
+
+    /// Publishes the messages sent with a reward again: what is known of the
+    /// rewards changed.
+    pub(crate) fn republish_redeemed(&self, channel: u64) {
+        let Some(room) = self.chat.rooms.get(&channel) else {
+            return;
+        };
+        let redeemed: Vec<String> = room
+            .ring
+            .iter()
+            .filter(|id| {
+                let msg = room.messages.get(*id);
+                msg.is_some_and(|msg| matches!(msg.kind, ChatKind::Redeemed { .. }))
+            })
+            .cloned()
+            .collect();
+        for id in redeemed {
+            self.publish_chat_message(channel, &id);
+        }
     }
 
     /// One Hermes poll payload: whole-object upsert (display-only in v1).
@@ -2580,16 +2660,13 @@ impl App {
                 return;
             };
             (raw_text, kind)
+        } else if let Some(kind) = redeemed_kind(line) {
+            self.want_reward_labels(channel);
+            (action.unwrap_or(raw_text), kind)
         } else if let Some(text) = action {
             (text, ChatKind::Action)
-        } else if line.tag("msg-id") == Some("highlighted-message")
-            || line.tag("custom-reward-id").is_some()
-        {
-            (raw_text, ChatKind::Highlighted)
-        } else if line.tag("msg-id") == Some("gigantified-emote-message") {
-            (raw_text, ChatKind::GiantEmote)
         } else {
-            (raw_text, ChatKind::Normal)
+            (raw_text, bought_kind(line))
         };
         let text = text.trim_end_matches(REPEAT_MARK).to_owned();
         let twitch = line
@@ -2787,6 +2864,22 @@ impl App {
         self.mark_joined(channel);
     }
 
+    /// Twitch says how our own messages look in a room, after one of them or
+    /// after a change to them. Other rooms only learn a new color.
+    pub(crate) fn set_own_look(&mut self, channel: u64, identity: &IdentityView) {
+        for (&id, room) in &mut self.chat.rooms {
+            if id == channel {
+                room.own_look = Some(OwnLook {
+                    display_name: Some(identity.display_name.clone()),
+                    color: identity.color,
+                    badges: identity.worn.clone(),
+                });
+            } else if let Some(look) = &mut room.own_look {
+                look.color = identity.color;
+            }
+        }
+    }
+
     fn on_notice(&mut self, line: &irc::IrcLine<'_>) {
         let msg_id = line.tag("msg-id").unwrap_or_default();
         let text = line
@@ -2816,6 +2909,52 @@ impl App {
             message: text,
         });
     }
+}
+
+/// Makes the last emote called `code` a large one, with the big picture once
+/// that is here.
+fn enlarge(segments: &mut [ChatSegment], code: &str, big: Option<&emote::CachedImage>) {
+    for segment in segments.iter_mut().rev() {
+        if let ChatSegment::Emote { picture, .. } = segment
+            && picture.code == code
+        {
+            let picture = big.map_or_else(|| picture.clone(), |big| big.picture(code));
+            *segment = ChatSegment::GiantEmote(picture);
+            return;
+        }
+    }
+}
+
+/// The kind of an ordinary message, or of one the chatter bought with Bits.
+fn bought_kind(line: &irc::IrcLine<'_>) -> ChatKind {
+    match line.tag("msg-id") {
+        Some("gigantified-emote-message") => ChatKind::GiantEmote,
+        Some("animated-message") => line
+            .tag("animation-id")
+            .and_then(crate::rewards::message_effect)
+            .map_or(ChatKind::Normal, |effect| ChatKind::Effect {
+                effect,
+                falling: Vec::new(),
+            }),
+        _ => ChatKind::Normal,
+    }
+}
+
+/// What falls behind an Emote Party message: Twitch's own choice.
+fn party_pictures() -> [ImageKey; 5] {
+    let emote = |id| ImageKey::TwitchEmote(TwitchEmoteId::Number(id));
+    let gem = |bits| {
+        ImageKey::from(format!(
+            "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/static/{bits}/2.png"
+        ))
+    };
+    [
+        emote(81_273),
+        emote(62_835),
+        emote(58_127),
+        gem(5_000),
+        gem(10_000),
+    ]
 }
 
 /// Quotes one GraphQL string literal (mutations here use inline literals,
@@ -3302,6 +3441,42 @@ fn clear_sentence(name: Option<&str>, seconds: Option<u64>) -> String {
     .map(|(count, unit)| format!("{count} {unit}{}", if count == 1 { "" } else { "s" }))
     .collect();
     format!("{name} was timed out for {}.", parts.join(" "))
+}
+
+/// The reward a chat message was sent with.
+fn redeemed_kind(line: &irc::IrcLine<'_>) -> Option<ChatKind> {
+    let custom = line
+        .tag("custom-reward-id")
+        .and_then(crate::rewards::parse_uuid)
+        .map(RewardId::Custom);
+    let reward = custom.or_else(|| match line.tag("msg-id")? {
+        "highlighted-message" => Some(RewardId::Automatic(AutomaticReward::HighlightMessage)),
+        "skip-subs-mode-message" => Some(RewardId::Automatic(AutomaticReward::SubModeMessage)),
+        _ => None,
+    })?;
+    Some(ChatKind::Redeemed {
+        reward,
+        title: None,
+        cost: None,
+    })
+}
+
+/// The custom reward of a `reward-redeemed` push that came with a message: its
+/// id, title and price. The message is the chat row then.
+fn redeemed_with_message(pubsub: &sonic_rs::Value) -> Option<(u128, (String, u64))> {
+    if pubsub["type"].as_str() != Some("reward-redeemed") {
+        return None;
+    }
+    let redemption = &pubsub["data"]["redemption"];
+    let reward = &redemption["reward"];
+    if reward["is_user_input_required"].as_bool() != Some(true)
+        && redemption["user_input"].as_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let id = crate::rewards::parse_uuid(reward["id"].as_str()?)?;
+    let title = reward["title"].as_str()?.to_owned();
+    Some((id, (title, reward["cost"].as_u64().unwrap_or(0))))
 }
 
 /// The chat row for a `reward-redeemed` push.
@@ -3840,6 +4015,61 @@ mod tests {
     }
 
     #[test]
+    fn a_message_bought_with_bits_says_what_was_bought() {
+        let kind = |tags: &str| {
+            let line = format!("@{tags} :a!a@a.tmi.twitch.tv PRIVMSG #b :hi");
+            bought_kind(&irc::parse_line(&line).expect("the line parses"))
+        };
+        assert_eq!(
+            kind("msg-id=gigantified-emote-message"),
+            ChatKind::GiantEmote
+        );
+        assert!(matches!(
+            kind("animation-id=rainbow-eclipse;msg-id=animated-message"),
+            ChatKind::Effect {
+                effect: MessageEffect::RainbowEclipse,
+                ..
+            }
+        ));
+        // An effect Twitch adds later reads as an ordinary message.
+        assert_eq!(
+            kind("animation-id=new;msg-id=animated-message"),
+            ChatKind::Normal
+        );
+        assert_eq!(kind("id=1"), ChatKind::Normal);
+    }
+
+    #[test]
+    fn the_last_emote_of_that_name_is_the_large_one() {
+        let small = emote::CachedImage {
+            id: 1,
+            width: 56,
+            height: 56,
+        };
+        let big = emote::CachedImage {
+            id: 2,
+            width: 112,
+            height: 112,
+        };
+        let emote = |code: &str| ChatSegment::Emote {
+            picture: small.picture(code),
+            zero_width: false,
+        };
+        let mut segments = [emote("Kappa"), emote("Kappa"), emote("Other")];
+        enlarge(&mut segments, "Kappa", Some(&big));
+        assert_eq!(
+            segments,
+            [
+                emote("Kappa"),
+                ChatSegment::GiantEmote(big.picture("Kappa")),
+                emote("Other"),
+            ]
+        );
+        enlarge(&mut segments, "Other", None);
+        assert_eq!(segments[2], ChatSegment::GiantEmote(small.picture("Other")));
+    }
+
+    #[test]
     fn history_takes_its_place_by_time() {
         let mut room = Room::new(ChatRoomStatus::Joined);
         room.insert(message("b", 20, "b"));
@@ -3929,6 +4159,48 @@ mod tests {
                 cost: 10
             }
         );
+    }
+
+    #[test]
+    fn a_message_names_the_reward_it_was_sent_with() {
+        let reward = |tags: &str| {
+            let raw = format!("@{tags} :a!a@a PRIVMSG #c :hi");
+            let line = irc::parse_line(&raw).expect("the line parses");
+            match redeemed_kind(&line)? {
+                ChatKind::Redeemed { reward, .. } => Some(reward),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            reward("msg-id=highlighted-message"),
+            Some(RewardId::Automatic(AutomaticReward::HighlightMessage))
+        );
+        assert_eq!(
+            reward("msg-id=skip-subs-mode-message"),
+            Some(RewardId::Automatic(AutomaticReward::SubModeMessage))
+        );
+        assert_eq!(
+            reward("custom-reward-id=00000000-0000-4000-8000-000000000002"),
+            Some(RewardId::Custom(0x4000_8000_0000_0000_0002))
+        );
+        assert_eq!(reward("id=1"), None);
+    }
+
+    #[test]
+    fn a_reward_with_a_message_adds_no_row_of_its_own() {
+        let push = |extra: &str| {
+            let text = format!(
+                r#"{{"type":"reward-redeemed","data":{{"redemption":{{"id":"r1",
+                    "reward":{{"id":"00000000-0000-4000-8000-000000000002","title":"Speak",
+                               "cost":50}}{extra}}}}}}}"#
+            );
+            redeemed_with_message(&sonic_rs::from_str(&text).expect("the fixture is JSON"))
+        };
+        assert_eq!(
+            push(r#","user_input":"hi""#),
+            Some((0x4000_8000_0000_0000_0002, ("Speak".to_owned(), 50)))
+        );
+        assert_eq!(push(""), None);
     }
 
     #[test]

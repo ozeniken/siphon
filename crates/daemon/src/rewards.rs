@@ -1,4 +1,4 @@
-//! Redeeming channel points, and the account's Bits.
+//! Redeeming rewards for channel points or Bits, and the account's Bits.
 //!
 //! Every query and mutation is Twitch's own, named by its hash; see
 //! `notes/points-and-drops.md`. Rewards are read when a window asks for them,
@@ -10,10 +10,13 @@ use std::rc::Rc;
 
 use futures_util::future::try_join;
 use siphon_shared::riffle::AutomaticReward;
+use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::EmoteModifier;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::MessageEffect;
 use siphon_shared::riffle::RewardEmoteView;
 use siphon_shared::riffle::RewardId;
+use siphon_shared::riffle::RewardInput;
 use siphon_shared::riffle::RewardState;
 use siphon_shared::riffle::RewardView;
 use siphon_shared::riffle::RewardsView;
@@ -29,36 +32,13 @@ use crate::chat::image::ImageKey;
 use crate::chat::image::TwitchEmoteId;
 use crate::http::Client;
 use crate::http::Replay;
+use crate::persisted::Auth;
+use crate::persisted::Operation;
 use crate::utils::Generation;
 use crate::watchpoints::answer_data;
-use crate::watchpoints::is_sha256_hex;
 use crate::watchpoints::num_field;
 use crate::watchpoints::points_context_query;
-use crate::watchpoints::post_authed;
 use crate::watchpoints::str_field;
-
-/// One of Twitch's operations: its name and the hash Twitch knows it by.
-struct Operation {
-    name: &'static str,
-    hash: &'static str,
-}
-
-impl Operation {
-    /// A hash that is not one is refused at compile time: Twitch would only
-    /// say so once somebody redeems.
-    const fn new(name: &'static str, hash: &'static str) -> Self {
-        assert!(is_sha256_hex(hash));
-        Self { name, hash }
-    }
-
-    fn body(&self, variables: &Value) -> Value {
-        json!({
-            "operationName": self.name,
-            "variables": variables,
-            "extensions": { "persistedQuery": { "version": 1, "sha256Hash": self.hash } },
-        })
-    }
-}
 
 const BITS_BALANCE: Operation = Operation::new(
     "RewardCenter_BitsBalance",
@@ -93,6 +73,14 @@ const UNLOCK_MODIFIED: Operation = Operation::new(
     "UnlockModifiedEmote",
     "30e8cc29b1d6d96809f5e35f5e7a550ae8bf5d26966a9637d919477ffd0bfc52",
 );
+const SEND_GIANT_EMOTE: Operation = Operation::new(
+    "SendGigantifiedChatEmote",
+    "d2ded7f1509a13ba0ae84b6e5be694a0ebe9fe8011d606afd1417a4cc0752458",
+);
+const SEND_EFFECT: Operation = Operation::new(
+    "SendAnimatedChatMessage",
+    "8d3f422b38452c2d1c2c51700c042ab9c69abf49ffa633d0afab264f2f08fea2",
+);
 
 /// Twitch's purple, for a reward without a color of its own.
 const DEFAULT_COLOR: u32 = 0x0091_46ff;
@@ -124,6 +112,8 @@ pub struct RewardList {
 #[derive(Debug)]
 struct Reward {
     view: RewardView,
+    /// The price in points Twitch lists, also for one paid with Bits.
+    points: Option<u64>,
     picture: Option<String>,
 }
 
@@ -141,32 +131,6 @@ pub struct Redeemed {
     balance: Option<u64>,
     /// The emote Twitch picked.
     emote: Option<String>,
-}
-
-/// The credentials of one job.
-struct Auth {
-    access: String,
-    device_id: u128,
-    session_id: u128,
-}
-
-impl Auth {
-    async fn post(
-        &self,
-        client: &Client,
-        body: &Value,
-        replay: Replay,
-    ) -> Result<(u16, Value), String> {
-        post_authed(
-            client,
-            &self.access,
-            self.device_id,
-            self.session_id,
-            body,
-            replay,
-        )
-        .await
-    }
 }
 
 /// What names an emote's picture, the same as in a chat message.
@@ -212,7 +176,8 @@ async fn read_rewards(
     })
 }
 
-/// The rewards of a `ChannelPointsContext` answer's channel, cheapest first.
+/// The rewards of a `ChannelPointsContext` answer's channel: the ones for
+/// points, cheapest first, then the ones for Bits.
 fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
     let settings = &channel["communityPointsSettings"];
     if settings["isEnabled"].as_bool() == Some(false) {
@@ -231,11 +196,14 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
         .map(|raw| (true, raw))
         .chain(array(&settings["customRewards"]).map(|raw| (false, raw)))
     {
-        // The ones paid with Bits are Power-ups, not channel points.
-        if raw["isEnabled"].as_bool() == Some(false) || raw["pricingType"].as_str() == Some("BITS")
-        {
+        if raw["isEnabled"].as_bool() == Some(false) {
             continue;
         }
+        let currency = if raw["pricingType"].as_str() == Some("BITS") {
+            Currency::Bits
+        } else {
+            Currency::Points
+        };
         let raw_id = str_field(raw, &["id"]);
         let (id, title) = if automatic {
             if subscribed && raw["isHiddenForSubs"].as_bool() == Some(true) {
@@ -252,8 +220,12 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
             };
             (RewardId::Custom(id), title)
         };
-        let Some(cost) = num_field(raw, &["cost"]).or_else(|| num_field(raw, &["defaultCost"]))
-        else {
+        let prices: &[&str] = match currency {
+            Currency::Points => &["cost", "defaultCost"],
+            Currency::Bits => &["bitsCost", "defaultBitsCost"],
+        };
+        let price = |field: &&str| num_field(raw, &[field]).filter(|cost| *cost > 0);
+        let Some(cost) = prices.iter().find_map(price) else {
             continue;
         };
         rewards.push(Reward {
@@ -262,6 +234,7 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
                 title: title.to_owned(),
                 prompt: str_field(raw, &["prompt"]).map(str::to_owned),
                 cost,
+                currency,
                 color: str_field(raw, &["backgroundColor"])
                     .or_else(|| str_field(raw, &["defaultBackgroundColor"]))
                     .and_then(|color| u32::from_str_radix(color.strip_prefix('#')?, 16).ok())
@@ -276,12 +249,13 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
                 },
                 state: reward_state(raw, subscribed, times_redeemed(raw_id), now_ms),
             },
+            points: num_field(raw, &["cost"]),
             picture: str_field(&raw["image"], &["url2x", "url"])
                 .or_else(|| str_field(&raw["defaultImage"], &["url2x", "url"]))
                 .map(str::to_owned),
         });
     }
-    rewards.sort_by_key(|reward| reward.view.cost);
+    rewards.sort_by_key(|reward| (reward.view.currency == Currency::Bits, reward.view.cost));
 
     let offers_emotes = rewards.iter().any(|reward| {
         matches!(
@@ -299,24 +273,39 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
     RewardList { rewards, emotes }
 }
 
-fn array(value: &Value) -> impl Iterator<Item = &Value> {
+pub fn array(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
+const HIGHLIGHT: &str = "Highlight My Message";
+const PAST_SUB_MODE: &str = "Send a Message in Sub-Only Mode";
+
 fn automatic_reward(kind: &str) -> Option<(AutomaticReward, &'static str)> {
     Some(match kind {
-        "SEND_HIGHLIGHTED_MESSAGE" => (AutomaticReward::HighlightMessage, "Highlight My Message"),
-        "SINGLE_MESSAGE_BYPASS_SUB_MODE" => (
-            AutomaticReward::SubModeMessage,
-            "Send a Message in Sub-Only Mode",
-        ),
+        "SEND_HIGHLIGHTED_MESSAGE" => (AutomaticReward::HighlightMessage, HIGHLIGHT),
+        "SINGLE_MESSAGE_BYPASS_SUB_MODE" => (AutomaticReward::SubModeMessage, PAST_SUB_MODE),
         "RANDOM_SUB_EMOTE_UNLOCK" => (AutomaticReward::RandomEmote, "Unlock a Random Sub Emote"),
         "CHOSEN_SUB_EMOTE_UNLOCK" => (AutomaticReward::ChooseEmote, "Choose an Emote to Unlock"),
         "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK" => {
             (AutomaticReward::ModifyEmote, "Modify a Single Emote")
         }
+        "SEND_GIGANTIFIED_EMOTE" => (AutomaticReward::GiantEmote, "Gigantify an Emote"),
+        "SEND_ANIMATED_MESSAGE" => (AutomaticReward::MessageEffect, "Message Effects"),
         _ => return None,
     })
+}
+
+/// What Twitch calls a message effect.
+const EFFECTS: [(&str, MessageEffect); 3] = [
+    ("simmer", MessageEffect::EmoteParty),
+    ("rainbow-eclipse", MessageEffect::RainbowEclipse),
+    ("cosmic-abyss", MessageEffect::CosmicAbyss),
+];
+
+/// The effect that a chat message's `animation-id` names.
+pub fn message_effect(id: &str) -> Option<MessageEffect> {
+    let (_, effect) = EFFECTS.iter().find(|(name, _)| *name == id)?;
+    Some(*effect)
 }
 
 fn reward_state(raw: &Value, subscribed: bool, redeemed: u64, now_ms: i64) -> RewardState {
@@ -373,7 +362,7 @@ fn parse_emote(raw: &Value) -> Option<RewardEmoteView> {
     })
 }
 
-fn parse_uuid(text: &str) -> Option<u128> {
+pub fn parse_uuid(text: &str) -> Option<u128> {
     let digits: String = text.split('-').collect();
     (digits.len() == 32 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u128::from_str_radix(&digits, 16).ok())
@@ -396,76 +385,117 @@ fn format_uuid(id: u128) -> String {
 /// `Err` says what is missing.
 fn redemption(
     channel: u64,
-    reward: &RewardView,
-    input: Option<&str>,
+    reward: &Reward,
+    input: Option<&RewardInput>,
     transaction: u128,
 ) -> Result<(Value, &'static str), &'static str> {
-    let input = input.map(str::trim).filter(|input| !input.is_empty());
-    let channel = channel.to_string();
-    let transaction = format!("{transaction:032x}");
-    let cost = reward.cost;
-    let text = || input.ok_or("Write a message for this reward first.");
-    let emote = || input.ok_or("Choose an emote first.");
-    let message = |operation: &Operation| {
-        Ok::<_, &'static str>(operation.body(&json!({ "input": {
-            "channelID": channel,
-            "cost": cost,
-            "message": text()?,
-            "transactionID": transaction,
-        } })))
+    let Reward {
+        view: reward,
+        points,
+        ..
+    } = reward;
+    let (operation, field) = mutation(reward.id);
+    let mut fields = json!({
+        "channelID": channel.to_string(),
+        "transactionID": format!("{transaction:032x}"),
+    });
+    let price = match reward.currency {
+        Currency::Points => "cost",
+        Currency::Bits => "bitsCost",
     };
-    let unlock = |operation: &Operation| {
-        Ok::<_, &'static str>(operation.body(&json!({ "input": {
-            "channelID": channel,
-            "cost": cost,
-            "emoteID": emote()?,
-            "transactionID": transaction,
-        } })))
-    };
-    Ok(match reward.id {
-        RewardId::Custom(id) => {
+    fields[price] = json!(reward.cost);
+    match (reward.id, input) {
+        (RewardId::Custom(id), input) => {
             // Twitch compares the title, prompt and price with its own, and
             // refuses the redemption when the streamer has changed them.
-            let mut fields = json!({
-                "channelID": channel,
-                "cost": cost,
-                "pricingType": "POINTS",
-                "prompt": reward.prompt,
-                "rewardID": format_uuid(id),
-                "title": reward.title,
-                "transactionID": transaction,
+            fields["pricingType"] = json!(match reward.currency {
+                Currency::Points => "POINTS",
+                Currency::Bits => "BITS",
             });
+            fields["cost"] = json!(points);
+            fields["prompt"] = json!(reward.prompt);
+            fields["rewardID"] = json!(format_uuid(id));
+            fields["title"] = json!(reward.title);
             if reward.needs_text {
-                fields["textInput"] = json!(text()?);
+                let Some(RewardInput::Text(text)) = input else {
+                    return Err(NO_MESSAGE);
+                };
+                fields["textInput"] = json!(message(text)?);
             }
-            (
-                REDEEM_CUSTOM.body(&json!({ "input": fields })),
-                "redeemCommunityPointsCustomReward",
-            )
         }
-        RewardId::Automatic(AutomaticReward::HighlightMessage) => {
-            (message(&SEND_HIGHLIGHTED)?, "sendHighlightedChatMessage")
+        (
+            RewardId::Automatic(
+                AutomaticReward::HighlightMessage | AutomaticReward::SubModeMessage,
+            ),
+            input,
+        ) => {
+            let Some(RewardInput::Text(text)) = input else {
+                return Err(NO_MESSAGE);
+            };
+            fields["message"] = json!(message(text)?);
         }
-        RewardId::Automatic(AutomaticReward::SubModeMessage) => (
-            message(&SEND_IN_SUB_MODE)?,
-            "sendChatMessageThroughSubscriberMode",
-        ),
-        RewardId::Automatic(AutomaticReward::RandomEmote) => (
-            UNLOCK_RANDOM.body(&json!({ "input": {
-                "channelID": channel,
-                "cost": cost,
-                "transactionID": transaction,
-            } })),
-            "unlockRandomSubscriberEmote",
-        ),
-        RewardId::Automatic(AutomaticReward::ChooseEmote) => {
-            (unlock(&UNLOCK_CHOSEN)?, "unlockChosenSubscriberEmote")
+        (RewardId::Automatic(AutomaticReward::RandomEmote), _) => {}
+        (
+            RewardId::Automatic(AutomaticReward::ChooseEmote | AutomaticReward::ModifyEmote),
+            input,
+        ) => {
+            let Some(RewardInput::Emote(emote)) = input else {
+                return Err(NO_EMOTE);
+            };
+            fields["emoteID"] = json!(emote);
         }
-        RewardId::Automatic(AutomaticReward::ModifyEmote) => (
-            unlock(&UNLOCK_MODIFIED)?,
-            "unlockChosenModifiedSubscriberEmote",
-        ),
-    })
+        (RewardId::Automatic(AutomaticReward::GiantEmote), input) => {
+            let Some(RewardInput::GiantEmote { emote, text }) = input else {
+                return Err(NO_EMOTE);
+            };
+            fields["emoteID"] = json!(emote);
+            fields["message"] = json!(text.trim());
+        }
+        (RewardId::Automatic(AutomaticReward::MessageEffect), input) => {
+            let Some(RewardInput::Effect { effect, text }) = input else {
+                return Err("Choose an effect first.");
+            };
+            let (id, _) = EFFECTS
+                .iter()
+                .find(|(_, known)| known == effect)
+                .ok_or("Choose an effect first.")?;
+            fields["animationID"] = json!(id);
+            fields["message"] = json!(message(text)?);
+        }
+    }
+    Ok((operation.body(&json!({ "input": fields })), field))
+}
+
+const NO_MESSAGE: &str = "Write a message for this reward first.";
+const NO_EMOTE: &str = "Choose an emote first.";
+
+fn message(text: &str) -> Result<&str, &'static str> {
+    let text = text.trim();
+    if text.is_empty() {
+        Err(NO_MESSAGE)
+    } else {
+        Ok(text)
+    }
+}
+
+/// The operation that redeems a reward, and the field of its answer.
+const fn mutation(reward: RewardId) -> (&'static Operation, &'static str) {
+    match reward {
+        RewardId::Custom(_) => (&REDEEM_CUSTOM, "redeemCommunityPointsCustomReward"),
+        RewardId::Automatic(kind) => match kind {
+            AutomaticReward::HighlightMessage => (&SEND_HIGHLIGHTED, "sendHighlightedChatMessage"),
+            AutomaticReward::SubModeMessage => {
+                (&SEND_IN_SUB_MODE, "sendChatMessageThroughSubscriberMode")
+            }
+            AutomaticReward::RandomEmote => (&UNLOCK_RANDOM, "unlockRandomSubscriberEmote"),
+            AutomaticReward::ChooseEmote => (&UNLOCK_CHOSEN, "unlockChosenSubscriberEmote"),
+            AutomaticReward::ModifyEmote => {
+                (&UNLOCK_MODIFIED, "unlockChosenModifiedSubscriberEmote")
+            }
+            AutomaticReward::GiantEmote => (&SEND_GIANT_EMOTE, "sendGigantifiedChatEmote"),
+            AutomaticReward::MessageEffect => (&SEND_EFFECT, "sendAnimatedChatMessage"),
+        },
+    }
 }
 
 async fn redeem(
@@ -480,7 +510,7 @@ async fn redeem(
         .await
         .map_err(|error| {
             tracing::info!(target: "rewards", "no answer to a redemption: {error}");
-            "Twitch did not answer, so the points may be spent. Check your balance before you \
+            "Twitch did not answer, so this may be paid already. Check your balance before you \
              try again."
                 .to_owned()
         })?;
@@ -504,7 +534,7 @@ fn parse_redeemed(data: &Value, field: &str) -> Result<Redeemed, String> {
     })
 }
 
-/// Why Twitch refused, over the error codes of all six mutations.
+/// Why Twitch refused, over the error codes of all these mutations.
 fn refusal(code: &str) -> &'static str {
     match code {
         "NOT_ENOUGH_POINTS" | "INSUFFICIENT_POINTS" => "You don't have enough points.",
@@ -520,7 +550,7 @@ fn refusal(code: &str) -> &'static str {
         "DISABLED" | "REWARD_DISABLED" | "NOT_FOUND" => "This reward is no longer available.",
         "USER_BANNED" | "USER_SUSPENDED" => "You are banned from this channel.",
         "USER_TIMED_OUT" => "You are timed out in this channel.",
-        "USER_HAS_CHAT_CONSEQUENCE" | "RESTRICTED_SUSPICIOUS_USER" => {
+        "USER_HAS_CHAT_CONSEQUENCE" | "RESTRICTED_SUSPICIOUS_USER" | "REWARD_FORBIDDEN" => {
             "Your account can't redeem this reward right now."
         }
         "CHANNEL_SETTINGS" | "MESSAGE_REJECTED" => {
@@ -535,6 +565,7 @@ fn refusal(code: &str) -> &'static str {
         "FOLLOWERS_ONLY" | "FOLLOWERS_ONLY_ZERO" => "Chat is for followers right now.",
         "VERIFIED_ACCOUNT" => "Chat is for verified accounts right now.",
         "EMOTE_ALREADY_ENTITLED" => "You can already use this emote.",
+        "INVALID_EMOTE" => "You can't use this emote here.",
         "NO_EMOTES_AVAILABLE" => "This channel has no emote left to unlock.",
         "DUPLICATE_TRANSACTION" | "TRANSACTION_ALREADY_COMMITTED" | "TRANSACTION_IN_PROGRESS" => {
             "Twitch is already working on this redemption. Check your balance before you try again."
@@ -544,15 +575,6 @@ fn refusal(code: &str) -> &'static str {
 }
 
 impl App {
-    fn reward_auth(&mut self) -> Option<Auth> {
-        let (access, device_id, session_id) = self.authed_parts()?;
-        Some(Auth {
-            access,
-            device_id,
-            session_id,
-        })
-    }
-
     /// The account is another one, or none.
     pub(crate) fn reset_rewards(&mut self) {
         for (channel, reward) in std::mem::take(&mut self.rewards).redeeming {
@@ -566,7 +588,7 @@ impl App {
     }
 
     pub(crate) fn spawn_bits_read(&mut self) {
-        let Some(auth) = self.reward_auth() else {
+        let Some(auth) = self.auth() else {
             return;
         };
         let client = Rc::clone(&self.client);
@@ -591,7 +613,7 @@ impl App {
         }
     }
 
-    fn set_bits(&mut self, bits: Option<u64>) {
+    pub(crate) fn set_bits(&mut self, bits: Option<u64>) {
         if bits.is_some() && self.rewards.bits != bits {
             self.rewards.bits = bits;
             self.bus.publish(Update::Bits(bits));
@@ -606,7 +628,7 @@ impl App {
             .by_id
             .get(&channel)
             .map(|detail| detail.login.clone());
-        let (Some(login), Some(auth)) = (login, self.reward_auth()) else {
+        let (Some(login), Some(auth)) = (login, self.auth()) else {
             self.bus.publish(Update::Rewards {
                 channel,
                 rewards: Err("Sign in to Twitch to use channel points.".to_owned()),
@@ -660,6 +682,7 @@ impl App {
                 }
                 self.set_bits(read.bits);
                 self.publish_rewards(channel);
+                self.republish_redeemed(channel);
             }
             Err(error) => {
                 tracing::info!(target: "rewards", "no rewards for {channel}: {error}");
@@ -670,6 +693,36 @@ impl App {
             }
         }
         if stale {
+            self.read_rewards(channel);
+        }
+    }
+
+    /// What a reward in this channel is called and its price in points, as far
+    /// as its list says.
+    pub(crate) fn reward_label(
+        &self,
+        channel: u64,
+        reward: RewardId,
+    ) -> (Option<String>, Option<u64>) {
+        let listed = self.rewards.channels.get(&channel).and_then(|entry| {
+            let mut rewards = entry.list.rewards.iter();
+            rewards.find(|listed| listed.view.id == reward)
+        });
+        let title = match reward {
+            RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
+            RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
+            _ => listed.map(|reward| reward.view.title.as_str()),
+        };
+        let cost = listed
+            .filter(|reward| reward.view.currency == Currency::Points)
+            .map(|reward| reward.view.cost);
+        (title.map(str::to_owned), cost)
+    }
+
+    /// Reads what a channel's rewards cost, once, for the messages sent with
+    /// them.
+    pub(crate) fn want_reward_labels(&mut self, channel: u64) {
+        if self.auth().is_some() && !self.rewards.channels.contains_key(&channel) {
             self.read_rewards(channel);
         }
     }
@@ -755,7 +808,7 @@ impl App {
         channel: u64,
         reward: RewardId,
         cost: u64,
-        input: Option<&str>,
+        input: Option<&RewardInput>,
     ) {
         if !self.rewards.redeeming.insert((channel, reward)) {
             // The one under way answers for both.
@@ -771,12 +824,12 @@ impl App {
         channel: u64,
         reward: RewardId,
         cost: u64,
-        input: Option<&str>,
+        input: Option<&RewardInput>,
     ) -> Result<(), String> {
         let auth = self
-            .reward_auth()
+            .auth()
             .ok_or("Sign in to Twitch to use channel points.")?;
-        let view = self
+        let listed = self
             .rewards
             .channels
             .get(&channel)
@@ -787,12 +840,11 @@ impl App {
                     .iter()
                     .find(|known| known.view.id == reward)
             })
-            .map(|known| &known.view)
             .ok_or("This reward is no longer available.")?;
-        if view.cost != cost {
+        if listed.view.cost != cost {
             return Err(refusal("REWARD_COST_MISMATCH").to_owned());
         }
-        let (body, field) = redemption(channel, view, input, rand::random())?;
+        let (body, field) = redemption(channel, listed, input, rand::random())?;
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch();
         self.spawn_job(async move {
@@ -835,7 +887,7 @@ impl App {
             );
         }
         self.finish_redeeming(channel, reward, result.map(|redeemed| redeemed.emote));
-        // The balance, and whether it can be redeemed again, are Twitch's to say.
+        // The balances, and whether it can be redeemed again, are Twitch's to say.
         self.read_rewards(channel);
     }
 
@@ -853,7 +905,7 @@ impl App {
         });
     }
 
-    fn channel_name(&self, channel: u64) -> String {
+    pub(crate) fn channel_name(&self, channel: u64) -> String {
         self.channels_state
             .by_id
             .get(&channel)
@@ -881,6 +933,9 @@ mod tests {
           {"id": "7:CHOSEN_SUB_EMOTE_UNLOCK", "type": "CHOSEN_SUB_EMOTE_UNLOCK", "defaultCost": 480,
            "isEnabled": false, "isInStock": true, "pricingType": "POINTS"},
           {"id": "7:CELEBRATION", "type": "CELEBRATION", "defaultCost": 0, "isEnabled": true,
+           "isInStock": true, "pricingType": "BITS", "bitsCost": 40},
+          {"id": "7:SEND_ANIMATED_MESSAGE", "type": "SEND_ANIMATED_MESSAGE", "cost": null,
+           "defaultCost": 0, "defaultBitsCost": 20, "bitsCost": 0, "isEnabled": true,
            "isInStock": true, "pricingType": "BITS"}
         ],
         "customRewards": [
@@ -911,21 +966,26 @@ mod tests {
         parse_rewards(&value(SETTINGS), subscribed, 1_000)
     }
 
-    fn reward(id: RewardId, needs_text: bool) -> RewardView {
-        RewardView {
-            id,
-            title: "TTS".to_owned(),
-            prompt: Some("Say it".to_owned()),
-            cost: 10,
-            color: 0,
-            image: None,
-            needs_text,
-            state: RewardState::Available,
+    fn reward(id: RewardId, currency: Currency) -> Reward {
+        Reward {
+            view: RewardView {
+                id,
+                title: "TTS".to_owned(),
+                prompt: Some("Say it".to_owned()),
+                cost: 10,
+                currency,
+                color: 0,
+                image: None,
+                needs_text: true,
+                state: RewardState::Available,
+            },
+            points: Some(10),
+            picture: None,
         }
     }
 
     #[test]
-    fn only_rewards_for_points_are_offered_cheapest_first() {
+    fn rewards_for_points_come_first_and_cheapest_first() {
         let list = list(false);
         let shown: Vec<_> = list
             .rewards
@@ -939,6 +999,7 @@ mod tests {
                 ("Highlight My Message", 100),
                 ("Send a Message in Sub-Only Mode", 350),
                 ("Ice Spice", 75_000),
+                ("Message Effects", 20),
             ]
         );
         // No emote reward is on, so the emotes are not worth fetching.
@@ -1019,9 +1080,15 @@ mod tests {
     #[test]
     fn a_custom_reward_is_redeemed_as_twitchs_page_does_it() {
         let id = parse_uuid("07911f94-d679-4011-9232-a5ce473cc3be").unwrap();
-        let reward = reward(RewardId::Custom(id), true);
-        assert!(redemption(7, &reward, Some("  "), 1).is_err());
-        let (body, field) = redemption(7, &reward, Some(" hello "), 1).unwrap();
+        let reward = reward(RewardId::Custom(id), Currency::Points);
+        assert!(redemption(7, &reward, Some(&RewardInput::Text("  ".to_owned())), 1).is_err());
+        let (body, field) = redemption(
+            7,
+            &reward,
+            Some(&RewardInput::Text(" hello ".to_owned())),
+            1,
+        )
+        .unwrap();
         assert_eq!(field, "redeemCommunityPointsCustomReward");
         assert_eq!(body["operationName"].as_str(), Some("RedeemCustomReward"));
         assert_eq!(
@@ -1041,14 +1108,42 @@ mod tests {
 
     #[test]
     fn an_emote_reward_names_the_emote() {
-        let reward = reward(RewardId::Automatic(AutomaticReward::ModifyEmote), false);
+        let reward = reward(
+            RewardId::Automatic(AutomaticReward::ModifyEmote),
+            Currency::Points,
+        );
         assert!(redemption(7, &reward, None, 1).is_err());
-        let (body, field) = redemption(7, &reward, Some("25_HF"), 1).unwrap();
+        let (body, field) =
+            redemption(7, &reward, Some(&RewardInput::Emote("25_HF".to_owned())), 1).unwrap();
         assert_eq!(field, "unlockChosenModifiedSubscriberEmote");
         assert_eq!(
             body["variables"]["input"]["emoteID"].as_str(),
             Some("25_HF")
         );
+    }
+
+    #[test]
+    fn a_power_up_is_paid_with_bits() {
+        let id = RewardId::Automatic(AutomaticReward::MessageEffect);
+        let reward = reward(id, Currency::Bits);
+        let input = RewardInput::Effect {
+            effect: MessageEffect::CosmicAbyss,
+            text: "wow".to_owned(),
+        };
+        let (body, field) = redemption(7, &reward, Some(&input), 1).unwrap();
+        assert_eq!(field, "sendAnimatedChatMessage");
+        assert_eq!(
+            body["variables"]["input"],
+            json!({
+                "channelID": "7",
+                "transactionID": "00000000000000000000000000000001",
+                "bitsCost": 10,
+                "animationID": "cosmic-abyss",
+                "message": "wow",
+            })
+        );
+        assert_eq!(message_effect("simmer"), Some(MessageEffect::EmoteParty));
+        assert_eq!(message_effect("new-one"), None);
     }
 
     #[test]

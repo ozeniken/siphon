@@ -5,9 +5,6 @@
 //! the rest only to this window's computer. A [`Place`] tag says which. A change
 //! to a daemon setting is shown at once, and the daemon's answer then says the
 //! same.
-//!
-//! Rows marked "Planned" show where a setting will go. They have no control,
-//! because nothing reads a value for them yet.
 
 use std::rc::Rc;
 
@@ -702,8 +699,6 @@ fn ChannelSettings(
                     SettingSwitch(name = "Sound", sub = "", checked = sound, last = true)
                     Subhead(name = "Points", place = Place::Daemon)
                     SettingSwitch(name = "Claim bonus chests", sub = "", checked = claim_chests, last = true)
-                    Subhead(name = "Video", place = Place::ThisPc)
-                    PlannedRow(name = "Watch quality", value = "Default: Auto", last = true)
                 }
                 ListThumb()
             }
@@ -1104,6 +1099,16 @@ fn video_settings(state: &UiState) -> impl IntoView {
             toasts.push(Toast::new(message));
         }
     });
+    let watch_quality = Binding::controlled(
+        Signal::derive_local(move || {
+            settings.with(|settings| settings.watch_quality.label().to_owned())
+        }),
+        move |label: String| {
+            if let Some(quality) = PreferredQuality::from_label(&label) {
+                crate::settings::update(settings, |settings| settings.watch_quality = quality);
+            }
+        },
+    );
     let library = Rc::clone(&state.presets);
     let hdr_now = move || match (library.hdr(), settings.with(|settings| settings.hdr)) {
         (None, _) => "",
@@ -1126,6 +1131,13 @@ fn video_settings(state: &UiState) -> impl IntoView {
                 }
             }
         }
+        SettingSelect(
+            name = "Watch quality",
+            sub = "What a stream starts in. Its player can pick another. Recordings keep their own.",
+            value = watch_quality,
+            options = Signal::derive_local(quality_labels),
+            last = false
+        )
         PresetSelect(
             name = "Preset",
             sub = "How the main stream is scaled and tone mapped.",
@@ -1140,7 +1152,7 @@ fn video_settings(state: &UiState) -> impl IntoView {
             read = |settings: &ClientSettings| &settings.tile_preset,
             write = |settings: &mut ClientSettings, preset: PresetRef| settings.tile_preset = preset,
         )
-        row(class = "setting-row") {
+        row(class = "setting-row last") {
             column(class = "s-label") {
                 text(class = "s-label__name") {"Your own presets"}
                 text(class = "s-sub") {"One .conf file each, with mpv's option names. Saving a file updates the picture."}
@@ -1156,9 +1168,6 @@ fn video_settings(state: &UiState) -> impl IntoView {
                 on:click = click(&open_folder)
             ) {"Open folder"}
         }
-        PlannedRow(name = "Watch quality", value = "Auto", last = false)
-        PlannedRow(name = "Highest quality Auto may use", value = "Source", last = false)
-        PlannedRow(name = "Lowest quality Auto may use", value = "160p", last = true)
     }
 }
 
@@ -1406,18 +1415,6 @@ fn SettingSelect(
                     NativeSelectOption(value = option.clone()) {{option}}
                 }
             }
-        }
-    }
-}
-
-/// A setting that is not built yet, with the value it will start from.
-#[component]
-fn PlannedRow(name: &'static str, value: &'static str, last: bool) -> impl IntoView {
-    view! {
-        row(class = "setting-row planned", class:last = last) {
-            text(class = "s-label") {{name}}
-            text(class = "planned__value") {{value}}
-            text(class = "tag tag-planned") {"Planned"}
         }
     }
 }

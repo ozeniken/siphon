@@ -217,7 +217,7 @@ impl App {
     }
 
     fn adopt_set(&mut self, key: &SetKey, set: EmoteSet, fetched: bool) {
-        self.preload(&set.emotes);
+        self.preload(set.emotes.values().map(|emote| emote.image.clone()));
         match key {
             SetKey::Global(provider) => {
                 if *provider == Provider::Ffz {

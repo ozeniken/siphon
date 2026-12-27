@@ -32,15 +32,13 @@ pub struct Preload {
 }
 
 impl App {
-    /// Downloads the pictures of a set. Every room shares them.
-    pub(super) fn preload(&mut self, emotes: &EmoteMap) {
+    /// Downloads these pictures. Every room shares them.
+    pub(crate) fn preload(&mut self, pictures: impl IntoIterator<Item = ImageKey>) {
         let images = &self.chat.images;
         self.chat.preload.queue.extend(
-            emotes
-                .values()
-                .map(|emote| &emote.image)
-                .filter(|image| !images.contains_key(image))
-                .cloned(),
+            pictures
+                .into_iter()
+                .filter(|image| !images.contains_key(image)),
         );
         self.run_preloads();
     }

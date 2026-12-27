@@ -24,6 +24,7 @@ use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::EmoteSetView;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
@@ -245,6 +246,22 @@ pub enum JobDone {
         RewardId,
         Result<crate::rewards::Redeemed, String>,
     ),
+    /// How the account looks in one channel was read.
+    IdentityRead(Generation, u64, Result<crate::identity::Identity, String>),
+    /// Twitch answered to a change of how the account looks, and to the read
+    /// after it.
+    IdentityChanged(
+        Generation,
+        u64,
+        Result<(), String>,
+        Result<crate::identity::Identity, String>,
+    ),
+    /// One channel's cheermotes were read.
+    CheersRead(Generation, u64, Result<crate::cheers::CheerList, String>),
+    /// Twitch answered to a cheer: the Bits that are left, when it says so.
+    CheerSent(Generation, u64, Result<Option<u64>, String>),
+    /// The emotes the account can use in one channel were read.
+    OwnEmotesRead(Generation, u64, Result<Vec<EmoteSetView>, String>),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -409,6 +426,9 @@ pub struct App {
     /// Channel point rewards and the Bits balance; the handlers live in
     /// `rewards.rs`.
     pub(crate) rewards: crate::rewards::Rewards,
+    pub(crate) identities: crate::identity::Identities,
+    pub(crate) cheers: crate::cheers::Cheers,
+    pub(crate) own_emotes: crate::own_emotes::OwnEmotes,
 
     /// The update subsystem's state (offer, job in flight, next check);
     /// its handlers live in `update.rs`.
@@ -545,6 +565,9 @@ impl App {
             watchpoints: crate::watchpoints::Watchpoints::default(),
             drops: crate::drops::Drops::default(),
             rewards: crate::rewards::Rewards::default(),
+            identities: crate::identity::Identities::default(),
+            cheers: crate::cheers::Cheers::default(),
+            own_emotes: crate::own_emotes::OwnEmotes::default(),
             updates: update::Updates::default(),
             last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
@@ -1303,6 +1326,21 @@ impl App {
             JobDone::RewardRedeemed(epoch, channel, reward, result) => {
                 self.on_reward_redeemed(epoch, channel, reward, result);
             }
+            JobDone::IdentityRead(epoch, channel, result) => {
+                self.on_identity_read(epoch, channel, result);
+            }
+            JobDone::IdentityChanged(epoch, channel, result, identity) => {
+                self.on_identity_changed(epoch, channel, result, identity);
+            }
+            JobDone::CheersRead(epoch, channel, result) => {
+                self.on_cheers_read(epoch, channel, result);
+            }
+            JobDone::CheerSent(epoch, channel, result) => {
+                self.on_cheer_sent(epoch, channel, result);
+            }
+            JobDone::OwnEmotesRead(epoch, channel, result) => {
+                self.on_own_emotes_read(epoch, channel, result);
+            }
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
@@ -1493,7 +1531,35 @@ impl App {
                 cost,
                 input,
             } => {
-                self.redeem_reward(channel, reward, cost, input.as_deref());
+                self.redeem_reward(channel, reward, cost, input.as_ref());
+                Ok(Response::Ack)
+            }
+            Request::GetIdentity { channel } => {
+                self.read_identity(channel);
+                Ok(Response::Ack)
+            }
+            Request::ChangeIdentity { channel, change } => {
+                self.change_identity(channel, &change);
+                Ok(Response::Ack)
+            }
+            Request::GetCheers { channel } => {
+                self.read_cheers(channel);
+                Ok(Response::Ack)
+            }
+            Request::SendCheer {
+                channel,
+                text,
+                bits,
+            } => {
+                self.send_cheer(channel, &text, bits);
+                Ok(Response::Ack)
+            }
+            Request::GetOwnEmotes { channel } => {
+                self.read_own_emotes(channel);
+                Ok(Response::Ack)
+            }
+            Request::GetEmotePictures { ids } => {
+                self.want_emote_pictures(ids);
                 Ok(Response::Ack)
             }
             Request::ClearError => {

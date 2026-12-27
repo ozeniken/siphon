@@ -9,7 +9,7 @@ use std::rc::Rc;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteScope;
-use siphon_shared::riffle::ListedEmote;
+use siphon_shared::riffle::EmoteSetView;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -29,6 +29,96 @@ const SUGGESTIONS: usize = 8;
 const COLUMNS: usize = 7;
 /// The height of a row in the picker, in CSS pixels.
 const ROW_HEIGHT: f32 = 42.0;
+
+/// Where an emote's picture comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Art {
+    /// The picture's content id, once the daemon has it.
+    Known(Option<u128>),
+    /// A Twitch emote, by its id: an account can have thousands, so a picture
+    /// is asked for when it is about to be drawn.
+    Twitch(String),
+}
+
+/// One emote somebody can type.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct Emote {
+    code: String,
+    art: Art,
+}
+
+/// Emotes that belong together, under a title.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Group {
+    title: String,
+    emotes: Vec<Emote>,
+}
+
+/// Everything the account can type in `channel`: the channel's own first, then
+/// what only this account can use, then what everybody can. Where a code is
+/// both, Twitch's comes first, as Twitch reads a message before anybody else.
+pub(super) fn groups(
+    channel: u64,
+    twitch: &[EmoteSetView],
+    third_party: &[EmoteGroup],
+) -> Vec<Group> {
+    let mut here = Group::new("This channel · Twitch".to_owned());
+    let mut everywhere = Group::new("Everywhere · Twitch".to_owned());
+    // Other streamers' emotes, each streamer once however many sets they have.
+    let mut subscribed: Vec<(u64, Group)> = Vec::new();
+    for set in twitch {
+        let group = match &set.owner {
+            None => &mut everywhere,
+            Some(owner) if owner.channel == channel => &mut here,
+            Some(owner) => {
+                let at = subscribed
+                    .iter()
+                    .position(|(channel, _)| *channel == owner.channel)
+                    .unwrap_or_else(|| {
+                        let group = Group::new(owner.display_name.clone());
+                        subscribed.push((owner.channel, group));
+                        subscribed.len() - 1
+                    });
+                &mut subscribed[at].1
+            }
+        };
+        group.emotes.extend(set.emotes.iter().map(|emote| Emote {
+            code: emote.name.clone(),
+            art: Art::Twitch(emote.id.clone()),
+        }));
+    }
+    let scoped = |scope: EmoteScope, whose: &'static str| {
+        let groups = third_party.iter().filter(move |group| group.scope == scope);
+        groups.map(move |group| Group {
+            title: format!("{whose} · {}", group.provider.name()),
+            emotes: group
+                .emotes
+                .iter()
+                .map(|emote| Emote {
+                    code: emote.code.clone(),
+                    art: Art::Known(emote.image),
+                })
+                .collect(),
+        })
+    };
+    std::iter::once(here)
+        .chain(scoped(EmoteScope::Channel, "This channel"))
+        .chain(scoped(EmoteScope::Own, "Yours"))
+        .chain(subscribed.into_iter().map(|(_, group)| group))
+        .chain(std::iter::once(everywhere))
+        .chain(scoped(EmoteScope::Global, "Everywhere"))
+        .filter(|group| !group.emotes.is_empty())
+        .collect()
+}
+
+impl Group {
+    const fn new(title: String) -> Self {
+        Self {
+            title,
+            emotes: Vec::new(),
+        }
+    }
+}
 
 /// What the word at the caret asks to be completed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +162,8 @@ pub(super) fn query_at(draft: &str, caret: usize) -> Option<Query> {
 pub(super) struct Suggestion {
     /// What goes in the box.
     pub text: String,
-    pub image: Option<u128>,
+    /// None for a name.
+    pub art: Option<Art>,
 }
 
 impl Suggestion {
@@ -83,18 +174,14 @@ impl Suggestion {
 }
 
 /// What a query may become, the best first.
-pub(super) fn suggestions(
-    query: &Query,
-    groups: &[EmoteGroup],
-    room: &ChatRoomView,
-) -> Vec<Suggestion> {
+pub(super) fn suggestions(query: &Query, groups: &[Group], room: &ChatRoomView) -> Vec<Suggestion> {
     match query.wanted {
         Wanted::Emote => find_emotes(groups, &query.text)
             .into_iter()
             .take(SUGGESTIONS)
             .map(|emote| Suggestion {
                 text: emote.code.clone(),
-                image: emote.image,
+                art: Some(emote.art.clone()),
             })
             .collect(),
         Wanted::Name => {
@@ -113,7 +200,7 @@ pub(super) fn suggestions(
                 .take(SUGGESTIONS)
                 .map(|sender| Suggestion {
                     text: format!("@{}", sender.display_name),
-                    image: None,
+                    art: None,
                 })
                 .collect()
         }
@@ -122,10 +209,10 @@ pub(super) fn suggestions(
 
 /// The emotes whose code holds `text`, each code once: the ones that start with
 /// it first, and the shorter before the longer.
-fn find_emotes<'a>(groups: &'a [EmoteGroup], text: &str) -> Vec<&'a ListedEmote> {
+fn find_emotes<'a>(groups: &'a [Group], text: &str) -> Vec<&'a Emote> {
     let wanted = text.to_lowercase();
     let mut seen = HashSet::new();
-    let mut found: Vec<(Reverse<bool>, usize, &ListedEmote)> = groups
+    let mut found: Vec<(Reverse<bool>, usize, &Emote)> = groups
         .iter()
         .flat_map(|group| &group.emotes)
         .filter_map(|emote| {
@@ -142,38 +229,28 @@ fn find_emotes<'a>(groups: &'a [EmoteGroup], text: &str) -> Vec<&'a ListedEmote>
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PickerRow {
     Title(String),
-    Emotes(Vec<(String, Option<u128>)>),
+    Emotes(Vec<Emote>),
 }
 
 /// The picker's rows: every group under its title, or what a search finds.
-fn picker_rows(groups: &[EmoteGroup], search: &str) -> Vec<PickerRow> {
-    let lines = |emotes: &[&ListedEmote]| -> Vec<PickerRow> {
-        emotes
-            .chunks(COLUMNS)
-            .map(|line| {
-                let line = line.iter().map(|emote| (emote.code.clone(), emote.image));
-                PickerRow::Emotes(line.collect())
-            })
-            .collect()
-    };
+fn picker_rows(groups: &[Group], search: &str) -> Vec<PickerRow> {
     let search = search.trim();
     if !search.is_empty() {
-        return lines(&find_emotes(groups, search));
+        let found: Vec<Emote> = find_emotes(groups, search).into_iter().cloned().collect();
+        return lines(&found).collect();
     }
-    let mut rows = Vec::new();
-    for group in groups {
-        let whose = match group.scope {
-            EmoteScope::Own => "Yours",
-            EmoteScope::Channel => "This channel",
-            EmoteScope::Global => "Everywhere",
-        };
-        rows.push(PickerRow::Title(format!(
-            "{whose} · {}",
-            group.provider.name()
-        )));
-        rows.extend(lines(&group.emotes.iter().collect::<Vec<_>>()));
-    }
-    rows
+    groups
+        .iter()
+        .flat_map(|group| {
+            std::iter::once(PickerRow::Title(group.title.clone())).chain(lines(&group.emotes))
+        })
+        .collect()
+}
+
+fn lines(emotes: &[Emote]) -> impl Iterator<Item = PickerRow> {
+    emotes
+        .chunks(COLUMNS)
+        .map(|line| PickerRow::Emotes(line.to_vec()))
 }
 
 /// The emotes of the room in the dock.
@@ -181,7 +258,7 @@ fn picker_rows(groups: &[EmoteGroup], search: &str) -> Vec<PickerRow> {
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn EmotePicker(
     state: UiState,
-    groups: Signal<Rc<Vec<EmoteGroup>>, LocalStorage>,
+    groups: RwSignal<Rc<Vec<Group>>, LocalStorage>,
     /// Told the code of an emote that was picked.
     pick: UnsyncCallback<String>,
 ) -> impl IntoView {
@@ -202,8 +279,8 @@ pub(super) fn EmotePicker(
                 if move || titled {
                     text {{title.clone().unwrap_or_default()}}
                 }
-                for emote in move || emotes.clone(), key = |emote: &(String, Option<u128>)| emote.clone() {
-                    EmoteCell(state = state.clone(), code = emote.0.clone(), image = emote.1, pick = pick)
+                for emote in move || emotes.clone(), key = |emote: &Emote| emote.clone() {
+                    EmoteCell(state = state.clone(), emote = emote, pick = pick)
                 }
             }
         }
@@ -238,19 +315,18 @@ pub(super) fn EmotePicker(
 /// One emote in the picker.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn EmoteCell(
-    state: UiState,
-    code: String,
-    image: Option<u128>,
-    pick: UnsyncCallback<String>,
-) -> impl IntoView {
-    let source = picture(&state, image);
+fn EmoteCell(state: UiState, emote: Emote, pick: UnsyncCallback<String>) -> impl IntoView {
+    let Emote { code, art } = emote;
+    let source = picture(&state, &art);
     let missing = {
         let source = source.clone();
         move || source().is_none()
     };
     let (enter, leave) = Hover::over(Named {
-        image,
+        image: match art {
+            Art::Known(image) => image,
+            Art::Twitch(_) => None,
+        },
         name: code.clone(),
         size: (0, 0),
     });
@@ -273,10 +349,19 @@ fn EmoteCell(
 
 /// Where an emote's picture is. The ones already in this client's cache skip
 /// the shared table, which every new picture changes.
-pub(super) fn picture(
-    state: &UiState,
-    image: Option<u128>,
-) -> impl Fn() -> Option<String> + Clone + 'static {
+pub(super) fn picture(state: &UiState, art: &Art) -> impl Fn() -> Option<String> + Clone + 'static {
+    let twitch = match art {
+        Art::Twitch(id) => Some(id.clone()),
+        Art::Known(_) => None,
+    };
+    if let Some(id) = &twitch {
+        state.want_emote_pictures(std::iter::once(id.clone()));
+    }
+    let known = state.emote_pictures;
+    let image = match art {
+        Art::Known(image) => *image,
+        Art::Twitch(id) => known.with_untracked(|known| known.get(id).copied()),
+    };
     let here = image.and_then(|id| cached(PictureKind::Emote, id));
     if let Some(id) = image
         && here.is_none()
@@ -285,29 +370,78 @@ pub(super) fn picture(
     }
     let paths = state.emotes.paths;
     move || {
-        here.clone()
-            .or_else(|| paths.with(|paths| paths.get(&image?).cloned()))
+        here.clone().or_else(|| {
+            let image =
+                image.or_else(|| known.with(|known| known.get(twitch.as_ref()?).copied()))?;
+            paths.with(|paths| paths.get(&image).cloned())
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use siphon_shared::riffle::EmoteOwner;
     use siphon_shared::riffle::EmoteProvider;
+    use siphon_shared::riffle::ListedEmote;
+    use siphon_shared::riffle::OwnEmoteView;
 
     use super::*;
 
-    fn group(scope: EmoteScope, codes: &[&str]) -> EmoteGroup {
-        EmoteGroup {
-            provider: EmoteProvider::SevenTv,
-            scope,
+    fn group(title: &str, codes: &[&str]) -> Group {
+        Group {
+            title: title.to_owned(),
             emotes: codes
                 .iter()
-                .map(|code| ListedEmote {
+                .map(|code| Emote {
                     code: (*code).to_owned(),
-                    image: None,
+                    art: Art::Known(None),
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn the_channels_emotes_come_first_and_each_streamer_once() {
+        let set = |owner: Option<(u64, &str)>, name: &str| EmoteSetView {
+            owner: owner.map(|(channel, display_name)| EmoteOwner {
+                channel,
+                display_name: display_name.to_owned(),
+            }),
+            emotes: vec![OwnEmoteView {
+                id: "1".to_owned(),
+                name: name.to_owned(),
+            }],
+        };
+        let twitch = [
+            set(None, "Kappa"),
+            set(Some((2, "Nas")), "nasA"),
+            set(Some((1, "Here")), "hereA"),
+            set(Some((2, "Nas")), "nasB"),
+        ];
+        let listed = |scope| EmoteGroup {
+            provider: EmoteProvider::Bttv,
+            scope,
+            emotes: vec![ListedEmote {
+                code: "wow".to_owned(),
+                image: Some(1),
+            }],
+        };
+        let third_party = [listed(EmoteScope::Global), listed(EmoteScope::Channel)];
+        let found = groups(1, &twitch, &third_party);
+        let titles: Vec<(&str, usize)> = found
+            .iter()
+            .map(|group| (group.title.as_str(), group.emotes.len()))
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                ("This channel · Twitch", 1),
+                ("This channel · BTTV", 1),
+                ("Nas", 2),
+                ("Everywhere · Twitch", 1),
+                ("Everywhere · BTTV", 1),
+            ]
+        );
     }
 
     #[test]
@@ -327,8 +461,8 @@ mod tests {
     #[test]
     fn emotes_that_start_with_the_word_come_first_and_once() {
         let groups = [
-            group(EmoteScope::Own, &["PogChamp", "Pog"]),
-            group(EmoteScope::Global, &["wePog", "Pog", "Kappa"]),
+            group("Yours", &["PogChamp", "Pog"]),
+            group("Everywhere", &["wePog", "Pog", "Kappa"]),
         ];
         let codes: Vec<&str> = find_emotes(&groups, "pog")
             .iter()
@@ -341,14 +475,11 @@ mod tests {
     fn the_picker_titles_each_group_until_a_search() {
         let many: Vec<String> = (0..=COLUMNS).map(|number| format!("e{number}")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let groups = [
-            group(EmoteScope::Channel, &many),
-            group(EmoteScope::Global, &["Kappa"]),
-        ];
+        let groups = [group("Here", &many), group("Everywhere", &["Kappa"])];
         let rows = picker_rows(&groups, "");
         assert_eq!(rows.len(), 5);
-        assert_eq!(rows[0], PickerRow::Title("This channel · 7TV".to_owned()));
-        assert_eq!(rows[3], PickerRow::Title("Everywhere · 7TV".to_owned()));
+        assert_eq!(rows[0], PickerRow::Title("Here".to_owned()));
+        assert_eq!(rows[3], PickerRow::Title("Everywhere".to_owned()));
         assert_eq!(picker_rows(&groups, " kap ").len(), 1);
         assert_eq!(picker_rows(&groups, "nothing").len(), 0);
     }
