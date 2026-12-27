@@ -2,11 +2,7 @@
 
 Status: the `16-manage-b2` design is ported to the ZGUI window
 (`crates/ui/src/app.rs`, `crates/ui/src/css.rs`). Manage is the notifier desk;
-Watch is the viewing stage. The video decoder/player, Twitch chat and channel
-points are not wired yet, so Watch is a shell over live channels with honest
-empty states for those three. The follow-ups requested after the port
-(TV device-flow login/logout, Preferred quality, 1280x720 default size, real
-points/streaks) are specified in `notes/ui-settings-login-points.md`.
+Watch is the viewing stage.
 
 The target is a dense desktop tool: square panels, rounded controls and chips,
 color where it carries meaning, and functional first. No em dashes in UI copy;
@@ -107,10 +103,8 @@ plain tool labels, no explanatory narration.
     `config.json` as `recordDir`); HDR Off/Auto/On; Title/game changes, Silent notifications (inverse of the
     sound switch), Capture portrait also (`SetRecordDualFormat`); Remote daemon
     pairing (endpoint, daemon key, XXX-XXX code, two-step Pair/Confirm and status
-    — the real Riffle pairing flow, no fake local/remote toggle); read-only
-    Twitch account row from `config.account`. Preferred quality and Log out are
-    pending the protocol/daemon work specified in
-    `notes/ui-settings-login-points.md`.
+    — the real Riffle pairing flow, no fake local/remote toggle); Preferred
+    quality; and the Twitch account row with Log in / Log out.
 
 ## Watch
 
@@ -178,9 +172,5 @@ view-structure, Rust state or data-model changes need a compile.
 
 ## Open
 
-- Real video decode/player in Watch tiles (see `video-decode.md`); real audio
-  sync for sync groups; Twitch chat and points/streak data in the chat dock
-  (see `points-and-drops.md` and `ui-settings-login-points.md`); a
-  guest/watch-without-following API; account TV device-flow login/logout and
-  Preferred quality (see `ui-settings-login-points.md`); the 1280x720 default
-  window size; any texture/pattern pass is still not started.
+- A guest/watch-without-following API; any texture/pattern pass is still not
+  started.
