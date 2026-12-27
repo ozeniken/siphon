@@ -2023,6 +2023,9 @@ pub const SHEET: &str = css!(
     line-height: 1.4;
     color: var(--ink-3);
 }
+.menu-note.s-problem {
+    color: var(--warn-fg);
+}
 .menu-slider .menu-label {
     width: 56px;
 }

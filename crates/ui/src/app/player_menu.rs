@@ -2,9 +2,6 @@
 //! setting; a row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
-use std::rc::Rc;
-
-use siphon_shared::settings::PresetRef;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -18,7 +15,8 @@ use zgui_ui_primitives::Side;
 
 use super::ViewState;
 use super::display_name_for;
-use super::settings_page::preset_options;
+use super::preset_menu::PresetPageProps;
+use super::preset_menu::PresetRowProps;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
@@ -73,6 +71,7 @@ fn MenuPages(
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
     let channels = state.channels;
+    let preset_state = StoredValue::new_local(state);
     let wall = StoredValue::new_local(view.wall.clone());
     let groups = view.wall.groups;
     let gain_sig = view.wall.gain;
@@ -136,29 +135,6 @@ fn MenuPages(
         UnsyncCallback::new(move |()| wall.with_value(|wall| wall.set_sync_color(id, color)))
     };
 
-    let settings = state.settings;
-    let library = StoredValue::new_local(Rc::clone(&state.presets));
-    let preset = Signal::derive_local(move || {
-        let main = main.get();
-        settings.with(|settings| settings.preset(main).clone())
-    });
-    let preset_title = Signal::derive_local(move || {
-        if main.get() {
-            "Preset".to_owned()
-        } else {
-            "Preset for small tiles".to_owned()
-        }
-    });
-    let presets = move || library.with_value(|library| preset_options(library, &preset.get()));
-    let preset_problems = move || library.with_value(|library| library.problems(&preset.get()));
-    let pick_preset = move |name: String| {
-        UnsyncCallback::new(move |()| {
-            let picked = PresetRef::from(name.clone());
-            let main = main.get_untracked();
-            crate::settings::update(settings, |settings| settings.set_preset(main, picked));
-        })
-    };
-
     view! {
         if move || page.get() == Page::Main {
             column(class = "menu-page") {
@@ -169,9 +145,9 @@ fn MenuPages(
                         open = UnsyncCallback::new(move |()| page.set(Page::Sync))
                     )
                 }
-                MenuRow(
-                    label = preset_title,
-                    value = Signal::derive_local(move || preset.get().label().to_owned()),
+                PresetRow(
+                    state = preset_state.get_value(),
+                    main = main,
                     open = UnsyncCallback::new(move |()| page.set(Page::Preset))
                 )
                 row(class = "menu-slider") {
@@ -206,21 +182,11 @@ fn MenuPages(
             }
         }
         if move || page.get() == Page::Preset {
-            MenuPage(title = preset_title, back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
-                for option in presets, key = |option: &(String, String)| option.clone() {
-                    MenuChoice(
-                        label = option.1,
-                        chosen = {
-                            let name = option.0.clone();
-                            Signal::derive_local(move || preset.with(|preset| preset.name() == name))
-                        },
-                        choose = pick_preset(option.0)
-                    )
-                }
-                for problem in preset_problems, key = |problem: &String| problem.clone() {
-                    text(class = "menu-note s-problem") {{problem}}
-                }
-            }
+            PresetPage(
+                state = preset_state.get_value(),
+                main = main,
+                back = UnsyncCallback::new(move |()| page.set(Page::Main))
+            )
         }
     }
 }

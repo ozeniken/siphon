@@ -83,6 +83,7 @@ use crate::settings::Display;
 use crate::tray::TrayAction;
 
 mod player_menu;
+mod preset_menu;
 mod priorities;
 mod recording;
 mod settings_page;
