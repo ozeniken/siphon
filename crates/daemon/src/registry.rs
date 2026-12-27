@@ -78,6 +78,7 @@ use crate::variant::VariantKind;
 use crate::variant::choose_variant;
 use crate::variant::has_video;
 use crate::variant::mock_dvr_url;
+use crate::variant::qualities;
 use crate::variant::resolve_variants;
 use crate::variant::withheld_message;
 
@@ -340,6 +341,9 @@ struct Consumers {
     /// A recording was asked for while a stopped recorder was still closing the
     /// same directory; it starts when that one is done.
     waiting: bool,
+    /// The quality the recording was asked for. The pipeline's own key can name
+    /// another, when a viewer's choice started it.
+    recorded_as: Option<QualityRef>,
 }
 
 impl Consumers {
@@ -371,13 +375,16 @@ impl StreamRuntime {
         self.consumers.borrow().records()
     }
 
-    /// The key without the broadcast: a restream keeps it.
+    /// Whether `key` means this pipeline. A key that names no broadcast means
+    /// any, and two qualities that come out as one variant are one download.
     fn serves(&self, key: &StreamKey) -> bool {
         self.key.channel == key.channel
-            && self.key.quality == key.quality
             && key
                 .stream_id
                 .is_none_or(|broadcast| broadcast == self.data.broadcast_id)
+            && (self.key.quality == key.quality
+                || choose_variant(&self.data.variants, key.quality.as_ref())
+                    .is_some_and(|variant| variant.id == self.variant))
     }
 
     fn quality_label(&self) -> String {
@@ -1275,6 +1282,9 @@ impl Registry {
             );
             self.spawn_runtime(&key, data, variant)
         });
+        if !sibling.records() {
+            sibling.consumers.borrow_mut().recorded_as = key.quality;
+        }
         self.start_recording(&sibling);
     }
 
@@ -1335,7 +1345,7 @@ impl Registry {
         let key = self.monitor_key(&row);
         if let Some(runtime) = self.joinable(&key) {
             if row.stopped != Some(runtime.data.broadcast_id) {
-                self.record(&runtime);
+                self.record(&runtime, key.quality.as_ref());
             }
             return;
         }
@@ -1359,10 +1369,11 @@ impl Registry {
     /// Records a pipeline somebody asked to record, and says so when that settles
     /// for less than the master has: a line in the UI's log, plus the webhook
     /// when one is configured. That is while it can still change, by logging in.
-    fn record(&self, runtime: &Rc<StreamRuntime>) {
+    fn record(&self, runtime: &Rc<StreamRuntime>, quality: Option<&QualityRef>) {
         if runtime.records() {
             return;
         }
+        runtime.consumers.borrow_mut().recorded_as = quality.cloned();
         let data = &runtime.data;
         let recorded = data
             .variants
@@ -1415,7 +1426,7 @@ impl Registry {
 
     fn record_runtime(&self, request: &RecordRequest, row: &Channel, runtime: &Rc<StreamRuntime>) {
         if request.once || row.stopped != Some(runtime.data.broadcast_id) {
-            self.record(runtime);
+            self.record(runtime, request.key.quality.as_ref());
         }
     }
 
@@ -1472,7 +1483,7 @@ impl Registry {
             return fail(format!("no {} variant", quality_label(&request.key)));
         };
         let runtime = self.spawn_runtime(&request.key, &data, variant);
-        self.record(&runtime);
+        self.record(&runtime, request.key.quality.as_ref());
     }
 
     fn retry(&self, mut request: RecordRequest) {
@@ -1763,6 +1774,7 @@ impl Registry {
             key: runtime.key.clone(),
             title: runtime.data.title.clone(),
             variant: metrics.variant.clone(),
+            qualities: qualities(&runtime.data.variants),
             state,
             recording: recording.is_some(),
             live_edge_ms,
@@ -1801,7 +1813,7 @@ const fn other_orientation(kind: &VariantKind) -> Option<VariantKind> {
 }
 
 /// The variant that shows the other orientation of what `runtime` records, at
-/// the quality it records at. A pipeline for one exact variant has none.
+/// the quality it records at. A recording of one exact variant has none.
 fn second_variant(runtime: &StreamRuntime) -> Option<&Variant> {
     let other = other_orientation(&runtime.variant_kind)?;
     let mut variants = runtime
@@ -1815,7 +1827,7 @@ fn second_variant(runtime: &StreamRuntime) -> Option<&Variant> {
             .res
             .map_or(0, |(width, height)| width.min(height).get())
     };
-    match runtime.key.quality {
+    match runtime.consumers.borrow().recorded_as {
         None => variants.next(),
         Some(QualityRef::Exact(_)) => None,
         Some(QualityRef::Height(cap)) => variants
@@ -2438,6 +2450,63 @@ mod tests {
             registry.set_dual_format(false);
             assert_eq!(recording(registry), 1);
             assert!(harness.is_recording(OLD), "the primary is the one left");
+        });
+    }
+
+    /// A viewer's quality is a download of its own, and the recording never
+    /// notices it. Only a choice that is the recorded variant shares it.
+    #[test]
+    fn a_viewers_quality_leaves_the_recording_alone() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            let low = Variant {
+                id: "480p30".into(),
+                ..debug_variant("mock")
+            };
+            let variants = vec![debug_variant("mock"), low];
+            registry.seed_channel("sunnys", 7, true, variants, OLD);
+            registry.set_record(7, true);
+
+            let best = StreamKey::new(7, None);
+            let same = StreamKey::new(7, Some(QualityRef::exact("1080p")));
+            let low = StreamKey::new(7, Some(QualityRef::exact("480p30")));
+            let recorded = attached(registry, &best);
+            assert!(recorded.records());
+            assert!(Rc::ptr_eq(&recorded, &attached(registry, &same)));
+            registry.detach(&same);
+
+            let watched = attached(registry, &low);
+            registry.detach(&best);
+            assert_eq!(&*watched.variant, "480p30");
+            assert!(!watched.records());
+            assert!(recorded.records());
+            assert_eq!(&*recorded.variant, "1080p");
+
+            registry.detach(&low);
+            let views = registry.views();
+            assert_eq!(views.len(), 1, "only the recording is left");
+            assert!(views[0].recording);
+        });
+    }
+
+    /// The recording joins the viewer's download, whose key names one variant.
+    #[test]
+    fn a_recording_that_joins_a_viewer_still_has_its_vertical_copy() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            attached(
+                registry,
+                &StreamKey::new(7, Some(QualityRef::exact("1080p"))),
+            );
+            registry.set_dual_format(true);
+            registry.set_record(7, true);
+            let views = registry.views();
+            assert_eq!(views.len(), 2);
+            assert!(views.iter().all(|view| view.recording));
         });
     }
 

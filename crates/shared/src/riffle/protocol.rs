@@ -15,7 +15,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 26; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 27; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -731,12 +731,26 @@ pub enum PipelineState {
     Failed,
 }
 
+/// One quality a broadcast is offered in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityView {
+    /// Twitch's `STABLE-VARIANT-ID`, for [`QualityRef::Exact`].
+    pub id: Box<str>,
+    pub height: NonZeroU16,
+    /// Bits per second, as Twitch claims it.
+    pub bandwidth: Option<u32>,
+    /// The broadcaster's own encode, not one Twitch made from it.
+    pub source: bool,
+}
+
 /// One running (or last-known) pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineView {
     pub key: StreamKey,
     pub title: String,
     pub variant: Option<String>,
+    /// What a viewer of this broadcast can pick between, best first.
+    pub qualities: Vec<QualityView>,
     pub state: PipelineState,
     pub recording: bool,
     pub live_edge_ms: Option<u64>,

@@ -3,6 +3,7 @@ use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 
 use siphon_shared::riffle::QualityRef;
+use siphon_shared::riffle::QualityView;
 use sonic_rs::JsonContainerTrait;
 use sonic_rs::JsonValueTrait;
 use sonic_rs::PointerTree;
@@ -396,6 +397,7 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
     let mut variant_id = None;
     let mut score = None;
     let mut source = false;
+    let mut bandwidth = None;
     let mut res = None;
 
     let attrs = line.split_once(':').map_or("", |(_, attrs)| attrs);
@@ -405,6 +407,7 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
             "SCORE" => score = float_string_to_centis(value),
             "RESOLUTION" => res = parse_resolution(value),
             "IVS-VARIANT-SOURCE" => source = value == "source",
+            "BANDWIDTH" => bandwidth = value.parse().ok(),
             _ => {}
         }
     }
@@ -417,6 +420,7 @@ fn parse_stream_inf(line: &str, url: &str) -> Option<Variant> {
         kind: parse_kind(variant_id, res),
         res,
         source,
+        bandwidth,
     })
 }
 
@@ -429,6 +433,8 @@ pub struct Variant {
     pub res: Option<(NonZeroU16, NonZeroU16)>,
     /// The broadcaster's own encode, not a transcode of it.
     pub source: bool,
+    /// Bits per second, as the master claims it.
+    pub bandwidth: Option<u32>,
 }
 
 /// Whether a master lists any picture. The first master of a new broadcast often
@@ -438,6 +444,27 @@ pub fn has_video(variants: &[Variant]) -> bool {
     variants
         .iter()
         .any(|variant| matches!(variant.kind, VariantKind::Landscape | VariantKind::Portrait))
+}
+
+/// What a viewer can pick between, best first: the pictures in the same
+/// orientation as the best one.
+#[must_use]
+pub fn qualities(variants: &[Variant]) -> Vec<QualityView> {
+    let Some(best) = variants.first() else {
+        return Vec::new();
+    };
+    variants
+        .iter()
+        .filter(|variant| variant.kind == best.kind)
+        .filter_map(|variant| {
+            Some(QualityView {
+                id: variant.id.clone(),
+                height: variant.res?.1,
+                bandwidth: variant.bandwidth,
+                source: variant.source,
+            })
+        })
+        .collect()
 }
 
 /// The best variant at or below `height` pixels: the tallest such variant,
@@ -512,6 +539,7 @@ pub fn debug_variant(base: &str) -> Variant {
         kind: VariantKind::Landscape,
         res: NonZeroU16::new(1920).zip(NonZeroU16::new(1080)),
         source: true,
+        bandwidth: Some(8_000_000),
     }
 }
 
@@ -529,6 +557,7 @@ pub fn debug_portrait_variant(base: &str) -> Variant {
         kind: VariantKind::Portrait,
         res: NonZeroU16::new(1080).zip(NonZeroU16::new(1920)),
         source: true,
+        bandwidth: Some(8_000_000),
     }
 }
 
@@ -876,6 +905,28 @@ https://example/720p60.m3u8
 
         assert_eq!(variants.len(), 1);
         assert_eq!(stream_id, NonZeroU64::new(123_456_789));
+    }
+
+    #[test]
+    fn a_viewer_picks_between_pictures_of_one_orientation() {
+        let variants = [
+            debug_variant("mock"),
+            debug_portrait_variant("mock"),
+            Variant {
+                source: false,
+                bandwidth: Some(1_427_999),
+                ..variant_at("480p30", 852, 480, 3)
+            },
+            Variant {
+                kind: VariantKind::Audio,
+                ..variant_at("audio_only", 0, 0, 0)
+            },
+        ];
+        let offered = qualities(&variants);
+        let ids: Vec<&str> = offered.iter().map(|quality| &*quality.id).collect();
+        assert_eq!(ids, ["1080p", "480p30"]);
+        assert_eq!(offered[1].bandwidth, Some(1_427_999));
+        assert!(offered[0].source && !offered[1].source);
     }
 
     #[test]

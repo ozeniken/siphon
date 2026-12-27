@@ -89,6 +89,7 @@ pub use protocol::PredictionView;
 pub use protocol::Presence;
 pub use protocol::Priorities;
 pub use protocol::QualityRef;
+pub use protocol::QualityView;
 pub use protocol::RecordingRules;
 pub use protocol::ReplyRef;
 pub use protocol::Request;

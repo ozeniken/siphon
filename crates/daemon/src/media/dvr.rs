@@ -820,6 +820,7 @@ https://cdn/1080p-portrait/index-dvr.m3u8
             kind,
             res: None,
             source,
+            bandwidth: None,
         };
         let dir = |variant| LiveVariant::new(&variant).private_dir().to_owned();
         assert_eq!(
