@@ -43,8 +43,9 @@ through `recordDir`; nothing records until a directory is configured.
   the pins behind them.
 - `points-and-drops.md` — channel points, watch streaks, and the Drops
   collector: what Twitch actually credits (measured), the slot gate, the
-  streak lane, and the HLS HEAD watcher. Points and streaks are implemented
-  (`watchpoints.rs`); Drops are design only.
+  streak lane, and the HLS HEAD watcher. Points and streaks (`watchpoints.rs`)
+  and Drops progress and claiming (`drops.rs`) are implemented; farming Drops is
+  design only.
 - `chat.md` — Twitch chat: IRC-over-WebSocket messages/replies, Hermes-backed
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ
   emotes, 7TV personal emotes and 7TV/BTTV live emote updates. Implemented;

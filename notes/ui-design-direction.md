@@ -91,7 +91,7 @@ plain tool labels, no explanatory narration.
     sent again);
   - pin control on hover/focus (amber when pinned, adds a `Pinned` tag) plus a
     right-click ContextMenu accelerator for Pin/Settings/Remove.
-- Right rail pills: **Recordings**, **Notifications**.
+- Right rail pills: **Recordings**, **Drops**, **Notifications**.
   - Recordings: live `PipelineView` rows (channel avatar/edge, name, title,
     status Recording / Complete / Failed, Stop). Under it a timeline as wide as
     the row, from the start of the broadcast to where it is now, with what is
@@ -103,6 +103,13 @@ plain tool labels, no explanatory narration.
     empty for the default), `Portrait also` bound to `SetRecordDualFormat`, and
     Record. The form shows the daemon's config directory requirement error
     through the normal error strip.
+  - Drops: the account's unclaimed drops (`crates/ui/src/app/drops.rs`): picture,
+    reward, game and campaign, progress line, when the campaign ends, and Claim
+    once it is finished. What can be claimed comes first and is counted in the
+    pill's name. A refused claim says why and can be tried again; a drop that
+    needs a linked game account has a button to the page that links it. The daemon
+    claims finished drops itself unless that is switched off, so Claim mostly
+    shows after a refusal. Claimed and refused drops go to Notifications.
   - Notifications: the client's live notices (newest first, sorted with
     relative time; icons for live/title changes) and the daemon log ring as
     `[target] message` monospace lines (error lines amber), with connection,
@@ -118,8 +125,8 @@ plain tool labels, no explanatory narration.
   from and a `Planned` tag. It has no control, so nothing looks usable that is
   not. When one is built, the row becomes a normal one in the same place.
 - **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that hold
-  the two credited places and the `Earn points and streaks` switch, then two
-  lists, Watch streaks and Channel points. Each holds every channel, in the
+  the two credited places, the `Earn points and streaks` and `Claim finished
+  drops` switches, then two lists, Watch streaks and Channel points. Each holds every channel, in the
   order they were added until rows are dragged. A new channel goes last. The
   whole row drags, and the Up and Down keys move a focused one. Below 1020px
   one list shows at a time.

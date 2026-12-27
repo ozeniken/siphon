@@ -227,6 +227,12 @@ pub enum JobDone {
         String,
         Result<crate::watchpoints::ClaimOutcome, String>,
     ),
+    /// The account's drops were read.
+    DropsRead(Generation, Result<Vec<crate::drops::AccountDrop>, String>),
+    /// A drop's picture finished caching: its URL and content id, if it worked.
+    DropPictureCached(String, Option<u128>),
+    /// A claim of one drop finished.
+    DropClaimed(Generation, u128, Result<(), String>),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -378,6 +384,8 @@ pub struct App {
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
+    /// The account's Drops; the handlers live in `drops.rs`.
+    pub(crate) drops: crate::drops::Drops,
 
     /// The update subsystem's state (offer, job in flight, next check);
     /// its handlers live in `update.rs`.
@@ -512,6 +520,7 @@ impl App {
             },
             chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
             watchpoints: crate::watchpoints::Watchpoints::default(),
+            drops: crate::drops::Drops::default(),
             updates: update::Updates::default(),
             last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
@@ -748,6 +757,9 @@ impl App {
         }
         if self.login_state.access.is_some() {
             at = at.min(self.watchpoints.next_cycle());
+        }
+        if let Some(due) = self.drops_deadline() {
+            at = at.min(due);
         }
         if let Some(due) = self.chat_deadline() {
             at = at.min(due);
@@ -1242,6 +1254,11 @@ impl App {
             JobDone::ClaimFinished(epoch, channel_id, claim_id, result) => {
                 self.on_claim_finished(epoch, channel_id, claim_id, result);
             }
+            JobDone::DropsRead(epoch, result) => self.on_drops_read(epoch, result),
+            JobDone::DropPictureCached(url, picture) => {
+                self.on_drop_picture_cached(url, picture);
+            }
+            JobDone::DropClaimed(epoch, id, result) => self.on_drop_claimed(epoch, id, result),
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
@@ -1416,6 +1433,7 @@ impl App {
                 self.claim_asked(channel);
                 Ok(Response::Ack)
             }
+            Request::ClaimDrop { id } => self.claim_drop(id).map(|()| Response::Ack),
             Request::ClearError => {
                 self.clear_error();
                 Ok(Response::Ack)
@@ -1481,6 +1499,15 @@ impl App {
                 self.set_watchpoints_active(on);
                 self.publish_config();
                 self.queue_save();
+                Ok(Response::Ack)
+            }
+            Request::SetClaimDrops(on) => {
+                self.config.claim_drops = on;
+                self.publish_config();
+                self.queue_save();
+                if self.claim_finished_drops() {
+                    self.publish_drops();
+                }
                 Ok(Response::Ack)
             }
         }
@@ -1995,6 +2022,7 @@ impl App {
             update: self.updates.offer.as_ref().map(update::update_view),
             auth: self.login_state.view.clone(),
             chat_rooms: self.chat_snapshot_rooms(),
+            drops: self.drops.view(),
         }
     }
 
