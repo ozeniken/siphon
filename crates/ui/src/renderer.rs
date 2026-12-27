@@ -667,10 +667,7 @@ impl UiRenderer {
         // so no CSS transparency on a tile can reveal the video under it. Leave
         // every letterboxed crop out of the overlay instead.
         let mut parts = [overlay_part(full); MAX_PARTS];
-        let count = cut_holes(
-            &mut parts,
-            passes[..pass_count].iter().map(|(crop, _)| crop),
-        );
+        let count = cut_holes(&mut parts, passes[..pass_count].iter().map(|pass| &pass.0));
         let overlay = self.ui_overlay(&parts[..count]);
 
         // ZGUI just finished a pass into the interface texture, so it is in

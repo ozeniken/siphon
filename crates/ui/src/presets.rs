@@ -36,6 +36,7 @@ const SHADERS: &str = "shaders";
 const MAX_DEPTH: usize = 8;
 
 /// One user shader a preset runs.
+#[cfg_attr(not(video_backend), allow(dead_code))]
 pub struct Shader {
     pub path: PathBuf,
     pub text: Vec<u8>,
