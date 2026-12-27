@@ -166,6 +166,15 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
             intents.send(Request::SetWatchpointsActive(on));
         }
     });
+    let claim_drops = Binding::controlled(
+        Signal::derive_local(move || config.with(|config| config.claim_drops)),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |on: bool| {
+                intents.send(Request::SetClaimDrops(on));
+            }
+        },
+    );
     let streak_intents = Rc::clone(&view.intents);
     let points_intents = Rc::clone(&view.intents);
     let earning_state = state.clone();
@@ -192,8 +201,16 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
                     }
                 }
                 spacer()
-                text(class = "earning__switch") {"Earn points and streaks"}
-                Switch(checked = earn, a11y:label = "Earn points and streaks")
+                column(class = "earning__switches") {
+                    row(class = "earning__switch") {
+                        text {"Earn points and streaks"}
+                        Switch(size = SwitchSize::Sm, checked = earn, a11y:label = "Earn points and streaks")
+                    }
+                    row(class = "earning__switch") {
+                        text {"Claim finished drops"}
+                        Switch(size = SwitchSize::Sm, checked = claim_drops, a11y:label = "Claim finished drops")
+                    }
+                }
             }
             if move || narrow.get() {
                 row(class = "right-tabs", a11y:role = Role::TabList, a11y:label = "Priority list") {

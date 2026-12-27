@@ -542,6 +542,7 @@ pub struct Network {
 /// client's own settings file, so two clients on one daemon can differ.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     pub version: u64,
     pub channels: Vec<Channel>,
@@ -579,8 +580,11 @@ pub struct Config {
     /// Send minute-watched heartbeats, work streak attempts, and claim
     /// bonus chests on the user's behalf. Off still reads the streak list
     /// and points balance for display, but sends no earning or claim
-    /// mutations to Twitch.
+    /// mutations to Twitch. Drops have their own switch.
     pub watchpoints_active: bool,
+    /// Claim each drop as soon as it is finished. Off leaves them to
+    /// [`Request::ClaimDrop`].
+    pub claim_drops: bool,
 }
 
 impl Config {
@@ -603,6 +607,7 @@ impl Default for Config {
             device_id: None,
             watchpoints: WatchpointsState::default(),
             watchpoints_active: true,
+            claim_drops: true,
         }
     }
 }
@@ -1420,6 +1425,8 @@ pub enum Request {
     /// Send watch heartbeats and claim bonus chests (see
     /// [`Config::watchpoints_active`]).
     SetWatchpointsActive(bool),
+    /// Claim finished drops without being asked (see [`Config::claim_drops`]).
+    SetClaimDrops(bool),
     /// Fetch one emote's bytes by content id (see
     /// [`ChatSegment::Emote`]); at most [`MAX_EMOTE_IMAGE`].
     GetEmoteImage {

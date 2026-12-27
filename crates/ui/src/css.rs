@@ -1488,7 +1488,18 @@ pub const SHEET: &str = css!(
     flex-direction: column;
     flex: none;
 }
+.earning__switches {
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    gap: 8px;
+    padding: 10px 0;
+}
 .earning__switch {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
     font-size: 13px;
 }
 .earning__title {

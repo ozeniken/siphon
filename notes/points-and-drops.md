@@ -298,9 +298,9 @@ For credited channels with no pipeline:
 
 ## Drops: progress and claiming
 
-`drops.rs` shows what the account has in progress and claims a finished drop when
-the user presses Claim; nothing is claimed on its own. All of it runs under the
-TV credential.
+`drops.rs` shows what the account has in progress and claims each drop as soon as
+it is finished. `Config::claim_drops` (`claimDrops`, default on) turns that off;
+the Claim button works either way. All of it runs under the TV credential.
 
 - **Reads.** `Inventory` (campaigns of timed drops) and
   `ViewerRewardDropInventory` (the newer campaigns of reward groups, of which
@@ -313,6 +313,11 @@ TV credential.
 - **Claim.** `DropsPage_ClaimDropRewards` with `input.dropInstanceID`. While the
   inventory names no instance it is `<user id>#<campaign id>#<drop id>`, as
   Twitch's page builds it. The accepted statuses are also the page's.
+- **Refused claims.** The reason stays on the row. Siphon tries again by itself
+  after an hour, or at the next read once a missing game account is linked. The
+  button tries at once.
+- **Stale reads.** A drop claimed less than a minute ago is left out of a read
+  that still lists it.
 - **Hashes.** Twitch's scripts carry the query documents, not their hashes: a
   hash is the SHA-256 of the document printed by graphql-js with `__typename`
   added to every selection set below the top one. That reproduces the hashes in a

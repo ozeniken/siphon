@@ -1494,6 +1494,15 @@ impl App {
                 self.queue_save();
                 Ok(Response::Ack)
             }
+            Request::SetClaimDrops(on) => {
+                self.config.claim_drops = on;
+                self.publish_config();
+                self.queue_save();
+                if self.claim_finished_drops() {
+                    self.publish_drops();
+                }
+                Ok(Response::Ack)
+            }
         }
         .map(Some)
     }

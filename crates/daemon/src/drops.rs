@@ -6,8 +6,8 @@
 //! `user-drop-events` pushes move a row's minutes or finish it.
 //!
 //! Nothing here watches anything: Twitch counts the minutes while a channel is
-//! watched or recorded (`notes/points-and-drops.md`). A claim is only ever sent
-//! because the user asked.
+//! watched or recorded (`notes/points-and-drops.md`). A finished drop is claimed
+//! at once while `Config::claim_drops` is on, and otherwise when the user asks.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -55,6 +55,10 @@ const RETRY_AFTER: Duration = Duration::from_mins(1);
 /// How long the inventory takes to catch up with a push or a claim; Twitch's
 /// page waits as long.
 const SETTLE: Duration = Duration::from_secs(3);
+/// How long a claimed drop that a read still lists is taken for a stale answer.
+const CLAIM_LAG: Duration = Duration::from_mins(1);
+/// How long a refused claim waits before it is sent again unasked.
+const RECLAIM_AFTER: Duration = Duration::from_hours(1);
 
 /// One unclaimed drop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,14 +79,22 @@ pub struct AccountDrop {
     link_url: Option<String>,
 }
 
+/// Why Twitch turned a claim down, and when.
+struct Refusal {
+    reason: String,
+    at: Instant,
+}
+
 /// The drops of the signed-in account.
 #[derive(Default)]
 pub struct Drops {
     /// `None` until the first read of this sign-in succeeds.
     list: Option<Vec<AccountDrop>>,
     claiming: HashSet<u128>,
-    /// Why Twitch turned a claim down, until the next attempt.
-    refused: HashMap<u128, String>,
+    /// The last answer to a claim that failed, until one succeeds.
+    refused: HashMap<u128, Refusal>,
+    /// When each drop of this run was claimed.
+    claimed: HashMap<u128, Instant>,
     /// Each picture's content id by URL; `None` is one that could not be had.
     pictures: HashMap<String, Option<u128>>,
     picture_in_flight: bool,
@@ -103,8 +115,8 @@ impl Drops {
     fn row(&self, drop: &AccountDrop) -> DropView {
         let state = if self.claiming.contains(&drop.id) {
             DropState::Claiming
-        } else if let Some(reason) = self.refused.get(&drop.id) {
-            DropState::Refused(reason.clone())
+        } else if let Some(refusal) = self.refused.get(&drop.id) {
+            DropState::Refused(refusal.reason.clone())
         } else if drop.ready {
             DropState::Claimable
         } else if drop.locked {
@@ -137,6 +149,43 @@ impl Drops {
 
     fn find(&mut self, id: u128) -> Option<&mut AccountDrop> {
         self.list.as_mut()?.iter_mut().find(|drop| drop.id == id)
+    }
+
+    /// Takes what a read answered. Returns whether the list changed.
+    fn update(&mut self, mut list: Vec<AccountDrop>, now: Instant) -> bool {
+        self.claimed
+            .retain(|_, at| now.duration_since(*at) < CLAIM_LAG);
+        list.retain(|drop| !self.claimed.contains_key(&drop.id));
+        let before = self.list.as_deref().unwrap_or_default();
+        self.refused.retain(|id, _| {
+            let waited_for_link = before
+                .iter()
+                .any(|drop| drop.id == *id && drop.link_url.is_some());
+            list.iter().any(|drop| {
+                drop.id == *id && drop.ready && !(waited_for_link && drop.link_url.is_none())
+            })
+        });
+        if self.list.as_ref() == Some(&list) {
+            return false;
+        }
+        self.list = Some(list);
+        true
+    }
+
+    /// The finished drops to claim unasked. One that was just refused waits, so
+    /// that the read after each claim does not send it straight back.
+    fn due_claims(&self, now: Instant) -> Vec<u128> {
+        self.list
+            .iter()
+            .flatten()
+            .filter(|drop| drop.ready && !self.claiming.contains(&drop.id))
+            .filter(|drop| {
+                self.refused
+                    .get(&drop.id)
+                    .is_none_or(|refusal| now.duration_since(refusal.at) >= RECLAIM_AFTER)
+            })
+            .map(|drop| drop.id)
+            .collect()
     }
 
     /// The next picture that has not been asked for.
@@ -602,7 +651,7 @@ impl App {
         self.publish_drops();
     }
 
-    fn publish_drops(&self) {
+    pub(crate) fn publish_drops(&self) {
         self.bus.publish(Update::Drops(self.drops.view()));
     }
 
@@ -617,11 +666,8 @@ impl App {
         self.drops.reading = false;
         match result {
             Ok(list) => {
-                self.drops
-                    .refused
-                    .retain(|id, _| list.iter().any(|drop| drop.id == *id && drop.ready));
-                if self.drops.list.as_ref() != Some(&list) {
-                    self.drops.list = Some(list);
+                let changed = self.drops.update(list, Instant::now());
+                if self.claim_finished_drops() || changed {
                     self.publish_drops();
                 }
                 self.fetch_drop_picture();
@@ -690,10 +736,30 @@ impl App {
         if let Some(list) = &mut self.drops.list {
             sort(list);
         }
+        self.claim_finished_drops();
         self.publish_drops();
     }
 
+    /// Claims what is finished, if the user wants that. Returns whether any
+    /// claim was sent; the caller publishes.
+    pub(crate) fn claim_finished_drops(&mut self) -> bool {
+        if !self.config.claim_drops {
+            return false;
+        }
+        let mut sent = false;
+        for id in self.drops.due_claims(Instant::now()) {
+            sent |= self.send_claim(id).is_ok();
+        }
+        sent
+    }
+
     pub(crate) fn claim_drop(&mut self, id: u128) -> Result<(), RpcError> {
+        self.send_claim(id)?;
+        self.publish_drops();
+        Ok(())
+    }
+
+    fn send_claim(&mut self, id: u128) -> Result<(), RpcError> {
         let who = self
             .drops_credential()
             .ok_or_else(|| RpcError::BadRequest("Log in to claim drops".to_owned()))?;
@@ -707,8 +773,6 @@ impl App {
         if !self.drops.claiming.insert(id) {
             return Ok(());
         }
-        self.drops.refused.remove(&id);
-        self.publish_drops();
         let client = Rc::clone(&self.client);
         let epoch = self.drops.epoch;
         self.spawn_job(async move {
@@ -733,6 +797,8 @@ impl App {
             .map_or_else(|| "a drop".to_owned(), |drop| drop.name.clone());
         match result {
             Ok(()) => {
+                self.drops.refused.remove(&id);
+                self.drops.claimed.insert(id, Instant::now());
                 if let Some(list) = &mut self.drops.list {
                     list.retain(|drop| drop.id != id);
                 }
@@ -740,12 +806,16 @@ impl App {
                     .log(LogLevel::Info, "drops", format!("claimed {name}"));
             }
             Err(reason) => {
-                self.bus.log(
-                    LogLevel::Error,
-                    "drops",
-                    format!("claiming {name} failed: {reason}"),
-                );
-                self.drops.refused.insert(id, reason);
+                let before = self.drops.refused.get(&id);
+                if before.is_none_or(|refusal| refusal.reason != reason) {
+                    self.bus.log(
+                        LogLevel::Error,
+                        "drops",
+                        format!("claiming {name} failed: {reason}"),
+                    );
+                }
+                let at = Instant::now();
+                self.drops.refused.insert(id, Refusal { reason, at });
             }
         }
         self.publish_drops();
@@ -844,6 +914,40 @@ mod tests {
         assert_eq!(ready.goal, DropGoal::Subs(2));
         assert_eq!(ready.instance, format!("7#{CAMPAIGN}#{SECOND}"));
         assert_eq!(ready.picture_url, None);
+    }
+
+    #[test]
+    fn a_refused_claim_waits_and_a_claimed_drop_stays_gone() {
+        let list = |linked: bool| {
+            let own = json!({ "currentMinutesWatched": 60, "dropInstanceID": "real" });
+            let mut list = timed(&json!([timed_drop(FIRST, &own)]));
+            if linked {
+                list[0].link_url = None;
+            }
+            list
+        };
+        let now = Instant::now();
+        let mut drops = Drops::default();
+        assert!(drops.update(list(false), now));
+        let id = parse_uuid(FIRST).unwrap();
+        assert_eq!(drops.due_claims(now), [id]);
+
+        let refusal = Refusal {
+            reason: "Link your game account first".to_owned(),
+            at: now,
+        };
+        drops.refused.insert(id, refusal);
+        assert!(!drops.update(list(false), now));
+        assert_eq!(drops.due_claims(now), [] as [u128; 0]);
+        assert_eq!(drops.due_claims(now + RECLAIM_AFTER), [id]);
+        drops.update(list(true), now);
+        assert_eq!(drops.due_claims(now), [id], "linking the account is news");
+
+        drops.claimed.insert(id, now);
+        drops.update(list(true), now);
+        assert_eq!(drops.due_claims(now), [] as [u128; 0], "the read was stale");
+        drops.update(list(true), now + CLAIM_LAG);
+        assert_eq!(drops.due_claims(now), [id]);
     }
 
     #[test]

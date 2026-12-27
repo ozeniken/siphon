@@ -58,6 +58,7 @@ struct RawConfig {
     device_id: Option<String>,
     watchpoints: Option<WatchpointsState>,
     watchpoints_active: Option<bool>,
+    claim_drops: Option<bool>,
 }
 
 /// The config path under the platform config directory.
@@ -177,6 +178,7 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
         ),
         watchpoints: raw.watchpoints.unwrap_or_default(),
         watchpoints_active: raw.watchpoints_active.unwrap_or(true),
+        claim_drops: raw.claim_drops.unwrap_or(true),
     };
     if from < Config::VERSION {
         tracing::info!(
@@ -343,16 +345,18 @@ mod tests {
     }
 
     #[test]
-    fn watchpoints_active_defaults_on_and_can_be_turned_off() {
-        let path = scratch_path("watchpoints-active");
+    fn earning_and_claiming_default_on_and_can_be_turned_off() {
+        let path = scratch_path("earning-switches");
         std::fs::write(&path, r#"{"version":8,"channels":[]}"#).unwrap();
-        assert!(load(&path).watchpoints_active);
+        let config = load(&path);
+        assert!(config.watchpoints_active && config.claim_drops);
         std::fs::write(
             &path,
-            r#"{"version":9,"channels":[],"watchpointsActive":false}"#,
+            r#"{"version":9,"channels":[],"watchpointsActive":false,"claimDrops":false}"#,
         )
         .unwrap();
-        assert!(!load(&path).watchpoints_active);
+        let config = load(&path);
+        assert!(!config.watchpoints_active && !config.claim_drops);
         std::fs::remove_file(&path).ok();
     }
 
