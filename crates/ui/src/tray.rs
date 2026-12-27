@@ -30,6 +30,8 @@ use windows_sys::Win32::Foundation::LRESULT;
 use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Foundation::WPARAM;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::Shell::DefSubclassProc;
 use windows_sys::Win32::UI::Shell::NIF_ICON;
 use windows_sys::Win32::UI::Shell::NIF_MESSAGE;
 use windows_sys::Win32::UI::Shell::NIF_SHOWTIP;
@@ -41,6 +43,7 @@ use windows_sys::Win32::UI::Shell::NIM_SETVERSION;
 use windows_sys::Win32::UI::Shell::NIN_SELECT;
 use windows_sys::Win32::UI::Shell::NOTIFYICON_VERSION_4;
 use windows_sys::Win32::UI::Shell::NOTIFYICONDATAW;
+use windows_sys::Win32::UI::Shell::SetWindowSubclass;
 use windows_sys::Win32::UI::Shell::Shell_NotifyIconW;
 use windows_sys::Win32::UI::WindowsAndMessaging::AppendMenuW;
 use windows_sys::Win32::UI::WindowsAndMessaging::CreateIconFromResourceEx;
@@ -51,6 +54,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::DestroyIcon;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyMenu;
 use windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::DispatchMessageW;
+use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
+use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
@@ -74,10 +79,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER;
 use windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
 use windows_sys::Win32::UI::WindowsAndMessaging::WS_POPUP;
+use windows_sys::core::BOOL;
 
 use crate::notify::shell_open;
 use crate::notify::wide;
@@ -104,6 +111,9 @@ const TRAY_ICON: i32 = 32;
 const TRAY_ID: u32 = 1;
 /// Callback message the shell posts to the tray window on tray input.
 const WM_TRAY: u32 = WM_APP + 1;
+/// Posted by dropping [`Tray`]: takes the icon and the window down. `WM_CLOSE`
+/// is not used for it, because other programs send that one too.
+const WM_TEARDOWN: u32 = WM_APP + 2;
 /// Keyboard activation of the icon; `windows-sys` omits this `shellapi.h`
 /// `NIN_*` value (`WM_USER + 1`), so it is spelled out here.
 const NIN_KEYSELECT: u32 = 1025;
@@ -161,9 +171,9 @@ impl Drop for Tray {
     fn drop(&mut self) {
         // SAFETY: the posted message carries no pointers; the tray
         // thread owns the window and tears it (and the icon) down on
-        // `WM_CLOSE`, in its own procedure. A window already gone
+        // `WM_TEARDOWN`, in its own procedure. A window already gone
         // makes the post simply fail.
-        unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+        unsafe { PostMessageW(self.hwnd, WM_TEARDOWN, 0, 0) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -267,6 +277,55 @@ static UI_HANDLE: OnceLock<zgui::reactive::Ui> = OnceLock::new();
 pub fn set_action_handler(handler: impl Fn(TrayAction) + 'static) {
     let _ = UI_HANDLE.set(zgui::reactive::ui());
     HANDLER.with(|slot| *slot.borrow_mut() = Some(Rc::new(handler)));
+    guard_event_target();
+}
+
+/// The window class winit gives the hidden window its event loop runs on.
+const EVENT_TARGET_CLASS: &str = "Winit Thread Event Target";
+
+/// Makes a close request to winit's event window quit the app.
+///
+/// That window never shows, but it carries `WS_VISIBLE`, so while the main
+/// window is hidden it is the one `taskkill` picks. winit leaves `WM_CLOSE` to
+/// the default procedure, which destroys the window, and with it every later
+/// post to this thread: the tray's Open and Quit would stop working.
+fn guard_event_target() {
+    // SAFETY: only reads the calling thread's id.
+    let thread = unsafe { GetCurrentThreadId() };
+    // SAFETY: the callback has the signature the call wants and takes no data.
+    unsafe { EnumThreadWindows(thread, Some(guard_window), 0) };
+}
+
+/// Subclasses the window when it is winit's event window.
+unsafe extern "system" fn guard_window(hwnd: HWND, _: LPARAM) -> BOOL {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer is live and its length is the one passed.
+    let length = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    let name = &name[..usize::try_from(length).unwrap_or(0)];
+    if name.iter().copied().eq(EVENT_TARGET_CLASS.encode_utf16()) {
+        // SAFETY: a window of the calling thread, and a procedure that lives as
+        // long as the program.
+        if unsafe { SetWindowSubclass(hwnd, Some(event_target_proc), 1, 0) } == 0 {
+            tracing::warn!(target: "tray", "could not guard the event window");
+        }
+    }
+    1
+}
+
+unsafe extern "system" fn event_target_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _: usize,
+    _: usize,
+) -> LRESULT {
+    if msg == WM_CLOSE {
+        dispatch(TrayAction::Quit);
+        return 0;
+    }
+    // SAFETY: called from the subclass procedure of this very window.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 /// Tray-thread side of a click: post the action to the UI thread, where
@@ -601,7 +660,15 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CLOSE {
+    if msg == WM_CLOSE || (msg == WM_ENDSESSION && wparam != 0) {
+        // Nobody can close this window by hand, so another program (taskkill,
+        // an installer through the Restart Manager) or the end of the session
+        // is asking the whole app to exit. Destroying only this window would
+        // take the icon away and leave a hidden Siphon nothing can reach.
+        dispatch(TrayAction::Quit);
+        return 0;
+    }
+    if msg == WM_TEARDOWN {
         // The `Tray` value went away: the window comes down on the thread
         // that owns it, icon first. Destroying it sends `WM_DESTROY`.
         remove_icon(hwnd);
