@@ -59,6 +59,10 @@ pub(super) struct Snapshot {
     pub(super) has_dvr: bool,
     end_pdt: u64,
     end_elapsed: u64,
+    /// What the media covers, as `(start, end)` in broadcast time.
+    pub(super) covered: Vec<(u64, u64)>,
+    /// Bytes of that media, without reserved holes.
+    pub(super) media_bytes: u64,
 }
 
 impl Snapshot {
@@ -70,6 +74,8 @@ impl Snapshot {
             Record::Segment(segment) => {
                 let duration = u64::from(segment.duration_ms);
                 let elapsed = u64::from(segment.elapsed_ms);
+                self.covered.push((elapsed, elapsed + duration));
+                self.media_bytes += u64::from(segment.byte_length);
                 if let Some(pdt) = segment.pdt() {
                     self.end_pdt = self.end_pdt.max(pdt.saturating_add(duration));
                 } else {

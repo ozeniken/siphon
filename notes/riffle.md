@@ -351,7 +351,8 @@ soloed. The anchor is only the focused tile (seek, status, chat, catch-up), not
 the audio owner. Each player still owns one cpal output stream; its callback
 reads the strip's atomic routing, gain and pan and applies them with a
 per-buffer ramp so a fader or mute move does not click. Gain is linear (0–4
-internally, 0–1.5 on the strip fader, unity 1.0); pan is stereo balance (−1
+internally, 0–1 on the video's own slider, 0–1.5 in its settings menu, unity
+1.0); pan is stereo balance (−1
 left .. 1 right) that attenuates the opposite channel. Routing is applied in
 the callback, not by stopping the transport: a muted player still pops the
 ring and advances its audio clock and video pacer, with its effective target
@@ -361,31 +362,37 @@ point with no seek/resync. The `Wall` stores mute/solo/gain/pan per channel in
 reads them.
 
 A sync group is a set of wall streams that carry shared audio (co-streams,
-watch-party feeds) and should play that audio together. **Sync** starts one
-listening pass at a time:
+watch-party feeds) and should play that audio together. There are four, each a
+color, and a stream is in one or none (`app/sync.rs`). Picking the color in a
+stream's settings menu is all the user does. The watch tick starts a listening
+pass once two members have a player, every one of those plays at normal speed
+with no seek on its way, and nothing moved for 1.5 s:
 
-1. Each member's output tap asks its audio callback to record a 5 s mono
+1. Each member's output tap asks its audio callback to record an 8.5 s mono
    downmix resampled to 8 kHz. The tap is taken from the samples actually
    handed to the device, before the strip's gain/pan, and reserves its capture
    buffer up front so the real-time callback never allocates. Every capture
    starts with what is heard at one shared instant, because each player has its
    own output stream and callback phase.
-2. After 5.25 s the UI finds each member's lag against the first member
-   (`decode/align.rs`) with GCC-PHAT over ±2 s: one real FFT per capture, the
+2. After 8.75 s the tick finds each member's lag against the first member
+   (`decode/align.rs`) with GCC-PHAT over ±4 s, because two streams opened at
+   different moments are easily a segment or two apart: one real FFT per
+   capture, the
    reference's shared by every member, and the cross-spectrum whitened over
    100–3800 Hz so that each frequency votes equally on the delay. The result
    is accepted only if the whitened peak reaches 0.04 (unrelated audio gives
    about 0.02) and the waveforms correlate by at least 0.15 at that lag;
    anything else is reported as unrelated audio instead of applying a bogus
    offset. An underrun during the pass voids that member's capture, since
-   what follows it plays later than before. Captures shorter than the full 5 s
+   what follows it plays later than before. Captures shorter than the full 8.5 s
    shrink the search range so that more than half of the capture still
    overlaps. A positive lag `d` means `other[n + d] == reference[n]`, so
    `other` is late.
 
    This runs on the window thread, once per pass: 2.6 ms for a pair and 8.4 ms
    for a nine-stream group, against 22 ms per member for the waveform search
-   it replaced. On synthetic speech (200 trials a case) that search was also
+   it replaced. That was measured with 5 s captures and ±2 s; the transforms
+   are twice as long now. On synthetic speech (200 trials a case) that search was also
    off by up to 40 samples in 61 trials with 0.3 s of room reverb, and accepted
    16 of 200 unrelated pairs; PHAT had no wrong lag in either. A plain
    correlation over the full window is not a substitute: with this many lags to
@@ -394,18 +401,17 @@ listening pass at a time:
    gets an output delay of `latest - lag`. The callback emits exactly that
    much silence without popping the ring, which freezes that player's audio
    clock and therefore its video pacer; the early stream resumes where it left
-   off, aligned with the latest one. The UI records each member's applied
-   delay in `shifts_ms` and reports it in the strip status.
+   off, aligned with the latest one.
 
-The pass reports missing players, silent/no-audio captures, and unrelated
-streams explicitly instead of claiming success. Unsync, group delete, member
-removal, player close/stop and stream end clear the members' delays and reset
-the group to Not synced; a sequence counter cancels a pass whose wall or
-members changed while listening. Alignment is integer-millisecond and only
-delays early streams (it does not trim late ones or stretch tempo), so synced
-streams trade some live latency for a common playback point. Because the tap
-records pre-fader samples, a mixer-muted member still has a running audio
-callback and participates in listening normally.
+A pass that finds a gap, silence or unrelated audio says so in the menu and is
+tried again after 5 s, then after twice as long each time, up to a minute.
+Whatever moves one member against the others makes the group measure again: a
+seek, a player that opens or closes, a catch-up speed, an underrun or dropped
+audio samples, and a stream that joins the group. One that leaves does not,
+since the others still play together. Alignment only delays early streams (it
+does not trim late ones or stretch tempo), so synced streams trade some live
+latency for a common playback point. Because the tap records pre-fader samples,
+a muted member still has a running audio callback and takes part normally.
 
 ## Seek, join and the window
 
@@ -797,7 +803,9 @@ and the snapshot still carries the whole history.
 Requests:
 
 - intents: `AddLogin { login }`, `RemoveChannel`, `SetRecordDir(Option<String>)`,
-  `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`, `ClearError`,
+  `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`,
+  `SetRecordingRules(RecordingRules)`, `SetChannelRules { channel, rules }`,
+  `SetPriorities(Priorities)`, `ClearError`,
   `ApplyUpdate`, `PipelineStop { key, force }`,
   `RecordOnce { login, quality }`. The
   notification switches and the word filter are not here: they are client
@@ -849,8 +857,8 @@ listeners are tasks around it.
 
 ### Config
 
-- The daemon owns `Config` (the follow list and its `record` switch, the
-  recording defaults, the cached `account` and the `network` section) and its
+- The daemon owns `Config` (the follow list with each channel's `record`
+  switch and `rules`, the recording defaults, the `priorities` lists, the cached `account` and the `network` section) and its
   migrations. Everything a notification is made of moved out of it.
 - Two files, one owner each: `config.json` in `%APPDATA%\com.iken.siphon`
   (`$XDG_CONFIG_HOME` on Unix) is the daemon's, `ui.json` in the same directory
@@ -1113,7 +1121,7 @@ after `open_bi`, which is what completes the server's `accept_bi`.
   the handshake and stops so the code can be shown, `sas()` is what the screen
   displays, `confirm(name)` sends it — over an identity from
   `service::identity()`.
-- The screen is the **Remote daemon** section of the right-rail Settings tab.
+- The screen is the **Remote daemon** section of Settings, under Connections.
   Three fields (address, daemon key, code) and one button,
   because two facts come from the terminal and one from the handshake: `pair`
   prints `daemon key:` and the `address:`, and only after the UI has connected
@@ -1194,8 +1202,8 @@ renderers genuinely differ.
 
 ## UI and video context
 
-The window has two modes selected from the top bar: **Manage** is a two-column
-desk — the channels panel (per-row status ball, notify/record switches, Watch,
+The window has two modes selected from the top bar: **Home** is a two-column
+desk — the channels panel (per-row status ball, Record, Settings, Watch,
 pin/remove) with a tabbed right rail (**Recordings** with live `PipelineView`
 rows and the one-off `RecordOnce` form, **Notifications** with the client
 notices and the daemon log ring, **Settings** with the word filter, display,

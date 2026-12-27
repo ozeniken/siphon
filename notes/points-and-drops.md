@@ -59,8 +59,8 @@ From the measurements, all in `constants.rs` when implemented:
   only as a fallback, and only until 40 min after the last event: a channel
   that stays offline settles neither way. A new attempt starts from the streak
   Twitch already counts, since it settles when that number goes up. A resting
-  or suspended channel is not due and gives its slot up. Ordering: in-round attempts first,
-  then highest streak count, then the user's channel order. One attempt is
+  or suspended channel is not due and gives its slot up. Ordering: the
+  user's Watch streaks list (step 3 below), whatever the streaks are worth. One attempt is
   kept per channel; a new broadcast or a newer Twitch stamp restarts it.
 - **HLS watcher:** media playlist poll every 10 s, HEADs the newest ≤6
   unseen segments, successful-only dedup capped at 256 per broadcast, poll
@@ -232,20 +232,21 @@ the loop tick. One 20 s cycle:
    this state, and answers to jobs started before it.
 2. Compute due streak channels (list-driven; local credit-age fallback only
    when the list read fails). Reserve their slots.
-3. Pick credited channels (≤2), precedence **due > genuine > farm**: due
-   streak channels preempt immediately on the next cycle. Genuine
-   pipelines (UI attach or recording, via a new registry query) hold slots
-   in attach order and preempt farm fillers immediately — a third genuine
-   pipeline earns nothing until one detaches or a due streak preempts.
-   Remaining slots go to sticky farm fillers in config order, held until
-   the channel goes offline or its attempt completes (no timer rotation).
-   This is what makes genuine watching earn points.
+3. Pick credited channels (≤2) from the two lists in `Config.priorities`:
+   first the live channels with a due streak, in the order of `streaks`, then
+   the live channels in the order of `points`. While `watchedFirst` is on, the
+   channels a window plays go before the rest of `points`; recording is not
+   watching. A followed channel that a list lacks comes after the ones it has,
+   in the order channels were added. A changed list starts a cycle at once.
 4. Per credited channel: HLS `poll_if_due` is deferred with Drops (below);
    phase 1 sends the heartbeat alone (skipped segment evidence is moot —
    the scheduler's segment dispatch counts as stronger evidence where a
    pipeline exists, but no farm HEADs run). Claim a slot and send the
    Spade heartbeat ≤1/min. If the channel is streak-due, record the event
    on its attempt and persist.
+
+A channel whose `rules.claimChests` is off keeps its bonus chests unclaimed,
+until the user claims one from its row.
 
 Segment-dispatch evidence: the scheduler already dispatches live segments
 for pipeline channels; the watcher only needs "segments flowed for this
@@ -380,8 +381,8 @@ prompt exists anywhere in the UI.
 - Streak recovery is deferred: a `SUSPENDED` streak settles dead in v1.
   Whatever Twitch allows to revive one is future attempt-lifecycle work.
 - Multi-view genuine watching: if the UI pulls 3+ channels, only two can be
-  credited — settled: attach order holds genuine slots, due streaks preempt
-  immediately, genuine preempts farm immediately (watchpoints step 3). The
+  credited — settled: due streaks first, then the Channel points order among
+  the watched ones (watchpoints step 3). The
   slot gate owns the precedence so no lane double-sends.
 - `Variant` needs a bandwidth field for lowest-variant selection (see
   above); `get_variants`' authed token path already exists for genuine

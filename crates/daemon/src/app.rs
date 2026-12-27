@@ -20,6 +20,7 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use siphon_shared::riffle::AuthView;
+use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
@@ -226,6 +227,10 @@ pub enum JobDone {
         String,
         Result<crate::watchpoints::ClaimOutcome, String>,
     ),
+    /// Old recordings were deleted: which.
+    Swept(Vec<crate::storage::About>),
+    /// The folders being recorded to whose disk is nearly full.
+    ShortOfSpace(Vec<PathBuf>),
     SaveFinished(Result<(), StoreError>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
@@ -349,6 +354,7 @@ pub struct App {
     frame: Vec<u8>,
     /// When the next counter flush is due, while a UI is connected.
     telemetry_at: Instant,
+    pub(crate) storage: crate::storage::Schedule,
     /// The id the next admin connection gets. See [`Conns`].
     next_conn: usize,
     pub(crate) client_id: Option<String>,
@@ -457,6 +463,7 @@ impl App {
             jobs_tx,
             frame: Vec::new(),
             telemetry_at: Instant::now() + crate::constants::TELEMETRY_INTERVAL,
+            storage: crate::storage::Schedule::default(),
             next_conn: 0,
             client_id,
             // Due at startup: the first tick fetches the baseline before the
@@ -753,6 +760,7 @@ impl App {
             at = at.min(pending.open.dead_at());
         }
         at = at.min(self.updates.check_at);
+        at = at.min(self.storage_deadline());
         if conns.values().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry_at);
         }
@@ -1234,6 +1242,8 @@ impl App {
             JobDone::ClaimFinished(epoch, channel_id, claim_id, result) => {
                 self.on_claim_finished(epoch, channel_id, claim_id, result);
             }
+            JobDone::Swept(deleted) => self.on_swept(deleted),
+            JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();
                 if let Err(error) = result {
@@ -1376,6 +1386,19 @@ impl App {
                 self.queue_save();
                 Ok(Response::Ack)
             }
+            Request::SetRecordingRules(rules) => {
+                self.config.recording = rules;
+                self.registry.set_quality(rules.quality);
+                self.rules_changed();
+                Ok(Response::Ack)
+            }
+            Request::SetChannelRules { channel, rules } => self.apply_channel_rules(channel, rules),
+            Request::SetPriorities(priorities) => {
+                self.set_priorities(priorities);
+                self.publish_config();
+                self.queue_save();
+                Ok(Response::Ack)
+            }
             Request::SetRecord { channel, record } => self.apply_set_record(channel, record),
             Request::LoginStart => {
                 self.start_login();
@@ -1390,9 +1413,7 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::ClaimPoints { channel } => {
-                if self.config.watchpoints_active {
-                    self.spawn_points_context(channel);
-                }
+                self.claim_asked(channel);
                 Ok(Response::Ack)
             }
             Request::ClearError => {
@@ -2217,6 +2238,7 @@ impl App {
                         format!("added {} ({})", user.login, id),
                     );
                     self.config.channels.push(siphon_shared::riffle::Channel {
+                        rules: ChannelRules::default(),
                         login: user.login.clone(),
                         id,
                         display_name: Some(user.display_name.clone()),
@@ -2303,11 +2325,6 @@ impl App {
         login: &str,
         quality: Option<siphon_shared::riffle::QualityRef>,
     ) -> Result<Response, RpcError> {
-        if !self.registry.can_record() {
-            return Err(RpcError::Failed(
-                "recording needs an output directory".to_owned(),
-            ));
-        }
         let login = login.trim().to_lowercase();
         if login.is_empty() {
             return Err(RpcError::BadRequest("empty login".to_owned()));
@@ -2315,6 +2332,11 @@ impl App {
         let Some(channel) = self.config.channels.iter().find(|c| c.login == login) else {
             return Err(RpcError::NotFound);
         };
+        if !self.registry.can_record(channel.id) {
+            return Err(RpcError::Failed(
+                "recording needs an output directory".to_owned(),
+            ));
+        }
         self.registry
             .record_once(StreamKey::new(channel.id, quality));
         Ok(Response::Ack)
@@ -2348,7 +2370,7 @@ impl App {
                 if record { "enabled" } else { "disabled" }
             ),
         );
-        if record && !self.registry.can_record() {
+        if record && !self.registry.can_record(channel) {
             // The preference is kept, and choosing a directory starts it.
             self.sync_channels();
             self.set_error("recording needs an output directory");
@@ -2356,6 +2378,33 @@ impl App {
             self.registry.set_record(channel, record);
         }
         Ok(Response::Ack)
+    }
+
+    fn apply_channel_rules(
+        &mut self,
+        channel: u64,
+        mut rules: ChannelRules,
+    ) -> Result<Response, RpcError> {
+        // An empty path is how a settings field clears itself.
+        rules.folder = rules.folder.filter(|folder| !folder.trim().is_empty());
+        let Some(entry) = self.config.channels.iter_mut().find(|c| c.id == channel) else {
+            return Err(RpcError::NotFound);
+        };
+        entry.rules.clone_from(&rules);
+        let could_record = self.registry.can_record(channel);
+        self.registry.set_rules(channel, rules);
+        self.rules_changed();
+        if !could_record && self.registry.can_record(channel) {
+            // It was set to record while there was nowhere to record to.
+            self.monitor_live_channels();
+        }
+        Ok(Response::Ack)
+    }
+
+    fn rules_changed(&mut self) {
+        self.storage.reschedule();
+        self.publish_config();
+        self.queue_save();
     }
 
     /// Re-sends one channel row after a switch moved, so a controlled toggle
@@ -2440,6 +2489,7 @@ pub mod tests {
                     recording: Recording {
                         output: None,
                         dual_format: false,
+                        quality: siphon_shared::settings::PreferredQuality::Source,
                     },
                     notify: None,
                     keep_runs: false,
@@ -2574,6 +2624,7 @@ pub mod tests {
     fn following(login: &str, record: bool) -> App {
         let mut app = app();
         app.config.channels.push(siphon_shared::riffle::Channel {
+            rules: ChannelRules::default(),
             login: login.to_owned(),
             id: 1,
             display_name: None,

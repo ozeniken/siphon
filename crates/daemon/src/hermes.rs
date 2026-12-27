@@ -636,12 +636,12 @@ impl App {
     /// Hermes will not replay `stream-up` for a channel that was already live
     /// when the baseline landed, so its recorder starts here. Idempotent.
     pub(crate) fn monitor_live_channels(&self) {
-        if !self.registry.can_record() {
-            return;
-        }
         for channel in &self.config.channels {
             let detail = self.channels_state.by_id.get(&channel.id);
-            if channel.record && detail.is_some_and(|detail| detail.live) {
+            if channel.record
+                && self.registry.can_record(channel.id)
+                && detail.is_some_and(|detail| detail.live)
+            {
                 self.registry.monitor_live(channel.id);
             }
         }
@@ -1082,6 +1082,7 @@ impl App {
         // socket lives.
         self.maybe_baseline_refresh();
         self.watchpoints_tick();
+        self.storage_tick();
         let silent = match &self.hermes_state.socket {
             Hermes::Open(open) if Instant::now() > open.dead_at() => Some(open.welcomed),
             _ => None,

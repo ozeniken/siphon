@@ -44,6 +44,7 @@ network.
 | --- | --- |
 | `segs`, `index` | canonical; the DVR file, holes filled from runs |
 | `live.NNN.segs`, `live.NNN.index` | one pair per live run |
+| `../recording.json` | the daemon's recordings only: channel id, login, title |
 
 A run pair is deleted only after its `Run` record is durable, so the source of
 every hole is always on disk while the hole is pending.  `--keep-runs` keeps the
@@ -331,11 +332,22 @@ variant rather than grow a second path.
 
 - `recordDir` applies to daemon streams: one folder per broadcast, several
   recorders at once.  Changing it affects the next recording only, so one
-  broadcast is never split across two directories.
+  broadcast is never split across two directories.  A channel's `rules.folder`
+  takes its place for that channel.
+- `recording.quality`, or a channel's `rules.quality`, caps the height that
+  "record when live" records.  Record once names its own.
+- `recording.keep`, or a channel's `rules.keep`, deletes a broadcast that many
+  days after its files last changed (`storage.rs`).  It looks ten minutes after
+  a start or a changed rule, then every hour.  Only a folder with a
+  `recording.json` is ever deleted, and only the files a recorder names, so
+  recordings from before that file existed stay.
+- `recording.minFreeGb` stops the recordings of a folder whose disk has less
+  than that free, looked at every 20 s, and shows an error.  The channel's next
+  broadcast is tried again.
 - `recordDualFormat` records *both* orientations of a dual-format broadcast: the
   primary recording is the best variant as always, and the other orientation is
-  a second pipeline keyed by that variant's id (`1080p-portrait`). It is global
-  rather than per channel, and it only ever adds a recording: a single-format
+  a second pipeline keyed by that variant's id (`1080p-portrait`). A
+  channel's `rules.verticalCopy` goes before it.  It only ever adds a recording: a single-format
   broadcast is recorded whichever orientation it carries, portrait included, so
   the toggle cannot cause a portrait-only channel to be skipped.  The second
   pipeline is started when the primary recording starts and stopped with it,

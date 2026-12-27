@@ -179,7 +179,7 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                         show(
                             &summary,
                             &body,
-                            settings.notifications.sound,
+                            settings.notifications.sound && settings.channel(event.view.id).sound,
                             image.as_deref(),
                             Some(&event.view.login),
                         );
@@ -338,6 +338,24 @@ pub fn shell_open(target: &str) -> bool {
     };
     // ShellExecute returns a value <= 32 when it fails.
     result as isize > 32
+}
+
+/// Opens a folder in the file manager. Best effort.
+pub fn open_folder(folder: &std::path::Path) {
+    #[cfg(windows)]
+    let opened = shell_open(&folder.to_string_lossy());
+    #[cfg(not(windows))]
+    let opened = std::process::Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    })
+    .arg(folder)
+    .spawn()
+    .is_ok();
+    if !opened {
+        tracing::warn!(target: "ui", "could not open {folder:?}");
+    }
 }
 
 /// Opens a page in the default browser of this machine, even when the daemon

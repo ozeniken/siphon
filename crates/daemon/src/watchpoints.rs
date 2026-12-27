@@ -24,8 +24,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::Priorities;
 use siphon_shared::riffle::StreakAttempt;
 use siphon_shared::riffle::Update;
+use siphon_shared::riffle::ranked;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -95,14 +97,15 @@ pub struct StreakRow {
 
 /// Runtime watchpoints state (the persisted half lives in
 /// `Config.watchpoints`): balance, the last streak reads, credited
-/// slots, farm stickiness and in-flight dedupe sets.
+/// slots and in-flight dedupe sets.
 pub struct Watchpoints {
     /// Each channel has its own points.
     balances: HashMap<u64, u64>,
     rows: HashMap<u64, StreakRow>,
     due: HashSet<u64>,
     slots: HashMap<u64, Slot>,
-    farm_order: Vec<u64>,
+    /// Channels whose chest the user asked for, whatever their rules say.
+    claims_asked: HashSet<u64>,
     claim_channels: HashSet<u64>,
     claim_in_flight: HashSet<String>,
     context_in_flight: HashSet<u64>,
@@ -121,7 +124,7 @@ impl Default for Watchpoints {
             rows: HashMap::new(),
             due: HashSet::new(),
             slots: HashMap::new(),
-            farm_order: Vec::new(),
+            claims_asked: HashSet::new(),
             claim_channels: HashSet::new(),
             claim_in_flight: HashSet::new(),
             context_in_flight: HashSet::new(),
@@ -169,12 +172,11 @@ fn slot_gate_open(last_event_ms: Option<i64>, now_ms: i64) -> bool {
     last_event_ms.is_none_or(|last| now_ms.saturating_sub(last) >= SLOT_GATE_MS)
 }
 
-/// Picks at most two credited channels by precedence: due streaks
-/// (already ordered by the caller), then genuine pipelines, then farm
-/// fillers — each list in its own priority order, first arrival wins.
-fn pick_credited(due: &[u64], genuine: &[u64], farm: &[u64]) -> Vec<u64> {
+/// Picks at most two credited channels: due streaks first, then the channels
+/// that earn points, each list in its own order.
+fn pick_credited(due: &[u64], points: &[u64]) -> Vec<u64> {
     let mut picked: Vec<u64> = Vec::with_capacity(2);
-    for candidate in due.iter().chain(genuine).chain(farm) {
+    for candidate in due.iter().chain(points) {
         if picked.len() >= 2 {
             break;
         }
@@ -183,6 +185,15 @@ fn pick_credited(due: &[u64], genuine: &[u64], farm: &[u64]) -> Vec<u64> {
         }
     }
     picked
+}
+
+/// The order channels earn points in: the user's, with the watched ones ahead
+/// of the rest when `watched` names any.
+fn points_order(ranked: &[u64], watched: &[u64]) -> Vec<u64> {
+    let (mut first, rest): (Vec<u64>, Vec<u64>) =
+        ranked.iter().partition(|id| watched.contains(id));
+    first.extend(rest);
+    first
 }
 
 /// What a streak-list read does to one live attempt.
@@ -584,7 +595,6 @@ impl App {
         self.config.watchpoints_active = on;
         if !on {
             self.watchpoints.slots.clear();
-            self.watchpoints.farm_order.clear();
             self.config.watchpoints.attempts.clear();
             self.sync_all_points();
         }
@@ -647,7 +657,7 @@ impl App {
 
     /// The 20 s credit cycle, driven from the loop tick. Reads streaks
     /// on their cadence, recomputes credited slots by precedence
-    /// (due > genuine > farm), and heartbeats whatever holds a slot
+    /// (due streaks, then points), and heartbeats whatever holds a slot
     /// whose gate is open, recording streak events as it goes.
     pub(crate) fn watchpoints_tick(&mut self) {
         if !self.watchpoints_ready() {
@@ -691,20 +701,6 @@ impl App {
         self.watchpoints
             .slots
             .retain(|channel, _| desired.contains(channel));
-        // Farm stickiness: keep holders in the order they were picked,
-        // drop channels that left, append new farm picks in config order.
-        let genuine = self.genuine_channels();
-        let farm_order = &mut self.watchpoints.farm_order;
-        farm_order.retain(|channel| desired.contains(channel));
-        for channel in &desired {
-            if !farm_order.contains(channel)
-                && !self.watchpoints.due.contains(channel)
-                && !genuine.contains(channel)
-            {
-                farm_order.push(*channel);
-            }
-        }
-
         // Snapshot heartbeat inputs off the rows, then mutate state and
         // spawn. Recording the event at spawn is the local count the
         // design settles attempts against later authoritative reads.
@@ -796,76 +792,54 @@ impl App {
             })
     }
 
-    /// Due channels, best first: attempts in flight before mere due-ness,
-    /// then highest confirmed streak, then config order.
-    fn due_order(&self, now_ms: i64) -> Vec<u64> {
-        let order: HashMap<u64, usize> = self
-            .config
-            .channels
-            .iter()
-            .enumerate()
-            .map(|(index, channel)| (channel.id, index))
-            .collect();
-        let mut due: Vec<u64> = self
-            .watchpoints
-            .due
-            .iter()
-            .copied()
-            .filter(|id| self.is_live(*id) && self.can_progress(*id, now_ms))
-            .collect();
-        due.sort_by_key(|id| {
-            let attempted = self
-                .config
-                .watchpoints
-                .attempts
-                .iter()
-                .any(|attempt| attempt.channel_id == *id);
-            let value = self.watchpoints.rows.get(id).map_or(0, |row| row.value);
-            (
-                !attempted,
-                std::cmp::Reverse(value),
-                order.get(id).copied().unwrap_or(usize::MAX),
-            )
-        });
-        due
+    /// The followed channels in the order they were added.
+    fn followed(&self) -> Vec<u64> {
+        self.config.channels.iter().map(|c| c.id).collect()
     }
 
-    /// Channels with a live pipeline right now (watching or recording
-    /// through Siphon), in registry order.
-    fn genuine_channels(&self) -> Vec<u64> {
-        let mut genuine: Vec<u64> = Vec::new();
-        for pipeline in self.registry.views() {
-            let channel = pipeline.key.channel;
-            if !genuine.contains(&channel) {
-                genuine.push(channel);
-            }
-        }
-        genuine
-    }
-
-    /// The credited set for this cycle: due first, genuine next, farm
-    /// fillers (sticky holders, then config order) last — at most two,
-    /// because Twitch credits two channels at most.
+    /// The credited set for this cycle, at most two because Twitch credits two
+    /// channels at most. Both lists are the user's order.
     fn pick_credited(&self, now_ms: i64) -> Vec<u64> {
-        let due = self.due_order(now_ms);
-        let genuine: Vec<u64> = self
-            .genuine_channels()
-            .into_iter()
-            .filter(|id| self.is_live(*id))
-            .collect();
-        let mut farm: Vec<u64> = self
-            .watchpoints
-            .farm_order
-            .iter()
-            .copied()
-            .filter(|id| self.is_live(*id))
-            .collect();
-        for channel in &self.config.channels {
-            if self.is_live(channel.id) && !farm.contains(&channel.id) {
-                farm.push(channel.id);
-            }
+        let followed = self.followed();
+        let priorities = &self.config.priorities;
+        let mut due = ranked(&priorities.streaks, &followed);
+        due.retain(|id| {
+            self.watchpoints.due.contains(id) && self.is_live(*id) && self.can_progress(*id, now_ms)
+        });
+        let watched = if priorities.watched_first {
+            self.registry.watched_channels()
+        } else {
+            Vec::new()
+        };
+        let mut points = points_order(&ranked(&priorities.points, &followed), &watched);
+        points.retain(|id| self.is_live(*id));
+        pick_credited(&due, &points)
+    }
+
+    /// Stores a new order and lets the next cycle start with it.
+    pub(crate) fn set_priorities(&mut self, priorities: Priorities) {
+        self.config.priorities = priorities;
+        self.watchpoints.next_cycle = Instant::now();
+    }
+
+    /// Claims the chest waiting on this channel because the user asked, which
+    /// goes before the channel's own rule.
+    pub(crate) fn claim_asked(&mut self, channel_id: u64) {
+        if self.config.watchpoints_active {
+            self.watchpoints.claims_asked.insert(channel_id);
+            self.spawn_points_context(channel_id);
         }
-        pick_credited(&due, &genuine, &farm)
+    }
+
+    /// Whether a chest on this channel is to be claimed.
+    fn claims(&self, channel_id: u64) -> bool {
+        self.watchpoints.claims_asked.contains(&channel_id)
+            || self
+                .config
+                .channels
+                .iter()
+                .find(|channel| channel.id == channel_id)
+                .is_none_or(|channel| channel.rules.claim_chests)
     }
 
     /// Records one heartbeat on a channel's attempt (creating it on
@@ -1076,6 +1050,7 @@ impl App {
         let context = match result {
             Ok(context) => context,
             Err(error) => {
+                self.watchpoints.claims_asked.remove(&channel_id);
                 tracing::info!(
                     target: "watchpoints",
                     "points context for channel {channel_id} failed: {error}"
@@ -1093,6 +1068,7 @@ impl App {
                 self.watchpoints.claim_channels.remove(&channel_id);
             }
         }
+        self.watchpoints.claims_asked.remove(&channel_id);
         self.sync_points_detail(channel_id);
     }
 
@@ -1100,7 +1076,7 @@ impl App {
     /// resolves the id when not). Idempotent: the persisted claimed set
     /// and the in-flight set both refuse a second claim on the same id.
     pub(crate) fn enqueue_claim(&mut self, channel_id: u64, claim_id: Option<String>) {
-        if !self.watchpoints_active() {
+        if !self.watchpoints_active() || !self.claims(channel_id) {
             return;
         }
         let Some(claim_id) = claim_id else {
@@ -1402,13 +1378,21 @@ mod tests {
     }
 
     #[test]
-    fn credited_picks_prefer_due_then_genuine_then_farm() {
-        // Due preempts a genuine holder; farm only fills what is left.
-        assert_eq!(pick_credited(&[3], &[1, 2], &[4, 5]), vec![3, 1]);
-        assert_eq!(pick_credited(&[], &[1, 2], &[3]), vec![1, 2]);
-        assert_eq!(pick_credited(&[], &[], &[4, 5, 6]), vec![4, 5]);
-        // A channel in several lists is credited once, at its best rank.
-        assert_eq!(pick_credited(&[2], &[2, 1], &[2, 3]), vec![2, 1]);
+    fn due_streaks_take_the_places_before_points() {
+        assert_eq!(pick_credited(&[3], &[1, 2, 4]), [3, 1]);
+        assert_eq!(pick_credited(&[], &[4, 5, 6]), [4, 5]);
+        assert_eq!(pick_credited(&[5, 6, 7], &[1]), [5, 6]);
+        // A channel in both lists is credited once.
+        assert_eq!(pick_credited(&[2], &[2, 1]), [2, 1]);
+    }
+
+    #[test]
+    fn watched_channels_earn_first_and_keep_the_users_order() {
+        // 4 was added after the list was made; 9 is no longer followed.
+        let order = ranked(&[3, 9, 1], &[1, 2, 3, 4]);
+        assert_eq!(order, [3, 1, 2, 4]);
+        assert_eq!(points_order(&order, &[4, 1]), [1, 4, 3, 2]);
+        assert_eq!(points_order(&order, &[]), order);
     }
 
     #[test]

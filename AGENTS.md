@@ -31,6 +31,8 @@ through `recordDir`; nothing records until a directory is configured.
   HDR across monitors, and the private interfaces it depends on.
 - `windows-installer.md` — the per-user NSIS installer, the update hand-off and
   the FFmpeg/libplacebo payload the installer has to ship.
+- `video-presets.md` — how libplacebo draws a stream: mpv-style preset files, which
+  options work, user shaders, the shader cache.
 - `video-decode.md` — the UI video path: VA-API / D3D12 Video, libav.
 - `riffle.md` — the whole daemon↔UI protocol, in three parts: the media
   transport (lane, object framing and the datagram path built; the zero-copy

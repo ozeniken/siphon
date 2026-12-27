@@ -102,6 +102,7 @@ pub fn renderer(
         inner,
         chain,
         placebo,
+        Rc::clone(display),
         ui,
         graphics.clone(),
         Arc::clone(gpu),
