@@ -98,7 +98,7 @@ pub(super) fn IdentityMenu(state: UiState, view: ViewState, room: ActiveRoom) ->
                     vector(class = "icon", prop:svg = ICON_PERSON)
                 }
             }
-            PopoverContent(class = "chat-menu", placement = Placement::new(Side::Top, Align::Start)) {
+            PopoverContent(class = "chat-menu", placement = Placement::new(Side::Top, Align::Start), offset = 10.0) {
                 IdentityPage(state = state.get_value(), view = view.get_value(), room = room)
             }
         }

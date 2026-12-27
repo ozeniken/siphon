@@ -244,10 +244,7 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
                     RewardId::Custom(_) => raw["isUserInputRequired"].as_bool() == Some(true),
                     RewardId::Automatic(kind) => matches!(
                         kind,
-                        AutomaticReward::HighlightMessage
-                            | AutomaticReward::SubModeMessage
-                            | AutomaticReward::GiantEmote
-                            | AutomaticReward::MessageEffect
+                        AutomaticReward::HighlightMessage | AutomaticReward::SubModeMessage
                     ),
                 },
                 state: reward_state(raw, subscribed, times_redeemed(raw_id), now_ms),
@@ -280,13 +277,13 @@ pub fn array(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 
+const HIGHLIGHT: &str = "Highlight My Message";
+const PAST_SUB_MODE: &str = "Send a Message in Sub-Only Mode";
+
 fn automatic_reward(kind: &str) -> Option<(AutomaticReward, &'static str)> {
     Some(match kind {
-        "SEND_HIGHLIGHTED_MESSAGE" => (AutomaticReward::HighlightMessage, "Highlight My Message"),
-        "SINGLE_MESSAGE_BYPASS_SUB_MODE" => (
-            AutomaticReward::SubModeMessage,
-            "Send a Message in Sub-Only Mode",
-        ),
+        "SEND_HIGHLIGHTED_MESSAGE" => (AutomaticReward::HighlightMessage, HIGHLIGHT),
+        "SINGLE_MESSAGE_BYPASS_SUB_MODE" => (AutomaticReward::SubModeMessage, PAST_SUB_MODE),
         "RANDOM_SUB_EMOTE_UNLOCK" => (AutomaticReward::RandomEmote, "Unlock a Random Sub Emote"),
         "CHOSEN_SUB_EMOTE_UNLOCK" => (AutomaticReward::ChooseEmote, "Choose an Emote to Unlock"),
         "CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK" => {
@@ -365,7 +362,7 @@ fn parse_emote(raw: &Value) -> Option<RewardEmoteView> {
     })
 }
 
-fn parse_uuid(text: &str) -> Option<u128> {
+pub fn parse_uuid(text: &str) -> Option<u128> {
     let digits: String = text.split('-').collect();
     (digits.len() == 32 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .then(|| u128::from_str_radix(&digits, 16).ok())
@@ -685,6 +682,7 @@ impl App {
                 }
                 self.set_bits(read.bits);
                 self.publish_rewards(channel);
+                self.republish_redeemed(channel);
             }
             Err(error) => {
                 tracing::info!(target: "rewards", "no rewards for {channel}: {error}");
@@ -695,6 +693,36 @@ impl App {
             }
         }
         if stale {
+            self.read_rewards(channel);
+        }
+    }
+
+    /// What a reward in this channel is called and its price in points, as far
+    /// as its list says.
+    pub(crate) fn reward_label(
+        &self,
+        channel: u64,
+        reward: RewardId,
+    ) -> (Option<String>, Option<u64>) {
+        let listed = self.rewards.channels.get(&channel).and_then(|entry| {
+            let mut rewards = entry.list.rewards.iter();
+            rewards.find(|listed| listed.view.id == reward)
+        });
+        let title = match reward {
+            RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
+            RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
+            _ => listed.map(|reward| reward.view.title.as_str()),
+        };
+        let cost = listed
+            .filter(|reward| reward.view.currency == Currency::Points)
+            .map(|reward| reward.view.cost);
+        (title.map(str::to_owned), cost)
+    }
+
+    /// Reads what a channel's rewards cost, once, for the messages sent with
+    /// them.
+    pub(crate) fn want_reward_labels(&mut self, channel: u64) {
+        if self.auth().is_some() && !self.rewards.channels.contains_key(&channel) {
             self.read_rewards(channel);
         }
     }

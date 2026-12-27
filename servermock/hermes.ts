@@ -154,6 +154,20 @@ function handleSubscribe(
         },
       });
     });
+  } else if (topic.startsWith("community-points-channel-v1.")) {
+    later(client, 800, () => {
+      notifyPayload(client, sub, {
+        type: "reward-redeemed",
+        data: {
+          redemption: {
+            id: "mock-redemption-1",
+            user: { id: "424242", login: "mockfan", display_name: "MockFan" },
+            reward: { id: "00000000-0000-4000-8000-000000000001", title: "Hydrate!", cost: 25 },
+            redeemed_at: new Date().toISOString(),
+          },
+        },
+      });
+    });
   } else if (topic.startsWith("raid.")) {
     later(client, 800, () => {
       notifyPayload(client, sub, {

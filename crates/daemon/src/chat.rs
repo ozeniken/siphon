@@ -22,6 +22,7 @@ use image::ImageKey;
 use image::TwitchEmoteId;
 use link::Link;
 use link::Open;
+use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
@@ -40,6 +41,7 @@ use siphon_shared::riffle::PredictionView;
 use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::ReplyRef;
 use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SharedSource;
@@ -244,6 +246,9 @@ pub struct Room {
     /// The other channels in this room's shared chat, by name.
     shared_with: Vec<String>,
     pinned: Option<Pin>,
+    /// The title and price of the custom rewards redeemed with a message here,
+    /// by their id.
+    redeemed: HashMap<u128, (String, u64)>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
     raid: Option<RaidView>,
@@ -292,6 +297,7 @@ impl Room {
             own_ban: None,
             shared_with: Vec::new(),
             pinned: None,
+            redeemed: HashMap::new(),
             prediction: None,
             poll: None,
             raid: None,
@@ -549,6 +555,21 @@ impl App {
                 .iter()
                 .filter_map(|key| Some(images.get(key)?.id))
                 .collect();
+        }
+        if let ChatKind::Redeemed {
+            reward,
+            title,
+            cost,
+        } = &mut kind
+        {
+            let seen = match reward {
+                RewardId::Custom(id) => room.redeemed.get(id),
+                RewardId::Automatic(_) => None,
+            };
+            (*title, *cost) = seen.map_or_else(
+                || self.reward_label(channel, *reward),
+                |(title, cost)| (Some(title.clone()), Some(*cost)),
+            );
         }
         let mut view = ChatMessageView {
             channel,
@@ -1809,12 +1830,41 @@ impl App {
 
     /// One Hermes channel-points payload; only redemptions make a chat row.
     pub(crate) fn on_redemption(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        if let Some((reward, label)) = redeemed_with_message(pubsub) {
+            // The message itself comes over IRC, before or after this.
+            if let Some(room) = self.chat.rooms.get_mut(&channel)
+                && room.redeemed.insert(reward, label.clone()) != Some(label)
+            {
+                self.republish_redeemed(channel);
+            }
+            return;
+        }
         let Some(msg) = redemption_msg(pubsub) else {
             return;
         };
         let id = msg.id.clone();
         self.insert_chat_msg(channel, msg);
         self.publish_chat_message(channel, &id);
+    }
+
+    /// Publishes the messages sent with a reward again: what is known of the
+    /// rewards changed.
+    pub(crate) fn republish_redeemed(&self, channel: u64) {
+        let Some(room) = self.chat.rooms.get(&channel) else {
+            return;
+        };
+        let redeemed: Vec<String> = room
+            .ring
+            .iter()
+            .filter(|id| {
+                let msg = room.messages.get(*id);
+                msg.is_some_and(|msg| matches!(msg.kind, ChatKind::Redeemed { .. }))
+            })
+            .cloned()
+            .collect();
+        for id in redeemed {
+            self.publish_chat_message(channel, &id);
+        }
     }
 
     /// One Hermes poll payload: whole-object upsert (display-only in v1).
@@ -2504,12 +2554,11 @@ impl App {
                 return;
             };
             (raw_text, kind)
+        } else if let Some(kind) = redeemed_kind(line) {
+            self.want_reward_labels(channel);
+            (action.unwrap_or(raw_text), kind)
         } else if let Some(text) = action {
             (text, ChatKind::Action)
-        } else if line.tag("msg-id") == Some("highlighted-message")
-            || line.tag("custom-reward-id").is_some()
-        {
-            (raw_text, ChatKind::Highlighted)
         } else {
             (raw_text, bought_kind(line))
         };
@@ -3270,6 +3319,42 @@ fn clear_sentence(name: Option<&str>, seconds: Option<u64>) -> String {
     format!("{name} was timed out for {}.", parts.join(" "))
 }
 
+/// The reward a chat message was sent with.
+fn redeemed_kind(line: &irc::IrcLine<'_>) -> Option<ChatKind> {
+    let custom = line
+        .tag("custom-reward-id")
+        .and_then(crate::rewards::parse_uuid)
+        .map(RewardId::Custom);
+    let reward = custom.or_else(|| match line.tag("msg-id")? {
+        "highlighted-message" => Some(RewardId::Automatic(AutomaticReward::HighlightMessage)),
+        "skip-subs-mode-message" => Some(RewardId::Automatic(AutomaticReward::SubModeMessage)),
+        _ => None,
+    })?;
+    Some(ChatKind::Redeemed {
+        reward,
+        title: None,
+        cost: None,
+    })
+}
+
+/// The custom reward of a `reward-redeemed` push that came with a message: its
+/// id, title and price. The message is the chat row then.
+fn redeemed_with_message(pubsub: &sonic_rs::Value) -> Option<(u128, (String, u64))> {
+    if pubsub["type"].as_str() != Some("reward-redeemed") {
+        return None;
+    }
+    let redemption = &pubsub["data"]["redemption"];
+    let reward = &redemption["reward"];
+    if reward["is_user_input_required"].as_bool() != Some(true)
+        && redemption["user_input"].as_str().is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    let id = crate::rewards::parse_uuid(reward["id"].as_str()?)?;
+    let title = reward["title"].as_str()?.to_owned();
+    Some((id, (title, reward["cost"].as_u64().unwrap_or(0))))
+}
+
 /// The chat row for a `reward-redeemed` push.
 fn redemption_msg(pubsub: &sonic_rs::Value) -> Option<ChatMsg> {
     if pubsub["type"].as_str() != Some("reward-redeemed") {
@@ -3844,6 +3929,48 @@ mod tests {
                 cost: 10
             }
         );
+    }
+
+    #[test]
+    fn a_message_names_the_reward_it_was_sent_with() {
+        let reward = |tags: &str| {
+            let raw = format!("@{tags} :a!a@a PRIVMSG #c :hi");
+            let line = irc::parse_line(&raw).expect("the line parses");
+            match redeemed_kind(&line)? {
+                ChatKind::Redeemed { reward, .. } => Some(reward),
+                _ => None,
+            }
+        };
+        assert_eq!(
+            reward("msg-id=highlighted-message"),
+            Some(RewardId::Automatic(AutomaticReward::HighlightMessage))
+        );
+        assert_eq!(
+            reward("msg-id=skip-subs-mode-message"),
+            Some(RewardId::Automatic(AutomaticReward::SubModeMessage))
+        );
+        assert_eq!(
+            reward("custom-reward-id=00000000-0000-4000-8000-000000000002"),
+            Some(RewardId::Custom(0x4000_8000_0000_0000_0002))
+        );
+        assert_eq!(reward("id=1"), None);
+    }
+
+    #[test]
+    fn a_reward_with_a_message_adds_no_row_of_its_own() {
+        let push = |extra: &str| {
+            let text = format!(
+                r#"{{"type":"reward-redeemed","data":{{"redemption":{{"id":"r1",
+                    "reward":{{"id":"00000000-0000-4000-8000-000000000002","title":"Speak",
+                               "cost":50}}{extra}}}}}}}"#
+            );
+            redeemed_with_message(&sonic_rs::from_str(&text).expect("the fixture is JSON"))
+        };
+        assert_eq!(
+            push(r#","user_input":"hi""#),
+            Some((0x4000_8000_0000_0000_0002, ("Speak".to_owned(), 50)))
+        );
+        assert_eq!(push(""), None);
     }
 
     #[test]

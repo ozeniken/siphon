@@ -2608,10 +2608,12 @@ pub const SHEET: &str = css!(
     gap: 6px;
 }
 .badge-grid {
+    flex: none;
     max-height: 114px;
     overflow-y: auto;
 }
 .badge-choice {
+    overflow: hidden;
     width: 34px;
     height: 34px;
     padding: 0;
@@ -2672,12 +2674,26 @@ pub const SHEET: &str = css!(
 .cheer-theme-row:hover {
     background-color: var(--raised);
 }
+/* The pictures' own size would make the menu scroll. */
+.cheer-menu {
+    overflow: hidden;
+}
+.cheer-amounts,
+.cheer-other,
+.cheer-theme-row {
+    flex: none;
+}
 .cheer-other {
+    overflow: hidden;
     display: flex;
     align-items: center;
     gap: 6px;
 }
-.app .cheer-input {
+.chat-menu .cheer-input {
+    background-color: var(--dark-3);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    overflow: hidden;
     flex: 1 1 0;
     min-width: 0;
     height: 32px;
@@ -2696,6 +2712,7 @@ pub const SHEET: &str = css!(
     height: 24px;
 }
 .cheer-themes {
+    flex: none;
     display: flex;
     flex-wrap: wrap;
     gap: 5px;
@@ -2801,6 +2818,7 @@ pub const SHEET: &str = css!(
 }
 .giant-emote {
     display: block;
+    width: 100%;
     padding: 4px 0;
 }
 .giant-emote image {
@@ -3103,8 +3121,8 @@ pub const SHEET: &str = css!(
     background-color: oklch(0.45 0.14 295 / 0.22);
 }
 .chat-msg.hl-points {
-    border-left-color: #3fa9f5;
-    background-color: oklch(0.5 0.1 240 / 0.22);
+    border-left-color: #adadb8;
+    background-color: oklch(1 0 0 / 0.05);
 }
 .chat-msg.hl-first {
     border-left-color: #2fd19a;
@@ -3402,8 +3420,33 @@ pub const SHEET: &str = css!(
     vertical-align: middle;
 }
 .chat-redeemed {
-    margin-left: 4px;
+    margin: 0 5px 0 4px;
     color: var(--ink-2);
+}
+.chat-redeemed-line {
+    display: block;
+    font-size: 13px;
+    line-height: 20px;
+}
+.chat-redeemed-line .chat-redeemed {
+    margin-left: 0;
+}
+.redeemed-icon {
+    display: inline-block;
+    width: 16px;
+    height: 16px;
+    vertical-align: middle;
+}
+.redeemed-cost {
+    margin-left: 5px;
+    color: var(--ink-2);
+}
+/* The words of a "Highlight My Message", in Twitch's purple. */
+.highlighted .chat-segments {
+    background-color: #755ebc;
+    color: #ffffff;
+    padding: 2px 4px;
+    margin-left: 3px;
 }
 .chat-mention {
     color: var(--ink);

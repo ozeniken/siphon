@@ -197,6 +197,10 @@ pub(super) fn ChatComposer(
                 wall_reply.set(None);
             }
         }
+        // What was chosen elsewhere goes on in the box.
+        if now.0 && before.is_some_and(|before| !before.0) {
+            field.focus();
+        }
         now
     });
     let _one_use = StoredValue::new_local(one_use);

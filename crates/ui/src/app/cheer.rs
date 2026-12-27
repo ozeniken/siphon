@@ -59,7 +59,7 @@ pub(super) fn CheerMenu(
             PopoverTrigger(variant = ButtonVariant::Ghost, class = "box-btn", a11y:label = "Cheer with Bits") {
                 vector(class = "icon", prop:svg = ICON_BITS)
             }
-            PopoverContent(class = "chat-menu", placement = Placement::new(Side::Top, Align::End)) {
+            PopoverContent(class = "chat-menu", placement = Placement::new(Side::Top, Align::End), offset = 10.0) {
                 CheerPages(state = state.get_value(), view = view.get_value(), room = room, write = write, open = open)
             }
         }

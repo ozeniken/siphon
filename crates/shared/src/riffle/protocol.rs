@@ -819,7 +819,7 @@ pub struct RewardView {
     pub color: u32,
     /// Fetched like an emote's picture.
     pub image: Option<u128>,
-    /// Redeeming it takes a message.
+    /// Redeeming it takes a message and nothing else.
     pub needs_text: bool,
     pub state: RewardState,
 }
@@ -1151,8 +1151,13 @@ pub enum ChatKind {
     /// moderation action. The row's text is only what the chatter attached; a
     /// row with no sender is moderation.
     Notice(String),
-    /// A message the chatter paid channel points to have stand out.
-    Highlighted,
+    /// A message sent with a channel-points reward. The title and the points
+    /// are missing until they are known.
+    Redeemed {
+        reward: RewardId,
+        title: Option<String>,
+        cost: Option<u64>,
+    },
     /// A message whose last Twitch emote is drawn large.
     GiantEmote,
     Effect {
@@ -1160,8 +1165,7 @@ pub enum ChatKind {
         /// The pictures that fall behind an [`MessageEffect::EmoteParty`].
         falling: Vec<u128>,
     },
-    /// A channel-points reward someone redeemed, from Hermes. One that takes
-    /// a message is followed by that message over IRC.
+    /// A channel-points reward someone redeemed without a message.
     Redemption { reward: String, cost: u64 },
 }
 
