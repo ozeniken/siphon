@@ -5,13 +5,14 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use crate::constants::CHAT_CONNECT_TIMEOUT as CONNECT_TIMEOUT;
 use crate::constants::HERMES_STABLE_UP as STABLE_UP;
 use crate::http::ws::WsStream;
 use crate::utils::Generation;
 
 enum Phase<T> {
     Down { retry_at: Instant, attempt: u32 },
-    Connecting { attempt: u32 },
+    Connecting { since: Instant, attempt: u32 },
     Open(Box<Open<T>>),
 }
 
@@ -102,24 +103,36 @@ impl<T> Link<T> {
         self.open_mut().map(|open| &mut open.socket)
     }
 
-    /// When the next attempt is due, while there is no socket.
-    pub const fn retry_at(&self) -> Option<Instant> {
+    /// When [`Self::begin`] next has something to do, while there is no socket.
+    pub fn retry_at(&self) -> Option<Instant> {
         match &self.phase {
             Phase::Down { retry_at, .. } => Some(*retry_at),
-            Phase::Connecting { .. } | Phase::Open(_) => None,
+            Phase::Connecting { since, .. } => Some(*since + CONNECT_TIMEOUT),
+            Phase::Open(_) => None,
         }
     }
 
     /// Moves to connecting when an attempt is due. The caller connects and
-    /// hands the outcome back to [`Self::land`] with this generation.
+    /// hands the outcome back to [`Self::land`] with this generation. An
+    /// attempt that never came back is given up here, or it would block every
+    /// later one.
     pub fn begin(&mut self, now: Instant) -> Option<Generation> {
+        if let Phase::Connecting { since, .. } = self.phase
+            && now >= since + CONNECT_TIMEOUT
+        {
+            tracing::info!(target: "chat", "a connect attempt never finished; trying again");
+            self.back_off();
+        }
         let Phase::Down { retry_at, attempt } = self.phase else {
             return None;
         };
         if now < retry_at {
             return None;
         }
-        self.phase = Phase::Connecting { attempt };
+        self.phase = Phase::Connecting {
+            since: now,
+            attempt,
+        };
         Some(self.epoch.bump())
     }
 
@@ -131,7 +144,7 @@ impl<T> Link<T> {
         socket: Option<Box<WsStream>>,
         state: T,
     ) -> Option<&Open<T>> {
-        let Phase::Connecting { attempt } = self.phase else {
+        let Phase::Connecting { attempt, .. } = self.phase else {
             return None;
         };
         if self.epoch != generation {
@@ -157,7 +170,7 @@ impl<T> Link<T> {
             // starts from the floor again.
             Phase::Open(open) if open.since.elapsed() >= STABLE_UP => 1,
             Phase::Open(open) => open.attempt.saturating_add(1),
-            Phase::Down { attempt, .. } | Phase::Connecting { attempt } => {
+            Phase::Down { attempt, .. } | Phase::Connecting { attempt, .. } => {
                 attempt.saturating_add(1)
             }
         };
@@ -227,6 +240,24 @@ mod tests {
         let new = link.begin(Instant::now()).expect("due again");
         link.land(old, None, ());
         assert!(!link.is_down(), "the new attempt still runs");
+        link.land(new, None, ());
+        assert!(link.is_down());
+    }
+
+    /// One lost attempt used to keep chat off until the daemon restarted.
+    #[test]
+    fn an_attempt_that_never_lands_is_given_up() {
+        let mut link: Link<()> = Link::new(Duration::from_secs(15));
+        let start = Instant::now();
+        let lost = link.begin(start).expect("due");
+        let limit = link.retry_at().expect("the attempt has a deadline");
+        assert_eq!(limit, start + CONNECT_TIMEOUT);
+        let early = limit.checked_sub(Duration::from_millis(1)).expect("later");
+        assert!(link.begin(early).is_none(), "it still has time");
+        // The wait after it runs on the real clock, so it is over by `limit`.
+        let new = link.begin(limit).expect("the next attempt");
+        link.land(lost, None, ());
+        assert!(!link.is_down(), "the lost one no longer counts");
         link.land(new, None, ());
         assert!(link.is_down());
     }
