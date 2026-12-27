@@ -48,7 +48,7 @@ plain tool labels, no explanatory narration.
   `wdth` 85. Primary Emoji faces are prepended to the fallback stack at runtime
   (see `emoji_family`).
 - **Chillax** variable (`BrandFont`, ITF Free Font License 2.0) for the brand
-  wordmark, Manage/Watch segmented control, right-rail tabs and channel names.
+  wordmark, Manage/Watch/Settings segmented control, right-rail tabs and channel names.
   `crates/ui/build.rs` downloads it into `OUT_DIR`; `SIPHON_CHILLAX_TTF`
   overrides; it is never committed.
 
@@ -57,8 +57,8 @@ plain tool labels, no explanatory narration.
 - 44px, paper background, one hairline bottom border. Left: logo (embedded
   `icons/icon.png` through `ImageBytes`), "Siphon" wordmark, divider, daemon
   status (pulsing green dot when connected, amber while connecting, pipeline
-  and recording counts — hidden below 900px). Center: Manage / Watch segmented
-  pill in a grey-4 track with the active segment paper-on-ink. Right: account
+  and recording counts — hidden below 900px). Center: Manage / Watch /
+  Settings segmented pill in a grey-4 track with the active segment paper-on-ink. Right: account
   login/avatar from `config.account` (dim grey avatar when signed out), then
   46px minimize / maximize-restore / close caption buttons. The logo/window
   icon source stays in `crates/ui/icons/`.
@@ -82,15 +82,15 @@ plain tool labels, no explanatory narration.
     title or "No title";
   - meta line: game · viewers · `Collab X` · uptime while live, or game · last
     live while offline; error text in amber when the row has an error;
-  - `Notify LIVE`, `Notify TITLE`, `Record` pill switches (per-channel prefs in
-    `ui.json`; `Record` is `Request::SetRecord`);
+  - `Record` pill switch (`Request::SetRecord`) and a `Settings` button that
+    opens the channel under Settings, where its notification switches are;
   - live rows show `▶ Watch` (promotes the stream to the Watch anchor and
     switches mode); offline/error rows show the status word; `×` removes with
     an 8s Undo toast (a real re-add; pref switches are kept, and `Record` is
     sent again);
   - pin control on hover/focus (amber when pinned, adds a `Pinned` tag) plus a
-    right-click ContextMenu accelerator for Pin/Remove.
-- Right rail pills: **Recordings**, **Notifications**, **Settings**.
+    right-click ContextMenu accelerator for Pin/Settings/Remove.
+- Right rail pills: **Recordings**, **Notifications**.
   - Recordings: live `PipelineView` rows (channel avatar/edge, title, variant
     or quality, position, bytes, status Recording now / Complete /
     Failed, Stop), empty row, and the pinned ad hoc form at the bottom:
@@ -102,15 +102,33 @@ plain tool labels, no explanatory narration.
     relative time; icons for live/title changes) and the daemon log ring as
     `[target] message` monospace lines (error lines amber), with connection,
     pipeline and writing counts in the Logs subhead.
-  - Settings: notification-filter chips with add/remove; recording directory
-    with inline edit + Save/Disable (`SetRecordDir`, persisted in the daemon's
-    `config.json` as `recordDir`); HDR Off/Auto/On; Title/game changes, Silent notifications (inverse of the
-    sound switch), Capture portrait also (`SetRecordDualFormat`); Remote daemon
-    pairing (endpoint, daemon key, XXX-XXX code, two-step Pair/Confirm and status
-    — the real Riffle pairing flow, no fake local/remote toggle); read-only
-    Twitch account row from `config.account`. Preferred quality and Log out are
-    pending the protocol/daemon work specified in
-    `notes/ui-settings-login-points.md`.
+
+## Settings
+
+- A third page beside Manage and Watch (`crates/ui/src/app/settings_page.rs`):
+  a 150px list of sections on the left, one section on the right. Sections:
+  Priorities, Channels, then Recording, Notifications, Video, Chat, then
+  Connections (Twitch account and remote daemon pairing).
+- A setting that is not built yet is a dim row with the value it will start
+  from and a `Planned` tag. It has no control, so nothing looks usable that is
+  not. When one is built, the row becomes a normal one in the same place.
+- **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that hold
+  the two credited places and the `Earn points and streaks` switch, then two
+  ranked lists, Watch streaks and Channel points. Each list has three parts:
+  "In this order", "Then any of these" and "Never". A channel nobody placed is
+  in the middle part, so a new channel needs no entry. Ranked rows move by
+  dragging the grip or with the arrows. Below 1020px one list shows at a time.
+  - The lists are a **preview**. They live in the window, are not saved, and
+    the daemon does not read them; the page says so. The daemon's own rule is
+    in `points-and-drops.md`.
+- **Channels**: a filterable channel list with what differs from a new channel
+  under each name, and that channel's settings beside it. `Use defaults` turns
+  Record off and both notifications on.
+- **Recording**: recording directory with inline edit + Save/Disable
+  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality for Record
+  once. **Notifications**: title and game changes, silent (inverse of the sound
+  switch), hidden words. **Video**: HDR Off/Auto/On. **Chat**: third-party
+  emotes, 7TV badges and paints, timestamps.
 
 ## Watch
 

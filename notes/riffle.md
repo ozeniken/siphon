@@ -1113,7 +1113,7 @@ after `open_bi`, which is what completes the server's `accept_bi`.
   the handshake and stops so the code can be shown, `sas()` is what the screen
   displays, `confirm(name)` sends it — over an identity from
   `service::identity()`.
-- The screen is the **Remote daemon** section of the right-rail Settings tab.
+- The screen is the **Remote daemon** section of Settings, under Connections.
   Three fields (address, daemon key, code) and one button,
   because two facts come from the terminal and one from the handshake: `pair`
   prints `daemon key:` and the `address:`, and only after the UI has connected

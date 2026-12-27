@@ -47,9 +47,6 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
-use siphon_shared::settings::ClientSettings;
-use siphon_shared::settings::HdrMode;
-use siphon_shared::settings::PreferredQuality;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -79,18 +76,24 @@ use crate::format::format_count;
 use crate::format::format_duration_ms;
 use crate::format::format_uptime;
 use crate::riffle::IntentSender;
-use crate::riffle::PairPhase;
 use crate::riffle::UiEvent;
 use crate::riffle::UiState;
 use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod priorities;
+mod settings_page;
+
+use self::settings_page::SettingsDeskProps;
+use self::settings_page::SettingsView;
+
 /// Which workspace the window shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Manage,
     Watch,
+    Settings,
 }
 
 /// Which tab the right rail of Manage shows.
@@ -98,7 +101,6 @@ enum Mode {
 enum RailTab {
     Recordings,
     Notifications,
-    Settings,
 }
 
 /// Lanes being decoded: one player per wall tile (capped at
@@ -1476,6 +1478,7 @@ struct ViewState {
     intents: Rc<IntentSender>,
     mode: RwSignal<Mode, LocalStorage>,
     rail_tab: RwSignal<RailTab, LocalStorage>,
+    settings: SettingsView,
     narrow: Signal<bool, LocalStorage>,
     now: RwSignal<i64, LocalStorage>,
     filter: RwSignal<String, LocalStorage>,
@@ -1928,6 +1931,7 @@ fn App(
         intents: Rc::clone(&intents),
         mode,
         rail_tab,
+        settings: SettingsView::new(),
         narrow,
         now,
         filter,
@@ -1962,6 +1966,9 @@ fn App(
     let watch_view = view_state.clone();
     let manage_mode = view_state.mode;
     let watch_mode = view_state.mode;
+    let settings_state = state.clone();
+    let settings_view = view_state.clone();
+    let settings_mode = view_state.mode;
 
     view! {
         column(
@@ -2040,6 +2047,10 @@ fn App(
                 WatchView(state = watch_state.clone(), view = watch_view.clone())
             }
 
+            if move || settings_mode.get() == Mode::Settings {
+                SettingsDesk(state = settings_state.clone(), view = settings_view.clone())
+            }
+
             Show(when = move || !maximized.get() && fullscreen.get().is_none()) {
                 Grip(edge = ResizeEdge::North, class = "grip grip--n")
                 Grip(edge = ResizeEdge::South, class = "grip grip--s")
@@ -2087,7 +2098,7 @@ const fn cursor_for(edge: ResizeEdge) -> CursorStyle {
     }
 }
 
-/// The Twitch account as the top bar and the Settings tab both show it.
+/// The Twitch account as the top bar and the Settings page both show it.
 struct AccountSignals {
     login: Signal<Option<String>, LocalStorage>,
     signed_in: Signal<bool, LocalStorage>,
@@ -2295,6 +2306,15 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                     on:pointer_down = no_drag,
                     on:click = move |_| mode.set(Mode::Watch)
                 ) {"Watch"}
+                control(
+                    class = "seg-btn",
+                    class:on = move || mode.get() == Mode::Settings,
+                    tabindex = Focus::Sequential,
+                    a11y:role = Role::Tab,
+                    a11y:label = "Settings",
+                    on:pointer_down = no_drag,
+                    on:click = move |_| mode.set(Mode::Settings)
+                ) {"Settings"}
             }
 
             row(class = "topbar-right") {
@@ -2407,6 +2427,33 @@ fn follow_newest(room: ActiveRoom) -> impl IntoView {
     }
 }
 
+/// A channel's picture, or its initials until the picture is here.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn ChannelAvatar(state: UiState, channel: RwSignal<ChannelView, LocalStorage>) -> impl IntoView {
+    let paths = state.avatars.paths;
+    let path = Signal::derive_local(move || {
+        let id = channel.with(|c| c.avatar)?;
+        paths.with(|paths| paths.get(&id).cloned())
+    });
+    let background = Signal::derive_local(move || {
+        let hue = channel.with(|c| chat_hue(c.chat_color));
+        format!("oklch(0.540 0.110 {hue:.1})")
+    });
+    view! {
+        box(
+            class = "avatar avatar-small",
+            style:background-color = move || Some(background.get())
+        ) {
+            if move || path.get().is_some() {
+                image(class = "avatar-img", src = move || path.get())
+            } else {
+                text {{move || initials(&channel.with(channel_display_name))}}
+            }
+        }
+    }
+}
+
 #[component]
 fn ListThumb() -> impl IntoView {
     let context = ScrollAreaContext::current();
@@ -2485,8 +2532,6 @@ fn ManageView(state: UiState, view: ViewState) -> impl IntoView {
     let recordings_view = view.clone();
     let notifications_state = state.clone();
     let notifications_view = view.clone();
-    let settings_state = state.clone();
-    let settings_view = view.clone();
 
     view! {
         column(class = "manage-view") {
@@ -2594,21 +2639,12 @@ fn ManageView(state: UiState, view: ViewState) -> impl IntoView {
                                 tabindex = Focus::Sequential,
                                 on:click = move |_| rail_tab.set(RailTab::Notifications)
                             ) {"Notifications"}
-                            control(
-                                class = "right-tab-btn",
-                                class:on = move || rail_tab.get() == RailTab::Settings,
-                                tabindex = Focus::Sequential,
-                                on:click = move |_| rail_tab.set(RailTab::Settings)
-                            ) {"Settings"}
                         }
                         if move || rail_tab.get() == RailTab::Recordings {
                             RecordingsPanel(state = recordings_state.clone(), view = recordings_view.clone())
                         }
                         if move || rail_tab.get() == RailTab::Notifications {
                             NotificationsPanel(state = notifications_state.clone(), view = notifications_view.clone())
-                        }
-                        if move || rail_tab.get() == RailTab::Settings {
-                            SettingsPanel(state = settings_state.clone(), view = settings_view.clone())
                         }
                     }
                 }
@@ -2710,24 +2746,6 @@ fn ChannelRow(
         }
     });
 
-    let prefs = Signal::derive_local(move || state.settings.with(|settings| settings.channel(id)));
-    let notify_live = Binding::controlled(Signal::derive_local(move || prefs.get().notify_live), {
-        let state = state.clone();
-        move |on: bool| {
-            state.set_channel_prefs(id, |prefs| {
-                prefs.notify_live = on;
-            });
-        }
-    });
-    let notify_titles =
-        Binding::controlled(Signal::derive_local(move || prefs.get().notify_titles), {
-            let state = state.clone();
-            move |on: bool| {
-                state.set_channel_prefs(id, |prefs| {
-                    prefs.notify_titles = on;
-                });
-            }
-        });
     let record = Binding::controlled(Signal::derive_local(move || channel.with(|c| c.record)), {
         let intents = Rc::clone(&view.intents);
         move |on: bool| {
@@ -2747,6 +2765,14 @@ fn ChannelRow(
     let remove_select = UnsyncCallback::new({
         let view = view.clone();
         move |()| remove_channel(&view, &channel.get_untracked(), toasts)
+    });
+    let open_settings = UnsyncCallback::new({
+        let mode = view.mode;
+        let settings = view.settings;
+        move |()| {
+            settings.open_channel(id);
+            mode.set(Mode::Settings);
+        }
     });
     let start_watch = view.start_watch;
     let missing = Signal::derive_local(move || channel.with(|c| c.missing));
@@ -2824,18 +2850,16 @@ fn ChannelRow(
                     }
                     row(class = "ch-toggles") {
                         column(class = "toggle-unit") {
-                            Switch(size = SwitchSize::Sm, checked = notify_live)
-                            text(class = "toggle-caption") {"Notify LIVE"}
-                        }
-                        column(class = "toggle-unit") {
-                            Switch(size = SwitchSize::Sm, checked = notify_titles)
-                            text(class = "toggle-caption") {"Notify TITLE"}
-                        }
-                        column(class = "toggle-unit") {
                             Switch(size = SwitchSize::Sm, checked = record)
                             text(class = "toggle-caption") {"Record"}
                         }
                     }
+                    control(
+                        class = "btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || format!("Settings for {}", display_name.get()),
+                        on:click = move |_| open_settings.run(())
+                    ) {"Settings"}
                     if move || live.get() {
                         control(
                             class = "watch-row-btn",
@@ -2890,6 +2914,7 @@ fn ChannelRow(
                 } else {
                     MenuItem(on_select = pin_select) {"Pin to top"}
                 }
+                MenuItem(on_select = open_settings) {"Settings"}
                 MenuSeparator()
                 MenuItem(destructive = true, on_select = remove_select) {
                     "Remove channel"
@@ -3280,609 +3305,6 @@ fn NotificationRow(note: crate::riffle::Notice, now: RwSignal<i64, LocalStorage>
                 }
             }
             text(class = "notif-time") {{move || format_ago(at, now.get())}}
-        }
-    }
-}
-
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
-fn SettingsPanel(state: UiState, view: ViewState) -> impl IntoView {
-    let settings = state.settings;
-    let config = state.config;
-
-    let add_word: Rc<dyn Fn()> = {
-        let state = state.clone();
-        let draft = view.word_draft;
-        Rc::new(move || {
-            let word = draft.get_untracked().trim().to_owned();
-            if word.is_empty() {
-                return;
-            }
-            state.add_word(&word);
-            draft.set(String::new());
-        })
-    };
-    let filter_count = Signal::derive_local(move || {
-        let count = settings.with(|settings| settings.notifications.filtered_words.len());
-        if count == 0 {
-            String::new()
-        } else {
-            format!("{count} word{}", if count == 1 { "" } else { "s" })
-        }
-    });
-    let dir_note = Signal::derive_local(move || {
-        config.with(|config| {
-            config
-                .record_dir
-                .clone()
-                .filter(|dir| !dir.is_empty())
-                .unwrap_or_else(|| "Not set".to_owned())
-        })
-    });
-    let change_dir = {
-        let config = state.config;
-        let edit = view.record_dir_edit;
-        let draft = view.record_dir_draft;
-        move |_: &mut EventCx<'_, events::Click>| {
-            let current = config.with(|config| config.record_dir.clone().unwrap_or_default());
-            draft.set(current);
-            edit.set(true);
-        }
-    };
-    let save_dir: Rc<dyn Fn()> = {
-        let intents = Rc::clone(&view.intents);
-        let edit = view.record_dir_edit;
-        let draft = view.record_dir_draft;
-        Rc::new(move || {
-            let path = draft.get_untracked().trim().to_owned();
-            intents.send(Request::SetRecordDir((!path.is_empty()).then_some(path)));
-            edit.set(false);
-        })
-    };
-    let clear_dir: Rc<dyn Fn()> = {
-        let intents = Rc::clone(&view.intents);
-        let edit = view.record_dir_edit;
-        Rc::new(move || {
-            intents.send(Request::SetRecordDir(None));
-            edit.set(false);
-        })
-    };
-
-    let hdr_value = Binding::controlled(
-        Signal::derive_local(move || settings.with(|settings| settings.hdr.label().to_owned())),
-        move |label: String| {
-            if let Some(mode) = HdrMode::from_label(&label) {
-                crate::settings::update(settings, |settings| settings.hdr = mode);
-            }
-        },
-    );
-    let preferred_quality = Binding::controlled(
-        Signal::derive_local(move || {
-            settings.with(|settings| settings.preferred_quality.label().to_owned())
-        }),
-        move |label: String| {
-            if let Some(quality) = PreferredQuality::from_label(&label) {
-                crate::settings::update(settings, |settings| {
-                    settings.preferred_quality = quality;
-                });
-            }
-        },
-    );
-    let title_changes = settings_switch(
-        settings,
-        |settings| settings.notifications.title_changes,
-        |settings, on| settings.notifications.title_changes = on,
-    );
-    let silent = settings_switch(
-        settings,
-        |settings| !settings.notifications.sound,
-        |settings, on| settings.notifications.sound = !on,
-    );
-    let portrait = Binding::controlled(
-        Signal::derive_local(move || config.with(|config| config.record_dual_format)),
-        {
-            let intents = Rc::clone(&view.intents);
-            move |on: bool| {
-                intents.send(Request::SetRecordDualFormat(on));
-            }
-        },
-    );
-    let third_party_emotes = Binding::controlled(
-        Signal::derive_local(move || config.with(|config| config.chat_third_party_emotes)),
-        {
-            let intents = Rc::clone(&view.intents);
-            move |on: bool| {
-                intents.send(Request::SetThirdPartyEmotes(on));
-            }
-        },
-    );
-    let watchpoints_active = Binding::controlled(
-        Signal::derive_local(move || config.with(|config| config.watchpoints_active)),
-        {
-            let intents = Rc::clone(&view.intents);
-            move |on: bool| {
-                intents.send(Request::SetWatchpointsActive(on));
-            }
-        },
-    );
-    let chat_timestamps = settings_switch(
-        settings,
-        |settings| settings.chat.show_timestamps,
-        |settings, on| settings.chat.show_timestamps = on,
-    );
-    let seven_tv_badges = settings_switch(
-        settings,
-        |settings| settings.chat.seven_tv_badges,
-        |settings, on| settings.chat.seven_tv_badges = on,
-    );
-    let seven_tv_paints = settings_switch(
-        settings,
-        |settings| settings.chat.seven_tv_paints,
-        |settings, on| settings.chat.seven_tv_paints = on,
-    );
-    let AccountSignals {
-        login: account,
-        signed_in,
-        phase: login_phase,
-        pending,
-        authorizing,
-        login_again,
-        login_label,
-        avatar_path: account_avatar_path,
-        initial: account_initial,
-    } = AccountSignals::new(&state);
-    let account_name = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Pending { .. } => "Waiting for approval".to_owned(),
-        LoginPhase::Authorizing => "Signing in…".to_owned(),
-        _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
-    });
-    let account_sub = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Pending { user_code, .. } => user_code,
-        LoginPhase::Failed(message) => message,
-        LoginPhase::Authorizing | LoginPhase::Idle => {
-            if login_again.get() {
-                "Session expired. Log in again.".to_owned()
-            } else if signed_in.get() {
-                "Signed in".to_owned()
-            } else {
-                "Not signed in".to_owned()
-            }
-        }
-    });
-    let cancel_intents = Rc::clone(&view.intents);
-    let login_intents = Rc::clone(&view.intents);
-    let logout_intents = Rc::clone(&view.intents);
-
-    let word_draft = view.word_draft;
-    let word_state = state.clone();
-    let record_dir_draft = view.record_dir_draft;
-    let edit = view.record_dir_edit;
-
-    view! {
-        column(class = "right-tab-panel") {
-            ScrollArea(class = "scrollable") {
-                column(class = "merged-body") {
-                    row(class = "merged-subhead") {
-                        text {"Notification filter"}
-                        spacer()
-                        text(class = "head-note") {{move || filter_count.get()}}
-                    }
-                    column(class = "utility-body") {
-                        text(class = "filter-sub-inline") {"Notifications containing these words are hidden."}
-                        row(class = "chips") {
-                            for entry in move || settings.with(|settings| {
-                                settings.notifications.filtered_words.iter().cloned().enumerate().collect::<Vec<_>>()
-                            }), key = |entry: &(usize, String)| entry.clone() {
-                                row(class = "chip") {
-                                    text(class = "chip__text") {{entry.1.clone()}}
-                                    control(
-                                        class = "chip__x",
-                                        tabindex = Focus::Sequential,
-                                        a11y:label = format!("Remove {}", entry.1),
-                                        on:click = {
-                                            let state = word_state.clone();
-                                            let word = entry.1.clone();
-                                            move |_| state.remove_word(&word)
-                                        }
-                                    ) {
-                                        text {"×"}
-                                    }
-                                }
-                            }
-                        }
-                        row(class = "inline-add") {
-                            Input(
-                                value = word_draft,
-                                placeholder = "Add word",
-                                class = "inline-add__input",
-                                on:key_down = enter(&add_word)
-                            )
-                            control(
-                                class = "btn",
-                                tabindex = Focus::Sequential,
-                                on:click = move |_| add_word()
-                            ) {"Add"}
-                        }
-                    }
-
-                    row(class = "merged-subhead") {
-                        text {"Settings"}
-                    }
-                    column(class = "utility-body") {
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Recording directory"}
-                                text(class = "s-sub") {{move || dir_note.get()}}
-                            }
-                            control(
-                                class = "btn",
-                                tabindex = Focus::Sequential,
-                                on:click = change_dir
-                            ) {"Change"}
-                        }
-                        if move || edit.get() {
-                            row(class = "setting-edit") {
-                                Input(
-                                    value = record_dir_draft,
-                                    placeholder = "Path for recordings",
-                                    class = "setting-edit__input",
-                                    on:key_down = enter(&save_dir)
-                                )
-                                control(
-                                    class = "btn btn-dark",
-                                    tabindex = Focus::Sequential,
-                                    on:click = click(&save_dir)
-                                ) {"Save"}
-                                control(
-                                    class = "btn",
-                                    tabindex = Focus::Sequential,
-                                    on:click = click(&clear_dir)
-                                ) {"Disable"}
-                            }
-                        }
-                        row(class = "setting-row") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"Preferred quality"}
-                                text(class = "s-sub") {"Default for Record once; a typed quality overrides it."}
-                            }
-                            NativeSelect(value = preferred_quality, class = "setting-select", a11y:label = "Preferred quality") {
-                                for option in move || PreferredQuality::OPTIONS.to_vec(), key = |option: &(PreferredQuality, &'static str)| option.1 {
-                                    NativeSelectOption(value = option.1) {{option.1}}
-                                }
-                            }
-                        }
-                        row(class = "setting-row last") {
-                            column(class = "s-label") {
-                                text(class = "s-label__name") {"HDR"}
-                            }
-                            NativeSelect(value = hdr_value, class = "setting-select", a11y:label = "HDR") {
-                                for option in move || HdrMode::OPTIONS.to_vec(), key = |option: &(HdrMode, &'static str)| option.1 {
-                                    NativeSelectOption(value = option.1) {{option.1}}
-                                }
-                            }
-                        }
-                        text(class = "settings-subhead") {"Chat"}
-                        SettingSwitch(
-                            name = "Third-party emotes",
-                            sub = "Resolve 7TV, BTTV and FFZ codes in chat.",
-                            checked = third_party_emotes,
-                            last = false
-                        )
-                        SettingSwitch(
-                            name = "7TV badges",
-                            sub = "Show the badge a chatter wears on 7TV.",
-                            checked = seven_tv_badges,
-                            last = false
-                        )
-                        SettingSwitch(
-                            name = "7TV name paints",
-                            sub = "Paint names as their owners chose on 7TV.",
-                            checked = seven_tv_paints,
-                            last = false
-                        )
-                        SettingSwitch(
-                            name = "Timestamps",
-                            sub = "Show the time on each chat message.",
-                            checked = chat_timestamps,
-                            last = true
-                        )
-
-                        text(class = "settings-subhead") {"Notifications"}
-                        SettingSwitch(
-                            name = "Title and game changes",
-                            sub = "Notify when a followed channel changes title or game.",
-                            checked = title_changes,
-                            last = false
-                        )
-                        SettingSwitch(
-                            name = "Silent notifications",
-                            sub = "No sound for notifications.",
-                            checked = silent,
-                            last = false
-                        )
-                        SettingSwitch(
-                            name = "Capture portrait also",
-                            sub = "Also save a 9:16 copy.",
-                            checked = portrait,
-                            last = true
-                        )
-
-                        text(class = "settings-subhead") {"Twitch account"}
-                        SettingSwitch(
-                            name = "Earn points and streaks",
-                            sub = "Send minute-watched heartbeats and claim bonus chests. Streaks and balance are still shown.",
-                            checked = watchpoints_active,
-                            last = true
-                        )
-                        RemoteDaemon(
-                            intents = Rc::clone(&view.intents),
-                            phase = state.pair,
-                            settings = settings,
-                            endpoint = view.pair_endpoint,
-                            key = view.pair_key,
-                            code = view.pair_code
-                        )
-
-                        row(class = "account-row") {
-                            box(
-                                class = "account-row__avatar",
-                                class:signed-out = move || !signed_in.get()
-                            ) {
-                                if move || account_avatar_path.get().is_some() {
-                                    image(class = "avatar-img", src = move || account_avatar_path.get())
-                                } else {
-                                    text {{move || account_initial.get()}}
-                                }
-                            }
-                            column(class = "account-row__main") {
-                                text(class = "account-row__name") {
-                                    {move || account_name.get()}
-                                }
-                                text(class = "account-row__sub") {
-                                    {move || account_sub.get()}
-                                }
-                            }
-                            if move || pending.get() {
-                                control(
-                                    class = "btn",
-                                    tabindex = Focus::Sequential,
-                                    on:click = {
-                                        let phase = login_phase;
-                                        move |_| {
-                                            if let LoginPhase::Pending {
-                                                verification_uri,
-                                                ..
-                                            } = phase.get_untracked()
-                                            {
-                                                crate::notify::open_browser(&verification_uri);
-                                            }
-                                        }
-                                    }
-                                ) {"Open browser again"}
-                                control(
-                                    class = "btn",
-                                    tabindex = Focus::Sequential,
-                                    on:click = send(&cancel_intents, Request::LoginCancel)
-                                ) {"Cancel"}
-                            }
-                            if move || !pending.get() && !authorizing.get() && !signed_in.get() {
-                                control(
-                                    class = "btn",
-                                    tabindex = Focus::Sequential,
-                                    on:click = send(&login_intents, Request::LoginStart)
-                                ) {{move || login_label.get()}}
-                            }
-                            if move || signed_in.get() && !pending.get() && !authorizing.get() {
-                                control(
-                                    class = "btn",
-                                    tabindex = Focus::Sequential,
-                                    on:click = send(&logout_intents, Request::Logout)
-                                ) {"Log out"}
-                            }
-                        }
-                    }
-                }
-                ListThumb()
-            }
-        }
-    }
-}
-
-/// A two-way binding for one of this client's own switches.
-fn settings_switch(
-    settings: RwSignal<ClientSettings, LocalStorage>,
-    get: fn(&ClientSettings) -> bool,
-    set: fn(&mut ClientSettings, bool),
-) -> Binding<bool> {
-    Binding::controlled(
-        Signal::derive_local(move || settings.with(get)),
-        move |on: bool| crate::settings::update(settings, |settings| set(settings, on)),
-    )
-}
-
-/// One switch on the Settings tab, with its name and what it does.
-#[component]
-fn SettingSwitch(
-    name: &'static str,
-    sub: &'static str,
-    checked: Binding<bool>,
-    last: bool,
-) -> impl IntoView {
-    view! {
-        row(class = "setting-row", class:last = last) {
-            column(class = "s-label") {
-                text(class = "s-label__name") {{name}}
-                text(class = "s-sub") {{sub}}
-            }
-            Switch(checked = checked)
-        }
-    }
-}
-
-/// Pairing with a daemon on another machine.
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
-fn RemoteDaemon(
-    intents: Rc<IntentSender>,
-    phase: RwSignal<PairPhase, LocalStorage>,
-    settings: RwSignal<ClientSettings, LocalStorage>,
-    endpoint: RwSignal<String, LocalStorage>,
-    key: RwSignal<String, LocalStorage>,
-    code: RwSignal<String, LocalStorage>,
-) -> impl IntoView {
-    // The code last typed that does not parse. The attempt stays open: the
-    // daemon still holds it, and a new one would show a different code.
-    let rejected = RwSignal::new_local(None::<String>);
-    let run: Rc<dyn Fn()> = {
-        let intents = Rc::clone(&intents);
-        Rc::new(move || match phase.get_untracked() {
-            PairPhase::Connecting | PairPhase::Confirming => {}
-            PairPhase::Code(_) => {
-                let typed = code.get_untracked().trim().to_owned();
-                if typed.is_empty() {
-                    return;
-                }
-                match siphon_shared::riffle::quic::Sas::parse(&typed) {
-                    Some(sas) => {
-                        phase.set(PairPhase::Confirming);
-                        intents.pair_confirm(sas);
-                    }
-                    None => {
-                        rejected.set(Some(typed));
-                    }
-                }
-            }
-            PairPhase::Idle | PairPhase::Paired(_) | PairPhase::Failed(_) => {
-                let address = endpoint.get_untracked().trim().to_owned();
-                let key = key.get_untracked().trim().to_owned();
-                if address.is_empty() || key.is_empty() {
-                    return;
-                }
-                match siphon_shared::riffle::quic::Pin::parse(&key) {
-                    Ok(pin) => {
-                        phase.set(PairPhase::Connecting);
-                        intents.pair_begin(address, pin);
-                    }
-                    Err(error) => {
-                        phase.set(PairPhase::Failed(format!(
-                            "that is not a daemon key: {error}"
-                        )));
-                    }
-                }
-            }
-        })
-    };
-
-    let mistyped = Signal::derive_local(move || {
-        matches!(phase.get(), PairPhase::Code(_))
-            && rejected
-                .get()
-                .is_some_and(|rejected| rejected == code.get().trim())
-    });
-    let disabled = Signal::derive_local(move || match phase.get() {
-        phase if phase.busy() => true,
-        PairPhase::Code(_) => code.get().trim().is_empty(),
-        _ => endpoint.get().trim().is_empty() || key.get().trim().is_empty(),
-    });
-    let button_label = Signal::derive_local(move || match phase.get() {
-        PairPhase::Connecting => "Pairing…".to_owned(),
-        PairPhase::Confirming => "Confirming…".to_owned(),
-        PairPhase::Code(_) => "Confirm".to_owned(),
-        _ => "Pair".to_owned(),
-    });
-    let status = Signal::derive_local(move || match phase.get() {
-        PairPhase::Idle => settings.with(|settings| {
-            if settings.active().is_local() {
-                "Using the local daemon.".to_owned()
-            } else {
-                format!("Using {}.", settings.active().label())
-            }
-        }),
-        PairPhase::Connecting => "Connecting to the pairing window.".to_owned(),
-        PairPhase::Code(sas) if mistyped.get() => {
-            format!("That is not a pairing code. Type {sas} once the terminal approves it.")
-        }
-        PairPhase::Code(sas) => format!(
-            "Code {sas}. The daemon's terminal printed the same one. Approve it there, type it here, then Confirm."
-        ),
-        PairPhase::Confirming => "Sending the code.".to_owned(),
-        PairPhase::Paired(label) => format!("Paired with {label}."),
-        PairPhase::Failed(message) => message,
-    });
-    let bad =
-        Signal::derive_local(move || matches!(phase.get(), PairPhase::Failed(_)) || mistyped.get());
-    let good = Signal::derive_local(move || matches!(phase.get(), PairPhase::Paired(_)));
-
-    view! {
-        column(class = "remote-daemon") {
-            text(class = "remote-daemon__title") {"Remote daemon"}
-            row(class = "remote-fields") {
-                Input(
-                    value = endpoint,
-                    placeholder = "Daemon address",
-                    class = "remote-field",
-                    on:key_down = {
-                        let run = Rc::clone(&run);
-                        move |ev| on_enter(ev, || run())
-                    }
-                )
-                Input(
-                    value = key,
-                    placeholder = "Daemon key",
-                    class = "remote-field",
-                    on:key_down = {
-                        let run = Rc::clone(&run);
-                        move |ev| on_enter(ev, || run())
-                    }
-                )
-                Input(
-                    value = code,
-                    placeholder = "XXX-XXX",
-                    class = "remote-field remote-field--code",
-                    on:key_down = {
-                        let run = Rc::clone(&run);
-                        move |ev| on_enter(ev, || run())
-                    }
-                )
-                control(
-                    class = "btn",
-                    class:disabled = move || disabled.get(),
-                    tabindex = Focus::Sequential,
-                    on:click = {
-                        let run = Rc::clone(&run);
-                        move |_| run()
-                    }
-                ) {
-                    text {{move || button_label.get()}}
-                }
-            }
-            text(class = "remote-status", class:bad = bad, class:good = good) {
-                {move || status.get()}
-            }
-            Show(when = move || settings.with(|settings| !settings.active().is_local())) {
-                control(
-                    class = "btn",
-                    tabindex = Focus::Sequential,
-                    on:click = {
-                        let intents = Rc::clone(&intents);
-                        move |_| {
-                            crate::settings::update(settings, ClientSettings::use_local);
-                            phase.set(PairPhase::Idle);
-                            intents.use_local_daemon();
-                        }
-                    }
-                ) {
-                    text {"Use the local daemon"}
-                }
-            }
         }
     }
 }
@@ -6865,6 +6287,9 @@ const ICON_CLOSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 const ICON_PIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>"#;
 const ICON_PIN_FILLED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.5" fill="currentColor"/></svg>"#;
 const ICON_PIN_SMALL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.7" fill="none"/></svg>"#;
+const ICON_UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 14.5l6-6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_DOWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_GRIP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 9h14M5 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_PLAY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M2 1.5L10.5 6L2 10.5Z" fill="currentColor"/></svg>"#;
 const ICON_SPEAKER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_SPEAKER_MUTED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M4 4l16 16" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>"#;
