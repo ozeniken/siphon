@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use libplacebo_sys as pl;
+use siphon_shared::settings::HdrMode;
 use zgui::platform::Surface;
 use zgui::render::GpuUnavailable;
 use zgui::render::RenderTarget;
@@ -46,14 +47,18 @@ pub use wsi::Chain;
 #[cfg(windows)]
 pub use self::windows::Chain;
 
-/// Whether to present in HDR now: the setting allows it and the display the
-/// window is on is in HDR. Only Windows says whether a display is.
+/// Whether to present in HDR now. Only Windows has it, and says whether the
+/// display the window is on is in it.
 fn wants_hdr(display: &crate::settings::Display) -> bool {
     #[cfg(windows)]
     let on = display::display_hdr();
     #[cfg(not(windows))]
     let on = false;
-    on && display.present().hdr != siphon_shared::settings::HdrMode::Off
+    match display.present().hdr {
+        HdrMode::Off => false,
+        HdrMode::Auto => on,
+        HdrMode::On => cfg!(windows),
+    }
 }
 
 #[cfg(windows)]

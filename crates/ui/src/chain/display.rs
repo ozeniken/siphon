@@ -8,8 +8,9 @@
 //! values are published through atomics and the surface is asked for a redraw,
 //! so the next presented frame grades against them.
 //!
-//! Until the first report lands the defaults stand: 200 nits of SDR white, no
-//! known peak, HDR assumed. A display WinRT will not report on is taken for an
+//! [`Watch::new`] waits for the first report, so that the first frame is already
+//! in the display's format. Without one the defaults stand: 200 nits of SDR
+//! white, no known peak, HDR assumed. A display WinRT will not report on is taken for an
 //! SDR one, and asked about again after the next move.
 
 #![allow(non_snake_case, reason = "WinRT method names")]
@@ -23,6 +24,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use tracing::warn;
 use windows::Foundation::TypedEventHandler;
@@ -57,7 +60,8 @@ pub fn sdr_white() -> f32 {
     f32::from_bits(SDR_WHITE_BITS.load(Ordering::Relaxed))
 }
 
-/// The display's peak luminance in nits, or zero when it did not say.
+/// The display's peak luminance in nits, or zero when it did not say. SDR white
+/// on a display that is not in HDR: Windows shows nothing brighter there.
 #[must_use]
 pub fn max_nits() -> f32 {
     f32::from_bits(MAX_NITS_BITS.load(Ordering::Relaxed))
@@ -85,38 +89,48 @@ static CONTROLLER: OnceLock<Option<DispatcherQueueController>> = OnceLock::new()
 /// The subclass slot this module owns on the window.
 const SUBCLASS_ID: usize = 0x5151;
 
-/// Starts following the display under `hwnd`, waking `surface` on changes.
-///
-/// Called once when the chain is created. A failure anywhere along the way
-/// (no queue, no factory, no window subclass) does not fail the chain: the
-/// brightness is grading metadata, not a condition for presenting at all.
-pub fn watch(hwnd: usize, surface: Arc<dyn Surface>) {
-    if let Ok(mut slot) = SURFACE.lock() {
-        *slot = Some(surface);
-    }
-    let Some(queue) = queue() else {
-        return;
-    };
-    let monitor = monitor_of(hwnd);
-    MONITOR.store(monitor, Ordering::Release);
-    subscribe(queue, monitor);
+/// How long to hold a new window back for its display's first report.
+const FIRST_REPORT: Duration = Duration::from_millis(500);
 
-    let window = HWND(hwnd as *mut c_void);
-    // SAFETY: `hwnd` is the live ZGUI window and `monitor_proc` is a plain
-    // `extern "system"` fn; the id is unique to this module.
-    let installed = unsafe { SetWindowSubclass(window, Some(monitor_proc), SUBCLASS_ID, 0) };
-    if !installed.as_bool() {
-        warn!(target: "ui", "display: could not subclass the window for monitor moves");
+/// Follows the display under a window until dropped.
+pub struct Watch(HWND);
+
+impl Watch {
+    /// Starts following the display under `hwnd`, waking `surface` on changes.
+    ///
+    /// A failure anywhere along the way (no queue, no factory, no window
+    /// subclass) is only logged: the brightness is grading metadata, not a
+    /// condition for presenting at all.
+    pub fn new(hwnd: HWND, surface: Arc<dyn Surface>) -> Self {
+        if let Ok(mut slot) = SURFACE.lock() {
+            *slot = Some(surface);
+        }
+        if let Some(queue) = queue() {
+            let monitor = monitor_of(hwnd);
+            MONITOR.store(monitor, Ordering::Release);
+            let (reported, first) = mpsc::channel();
+            subscribe(queue, monitor, Some(reported));
+            if first.recv_timeout(FIRST_REPORT).is_err() {
+                warn!(target: "ui", "display: no first report on the monitor");
+            }
+            // SAFETY: `hwnd` is the live ZGUI window and `monitor_proc` is a
+            // plain `extern "system"` fn; the id is unique to this module.
+            let installed = unsafe { SetWindowSubclass(hwnd, Some(monitor_proc), SUBCLASS_ID, 0) };
+            if !installed.as_bool() {
+                warn!(target: "ui", "display: could not subclass the window for monitor moves");
+            }
+        }
+        Self(hwnd)
     }
 }
 
-/// Stops following `hwnd`. Called when its chain is dropped.
-pub fn unwatch(hwnd: usize) {
-    let window = HWND(hwnd as *mut c_void);
-    // SAFETY: `hwnd` is the window `watch` subclassed, with the same id.
-    let _ = unsafe { RemoveWindowSubclass(window, Some(monitor_proc), SUBCLASS_ID) };
-    if let Ok(mut slot) = SURFACE.lock() {
-        *slot = None;
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: the window `new` subclassed, with the same id.
+        let _ = unsafe { RemoveWindowSubclass(self.0, Some(monitor_proc), SUBCLASS_ID) };
+        if let Ok(mut slot) = SURFACE.lock() {
+            *slot = None;
+        }
     }
 }
 
@@ -140,9 +154,9 @@ fn queue() -> Option<&'static DispatcherQueue> {
         .as_ref()
 }
 
-fn monitor_of(hwnd: usize) -> usize {
+fn monitor_of(hwnd: HWND) -> usize {
     // SAFETY: `hwnd` is a live window handle.
-    unsafe { MonitorFromWindow(HWND(hwnd as *mut c_void), MONITOR_DEFAULTTONEAREST).0 as usize }
+    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as usize }
 }
 
 /// Re-reads the display state when the window moves or grows onto a different
@@ -161,7 +175,7 @@ unsafe extern "system" fn monitor_proc(
         message,
         WM_WINDOWPOSCHANGED | WM_DISPLAYCHANGE | WM_EXITSIZEMOVE
     ) {
-        let monitor = monitor_of(hwnd.0 as usize);
+        let monitor = monitor_of(hwnd);
         let again = match message {
             WM_DISPLAYCHANGE => true,
             WM_EXITSIZEMOVE => RETRY.load(Ordering::Relaxed),
@@ -171,7 +185,7 @@ unsafe extern "system" fn monitor_proc(
             && (MONITOR.swap(monitor, Ordering::AcqRel) != monitor || again)
             && let Some(queue) = QUEUE.get().and_then(Option::as_ref)
         {
-            subscribe(queue, monitor);
+            subscribe(queue, monitor, None);
         }
     }
     // SAFETY: chained to the next procedure in the subclass chain, which owns
@@ -179,8 +193,9 @@ unsafe extern "system" fn monitor_proc(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
-/// Enqueues a (re)subscription for `monitor` on the dispatcher thread.
-fn subscribe(queue: &DispatcherQueue, monitor: usize) {
+/// Enqueues a (re)subscription for `monitor` on the dispatcher thread, which
+/// says on `reported` when it has the monitor's state or has failed to get it.
+fn subscribe(queue: &DispatcherQueue, monitor: usize, reported: Option<mpsc::Sender<()>>) {
     let handler = DispatcherQueueHandler::new(move || {
         let result = subscribe_inner(monitor);
         RETRY.store(result.is_err(), Ordering::Relaxed);
@@ -188,6 +203,9 @@ fn subscribe(queue: &DispatcherQueue, monitor: usize) {
             warn!(target: "ui", "display: cannot follow the monitor: {error}");
             DISPLAY_HDR.store(false, Ordering::Relaxed);
             redraw();
+        }
+        if let Some(reported) = &reported {
+            let _ = reported.send(());
         }
         Ok(())
     });
@@ -259,11 +277,15 @@ fn publish(info: &AdvancedColorInfo) {
         .SdrWhiteLevelInNits()
         .unwrap_or_else(|_| sdr_white())
         .max(1.0);
-    let peak = info.MaxLuminanceInNits().unwrap_or(white).max(white);
     let hdr = matches!(
         info.CurrentAdvancedColorKind(),
         Ok(AdvancedColorKind::HighDynamicRange)
     );
+    let peak = if hdr {
+        info.MaxLuminanceInNits().unwrap_or(white).max(white)
+    } else {
+        white
+    };
     let (old_white, old_peak, old_hdr) = (sdr_white(), max_nits(), display_hdr());
     SDR_WHITE_BITS.store(white.to_bits(), Ordering::Relaxed);
     MAX_NITS_BITS.store(peak.to_bits(), Ordering::Relaxed);
