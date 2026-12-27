@@ -23,12 +23,15 @@ const fn claimable(drop: &DropView) -> bool {
 
 /// The tab's name, with how many drops wait to be claimed.
 pub(super) fn tab_label(drops: Option<&[DropView]>) -> String {
-    match drops.map_or(0, |drops| {
-        drops.iter().filter(|drop| claimable(drop)).count()
-    }) {
+    match drops.map_or(0, ready_count) {
         0 => "Drops".to_owned(),
         ready => format!("Drops ({ready})"),
     }
+}
+
+/// How many drops can be claimed now.
+pub(super) fn ready_count(drops: &[DropView]) -> usize {
+    drops.iter().filter(|drop| claimable(drop)).count()
 }
 
 fn progress(drop: &DropView) -> String {

@@ -3813,6 +3813,12 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
     let intents = Rc::clone(&view.intents);
     let rewards = view.wall.rewards;
     let bits = state.bits;
+    let drops = state.drops;
+    let ready = Signal::derive_local(move || {
+        drops.with(|drops| drops.as_deref().map_or(0, drops::ready_count))
+    });
+    let mode = view.mode;
+    let rail_tab = view.rail_tab;
 
     view! {
         row(class = "points-bar") {
@@ -3851,6 +3857,22 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
                         prop:svg = ICON_POINTS
                     )
                     text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+                }
+            }
+            if move || drops.with(|drops| drops.is_some()) {
+                control(
+                    class = "pb-open pb-drops",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || format!("{}, open them on Home", drops.with(|drops| drops::tab_label(drops.as_deref()))),
+                    on:click = move |_| {
+                        rail_tab.set(RailTab::Drops);
+                        mode.set(Mode::Home);
+                    }
+                ) {
+                    vector(class = "pb-points", prop:svg = ICON_DROPS)
+                    if move || ready.get() > 0 {
+                        text(class = "pb-balance") {{move || ready.get().to_string()}}
+                    }
                 }
             }
             if move || streak.get().is_some() {
@@ -5499,6 +5521,7 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4V4h11v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
+const ICON_DROPS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_POINTS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7a5 5 0 0 1 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
