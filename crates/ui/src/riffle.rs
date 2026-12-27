@@ -53,6 +53,7 @@ use zgui::reactive::prelude::*;
 use crate::avatar::PictureKind;
 use crate::media::FeedMsg;
 use crate::media::MediaView;
+use crate::presets::Library;
 
 /// One snapshot, entity update, or fetched picture for the UI thread.
 ///
@@ -929,6 +930,8 @@ pub struct UiState {
     /// The client's own document: display, notification policy, per-channel
     /// switches, pins and connections. One handle, so one writer.
     pub settings: RwSignal<ClientSettings, LocalStorage>,
+    /// The video presets `settings` chooses from.
+    pub presets: Rc<Library>,
     /// Channel ids this client keeps at the top of the list, mirrored from
     /// `settings` for the ordering comparators.
     pub pins: RwSignal<Rc<Vec<u64>>, LocalStorage>,
@@ -1193,7 +1196,11 @@ fn pinned_ids(document: &ClientSettings) -> Vec<u64> {
 impl UiState {
     /// The state a window starts with, before the first snapshot arrives.
     #[must_use]
-    pub fn new(settings: RwSignal<ClientSettings, LocalStorage>, intents: IntentSender) -> Self {
+    pub fn new(
+        settings: RwSignal<ClientSettings, LocalStorage>,
+        presets: Rc<Library>,
+        intents: IntentSender,
+    ) -> Self {
         let state = Snapshot::default();
         let pins = pinned_ids(&settings.get_untracked());
         Self {
@@ -1204,6 +1211,7 @@ impl UiState {
             config: RwSignal::new_local(state.config),
             channels: RwSignal::new_local(Rc::new(Vec::new())),
             settings,
+            presets,
             pins: RwSignal::new_local(Rc::new(pins)),
             pending: RwSignal::new_local(Rc::new(state.pending)),
             pipelines: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1755,7 +1763,11 @@ mod tests {
     /// A window state over a fresh, unsaved settings document.
     fn state() -> UiState {
         let (intents, _intent_rx, _wake) = intent_channel();
-        UiState::new(RwSignal::new_local(ClientSettings::default()), intents)
+        UiState::new(
+            RwSignal::new_local(ClientSettings::default()),
+            Rc::new(Library::empty()),
+            intents,
+        )
     }
 
     fn lane(channel: u64, playhead_ms: u64) -> LaneView {
@@ -1909,7 +1921,11 @@ mod tests {
     fn an_avatar_is_asked_for_once_and_then_drawn_from_the_event() {
         mounted(|| {
             let (intents, intent_rx, _wake) = intent_channel();
-            let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
+            let state = UiState::new(
+                RwSignal::new_local(ClientSettings::default()),
+                Rc::new(Library::empty()),
+                intents,
+            );
             let id = 7u128;
             let mut row = view(1, 10);
             row.avatar = Some(id);
@@ -2054,7 +2070,11 @@ mod tests {
     fn an_emote_is_asked_for_once_and_then_drawn_from_the_event() {
         mounted(|| {
             let (intents, intent_rx, _wake) = intent_channel();
-            let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
+            let state = UiState::new(
+                RwSignal::new_local(ClientSettings::default()),
+                Rc::new(Library::empty()),
+                intents,
+            );
             let mut msg = chat_msg("m1", "hi", 7);
             msg.segments = vec![ChatSegment::Emote {
                 picture: siphon_shared::riffle::EmotePicture {
@@ -2195,7 +2215,11 @@ mod tests {
         mounted(|| {
             let (intents, intent_rx, _wake) = intent_channel();
             while intents.fetch_avatar(0) {}
-            let state = UiState::new(RwSignal::new_local(ClientSettings::default()), intents);
+            let state = UiState::new(
+                RwSignal::new_local(ClientSettings::default()),
+                Rc::new(Library::empty()),
+                intents,
+            );
             let asked = || {
                 let mut row = view(1, 10);
                 row.avatar = Some(8);

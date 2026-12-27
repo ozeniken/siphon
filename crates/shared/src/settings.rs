@@ -142,6 +142,63 @@ impl PreferredQuality {
     }
 }
 
+/// The video preset a picture is drawn with: one built into this program, or
+/// one of the person's own `presets/<name>.conf` files.
+///
+/// Written as one word. The built-in names are mpv's profile names, so a file
+/// cannot take one of them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum PresetRef {
+    Fast,
+    Default,
+    HighQuality,
+    /// The file's name, without `.conf`.
+    File(String),
+}
+
+impl PresetRef {
+    /// The presets every installation has.
+    pub const BUILT_IN: [Self; 3] = [Self::Fast, Self::Default, Self::HighQuality];
+
+    /// The name in `ui.json` and after `profile=`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Fast => "fast",
+            Self::Default => "default",
+            Self::HighQuality => "high-quality",
+            Self::File(name) => name,
+        }
+    }
+
+    /// The name a menu shows.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Default => "Default",
+            Self::HighQuality => "High quality",
+            Self::File(name) => name,
+        }
+    }
+}
+
+impl From<String> for PresetRef {
+    fn from(name: String) -> Self {
+        Self::BUILT_IN
+            .into_iter()
+            .find(|preset| preset.name() == name)
+            .unwrap_or(Self::File(name))
+    }
+}
+
+impl From<PresetRef> for String {
+    fn from(preset: PresetRef) -> Self {
+        preset.name().to_owned()
+    }
+}
+
 /// The part of the settings the renderer reads, by value.
 ///
 /// Kept `Copy` so the window can hand it to the renderer without lending the
@@ -349,6 +406,11 @@ pub struct ClientSettings {
     pub tearing: bool,
     /// The default quality for ad-hoc recordings and watch lanes.
     pub preferred_quality: PreferredQuality,
+    /// How the main stream is drawn.
+    pub video_preset: PresetRef,
+    /// How the other tiles of a wall are drawn. A cheap one by default: there
+    /// can be eight of them, each too small to show the difference.
+    pub tile_preset: PresetRef,
     pub notifications: Notifications,
     pub chat: ChatClientPrefs,
     /// Per-channel preferences, keyed by the channel id as text so the JSON
@@ -472,6 +534,8 @@ impl Default for ClientSettings {
             hdr: HdrMode::default(),
             tearing: false,
             preferred_quality: PreferredQuality::default(),
+            video_preset: PresetRef::Default,
+            tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
             chat: ChatClientPrefs::default(),
             channels: BTreeMap::new(),
@@ -538,12 +602,26 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_is_one_word_in_the_file() {
+        let settings: ClientSettings =
+            sonic_rs::from_slice(br#"{"videoPreset":"high-quality","tilePreset":"sharp"}"#)
+                .expect("parse");
+        assert_eq!(settings.video_preset, PresetRef::HighQuality);
+        assert_eq!(settings.tile_preset, PresetRef::File("sharp".to_owned()));
+        for preset in PresetRef::BUILT_IN {
+            assert_eq!(PresetRef::from(String::from(preset.clone())), preset);
+        }
+    }
+
+    #[test]
     fn a_file_without_the_newer_fields_keeps_the_defaults() {
         let settings: ClientSettings = sonic_rs::from_slice(br#"{"tearing":true}"#).expect("parse");
         assert_eq!(settings.version, ClientSettings::VERSION);
         assert_eq!(settings.hdr, HdrMode::Auto);
         assert_eq!(settings.preferred_quality, PreferredQuality::Source);
         assert_eq!(settings.preferred_quality.height(), None);
+        assert_eq!(settings.video_preset, PresetRef::Default);
+        assert_eq!(settings.tile_preset, PresetRef::Fast);
         assert!(settings.tearing);
         assert!(settings.notifications.sound);
         assert_eq!(settings.connections.len(), 1);
@@ -555,6 +633,8 @@ mod tests {
         let mut written = ClientSettings {
             tearing: true,
             preferred_quality: PreferredQuality::P720,
+            video_preset: PresetRef::File("sharp".to_owned()),
+            tile_preset: PresetRef::HighQuality,
             ..ClientSettings::default()
         };
         written.notifications.filtered_words = vec!["offline".to_owned(), "brb".to_owned()];

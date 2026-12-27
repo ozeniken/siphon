@@ -340,6 +340,24 @@ pub fn shell_open(target: &str) -> bool {
     result as isize > 32
 }
 
+/// Opens a folder in the file manager. Best effort.
+pub fn open_folder(folder: &std::path::Path) {
+    #[cfg(windows)]
+    let opened = shell_open(&folder.to_string_lossy());
+    #[cfg(not(windows))]
+    let opened = std::process::Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    })
+    .arg(folder)
+    .spawn()
+    .is_ok();
+    if !opened {
+        tracing::warn!(target: "ui", "could not open {folder:?}");
+    }
+}
+
 /// Opens a page in the default browser of this machine, even when the daemon
 /// that named it is remote. Best effort.
 pub fn open_browser(url: &str) {

@@ -1230,6 +1230,11 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
     font-weight: 400;
 }
+.s-problem {
+    font-size: 11.5px;
+    color: var(--warn-fg);
+    font-weight: 400;
+}
 .setting-edit {
     display: flex;
     gap: 6px;

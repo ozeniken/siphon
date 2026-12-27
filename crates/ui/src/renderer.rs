@@ -37,7 +37,12 @@ use zgui_render_wgpu::WgpuRenderer;
 
 use crate::chain::Chain;
 use crate::decode::VideoSlot;
+#[cfg(video_backend)]
+use crate::placebo::LoadedPreset;
+#[cfg(video_backend)]
+use crate::placebo::PictureRenderer;
 use crate::placebo::Placebo;
+use crate::settings::Display;
 
 /// Where the video surface sits in the window, in physical pixels
 /// (`x`, `y`, `width`, `height`), published by the Watch tab.
@@ -56,6 +61,10 @@ pub struct UiRenderer {
     /// The platform's present chain: swapchain, its textures and its policy.
     chain: Option<Chain>,
     placebo: Rc<Placebo>,
+    /// The settings and the presets, read per frame so a change shows on the
+    /// next one.
+    #[cfg_attr(not(video_backend), allow(dead_code))]
+    display: Rc<Display>,
     /// ZGUI's interface, wrapped for the overlay pass.
     ui: pl::pl_tex,
     /// Keeps the image behind `ui` alive; dropped after `ui` in `Drop`.
@@ -85,6 +94,15 @@ pub struct UiRenderer {
     /// The decoder backend's frame-to-libplacebo bridge.
     #[cfg(video_backend)]
     mapper: crate::decode::Mapper,
+    /// What each stream is drawn with, kept while its frame is mapped.
+    #[cfg(video_backend)]
+    renderers: HashMap<StreamKey, StreamRenderer>,
+    /// The presets in use, loaded for this GPU: the main stream's and the
+    /// other tiles'.
+    #[cfg(video_backend)]
+    main_preset: Option<LoadedPreset>,
+    #[cfg(video_backend)]
+    tile_preset: Option<LoadedPreset>,
     /// Replaced mapped frames awaiting unmap: retired during
     /// `update_mapped_all`, unmapped at its end once the GPU is done with
     /// each one's own textures, without draining the whole pipeline.
@@ -97,6 +115,13 @@ pub struct UiRenderer {
     /// for good while the decoder kept putting frames.
     #[cfg(video_backend)]
     last_import_warn: Option<Instant>,
+}
+
+/// One stream's renderer, and whether it last drew the main stream.
+#[cfg(video_backend)]
+struct StreamRenderer {
+    picture: PictureRenderer,
+    main: bool,
 }
 
 /// The texture ZGUI composes a window of this size into.
@@ -142,6 +167,7 @@ impl UiRenderer {
         inner: WgpuRenderer,
         chain: Chain,
         placebo: Rc<Placebo>,
+        display: Rc<Display>,
         ui_texture: wgpu::Texture,
         graphics: SharedGraphics,
         gpu: Arc<Gpu>,
@@ -165,6 +191,7 @@ impl UiRenderer {
             inner,
             chain: Some(chain),
             placebo,
+            display,
             ui,
             ui_texture,
             handover,
@@ -181,6 +208,12 @@ impl UiRenderer {
             mapped_slots: HashMap::new(),
             #[cfg(video_backend)]
             mapper: crate::decode::Mapper::new(),
+            #[cfg(video_backend)]
+            renderers: HashMap::new(),
+            #[cfg(video_backend)]
+            main_preset: None,
+            #[cfg(video_backend)]
+            tile_preset: None,
             #[cfg(video_backend)]
             retired: Vec::new(),
             #[cfg(video_backend)]
@@ -405,6 +438,7 @@ impl UiRenderer {
         for key in stale {
             self.retire_key(&key);
             self.mapped_slots.remove(&key);
+            self.renderers.remove(&key);
         }
         for (key, slot) in &snapshot[..taken] {
             // Tiles without a rect are not on screen: leave their frames
@@ -484,6 +518,78 @@ impl UiRenderer {
         }
     }
 
+    /// Follows the preset settings, the files behind them and which stream is
+    /// the main one, and gives every mapped stream a renderer.
+    #[cfg(video_backend)]
+    fn update_presets(&mut self) {
+        for main in [true, false] {
+            let name = self.display.preset(main);
+            let preset = self.display.presets().get(&name);
+            let loaded = if main {
+                &mut self.main_preset
+            } else {
+                &mut self.tile_preset
+            };
+            if loaded
+                .as_ref()
+                .is_some_and(|loaded| Rc::ptr_eq(&loaded.preset, &preset))
+            {
+                continue;
+            }
+            let (preset, problems) = LoadedPreset::new(&self.placebo, preset);
+            self.display.presets().set_shader_problems(&name, &problems);
+            tracing::info!(target: "ui", main, preset = name.name(), "video preset loaded");
+            *loaded = Some(preset);
+            for renderer in self.renderers.values() {
+                if renderer.main == main {
+                    renderer.picture.forget_errors();
+                }
+            }
+        }
+        for key in self.mapped.keys() {
+            let main = self.display.presets().is_main(key.channel);
+            if let Some(renderer) = self.renderers.get_mut(key) {
+                if renderer.main != main {
+                    renderer.main = main;
+                    renderer.picture.forget_errors();
+                }
+                continue;
+            }
+            match PictureRenderer::new(&self.placebo) {
+                Ok(picture) => {
+                    self.renderers
+                        .insert(key.clone(), StreamRenderer { picture, main });
+                }
+                Err(error) => tracing::warn!(target: "ui", "a stream cannot be drawn: {error}"),
+            }
+        }
+    }
+
+    /// Draws one stream's frame into `target`'s crop with its preset.
+    #[cfg(video_backend)]
+    fn draw_video(
+        &self,
+        key: &StreamKey,
+        frame: &pl::pl_frame,
+        target: &pl::pl_frame,
+        hdr: bool,
+        first: bool,
+    ) -> bool {
+        let Some(renderer) = self.renderers.get(key) else {
+            return false;
+        };
+        let loaded = if renderer.main {
+            &self.main_preset
+        } else {
+            &self.tile_preset
+        };
+        let Some(preset) = loaded else {
+            return false;
+        };
+        let white = hdr.then(crate::chain::sdr_white);
+        renderer.picture.draw(frame, target, preset, white, !first)
+    }
+
     #[allow(
         clippy::cast_precision_loss,
         reason = "window and video sizes are well inside f32's exact integer range"
@@ -492,7 +598,10 @@ impl UiRenderer {
     fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
         // Before the chain borrow below: this needs `&mut self`.
         #[cfg(video_backend)]
-        self.update_mapped_all();
+        {
+            self.update_mapped_all();
+            self.update_presets();
+        }
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
@@ -529,7 +638,7 @@ impl UiRenderer {
                 x1: 0.0,
                 y1: 0.0,
             };
-            let mut passes = [(zero, pl::pl_frame::default()); MAX_PASSES];
+            let mut passes = [(zero, None); MAX_PASSES];
             let mut n = 0;
             for (key, mapped) in &self.mapped {
                 if n >= passes.len() {
@@ -538,7 +647,7 @@ impl UiRenderer {
                 if let Some(rect) = rects.get(&key.channel) {
                     passes[n] = (
                         fit_rect(*rect, mapped.frame.width(), mapped.frame.height()),
-                        mapped.pl_frame,
+                        Some((key, mapped.pl_frame)),
                     );
                     n += 1;
                 }
@@ -546,7 +655,7 @@ impl UiRenderer {
             (passes, n)
         };
         #[cfg(not(video_backend))]
-        let (passes, pass_count): ([(pl::pl_rect2df, pl::pl_frame); 0], usize) = ([], 0);
+        let (passes, pass_count): ([(pl::pl_rect2df, ()); 0], usize) = ([], 0);
 
         // The interface paints opaque backgrounds all the way up to `:root`,
         // so no CSS transparency on a tile can reveal the video under it. Leave
@@ -575,14 +684,17 @@ impl UiRenderer {
         target.overlays = std::ptr::null();
         target.num_overlays = 0;
         let mut rendered = true;
-        for (index, (crop, frame)) in passes[..pass_count].iter().enumerate() {
-            target.crop = *crop;
-            rendered &= self.placebo.render(Some(frame), &target, index > 0);
+        #[cfg(video_backend)]
+        for (index, (crop, stream)) in passes[..pass_count].iter().enumerate() {
+            if let Some((key, frame)) = stream {
+                target.crop = *crop;
+                rendered &= self.draw_video(key, frame, &target, chain.hdr(), index == 0);
+            }
         }
         target.crop = window_crop;
         target.overlays = &raw const overlay;
         target.num_overlays = 1;
-        rendered &= self.placebo.render(None, &target, pass_count > 0);
+        rendered &= self.placebo.render_overlays(&target, pass_count > 0);
         if !rendered {
             tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
         }

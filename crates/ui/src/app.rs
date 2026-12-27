@@ -581,6 +581,9 @@ impl WatchContext {
     fn tick(&self) {
         let members = self.wall.members(&self.state.channels.get_untracked());
         self.publish_rects(&members);
+        self.state.presets.refresh();
+        // The anchor when there is one, else the only stream there is.
+        self.state.presets.set_main(members.first().copied());
 
         // Take the state out for the tick, so no borrow of the cell is held
         // across the work below.
@@ -1545,7 +1548,11 @@ impl zgui::runtime::FrameProbe for FrameLog {
 
 pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Result<()> {
     let display = Display::load();
-    let state = UiState::new(display.settings(), intents.clone());
+    let state = UiState::new(
+        display.settings(),
+        Rc::clone(display.presets()),
+        intents.clone(),
+    );
     let theme_css = dev_text("SIPHON_THEME_CSS", THEME_CSS);
     let dark = Signal::stored_local(Theme::dark().with_css(&theme_css));
     let sheet = dev_text("SIPHON_SHEET", SHEET);

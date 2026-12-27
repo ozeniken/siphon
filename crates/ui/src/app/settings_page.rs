@@ -22,6 +22,7 @@ use siphon_shared::settings::ChannelPrefs;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
 use siphon_shared::settings::PreferredQuality;
+use siphon_shared::settings::PresetRef;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -41,6 +42,7 @@ use super::priorities::Earning;
 use super::priorities::PrioritiesPageProps;
 use super::priorities::standing;
 use super::send;
+use crate::presets::Library;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
 use crate::riffle::UiState;
@@ -214,7 +216,7 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
                     {match page {
                         Page::Recording => AnyView::new(view! { RecordingSettings(state = state, view = view) }),
                         Page::Notifications => AnyView::new(view! { NotificationSettings(state = state, view = view) }),
-                        Page::Video => AnyView::new(video_settings(state.settings)),
+                        Page::Video => AnyView::new(video_settings(&state)),
                         Page::Chat => AnyView::new(view! { ChatSettings(state = state, view = view) }),
                         _ => AnyView::new(view! {
                             Subhead(name = "Twitch account", place = Place::Daemon)
@@ -990,7 +992,75 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
-fn video_settings(settings: RwSignal<ClientSettings, LocalStorage>) -> impl IntoView {
+/// The options of a preset select: the built-in ones, the files, and `chosen`
+/// even when its file is gone, so the select never shows another one's name.
+fn preset_options(library: &Library, chosen: &PresetRef) -> Vec<(String, String)> {
+    let mut options: Vec<(String, String)> = library
+        .entries()
+        .into_iter()
+        .map(|entry| {
+            let label = entry.preset.label();
+            let text = if entry.description.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label}: {}", entry.description)
+            };
+            (entry.preset.name().to_owned(), text)
+        })
+        .collect();
+    if !options.iter().any(|(name, _)| name == chosen.name()) {
+        options.push((
+            chosen.name().to_owned(),
+            format!("{} (missing)", chosen.label()),
+        ));
+    }
+    options
+}
+
+/// A choice of video preset, with what is wrong with the chosen file under it.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn PresetSelect(
+    name: &'static str,
+    sub: &'static str,
+    state: UiState,
+    read: fn(&ClientSettings) -> &PresetRef,
+    write: fn(&mut ClientSettings, PresetRef),
+) -> impl IntoView {
+    let settings = state.settings;
+    let chosen = Signal::derive_local(move || settings.with(|settings| read(settings).clone()));
+    let value = Binding::controlled(
+        Signal::derive_local(move || chosen.get().name().to_owned()),
+        move |picked: String| {
+            crate::settings::update(settings, |settings| {
+                write(settings, PresetRef::from(picked));
+            });
+        },
+    );
+    let library = Rc::clone(&state.presets);
+    let options = Signal::derive_local(move || preset_options(&library, &chosen.get()));
+    let library = Rc::clone(&state.presets);
+    let problems = Signal::derive_local(move || library.problems(&chosen.get()));
+    view! {
+        row(class = "setting-row") {
+            column(class = "s-label") {
+                text(class = "s-label__name") {{name}}
+                text(class = "s-sub") {{sub}}
+                for problem in move || problems.get(), key = |problem: &String| problem.clone() {
+                    text(class = "s-problem") {{problem}}
+                }
+            }
+            NativeSelect(value = value, class = "setting-select", a11y:label = name) {
+                for option in move || options.get(), key = |option: &(String, String)| option.clone() {
+                    NativeSelectOption(value = option.0.clone()) {{option.1}}
+                }
+            }
+        }
+    }
+}
+
+fn video_settings(state: &UiState) -> impl IntoView {
+    let settings = state.settings;
     let hdr_value = Binding::controlled(
         Signal::derive_local(move || settings.with(|settings| settings.hdr.label().to_owned())),
         move |label: String| {
@@ -999,6 +1069,28 @@ fn video_settings(settings: RwSignal<ClientSettings, LocalStorage>) -> impl Into
             }
         },
     );
+    let library = Rc::clone(&state.presets);
+    let open_folder: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(folder) = library.folder() {
+            crate::notify::open_folder(&folder);
+        }
+    });
+    let toasts = use_toaster();
+    let library = Rc::clone(&state.presets);
+    let duplicate: Rc<dyn Fn()> = Rc::new(move || {
+        let preset = settings.with_untracked(|settings| settings.video_preset.clone());
+        let message = match library.duplicate(&preset) {
+            Ok(copy) => {
+                let message = format!("Now using {}.conf, ready to edit.", copy.name());
+                crate::settings::update(settings, |settings| settings.video_preset = copy);
+                message
+            }
+            Err(error) => format!("Could not copy the preset: {error}"),
+        };
+        if let Some(toasts) = toasts {
+            toasts.push(Toast::new(message));
+        }
+    });
     view! {
         row(class = "setting-row") {
             column(class = "s-label") {
@@ -1010,8 +1102,36 @@ fn video_settings(settings: RwSignal<ClientSettings, LocalStorage>) -> impl Into
                 }
             }
         }
-        PlannedRow(name = "Preset", value = "Default", last = false)
-        PlannedRow(name = "Preset for small tiles", value = "Fast", last = false)
+        PresetSelect(
+            name = "Preset",
+            sub = "How the main stream is scaled and tone mapped.",
+            state = state.clone(),
+            read = |settings: &ClientSettings| &settings.video_preset,
+            write = |settings: &mut ClientSettings, preset: PresetRef| settings.video_preset = preset,
+        )
+        PresetSelect(
+            name = "Preset for small tiles",
+            sub = "The other streams on the wall.",
+            state = state.clone(),
+            read = |settings: &ClientSettings| &settings.tile_preset,
+            write = |settings: &mut ClientSettings, preset: PresetRef| settings.tile_preset = preset,
+        )
+        row(class = "setting-row") {
+            column(class = "s-label") {
+                text(class = "s-label__name") {"Your own presets"}
+                text(class = "s-sub") {"One .conf file each, with mpv's option names. Saving a file updates the picture."}
+            }
+            control(
+                class = "btn",
+                tabindex = Focus::Sequential,
+                on:click = click(&duplicate)
+            ) {"Copy this preset"}
+            control(
+                class = "btn",
+                tabindex = Focus::Sequential,
+                on:click = click(&open_folder)
+            ) {"Open folder"}
+        }
         PlannedRow(name = "Watch quality", value = "Auto", last = false)
         PlannedRow(name = "Highest quality Auto may use", value = "Source", last = false)
         PlannedRow(name = "Lowest quality Auto may use", value = "160p", last = true)
