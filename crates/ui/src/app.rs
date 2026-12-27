@@ -19,12 +19,15 @@ use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::EmotePicture;
+use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
+use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
@@ -5140,10 +5143,20 @@ fn ChatDockBody(
         let auth = state.auth;
         move || auth.with(|auth| auth.account.is_some() && !auth.chat_edit)
     });
+    let now = view.now;
+    let own_ban = Signal::derive_local(move || {
+        room.with(|room| room.own_ban)
+            .flatten()
+            .filter(|ban| match ban {
+                OwnBan::Banned => true,
+                OwnBan::Timeout { until_ms } => *until_ms > now.get(),
+            })
+    });
     let composer_disabled = Signal::derive_local(move || {
         room.with(|room| room.status != ChatRoomStatus::Joined)
             .unwrap_or(true)
             || !chat_edit.get()
+            || own_ban.get().is_some()
     });
     let send_chat: Rc<dyn Fn()> = {
         let wall = wall.clone();
@@ -5218,6 +5231,13 @@ fn ChatDockBody(
     let _room_effect = StoredValue::new_local(room_effect);
     let status = Signal::derive_local(move || room.with(|room| room.status.clone()));
     let placeholder = Signal::derive_local(move || {
+        match own_ban.get() {
+            Some(OwnBan::Banned) => return "You are banned from this chat".to_owned(),
+            Some(OwnBan::Timeout { until_ms }) => {
+                return format!("Timed out for {}", countdown(until_ms, now.get()));
+            }
+            None => {}
+        }
         match status.get() {
             Some(ChatRoomStatus::Joined) if !chat_edit.get() => "Log in again to send chat",
             Some(ChatRoomStatus::Joined) | None => "Send a message",
@@ -5259,6 +5279,7 @@ fn ChatDockBody(
         column(class = "chat-body") {
             ChatPinCard(state = pin_state, view = pin_view, room = room, account_id = account_id)
             ChatPredictionCard(state = pred_state, view = pred_view, room = room)
+            ChatEventCards(room = room, now = now)
             if move || poll_sig.get().is_some() {
                 column(class = "chat-card chat-poll") {
                     row(class = "card-head") {
@@ -5763,6 +5784,107 @@ fn ChatOutcomeRow(
             }
         }
     }
+}
+
+/// How long a raid that has left stays up.
+const RAID_SHOWN_MS: i64 = 60_000;
+
+/// The raid to show: one that is about to leave or has just left. A streamer
+/// who closes the page leaves a raid that neither goes nor is called off.
+fn shown_raid(raid: Option<RaidView>, now_ms: i64) -> Option<RaidView> {
+    raid.filter(|raid| now_ms - raid.goes_at_ms < RAID_SHOWN_MS)
+}
+
+/// The hype train to show, which is gone once its time is up.
+fn shown_train(train: Option<HypeTrainView>, now_ms: i64) -> Option<HypeTrainView> {
+    train.filter(|train| train.expires_at_ms > now_ms)
+}
+
+/// The time from `now_ms` to `at_ms`, rounded up so that it reaches zero when
+/// the time does.
+fn countdown(at_ms: i64, now_ms: i64) -> String {
+    let left = u64::try_from(at_ms - now_ms).unwrap_or(0);
+    format_duration_ms(left.div_ceil(1000) * 1000)
+}
+
+/// "A", "A and B", "A, B and C".
+fn name_list(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    }
+}
+
+/// The room's raid, hype train and shared chat, each while there is one.
+#[component]
+fn ChatEventCards(room: ActiveRoom, now: RwSignal<i64, LocalStorage>) -> impl IntoView {
+    let shared = Signal::derive_local(move || {
+        room.with(|room| room.shared_with.clone())
+            .unwrap_or_default()
+    });
+    let raid = Signal::derive_local(move || {
+        shown_raid(room.with(|room| room.raid.clone()).flatten(), now.get())
+    });
+    let train = Signal::derive_local(move || {
+        shown_train(room.with(|room| room.train.clone()).flatten(), now.get())
+    });
+
+    view! {
+           if move || !shared.get().is_empty() {
+               row(class = "chat-card") {
+                   text(class = "card-status") {{move || format!("Shared chat with {}", name_list(&shared.get()))}}
+               }
+           }
+           if move || raid.get().is_some() {
+               row(class = "chat-card") {
+                   row(class = "card-head") {
+                       text(class = "card-title") {{move || raid.get().map_or_else(String::new, |raid| {
+                           let verb = if raid.gone { "Raided" } else { "Raiding" };
+                           format!("{verb} {}", raid.target_display_name)
+                       })}}
+                       spacer()
+                       text(class = "card-status") {{move || raid.get().map_or_else(String::new, |raid| {
+                           let viewers = match raid.viewers {
+    1 => "1 viewer".to_owned(),
+    viewers => format!("{} viewers", format_count(viewers)),
+    };
+                           if raid.gone {
+                               viewers
+                           } else {
+                               format!("{viewers}, {}", countdown(raid.goes_at_ms, now.get()))
+                           }
+                       })}}
+                   }
+               }
+           }
+           if move || train.get().is_some() {
+               column(class = "chat-card") {
+                   row(class = "card-head") {
+                       text(class = "card-title") {{move || train.get().map_or_else(String::new, |train| {
+                           let name = if train.golden_kappa { "Golden Kappa Train" } else { "Hype Train" };
+                           format!("{name}, level {}", train.level)
+                       })}}
+                       spacer()
+                       text(class = "card-status") {{move || train.get().map_or_else(String::new, |train| {
+                           format!(
+                               "{}%, {}",
+                               percent(train.progress, train.goal),
+                               countdown(train.expires_at_ms, now.get())
+                           )
+                       })}}
+                   }
+                   box(class = "outcome-track") {
+                       box(
+                           class = "outcome-fill",
+                           style:width = move || train.get().map(|train| {
+                               format!("{}%", percent(train.progress, train.goal).min(100))
+                           })
+                       ) {}
+                   }
+               }
+           }
+       }
 }
 
 #[component]
@@ -6874,6 +6996,50 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raids_and_hype_trains_leave_the_chat_in_time() {
+        let raid = |goes_at_ms, gone| {
+            Some(RaidView {
+                target: 8,
+                target_login: "other".to_owned(),
+                target_display_name: "Other".to_owned(),
+                viewers: 3,
+                goes_at_ms,
+                gone,
+            })
+        };
+        assert!(shown_raid(raid(90_000, false), 0).is_some());
+        assert!(shown_raid(raid(90_000, true), 100_000).is_some());
+        assert!(shown_raid(raid(90_000, true), 150_000).is_none());
+        assert!(shown_raid(raid(90_000, false), 150_000).is_none());
+
+        let train = Some(HypeTrainView {
+            level: 1,
+            progress: 1,
+            goal: 2,
+            expires_at_ms: 1000,
+            golden_kappa: false,
+        });
+        assert!(shown_train(train.clone(), 999).is_some());
+        assert!(shown_train(train, 1000).is_none());
+    }
+
+    #[test]
+    fn a_countdown_reaches_zero_when_the_time_is_up() {
+        assert_eq!(countdown(61_000, 0), "01:01");
+        assert_eq!(countdown(1, 0), "00:01");
+        assert_eq!(countdown(0, 0), "00:00");
+        assert_eq!(countdown(0, 5000), "00:00");
+    }
+
+    #[test]
+    fn shared_chat_names_read_as_a_sentence() {
+        let names = ["A", "B", "C"].map(str::to_owned);
+        assert_eq!(name_list(&names[..1]), "A");
+        assert_eq!(name_list(&names[..2]), "A and B");
+        assert_eq!(name_list(&names), "A, B and C");
+    }
+
     #[test]
     fn the_catch_up_floor_rises_when_audio_runs_dry_and_settles_back() {
         let start = std::time::Instant::now();

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 24; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 25; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -965,6 +965,38 @@ pub struct PollView {
     pub total_votes: u64,
 }
 
+/// A raid leaving the channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaidView {
+    /// The channel being raided.
+    pub target: u64,
+    pub target_login: String,
+    pub target_display_name: String,
+    pub viewers: u32,
+    /// When it leaves, or left. The streamer can send it off early.
+    pub goes_at_ms: i64,
+    pub gone: bool,
+}
+
+/// A running hype train.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HypeTrainView {
+    pub level: u64,
+    /// Points towards `goal`, the end of this level.
+    pub progress: u64,
+    pub goal: u64,
+    /// When it ends unless someone keeps it going.
+    pub expires_at_ms: i64,
+    pub golden_kappa: bool,
+}
+
+/// What keeps the signed-in account from chatting in a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnBan {
+    Timeout { until_ms: i64 },
+    Banned,
+}
+
 /// A room's `ROOMSTATE` modes, as the composer hints read them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomModes {
@@ -998,11 +1030,19 @@ pub struct ChatRoomView {
     pub own_mod: bool,
     /// The signed-in account is a VIP here (`USERSTATE`).
     pub own_vip: bool,
+    /// A timeout stays here after it has run out.
+    pub own_ban: Option<OwnBan>,
+    /// The other channels in this room's shared chat, by name.
+    pub shared_with: Vec<String>,
     /// The channel's own points icon, fetched like an emote's picture.
     pub points_icon: Option<u128>,
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
+    /// Stays here after the raid has left.
+    pub raid: Option<RaidView>,
+    /// Can outlive its `expires_at_ms`.
+    pub train: Option<HypeTrainView>,
     pub recent: Vec<ChatMessageView>,
 }
 
@@ -1091,6 +1131,16 @@ pub enum Update {
         channel: u64,
         poll: Option<PollView>,
     },
+    /// A room's raid moved (`None` = called off).
+    ChatRaid {
+        channel: u64,
+        raid: Option<RaidView>,
+    },
+    /// A room's hype train moved (`None` = over).
+    ChatHypeTrain {
+        channel: u64,
+        train: Option<HypeTrainView>,
+    },
     /// A room's join status or `ROOMSTATE` modes moved.
     ChatRoomState {
         channel: u64,
@@ -1098,6 +1148,8 @@ pub enum Update {
         room_state: RoomModes,
         own_mod: bool,
         own_vip: bool,
+        own_ban: Option<OwnBan>,
+        shared_with: Vec<String>,
         points_icon: Option<u128>,
     },
     /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
@@ -1471,6 +1523,8 @@ mod tests {
             },
             own_mod: true,
             own_vip: false,
+            own_ban: Some(OwnBan::Timeout { until_ms: 5 }),
+            shared_with: vec!["Other".to_owned()],
             points_icon: None,
             pinned: Some(PinnedChatView {
                 pin_id: "pin".to_owned(),
@@ -1513,6 +1567,21 @@ mod tests {
                     votes_total: 1,
                 }],
                 total_votes: 1,
+            }),
+            raid: Some(RaidView {
+                target: 8,
+                target_login: "other".to_owned(),
+                target_display_name: "Other".to_owned(),
+                viewers: 3,
+                goes_at_ms: 4,
+                gone: false,
+            }),
+            train: Some(HypeTrainView {
+                level: 2,
+                progress: 10,
+                goal: 20,
+                expires_at_ms: 6,
+                golden_kappa: false,
             }),
             recent: vec![message],
         };

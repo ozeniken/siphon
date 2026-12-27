@@ -1426,10 +1426,14 @@ impl UiState {
             room_state: siphon_shared::riffle::RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            own_ban: None,
+            shared_with: Vec::new(),
             points_icon: None,
             pinned: None,
             prediction: None,
             poll: None,
+            raid: None,
+            train: None,
             recent: Vec::new(),
         };
         change(&mut room);
@@ -1624,12 +1628,20 @@ impl UiState {
             Update::ChatPoll { channel, poll } => {
                 self.upsert_chat_room(channel, |room| room.poll = poll);
             }
+            Update::ChatRaid { channel, raid } => {
+                self.upsert_chat_room(channel, |room| room.raid = raid);
+            }
+            Update::ChatHypeTrain { channel, train } => {
+                self.upsert_chat_room(channel, |room| room.train = train);
+            }
             Update::ChatRoomState {
                 channel,
                 status,
                 room_state,
                 own_mod,
                 own_vip,
+                own_ban,
+                shared_with,
                 points_icon,
             } => {
                 if let Some(icon) = points_icon {
@@ -1640,6 +1652,8 @@ impl UiState {
                     room.room_state = room_state;
                     room.own_mod = own_mod;
                     room.own_vip = own_vip;
+                    room.own_ban = own_ban;
+                    room.shared_with = shared_with;
                     room.points_icon = points_icon;
                 });
             }
@@ -2035,10 +2049,14 @@ mod tests {
                     room_state: siphon_shared::riffle::RoomModes::default(),
                     own_mod: false,
                     own_vip: false,
+                    own_ban: None,
+                    shared_with: Vec::new(),
                     points_icon: None,
                     pinned: None,
                     prediction: None,
                     poll: None,
+                    raid: None,
+                    train: None,
                     recent: vec![chat_msg("snap", "from snapshot", 7)],
                 }],
                 ..Snapshot::default()

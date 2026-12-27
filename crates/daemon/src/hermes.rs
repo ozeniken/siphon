@@ -302,6 +302,14 @@ pub enum Topic {
     PointsChannel(u64),
     /// The signed-in account's own prediction bets (`predictions-user-v1`).
     PredictionsUser(u64),
+    /// A channel's outgoing raids (`raid`).
+    Raid(u64),
+    /// A channel's hype trains (`hype-train-events-v2`).
+    HypeTrain(u64),
+    /// A channel's shared chat sessions (`shared-chat-channel-v1`).
+    SharedChat(u64),
+    /// Moderation of the signed-in account, in any channel (`chatrooms-user-v1`).
+    ChatUser(u64),
 }
 
 impl Topic {
@@ -317,7 +325,10 @@ impl Topic {
     pub const fn is_oauth(&self) -> bool {
         matches!(
             self,
-            Self::CommunityPointsUser(_) | Self::ViewerMilestones(_) | Self::PredictionsUser(_)
+            Self::CommunityPointsUser(_)
+                | Self::ViewerMilestones(_)
+                | Self::PredictionsUser(_)
+                | Self::ChatUser(_)
         )
     }
 }
@@ -334,6 +345,10 @@ impl core::fmt::Display for Topic {
             Self::Polls(id) => write!(f, "polls.{id}"),
             Self::PointsChannel(id) => write!(f, "community-points-channel-v1.{id}"),
             Self::PredictionsUser(id) => write!(f, "predictions-user-v1.{id}"),
+            Self::Raid(id) => write!(f, "raid.{id}"),
+            Self::HypeTrain(id) => write!(f, "hype-train-events-v2.{id}"),
+            Self::SharedChat(id) => write!(f, "shared-chat-channel-v1.{id}"),
+            Self::ChatUser(id) => write!(f, "chatrooms-user-v1.{id}"),
         }
     }
 }
@@ -1680,6 +1695,18 @@ impl App {
             }
             Topic::PredictionsUser(_) => {
                 self.on_prediction_user(&pubsub);
+            }
+            Topic::Raid(id) => {
+                self.on_raid(id, &pubsub);
+            }
+            Topic::HypeTrain(id) => {
+                self.on_hype_train(id, &pubsub);
+            }
+            Topic::SharedChat(id) => {
+                self.on_shared_chat(id, &pubsub);
+            }
+            Topic::ChatUser(_) => {
+                self.on_own_moderation(&pubsub);
             }
         }
     }
