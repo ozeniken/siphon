@@ -257,7 +257,10 @@ pub enum JobDone {
     /// A chat socket connect attempt finished (or failed, `socket: None`).
     ChatConnectFinished(Generation, Option<Box<WsStream>>),
     /// One emote image download finished: its URL and picture, if any.
-    EmoteImageCached(String, Option<crate::chat::emote::CachedImage>),
+    EmoteImageCached(
+        crate::chat::image::ImageKey,
+        Option<crate::chat::emote::CachedImage>,
+    ),
     /// One third-party emote set load finished.
     ChatEmoteSet(crate::chat::SetKey, crate::chat::SetAnswer),
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
@@ -1297,8 +1300,8 @@ impl App {
             JobDone::ChatConnectFinished(generation, outcome) => {
                 self.complete_chat_connect(generation, outcome);
             }
-            JobDone::EmoteImageCached(image_url, cached) => {
-                self.on_emote_image_cached(&image_url, cached);
+            JobDone::EmoteImageCached(image, cached) => {
+                self.on_emote_image_cached(&image, cached);
             }
             JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
