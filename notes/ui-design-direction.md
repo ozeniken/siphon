@@ -42,6 +42,8 @@ plain tool labels, no explanatory narration.
   On Windows a close request hides a visible window, and quits a window that is
   already in the tray, because then only another program can be asking. A close
   or end-of-session message to the tray's own hidden window quits as well.
+  So does a close sent to winit's event window, which is the window `taskkill`
+  picks while the main one is hidden.
 
 ## Typography
 
