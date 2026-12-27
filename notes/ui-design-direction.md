@@ -147,12 +147,13 @@ plain tool labels, no explanatory narration.
 - **Recording**: recording directory with inline edit + Save/Disable
   (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality, keep and
   the free space to stop at (`SetRecordingRules`), and the Record button's own
-  quality. **Notifications**: title and game changes, silent (inverse of the
+  quality. **Notifications**: title and game changes, mentions in chat, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
   words. **Video**: HDR Off/Auto/On, and the watch quality a
   stream plays in until its player picks another (`watchQuality`, never the
   recording's). **Chat**: third-party
-  emotes, 7TV badges and paints, timestamps.
+  emotes, 7TV badges and paints, timestamps, and which rows are folded or left
+  out.
 
 ## Watch
 
@@ -217,6 +218,10 @@ in `app.rs`.
   shows larger with its name, on one card the whole dock shares
   (`app/hover.rs`). Message text can be selected, and each message has a copy
   button.
+- The message box holds the identity button on the left and the cheer and emote
+  buttons on the right. The focus ring is on the box, not on the field in it.
+  The emote picker opens above the box and takes room from the message list, so
+  chat stays readable while picking. Reply puts the cursor in the box.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
   the wall alone. The chat button brings the dock back beside it. On Windows,

@@ -322,12 +322,14 @@ fn EmoteCell(state: UiState, emote: Emote, pick: UnsyncCallback<String>) -> impl
         let source = source.clone();
         move || source().is_none()
     };
-    let (enter, leave) = Hover::over(Named {
-        image: match art {
-            Art::Known(image) => image,
-            Art::Twitch(_) => None,
+    let known = state.emote_pictures;
+    let name = code.clone();
+    let (enter, leave) = Hover::over_with(move || Named {
+        image: match &art {
+            Art::Known(image) => *image,
+            Art::Twitch(id) => known.with_untracked(|known| known.get(id).copied()),
         },
-        name: code.clone(),
+        name: name.clone(),
         size: (0, 0),
     });
     let short: String = code.chars().take(4).collect();

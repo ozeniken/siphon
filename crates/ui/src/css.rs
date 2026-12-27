@@ -2438,6 +2438,12 @@ pub const SHEET: &str = css!(
     padding: 7px 5px;
     font-size: 13.5px;
 }
+/* The box around it shows the focus. */
+.app .message-input.message-input:focus-visible {
+    border: 0;
+    box-shadow: none;
+    outline: none;
+}
 .app .box-btn {
     flex: none;
     width: 30px;

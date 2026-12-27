@@ -34,11 +34,12 @@ composer. Deviations from the plan as written:
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
   "needs a fresh sign-in" composer notice, never a silent no-op. The
   composer is disabled when `AuthView.chat_edit` is false.
-- Signed out, IRC messages stay disconnected, but the visible public
-  surfaces work: pins/predictions/polls come from the public Hermes topics
-  and unauthenticated GQL snapshots (web client id), so the cards still
-  render while signed out; betting/sending are gated (UI shows "Sign in to
-  bet" and disables the actions; the daemon rejects the requests too).
+- Signed out, the daemon reads chat under Twitch's anonymous login
+  (`NICK justinfan<number>`, no `PASS`; tried live 2026-12-27). There is no
+  history then. Pins/predictions/polls come from the public Hermes topics
+  and unauthenticated GQL snapshots (web client id). Betting/sending are
+  gated (UI shows "Sign in to bet" and disables the actions; the daemon
+  rejects the requests too).
   Logout keeps the public cards and clears only the own bet.
 - Live smoke test: `crates/daemon/tests/live_chat.rs` (ignored) joins
   yugi2x's real chat through a spawned daemon and asserts messages with
@@ -96,8 +97,7 @@ no EventSub socket in v1.
   says chat sending needs a fresh sign-in (the existing login-again
   surfacing), never a silent no-op. Reading needs `chat:read`, which the
   current token already has.
-- Signed out, chat does not connect in v1: the dock shows the sign-in prompt.
-  (Anonymous `justinf` reads are a possible later stretch, not v1.)
+- Signed out, chat is read under an anonymous login and cannot be written.
 
 ## Daemon design
 
@@ -181,7 +181,7 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
 
 ```rust
 struct Room {
-    status: ChatRoomStatus,        // Joining | Joined | Failed(String) | SignedOut
+    status: ChatRoomStatus,        // Joining | Joined | Failed(String)
     ring: VecDeque<String>,        // message ids, oldest first, cap 200
     messages: HashMap<String, ChatMsg>,  // by message id
     room_state: RoomStateView,     // slow/emote-only/followers/sub-only/r9k from ROOMSTATE
@@ -534,6 +534,16 @@ each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
 the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
 `user.cheer`) become `Cheer` segments in messages that carried bits.
 
+Every emote is fetched before anybody uses it (`chat/preload.rs`): the
+channel's and the global sets as they load, and the account's own Twitch
+emotes. The pictures are on disk under their content, so all chats share them.
+A few are fetched at a time, and one that a message on screen waits for goes
+ahead of the queue. `GetChatEmotes` lists what a channel's third-party
+providers offer; `ChatEmotesChanged` says to ask again.
+
+When a set changes while we run, the chat gets a row that names what was added
+or removed (`ChatKind::EmoteChange`). The first load of a set says nothing.
+
 ### 7TV paints and badges
 
 `chat/cosmetics.rs` asks v4 GQL what each chatter wears, 25 to a request, one
@@ -558,6 +568,21 @@ attached. `CLEARCHAT` grays the messages and adds a row saying what happened.
 A shared chat's mirrored notices are dropped, except announcements. One
 highlight per row, in this order: mention, announcement, event, channel
 points, first message.
+
+The daemon marks a message as a mention (`ChatMessageView.mention`) when it
+names the account, answers it, or is written in a followed thread. A thread is
+followed with the button on its panel, or by answering in it. Followed threads
+last until the daemon stops. The window puts each mention in its notification
+list, and shows a toast on Windows when another window is in front.
+
+AutoMod's answer to an own message (`msg_rejected`, `msg_rejected_mandatory`)
+is a row in the chat, not a refusal: the message may still be let through.
+
+`ui/src/app/chat_rows.rs` decides which rows are shown; the daemon always sends
+all of them. Timeouts of one person within a minute fold into one line with a
+count. A message that is nine tenths the same as one of its sender's last three
+from the past five seconds is left out, except mentions, own messages and those
+of moderators. Both have a switch in Settings, like the emote rows.
 
 Gifted subs are `ChatKind::Gift`. A gift to the community arrives as one
 `submysterygift` with the total, then one `subgift` for each person, and each
@@ -686,8 +711,15 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   the reply target (sender + truncated body) with a clear button. Failure
   notices (`Update::ChatNotice`) render as a status line in the input row
   for a few seconds. `/me ` prefix sends an action; `/pin <text>` uses the
-  send-and-pin path when available. Room-mode hints (slow/emote-only) show
-  in the dock header from `RoomModes`.
+  send-and-pin path when available. A line
+  above the box names the room modes (`RoomModes`), and the Chat button counts
+  down while slow mode makes the account wait. Followers-only with zero
+  minutes is on, for any follower.
+- **Completion and picker** (`app/emotes.rs`): typing `:` and a word, or `@`,
+  opens a list over the box. Tab or Enter takes the marked entry, the arrows
+  move, Escape closes it. The smiley button in the box opens the picker: a
+  search and one virtual list, this channel's emotes first, then other
+  channels', then global ones. It draws files that are already on disk.
 - **Replies/threads**: right-click (or hover action) on a message →
   ContextMenu: Reply, View thread (when the message has replies or is a
   reply), Pin/Unpin (when allowed). Thread view is an overlay panel in the
@@ -747,8 +779,7 @@ in the same panel.
 6. **Predictions**: GQL snapshot on join + Hermes topic → card, own-bet
    topic, countdowns; betting when the TOS probe passes; polls display
    riding the same card code.
-7. **Polish**: badge images, cheermote rendering, emote picker, room-mode
-   composer hints, shared-chat source labels in the sender line. (BTTV
+7. **Polish**: badge images, cheermote rendering, shared-chat source labels in the sender line. (BTTV
    live updates landed early with the emote-live-updates work.) Whispers and moderation actions (delete/timeout) are
    explicitly *not* in this plan — separate notes if wanted.
 

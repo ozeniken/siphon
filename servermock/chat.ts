@@ -44,7 +44,7 @@ function replay(client: Client, channel: string): void {
   );
   sendLine(
     client,
-    `@badges=;color=#1E90FF;display-name=MockFan;id=${msgId()};reply-parent-display-name=MockFan;reply-parent-msg-body=hello Kappa world;reply-parent-msg-id=${firstId};reply-parent-user-id=424242;reply-parent-user-login=mockfan;reply-thread-parent-msg-id=${firstId};reply-thread-parent-user-login=mockfan;tmi-sent-ts=${now};user-id=424242;user-type= :mockfan!mockfan@mockfan.tmi.twitch.tv PRIVMSG #${channel} :@MockFan nice one`,
+    `@badges=;color=#1E90FF;display-name=MockFan;id=${msgId()};reply-parent-display-name=MockFan;reply-parent-msg-body=hello\\sKappa\\sworld;reply-parent-msg-id=${firstId};reply-parent-user-id=424242;reply-parent-user-login=mockfan;reply-thread-parent-msg-id=${firstId};reply-thread-parent-user-login=mockfan;tmi-sent-ts=${now};user-id=424242;user-type= :mockfan!mockfan@mockfan.tmi.twitch.tv PRIVMSG #${channel} :@MockFan nice one`,
   );
   sendLine(
     client,
@@ -99,7 +99,7 @@ function replay(client: Client, channel: string): void {
   );
   sendLine(
     client,
-    `@login=spammer;room-id=1;target-msg-id=${doomed};tmi-sent-ts=${now} :tmi.twitch.tv CLEARMSG #${channel} :buy things`,
+    `@login=spammer;target-msg-id=${doomed};tmi-sent-ts=${now} :tmi.twitch.tv CLEARMSG #${channel} :buy things`,
   );
 }
 
@@ -145,7 +145,7 @@ function handleLine(client: Client, line: string): void {
     sendLine(client, `:${client.nick}!${client.nick}@${client.nick}.tmi.twitch.tv JOIN #${channel}`);
     sendLine(
       client,
-      `@emote-only=0;followers-only=0;r9k=0;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #${channel}`,
+      `@emote-only=0;followers-only=-1;r9k=0;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #${channel}`,
     );
     sendLine(
       client,

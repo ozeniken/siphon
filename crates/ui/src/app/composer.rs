@@ -255,23 +255,23 @@ pub(super) fn ChatComposer(
     });
     let _paid_effect = StoredValue::new_local(paid_effect);
     // A tray and a reply are two uses of the one box: the later one stands.
-    let one_use = RenderEffect::new(move |before: Option<(bool, bool)>| {
-        let now = (
-            tray.tray.with(Option::is_some),
-            wall_reply.with(Option::is_some),
-        );
-        if now == (true, true) {
-            if before.is_some_and(|before| before.0) {
+    let one_use = RenderEffect::new(move |before: Option<(bool, Option<String>)>| {
+        let tray_open = tray.tray.with(Option::is_some);
+        let parent = wall_reply.with(|reply| reply.as_ref().map(|reply| reply.parent_id.clone()));
+        if tray_open && parent.is_some() {
+            if before.as_ref().is_some_and(|before| before.0) {
                 tray.tray.set(None);
             } else {
                 wall_reply.set(None);
             }
         }
         // What was chosen elsewhere goes on in the box.
-        if now.0 && before.is_some_and(|before| !before.0) {
+        if let Some((was_open, was_parent)) = before
+            && ((tray_open && !was_open) || (parent.is_some() && parent != was_parent))
+        {
             field.focus();
         }
-        now
+        (tray_open, parent)
     });
     let _one_use = StoredValue::new_local(one_use);
     // A refused message goes back into the composer, unless something else is

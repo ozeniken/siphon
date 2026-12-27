@@ -74,7 +74,7 @@ fn is_repeat(recent: &[ChatMessageView], at: usize, account: Option<u64>) -> boo
         .badges
         .iter()
         .any(|badge| matches!(badge.set.as_str(), "broadcaster" | "moderator"));
-    if !plain || msg.mention || msg.deleted || trusted || account == Some(msg.sender.id) {
+    if !plain || msg.mention || trusted || account == Some(msg.sender.id) {
         return false;
     }
     recent[..at]
