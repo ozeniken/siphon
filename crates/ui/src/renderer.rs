@@ -587,7 +587,13 @@ impl UiRenderer {
             return false;
         };
         let white = hdr.then(crate::chain::sdr_white);
-        renderer.picture.draw(frame, target, preset, white, !first)
+        let drawn = renderer.picture.draw(frame, target, preset, white, !first);
+        let problems = renderer.picture.problems(preset);
+        if !problems.is_empty() {
+            let name = self.display.preset(renderer.main);
+            self.display.presets().add_shader_problems(&name, problems);
+        }
+        drawn
     }
 
     #[allow(

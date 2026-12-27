@@ -54,7 +54,7 @@ impl Placebo {
             .context("the video device is not Vulkan")?;
 
         let log_params = pl::pl_log_params {
-            log_cb: Some(pl::pl_log_simple),
+            log_cb: Some(log_message),
             log_level: pl::pl_log_level::PL_LOG_INFO,
             ..Default::default()
         };
@@ -451,6 +451,33 @@ impl PictureRenderer {
         unsafe { pl::pl_render_image(self.raw, &image, &target, &params) }
     }
 
+    /// What libplacebo gave up on while drawing with `loaded`. It leaves the
+    /// step out from then on, so the picture itself does not say.
+    pub fn problems(&self, loaded: &LoadedPreset) -> Vec<String> {
+        // SAFETY: the renderer is live.
+        let errors = unsafe { pl::pl_renderer_get_errors(self.raw) };
+        if errors.errors == pl::pl_render_error::PL_RENDER_ERR_NONE {
+            return Vec::new();
+        }
+        let count = usize::try_from(errors.num_disabled_hooks).unwrap_or(0);
+        let disabled = if errors.disabled_hooks.is_null() {
+            &[]
+        } else {
+            // SAFETY: the renderer owns `count` signatures until it draws again.
+            unsafe { std::slice::from_raw_parts(errors.disabled_hooks, count) }
+        };
+        let mut problems: Vec<String> = loaded
+            .names
+            .iter()
+            .filter(|(signature, _)| disabled.contains(signature))
+            .map(|(_, name)| format!("{name} failed and is off, the log says why"))
+            .collect();
+        if problems.is_empty() {
+            problems.push("this GPU cannot do all of it, the log says why".to_owned());
+        }
+        problems
+    }
+
     /// Tries again what failed with the preset there was before: libplacebo
     /// turns a step off for good once it fails.
     pub fn forget_errors(&self) {
@@ -472,6 +499,8 @@ impl Drop for PictureRenderer {
 pub struct LoadedPreset {
     pub preset: Rc<Preset>,
     hooks: Vec<*const pl::pl_hook>,
+    /// Each hook's signature and its file's name.
+    names: Vec<(u64, String)>,
     /// The GPU the shaders are on, which has to outlive them.
     _placebo: Rc<Placebo>,
 }
@@ -482,6 +511,7 @@ impl LoadedPreset {
     /// left out.
     pub fn new(placebo: &Rc<Placebo>, preset: Rc<Preset>) -> (Self, Vec<String>) {
         let mut hooks = Vec::new();
+        let mut names = Vec::new();
         let mut problems = Vec::new();
         for shader in &preset.shaders {
             let name = shader.path.file_name().unwrap_or_default();
@@ -499,6 +529,8 @@ impl LoadedPreset {
                 continue;
             }
             hooks.push(hook);
+            // SAFETY: just loaded, and not null.
+            names.push((unsafe { (*hook).signature }, name.to_string()));
             for (parameter, value) in &shader.parameters {
                 if let Err(problem) = set_parameter(hook, parameter, *value) {
                     problems.push(format!("{name}: {problem}"));
@@ -508,6 +540,7 @@ impl LoadedPreset {
         let loaded = Self {
             preset,
             hooks,
+            names,
             _placebo: Rc::clone(placebo),
         };
         (loaded, problems)
@@ -687,6 +720,24 @@ fn prune(folder: &Path, limit: u64) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Passes libplacebo's messages on to the log, which is where a user shader's
+/// compile errors end up.
+unsafe extern "C" fn log_message(
+    _: *mut std::ffi::c_void,
+    level: pl::pl_log_level,
+    message: *const c_char,
+) {
+    // SAFETY: libplacebo passes a string that lives for the call.
+    let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    match level {
+        pl::pl_log_level::PL_LOG_FATAL | pl::pl_log_level::PL_LOG_ERR => {
+            tracing::error!(target: "libplacebo", "{message}");
+        }
+        pl::pl_log_level::PL_LOG_WARN => tracing::warn!(target: "libplacebo", "{message}"),
+        _ => tracing::info!(target: "libplacebo", "{message}"),
+    }
+}
+
 /// The shader cache, reading and writing `folder` when there is one.
 fn create_cache(log: pl::pl_log, folder: Option<&CStr>) -> pl::pl_cache {
     let mut params = pl::pl_cache_params {
@@ -834,6 +885,7 @@ mod tests {
         name: &str,
         level: f32,
         hdr: bool,
+        failures: &[&str],
     ) -> Vec<f32> {
         let pixels = |size: (i32, i32)| usize::try_from(size.0 * size.1).expect("a size");
         let texels = [level, level, level, 1.0].repeat(pixels(SOURCE));
@@ -848,9 +900,7 @@ mod tests {
         let ((primaries, transfer), peak) = if hdr { (pq(), 1000.0) } else { (sdr(), 0.0) };
         let target = frame(drawn_into, color(primaries, transfer, peak));
         assert!(renderer.draw(&image, &target, &loaded, hdr.then_some(200.0), false));
-        // SAFETY: the renderer is live.
-        let errors = unsafe { pl::pl_renderer_get_errors(renderer.raw) };
-        assert_eq!(errors.errors as u32, 0, "{name}: a step failed");
+        assert_eq!(renderer.problems(&loaded), failures, "{name}");
 
         let mut read = vec![0.0f32; pixels(TARGET) * 4];
         let params = pl::pl_tex_transfer_params {
@@ -912,6 +962,16 @@ mod tests {
              //!DESC a flat level\n\
              vec4 hook() { return vec4(vec3(level), 1.0); }\n",
         );
+        write(
+            "shaders/broken.glsl",
+            "//!HOOK OUTPUT\n\
+             //!BIND HOOKED\n\
+             vec4 hook() { return missing; }\n",
+        );
+        write(
+            "presets/broken.conf",
+            "glsl-shader=~~/shaders/broken.glsl\n",
+        );
         write("presets/shader.conf", "glsl-shader=~~/shaders/level.glsl\n");
         write(
             "presets/option.conf",
@@ -925,26 +985,39 @@ mod tests {
              hdr-reference-white=320\n",
         );
         for name in ["fast", "default", "high-quality", "everything"] {
-            flat(&draw(&placebo, &library, name, 0.5, false), 0.5, name);
+            flat(&draw(&placebo, &library, name, 0.5, false, &[]), 0.5, name);
         }
         flat(
-            &draw(&placebo, &library, "shader", 0.5, false),
+            &draw(&placebo, &library, "shader", 0.5, false, &[]),
             0.25,
             "shader",
         );
         flat(
-            &draw(&placebo, &library, "option", 0.5, false),
+            &draw(&placebo, &library, "option", 0.5, false, &[]),
             0.75,
             "option",
         );
+        // Loads, and fails to compile once it is drawn with.
+        flat(
+            &draw(
+                &placebo,
+                &library,
+                "broken",
+                0.5,
+                false,
+                &["broken.glsl failed and is off, the log says why"],
+            ),
+            0.5,
+            "broken",
+        );
         // PQ for 200 nits, the interface's white, and for 600, the peak.
         flat(
-            &draw(&placebo, &library, "default", 1.0, true),
+            &draw(&placebo, &library, "default", 1.0, true, &[]),
             0.579,
             "white",
         );
         flat(
-            &draw(&placebo, &library, "expand", 1.0, true),
+            &draw(&placebo, &library, "expand", 1.0, true, &[]),
             0.697,
             "expanded",
         );

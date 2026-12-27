@@ -196,6 +196,21 @@ impl Library {
         }
     }
 
+    /// Adds what failed while drawing with a preset. Called for every frame that
+    /// something is wrong with, so it only takes note of what is new.
+    #[cfg(video_backend)]
+    pub fn add_shader_problems(&self, preset: &PresetRef, problems: Vec<String>) {
+        let mut all = self.shader_problems.borrow_mut();
+        let known = all.entry(preset.clone()).or_default();
+        for problem in problems {
+            if !known.contains(&problem) {
+                tracing::warn!(target: "presets", "{}: {problem}", preset.name());
+                known.push(problem);
+                self.shader_news.set(true);
+            }
+        }
+    }
+
     /// Names the stream that gets the main preset.
     pub fn set_main(&self, channel: Option<u64>) {
         self.main.set(channel);
@@ -1260,5 +1275,21 @@ mod tests {
         assert_eq!(copy.name(), "high-quality-copy");
         check(&library.get(&copy), &[("upscaler", "ewa_lanczossharp")]);
         assert_eq!(library.get(&copy).problems, Vec::<String>::new());
+    }
+
+    /// A shader that fails on every frame is one problem, and it goes away when
+    /// the preset is loaded again.
+    #[cfg(video_backend)]
+    #[test]
+    fn a_failing_shader_is_reported_once() {
+        let library = Library::empty();
+        let preset = PresetRef::from("mine".to_owned());
+        for _ in 0..3 {
+            library.add_shader_problems(&preset, vec!["it failed".to_owned()]);
+        }
+        let shaders = || library.shader_problems.borrow().get(&preset).cloned();
+        assert_eq!(shaders(), Some(vec!["it failed".to_owned()]));
+        library.set_shader_problems(&preset, &[]);
+        assert_eq!(shaders(), None);
     }
 }

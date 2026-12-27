@@ -403,6 +403,8 @@ fn bindings(includes: &[PathBuf], defines: &Defines<'_>) {
         .allowlist_function("pl_.*")
         .allowlist_type("pl_.*")
         .allowlist_var("pl_.*|PL_.*")
+        // Several can be set at once, which a Rust enum cannot hold.
+        .bitfield_enum("pl_render_error")
         .default_enum_style(bindgen::EnumVariation::Rust {
             non_exhaustive: true,
         })
