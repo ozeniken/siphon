@@ -974,9 +974,9 @@ pub struct UiState {
     /// The account's Bits, once read.
     pub bits: RwSignal<Option<u64>, LocalStorage>,
     /// What each channel offers for its points, or why it could not be read.
-    pub rewards: RwSignal<Rc<HashMap<u64, Result<RewardsView, String>>>, LocalStorage>,
+    pub rewards: RwSignal<Rc<ChannelRewards>, LocalStorage>,
     /// How the last redemption of each reward went.
-    pub redemptions: RwSignal<Rc<HashMap<(u64, RewardId), Redemption>>, LocalStorage>,
+    pub redemptions: RwSignal<Rc<Redemptions>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
     /// for it without the frame loop waiting.
     intents: IntentSender,
@@ -985,6 +985,12 @@ pub struct UiState {
     /// The next notification-center id.
     notice_seq: Rc<Cell<u64>>,
 }
+
+/// What each channel offers for its points, or why it could not be read.
+type ChannelRewards = HashMap<u64, Result<RewardsView, String>>;
+
+/// The last redemption of each channel's rewards.
+type Redemptions = HashMap<(u64, RewardId), Redemption>;
 
 /// How redeeming a reward is going.
 #[derive(Debug, Clone, PartialEq, Eq)]

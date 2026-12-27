@@ -184,10 +184,10 @@ async fn read_rewards(
 ) -> Result<RewardsRead, String> {
     let context_query = points_context_query(login);
     let viewer_query = VIEWER.body(&json!({ "channelLogin": login }));
-    let (context, viewer) = try_join(
+    let (context, viewer) = Box::pin(try_join(
         auth.post(client, &context_query, Replay::Safe),
         auth.post(client, &viewer_query, Replay::Safe),
-    )
+    ))
     .await?;
     let context = answer_data("the rewards", context.0, &context.1)?;
     let viewer = answer_data("the subscription", viewer.0, &viewer.1)?;
@@ -608,7 +608,7 @@ impl App {
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch();
         self.spawn_job(async move {
-            let result = read_rewards(&client, &auth, channel, &login).await;
+            let result = Box::pin(read_rewards(&client, &auth, channel, &login)).await;
             JobDone::RewardsRead(epoch, channel, result)
         });
     }
@@ -923,7 +923,7 @@ mod tests {
             ]
         );
         // No emote reward is on, so the emotes are not worth fetching.
-        assert!(list.emotes.is_empty());
+        assert_eq!(list.emotes.len(), 0);
         let spice = &list.rewards[3];
         assert_eq!(spice.view.color, 0x00_f593);
         assert_eq!(spice.picture.as_deref(), Some("https://example.com/2.png"));

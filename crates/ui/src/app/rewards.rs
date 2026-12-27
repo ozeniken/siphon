@@ -1,6 +1,7 @@
 //! The channel's rewards, which open over the message box from the points
 //! under it.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use siphon_shared::riffle::AutomaticReward;
@@ -140,11 +141,10 @@ const fn modifier_name(modifier: EmoteModifier) -> &'static str {
 /// A reward's picture on its color.
 #[component]
 fn RewardArt(
-    state: UiState,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
     color: Signal<u32, LocalStorage>,
     image: Signal<Option<u128>, LocalStorage>,
 ) -> impl IntoView {
-    let images = state.emotes.paths;
     let path = Signal::derive_local(move || {
         let id = image.get()?;
         images.with(|map| map.get(&id).cloned())
@@ -288,6 +288,7 @@ fn RewardTile(
     blocked: Signal<Option<String>, LocalStorage>,
     ui: RewardsUi,
 ) -> impl IntoView {
+    let images = state.emotes.paths;
     let title =
         Signal::derive_local(move || reward.get().map_or_else(String::new, |reward| reward.title));
     let cost = Signal::derive_local(move || {
@@ -309,7 +310,7 @@ fn RewardTile(
             on:click = move |_| ui.choose(reward.get_untracked().map(|reward| reward.id))
         ) {
             RewardArt(
-                state = state,
+                images = images,
                 color = Signal::derive_local(move || reward.get().map_or(0, |reward| reward.color)),
                 image = Signal::derive_local(move || reward.get()?.image)
             )
@@ -429,14 +430,14 @@ fn RewardDetail(
         })
     };
     let on_key = Rc::clone(&redeem);
-    let art_state = state.clone();
+    let images = state.emotes.paths;
     let emote_state = StoredValue::new_local(state);
 
     view! {
         column(class = "reward-detail") {
             row(class = "reward-top") {
                 RewardArt(
-                    state = art_state,
+                    images = images,
                     color = Signal::derive_local(move || reward.get().map_or(0, |reward| reward.color)),
                     image = Signal::derive_local(move || reward.get()?.image)
                 )
