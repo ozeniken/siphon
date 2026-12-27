@@ -37,6 +37,8 @@ pub const THEME_CSS: &str = r"
     --zui-color-control-switch-thumb: oklch(0.953 0.003 286.3);
     --zui-color-control-switch-thumb-on: oklch(0.165 0.004 285.9);
     --zui-radius-base: 0px;
+    /* Menus and lists open outside `.app` and take their font from here. */
+    --zui-type-family-sans: UIFont, Archivo, sans-serif;
     --zui-motion-ease-standard: ease;
     /* A slim bar in a permanently reserved right strip: the engine cannot do
        `scrollbar-gutter`, so the views that scroll reserve their own gutter. */
@@ -351,6 +353,9 @@ pub const SHEET: &str = css!(
     font-family: UIFont, Archivo, sans-serif;
     font-size: 12.5px;
     line-height: 1.3;
+}
+.zui-native-select__list .zui-native-select__option {
+    font-size: 13px;
 }
 .app .zui-input:focus-visible,
 .app .zui-native-select:focus-visible {
