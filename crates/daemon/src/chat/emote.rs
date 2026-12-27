@@ -518,13 +518,18 @@ fn push_text_run(
             } else {
                 push_text(segments, token);
             }
-        } else if let Some(host) = link_host(token) {
-            segments.push(ChatSegment::Link { host });
-        } else if let Some((login, display_name)) = mention_parts(token) {
-            segments.push(ChatSegment::Mention {
-                login,
-                display_name,
+        } else if let Some((before, address, after)) = super::address::split(token) {
+            push_text(segments, before);
+            segments.push(ChatSegment::Link {
+                address: address.to_owned(),
             });
+            push_text(segments, after);
+        } else if let Some((name, after)) = mention_parts(token) {
+            segments.push(ChatSegment::Mention {
+                login: name.to_lowercase(),
+                display_name: name.to_owned(),
+            });
+            push_text(segments, after);
         } else {
             push_text(segments, token);
         }
@@ -548,28 +553,14 @@ fn bttv_modifier(token: &str) -> Option<u32> {
     })
 }
 
-/// The host of a link-looking token, trimmed of trailing sentence
-/// punctuation. `None` when the token is not a link.
-fn link_host(token: &str) -> Option<String> {
-    let after = token
-        .strip_prefix("https://")
-        .or_else(|| token.strip_prefix("http://"))
-        .or_else(|| token.strip_prefix("www."))?;
-    let host = after.split(['/', '?', '#']).next()?;
-    // What stands before an `@` is a user name, whatever it looks like.
-    let host = host.rsplit('@').next()?;
-    let host = host.trim_end_matches(['.', ',', '!', '?', ')', ']']);
-    (!host.is_empty() && host.contains('.')).then(|| host.to_owned())
-}
-
-/// `(login, display_name)` for an `@name` token.
-fn mention_parts(token: &str) -> Option<(String, String)> {
-    let name = token.strip_prefix('@')?;
-    let name = name.trim_end_matches(['.', ',', '!', '?', ':', ';']);
+/// The name of an `@name` token, and the punctuation after it.
+fn mention_parts(token: &str) -> Option<(&str, &str)> {
+    let rest = token.strip_prefix('@')?;
+    let name = rest.trim_end_matches(['.', ',', '!', '?', ':', ';']);
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    Some((name.to_lowercase(), name.to_owned()))
+    Some((name, &rest[name.len()..]))
 }
 
 /// Byte cap on one provider set response (7TV sets run to megabytes).
@@ -1270,7 +1261,7 @@ mod tests {
                 }
                 ChatSegment::Modifier { code, .. } => code.clone(),
                 ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
-                ChatSegment::Link { host } => host.clone(),
+                ChatSegment::Link { address } => address.clone(),
             })
             .collect()
     }
@@ -1327,8 +1318,9 @@ mod tests {
 
     #[test]
     fn mentions_and_links_are_classified() {
+        let text = "hey @Alice, see https://Example.com/x, ok";
         let segments = build_segments(
-            "hey @Alice see https://Example.com/x, ok",
+            text,
             &[],
             None,
             &HashMap::new(),
@@ -1343,20 +1335,9 @@ mod tests {
         )));
         assert!(segments.iter().any(|segment| matches!(
             segment,
-            ChatSegment::Link { host } if host == "Example.com"
+            ChatSegment::Link { address } if address == "https://Example.com/x"
         )));
-    }
-
-    #[test]
-    fn a_link_shows_the_host_it_opens() {
-        for (link, host) in [
-            ("https://example.com?ref=abc", "example.com"),
-            ("https://example.com#top", "example.com"),
-            ("https://twitch.tv@evil.com/x", "evil.com"),
-            ("www.example.com/a@b", "example.com"),
-        ] {
-            assert_eq!(link_host(link).as_deref(), Some(host), "{link}");
-        }
+        assert_eq!(text_of(&segments), text, "nothing typed is lost");
     }
 
     fn def(code: &str, url: &str) -> (Rc<str>, EmoteDef) {

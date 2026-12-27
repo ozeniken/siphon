@@ -15,7 +15,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 26; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 27; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -835,6 +835,8 @@ pub struct UpdateView {
 pub struct ChatBadge {
     pub set: String,
     pub version: String,
+    /// What Twitch calls it, once known.
+    pub title: Option<String>,
     /// The badge's picture, once downloaded; fetched like an emote's.
     pub image: Option<u128>,
 }
@@ -843,6 +845,7 @@ pub struct ChatBadge {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SevenTvStyle {
     pub badge: Option<u128>,
+    pub badge_title: Option<String>,
     pub paint: Option<String>,
     /// The picture of an image paint.
     pub image: Option<u128>,
@@ -955,8 +958,8 @@ pub enum ChatSegment {
     Cheer { picture: EmotePicture, bits: u32 },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
-    /// A link, by its host (the text itself stays in the raw message).
-    Link { host: String },
+    /// A link, as typed. One without a scheme is meant for `https`.
+    Link { address: String },
 }
 
 /// The message a reply answers, resolved by the daemon (ring copy when the
@@ -1547,6 +1550,7 @@ mod tests {
                 color: Some(ChatColor::Twitch(0xff_0000)),
                 badges: vec![ChatBadge {
                     image: None,
+                    title: Some("Moderator".to_owned()),
                     set: "moderator".to_owned(),
                     version: "1".to_owned(),
                 }],
@@ -1576,7 +1580,7 @@ mod tests {
                     display_name: "Bob".to_owned(),
                 },
                 ChatSegment::Link {
-                    host: "example.com".to_owned(),
+                    address: "example.com/a".to_owned(),
                 },
             ],
             reply: Some(ReplyRef {

@@ -142,11 +142,13 @@ pub fn parse_badges(tag: &str) -> Vec<ChatBadge> {
         .map(|pair| match pair.split_once('/') {
             Some((set, version)) => ChatBadge {
                 image: None,
+                title: None,
                 set: set.to_owned(),
                 version: version.to_owned(),
             },
             None => ChatBadge {
                 image: None,
+                title: None,
                 set: pair.to_owned(),
                 version: String::new(),
             },
@@ -230,11 +232,13 @@ mod tests {
             [
                 ChatBadge {
                     image: None,
+                    title: None,
                     set: "subscriber".to_owned(),
                     version: "12".to_owned()
                 },
                 ChatBadge {
                     image: None,
+                    title: None,
                     set: "moderator".to_owned(),
                     version: "1".to_owned()
                 },

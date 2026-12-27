@@ -2178,6 +2178,7 @@ pub const SHEET: &str = css!(
     flex: none;
 }
 .chat-body {
+    position: relative;
     flex: 1;
     min-height: 0;
     display: flex;
@@ -2595,6 +2596,8 @@ pub const SHEET: &str = css!(
 /* One inline flow: the name, badges, words and emotes wrap as a paragraph. */
 .chat-msg-line {
     display: block;
+    user-select: text;
+    overflow-wrap: anywhere;
     font-size: 13px;
     line-height: 20px;
 }
@@ -2874,6 +2877,42 @@ pub const SHEET: &str = css!(
 .chat-link {
     color: oklch(0.76 0.13 295);
     text-decoration: underline;
+    cursor: pointer;
+}
+.chat-link:hover {
+    color: oklch(0.85 0.1 295);
+}
+/* The emote or badge under the pointer, larger. It never takes the pointer, or
+   it would end the hover that shows it. */
+.hover-anchor {
+    position: absolute;
+    width: 252px;
+    margin-left: -126px;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+    z-index: 5;
+}
+.hover-card {
+    max-width: 252px;
+    padding: 10px 12px 8px;
+    gap: 6px;
+    align-items: center;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background-color: var(--panel);
+    box-shadow: 0 6px 20px oklch(0 0 0 / 0.5);
+}
+.hover-picture {
+    object-fit: contain;
+}
+.hover-name {
+    font-size: 12.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: var(--ink);
+    text-align: center;
+    overflow-wrap: anywhere;
 }
 .chat-bits {
     color: oklch(0.75 0.12 85);

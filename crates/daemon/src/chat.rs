@@ -6,6 +6,7 @@
 //! set); message rows are published as `Update::ChatMessage` keyed by
 //! `(channel, id)`, so an enrich republish or a deletion replaces in place.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -48,10 +49,12 @@ use crate::constants::CHAT_RING_CAP;
 use crate::constants::CHAT_ROOM_LIMIT;
 use crate::constants::CHAT_SNAPSHOT_RECENT;
 use crate::constants::CHAT_WELCOME_TIMEOUT;
+use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::ws::WsStream;
 use crate::picture::PictureCache;
 use crate::utils::Generation;
 
+mod address;
 pub mod bttv;
 pub mod cosmetics;
 pub mod emote;
@@ -214,6 +217,8 @@ pub struct Room {
     /// Own role in this room, from `USERSTATE` (pin-menu gating).
     pub own_mod: bool,
     pub own_vip: bool,
+    /// The text last sent here, as Twitch got it.
+    last_sent: String,
     pinned: Option<Pin>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
@@ -249,6 +254,7 @@ impl Room {
             modes: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            last_sent: String::new(),
             pinned: None,
             prediction: None,
             poll: None,
@@ -272,7 +278,7 @@ impl Room {
         let echoed = |own: &ChatMsg| {
             own.id.starts_with("local:")
                 && own.sender.id == msg.sender.id
-                && own.text == msg.text
+                && same_words(&own.text, &msg.text)
                 && own.sent_at_ms.abs_diff(msg.sent_at_ms) < 30_000
         };
         if self.messages.contains_key(&msg.id) || self.messages.values().any(echoed) {
@@ -323,6 +329,7 @@ impl ChatMsg {
     ) -> impl Iterator<Item = &'a ImageKey> {
         let badges = self.sender.badges.iter().filter_map(|badge| {
             twitch_art::badge(&room.twitch, &global.twitch, &badge.set, &badge.version)
+                .map(|badge| &badge.image)
         });
         let cheers = self
             .bits
@@ -448,14 +455,16 @@ impl App {
         let global = &self.chat.globals;
         let mut sender = msg.sender.clone();
         for badge in &mut sender.badges {
-            badge.image = twitch_art::badge(
+            let Some(art) = twitch_art::badge(
                 &room.emotes.twitch,
                 &global.twitch,
                 &badge.set,
                 &badge.version,
-            )
-            .and_then(|key| images.get(key))
-            .map(|image| image.id);
+            ) else {
+                continue;
+            };
+            badge.image = images.get(&art.image).map(|image| image.id);
+            badge.title.clone_from(&art.title);
         }
         let mut segments = emote::build_segments(
             &msg.text,
@@ -1246,7 +1255,7 @@ impl App {
         if text.is_empty() {
             return Err(RpcError::BadRequest("empty message".to_owned()));
         }
-        if text.chars().count() > 500 {
+        if text.chars().count() > MAX_MESSAGE_CHARS {
             return Err(RpcError::BadRequest(
                 "message is over 500 characters".to_owned(),
             ));
@@ -1268,7 +1277,7 @@ impl App {
         // the Hermes pin topic then drives the card like any other pin.
         if let Some(rest) = text.strip_prefix("/pin ") {
             let rest = rest.trim();
-            if rest.is_empty() || rest.chars().count() > 500 {
+            if rest.is_empty() || rest.chars().count() > MAX_MESSAGE_CHARS {
                 return Err(RpcError::BadRequest(
                     "pinned message text is invalid".to_owned(),
                 ));
@@ -1318,13 +1327,15 @@ impl App {
         let Some(login) = self.room_login(channel) else {
             return Err(RpcError::BadRequest("not in that chat room".to_owned()));
         };
-        let (body, kind, msg_text) = match text.strip_prefix("/me ") {
-            Some(rest) if !rest.trim().is_empty() => (
-                format!("\u{1}ACTION {rest}\u{1}"),
-                ChatKind::Action,
-                rest.to_owned(),
-            ),
-            _ => (text.to_owned(), ChatKind::Normal, text.to_owned()),
+        let (kind, msg_text) = match text.strip_prefix("/me ") {
+            Some(rest) if !rest.trim().is_empty() => (ChatKind::Action, rest),
+            _ => (ChatKind::Normal, text),
+        };
+        let outgoing = unrepeated(msg_text, &room.last_sent);
+        let body = if kind == ChatKind::Action {
+            format!("\u{1}ACTION {outgoing}\u{1}")
+        } else {
+            outgoing.clone().into_owned()
         };
         let nonce = crate::utils::NanoId::random().to_string();
         let line = build_send_line(&nonce, &login, &body, reply_to);
@@ -1343,9 +1354,10 @@ impl App {
                 },
                 crate::time::now_ms(),
                 kind,
-                msg_text,
+                msg_text.to_owned(),
             )
         };
+        let outgoing = outgoing.into_owned();
         let welcomed = self
             .chat
             .socket
@@ -1371,6 +1383,9 @@ impl App {
         }
         if self.config.chat_third_party_emotes && self.chat.account_id != 0 {
             self.chat.bttv.request_lookup(channel, self.chat.account_id);
+        }
+        if let Some(room) = self.chat.rooms.get_mut(&channel) {
+            room.last_sent = outgoing;
         }
         self.kick_message_images(channel, &own);
         let own_id = own.id.clone();
@@ -2362,7 +2377,7 @@ impl App {
         if id.is_empty() {
             return;
         }
-        let raw_text = line.trailing.unwrap_or_default().to_owned();
+        let raw_text = line.trailing.unwrap_or_default();
         let action = raw_text
             .strip_prefix("\u{1}ACTION ")
             .and_then(|text| text.strip_suffix('\u{1}'));
@@ -2372,7 +2387,7 @@ impl App {
             };
             (raw_text, kind)
         } else if let Some(text) = action {
-            (text.to_owned(), ChatKind::Action)
+            (text, ChatKind::Action)
         } else if line.tag("msg-id") == Some("highlighted-message")
             || line.tag("custom-reward-id").is_some()
         {
@@ -2380,6 +2395,7 @@ impl App {
         } else {
             (raw_text, ChatKind::Normal)
         };
+        let text = text.trim_end_matches(REPEAT_MARK).to_owned();
         let twitch = line
             .tag("emotes")
             .map_or_else(Vec::new, |tag| emote_ranges(tag, &text));
@@ -2681,6 +2697,7 @@ fn hermes_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
             .filter_map(|badge| {
                 badge["id"].as_str().map(|set| ChatBadge {
                     image: None,
+                    title: None,
                     set: set.to_owned(),
                     version: badge["version"].as_str().unwrap_or_default().to_owned(),
                 })
@@ -2709,10 +2726,12 @@ fn snapshot_badges(value: &sonic_rs::Value) -> Vec<ChatBadge> {
                         Some((set, version)) => ChatBadge {
                             set,
                             version,
+                            title: None,
                             image: None,
                         },
                         None => ChatBadge {
                             image: None,
+                            title: None,
                             set: raw.to_owned(),
                             version: badge["version"].as_str().unwrap_or_default().to_owned(),
                         },
@@ -3166,6 +3185,38 @@ fn prediction_from_channel(channel_value: &sonic_rs::Value) -> Option<Prediction
     prediction_from_value(node)
 }
 
+/// What is put after a message to make it differ from the one before: a space
+/// and a character that shows nothing. Chatterino does the same.
+const REPEAT_MARK: [char; 2] = [' ', '\u{e0000}'];
+
+/// The text to send so that Twitch does not refuse it as a repeat of `last`:
+/// doubles its first space, or marks its end when it has none.
+fn unrepeated<'a>(text: &'a str, last: &str) -> Cow<'a, str> {
+    if text != last || text.chars().count() + REPEAT_MARK.len() > MAX_MESSAGE_CHARS {
+        return Cow::Borrowed(text);
+    }
+    // The first space after a command ends its name.
+    let from = if text.starts_with(['/', '.']) {
+        text.find(' ').map_or(text.len(), |space| space + 1)
+    } else {
+        0
+    };
+    Cow::Owned(text[from..].find(' ').map_or_else(
+        || format!("{text}{}{}", REPEAT_MARK[0], REPEAT_MARK[1]),
+        |space| {
+            let (before, after) = text.split_at(from + space);
+            format!("{before} {after}")
+        },
+    ))
+}
+
+/// Whether two texts differ by nothing but what [`unrepeated`] does.
+fn same_words(left: &str, right: &str) -> bool {
+    left.trim_end_matches(REPEAT_MARK)
+        .split_whitespace()
+        .eq(right.trim_end_matches(REPEAT_MARK).split_whitespace())
+}
+
 /// Builds one outbound `PRIVMSG` line. A reply names the direct parent's
 /// room-local id in `reply-parent-msg-id` and nothing else — the body goes
 /// as typed (no `@Name` prefix; the tag alone makes it a reply, and a
@@ -3324,6 +3375,21 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_message_differs_from_the_last() {
+        assert_eq!(unrepeated("hi there you", "hi"), "hi there you");
+        assert_eq!(unrepeated("hi there you", "hi there you"), "hi  there you");
+        assert_eq!(unrepeated("hi", "hi"), "hi \u{e0000}");
+        assert_eq!(unrepeated("hi", "hi \u{e0000}"), "hi", "it alternates");
+        assert_eq!(unrepeated("/shrug", "/shrug"), "/shrug \u{e0000}");
+        assert_eq!(unrepeated("/me a b", "/me a b"), "/me a  b");
+        let long = "a".repeat(500);
+        assert_eq!(unrepeated(&long, &long), long, "no room for a mark");
+        assert!(same_words("hi there", "hi  there"));
+        assert!(same_words("hi", "hi \u{e0000}"));
+        assert!(!same_words("hi", "ho"));
+    }
+
+    #[test]
     fn a_reply_names_its_parent_in_a_tag() {
         let line = build_send_line("n1", "sunnys", "hello", None);
         let plain = irc::parse_line(&line).expect("line");
@@ -3476,6 +3542,7 @@ mod tests {
             badges,
             [ChatBadge {
                 image: None,
+                title: None,
                 set: "partner".to_owned(),
                 version: "1".to_owned()
             }]
