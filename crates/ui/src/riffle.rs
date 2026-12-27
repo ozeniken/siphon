@@ -29,6 +29,8 @@ use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::DropState;
+use siphon_shared::riffle::DropView;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::Pairing;
@@ -922,6 +924,8 @@ pub struct UiState {
     /// enrollment stands. Authoritative over `config.account` for the
     /// account rows, because it follows the credential, not the file.
     pub auth: RwSignal<AuthView, LocalStorage>,
+    /// The account's drops; `None` until the daemon has read them.
+    pub drops: RwSignal<Rc<Option<Vec<DropView>>>, LocalStorage>,
     /// The daemon's own configuration as last published: recording directory,
     /// dual-format capture, the cached account and the network surface.
     pub config: RwSignal<Config, LocalStorage>,
@@ -1200,6 +1204,7 @@ impl UiState {
             conn: RwSignal::new_local(state.conn),
             error: RwSignal::new_local(state.error),
             update: RwSignal::new_local(state.update),
+            drops: RwSignal::new_local(Rc::new(None)),
             auth: RwSignal::new_local(state.auth),
             config: RwSignal::new_local(state.config),
             channels: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1263,6 +1268,7 @@ impl UiState {
         self.error.set(state.error);
         self.update.set(state.update);
         self.auth.set(state.auth);
+        self.set_drops(state.drops);
         self.config.set(state.config);
         self.ensure_account_avatar(account_avatar);
         self.ensure_avatars(&state.channels);
@@ -1479,12 +1485,16 @@ impl UiState {
         let Some((summary, body)) = crate::notify::decide(&settings, event, muted_at) else {
             return;
         };
+        self.push_notice(event.at_ms, summary, body);
+    }
+
+    fn push_notice(&self, at_ms: i64, summary: String, body: String) {
         let id = self.notice_seq.get();
         self.notice_seq.set(id.wrapping_add(1));
         let mut notices = (*self.notices.get_untracked()).clone();
         notices.push(Notice {
             id,
-            at_ms: event.at_ms,
+            at_ms,
             summary,
             body,
         });
@@ -1493,6 +1503,40 @@ impl UiState {
             notices.drain(..drop);
         }
         self.notices.set(Rc::new(notices));
+    }
+
+    fn set_drops(&self, drops: Option<Vec<DropView>>) {
+        for picture in drops.iter().flatten().filter_map(|drop| drop.picture) {
+            self.ensure_avatar(picture);
+        }
+        if *self.drops.get_untracked() != drops {
+            self.drops.set(Rc::new(drops));
+        }
+    }
+
+    /// Files a notice for each drop that can be claimed now and could not
+    /// before. What was already waiting at the first read is not news.
+    fn announce_drops(&self, drops: &[DropView]) {
+        let before = self.drops.get_untracked();
+        let Some(before) = before.as_ref() else {
+            return;
+        };
+        let finished = drops
+            .iter()
+            .filter(|drop| drop.state == DropState::Claimable)
+            .filter(|drop| {
+                !before.iter().any(|old| {
+                    old.id == drop.id
+                        && !matches!(old.state, DropState::InProgress | DropState::Locked)
+                })
+            });
+        for drop in finished {
+            self.push_notice(
+                crate::format::now_ms(),
+                "Drop ready to claim".to_owned(),
+                format!("{} · {}", drop.name, drop.campaign),
+            );
+        }
     }
 
     /// Puts the rows in display order. The guard matters: an upsert that does
@@ -1607,6 +1651,10 @@ impl UiState {
             // The configuration is the media task's, which got it from the
             // worker. The segment ring is queried on demand by the detail view.
             Update::StreamConfig { .. } => {}
+            Update::Drops(drops) => {
+                self.announce_drops(drops.as_deref().unwrap_or_default());
+                self.set_drops(drops);
+            }
             Update::ChatMessage(message) => self.apply_chat_message(*message),
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
@@ -1738,6 +1786,7 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use siphon_shared::riffle::ChatColor;
+    use siphon_shared::riffle::DropGoal;
     use siphon_shared::riffle::LaneState;
     use zgui::reactive::Mounted;
     use zgui::reactive::install;
@@ -1943,6 +1992,37 @@ mod tests {
                     .map(String::as_str),
                 Some("/tmp/avatar.png")
             );
+        });
+    }
+
+    #[test]
+    fn a_finished_drop_is_news_once() {
+        mounted(|| {
+            let state = state();
+            let hat = |progress, now| DropView {
+                id: 1,
+                name: "Hat".to_owned(),
+                campaign: "Winter".to_owned(),
+                game: None,
+                picture: None,
+                progress,
+                goal: DropGoal::Minutes(60),
+                state: now,
+                ends_at_ms: None,
+                link_url: None,
+            };
+            let notices = || state.notices.with_untracked(|notices| notices.len());
+            let send = |drop| state.apply(Update::Drops(Some(vec![drop])));
+
+            send(hat(60, DropState::Claimable));
+            assert_eq!(notices(), 0, "it was already waiting");
+            send(hat(12, DropState::InProgress));
+            send(hat(60, DropState::Claimable));
+            assert_eq!(notices(), 1);
+            send(hat(60, DropState::Claiming));
+            send(hat(60, DropState::Refused("no".to_owned())));
+            send(hat(60, DropState::Claimable));
+            assert_eq!(notices(), 1);
         });
     }
 

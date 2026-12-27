@@ -84,10 +84,12 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod drops;
 mod priorities;
 mod recording;
 mod settings_page;
 
+use self::drops::DropsPanelProps;
 use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::settings_page::SettingsDeskProps;
@@ -105,6 +107,7 @@ enum Mode {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RailTab {
     Recordings,
+    Drops,
     Notifications,
 }
 
@@ -2537,6 +2540,9 @@ fn HomeView(state: UiState, view: ViewState) -> impl IntoView {
     let filter = view.filter;
     let draft = view.draft;
     let rail_tab = view.rail_tab;
+    let drops = state.drops;
+    let drops_state = state.clone();
+    let drops_view = view.clone();
     let row_state = state.clone();
     let row_view = view.clone();
     let recordings_state = state.clone();
@@ -2646,6 +2652,12 @@ fn HomeView(state: UiState, view: ViewState) -> impl IntoView {
                             ) {"Recordings"}
                             control(
                                 class = "right-tab-btn",
+                                class:on = move || rail_tab.get() == RailTab::Drops,
+                                tabindex = Focus::Sequential,
+                                on:click = move |_| rail_tab.set(RailTab::Drops)
+                            ) {{move || drops.with(|drops| drops::tab_label(drops.as_deref()))}}
+                            control(
+                                class = "right-tab-btn",
                                 class:on = move || rail_tab.get() == RailTab::Notifications,
                                 tabindex = Focus::Sequential,
                                 on:click = move |_| rail_tab.set(RailTab::Notifications)
@@ -2653,6 +2665,9 @@ fn HomeView(state: UiState, view: ViewState) -> impl IntoView {
                         }
                         if move || rail_tab.get() == RailTab::Recordings {
                             RecordingsPanel(state = recordings_state.clone(), view = recordings_view.clone())
+                        }
+                        if move || rail_tab.get() == RailTab::Drops {
+                            DropsPanel(state = drops_state.clone(), view = drops_view.clone())
                         }
                         if move || rail_tab.get() == RailTab::Notifications {
                             NotificationsPanel(state = notifications_state.clone(), view = notifications_view.clone())

@@ -288,6 +288,8 @@ pub enum Topic {
     CommunityPointsUser(u64),
     /// The signed-in account's streak milestones (`viewer-milestones`).
     ViewerMilestones(u64),
+    /// The signed-in account's Drops (`user-drop-events`).
+    UserDrops(u64),
     /// A channel's pinned-chat updates (`pinned-chat-updates-v1`).
     PinnedChatUpdates(u64),
     /// A channel's prediction events (`predictions-channel-v1`).
@@ -313,7 +315,10 @@ impl Topic {
     pub const fn is_oauth(&self) -> bool {
         matches!(
             self,
-            Self::CommunityPointsUser(_) | Self::ViewerMilestones(_) | Self::PredictionsUser(_)
+            Self::CommunityPointsUser(_)
+                | Self::ViewerMilestones(_)
+                | Self::UserDrops(_)
+                | Self::PredictionsUser(_)
         )
     }
 }
@@ -325,6 +330,7 @@ impl core::fmt::Display for Topic {
             Self::VideoPlaybackById(id) => write!(f, "video-playback-by-id.{id}"),
             Self::CommunityPointsUser(id) => write!(f, "community-points-user-v1.{id}"),
             Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
+            Self::UserDrops(id) => write!(f, "user-drop-events.{id}"),
             Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
             Self::PredictionsChannel(id) => write!(f, "predictions-channel-v1.{id}"),
             Self::Polls(id) => write!(f, "polls.{id}"),
@@ -1066,6 +1072,7 @@ impl App {
         // socket lives.
         self.maybe_baseline_refresh();
         self.watchpoints_tick();
+        self.drops_tick();
         self.storage_tick();
         let silent = match &self.hermes_state.socket {
             Hermes::Open(open) if Instant::now() > open.dead_at() => Some(open.welcomed),
@@ -1650,6 +1657,9 @@ impl App {
             }
             Topic::ViewerMilestones(_) => {
                 self.on_milestones_notification(&pubsub);
+            }
+            Topic::UserDrops(_) => {
+                self.on_drop_event(&pubsub);
             }
             Topic::PinnedChatUpdates(id) => {
                 self.on_pinned_chat(id, &pubsub);

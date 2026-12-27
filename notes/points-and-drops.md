@@ -1,8 +1,9 @@
 # Channel points, watch streaks, and Drops
 
 Status: points, watch streaks and bonus chests are implemented in
-`crates/daemon/src/watchpoints.rs`; Drops are design only. The rules
-and constants are ported from measured behaviour.
+`crates/daemon/src/watchpoints.rs`; Drops progress and claiming in
+`crates/daemon/src/drops.rs`. Farming Drops on channels nobody watches is design
+only. The rules and constants are ported from measured behaviour.
 
 ## Goal
 
@@ -294,6 +295,31 @@ For credited channels with no pipeline:
 - Reset on broadcast change or `stream-down`; token backoff state lives in
   the session, exactly as measured (a suppressed poll must not re-arm the
   backoff — bug found and fixed in the TS port's tests).
+
+## Drops: progress and claiming
+
+`drops.rs` shows what the account has in progress and claims a finished drop when
+the user presses Claim; nothing is claimed on its own. All of it runs under the
+TV credential.
+
+- **Reads.** `Inventory` (campaigns of timed drops) and
+  `ViewerRewardDropInventory` (the newer campaigns of reward groups, of which
+  only started or claimable groups are listed). Every 15 minutes, 3 s after a
+  push that finishes a drop, and 3 s after a claim, which is how long Twitch's
+  own page waits. A failed read is tried again after a minute.
+- **Pushes.** `user-drop-events.<user id>`: `drop-progress`
+  (`data.drop_id`, `current_progress_min`, `required_progress_min`) and
+  `drop-claim` (`data.drop_id`, `drop_instance_id`).
+- **Claim.** `DropsPage_ClaimDropRewards` with `input.dropInstanceID`. While the
+  inventory names no instance it is `<user id>#<campaign id>#<drop id>`, as
+  Twitch's page builds it. The accepted statuses are also the page's.
+- **Hashes.** Twitch's scripts carry the query documents, not their hashes: a
+  hash is the SHA-256 of the document printed by graphql-js with `__typename`
+  added to every selection set below the top one. That reproduces the hashes in a
+  real capture.
+
+Not yet seen live: a push, a reward-group campaign, and a claim under the TV
+credential.
 
 ## Drops collector (deferred)
 

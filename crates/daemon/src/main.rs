@@ -11,6 +11,7 @@ mod config;
 mod constants;
 mod disk;
 mod downloader;
+mod drops;
 mod gql;
 mod hermes;
 // The client exposes a slightly wider surface than this binary uses.

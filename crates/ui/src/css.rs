@@ -1044,6 +1044,33 @@ pub const SHEET: &str = css!(
 .rec-stop-btn:hover {
     background-color: var(--line);
 }
+.drop .rec-piece {
+    left: 0;
+}
+.drop.locked {
+    opacity: 0.55;
+}
+.drop-picture {
+    width: 40px;
+    height: 40px;
+    flex: none;
+    border-radius: 6px;
+    overflow: hidden;
+    background-color: var(--raised);
+}
+.drop-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+.drop-claim {
+    background-color: var(--ink);
+    border-color: var(--ink);
+    color: var(--paper);
+}
+.drop-claim:hover {
+    background-color: var(--ink-2);
+}
 .adhoc-record-form {
     flex: none;
     display: flex;

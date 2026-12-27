@@ -93,7 +93,7 @@ plain tool labels, no explanatory narration.
     sent again);
   - pin control on hover/focus (amber when pinned, adds a `Pinned` tag) plus a
     right-click ContextMenu accelerator for Pin/Settings/Remove.
-- Right rail pills: **Recordings**, **Notifications**.
+- Right rail pills: **Recordings**, **Drops**, **Notifications**.
   - Recordings: live `PipelineView` rows (channel avatar/edge, name, title,
     status Recording / Complete / Failed, Stop). Under it a timeline as wide as
     the row, from the start of the broadcast to where it is now, with what is
@@ -105,6 +105,11 @@ plain tool labels, no explanatory narration.
     empty for the default), `Portrait also` bound to `SetRecordDualFormat`, and
     Record. The form shows the daemon's config directory requirement error
     through the normal error strip.
+  - Drops: the account's unclaimed drops (`crates/ui/src/app/drops.rs`): picture,
+    reward, game and campaign, progress line, when the campaign ends, and Claim
+    once it is finished. What can be claimed comes first and is counted in the
+    pill's name. A refused claim says why and can be tried again; a drop that
+    needs a linked game account has a button to the page that links it.
   - Notifications: the client's live notices (newest first, sorted with
     relative time; icons for live/title changes) and the daemon log ring as
     `[target] message` monospace lines (error lines amber), with connection,

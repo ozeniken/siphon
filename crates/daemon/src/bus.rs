@@ -149,6 +149,7 @@ struct Coalescer {
 enum Key {
     Config,
     Auth,
+    Drops,
     Conn,
     Pending,
     Channel(u64),
@@ -167,6 +168,7 @@ impl Key {
         match update {
             Update::Config(_) => Some(Self::Config),
             Update::Auth(_) => Some(Self::Auth),
+            Update::Drops(_) => Some(Self::Drops),
             Update::Conn(_) => Some(Self::Conn),
             Update::Pending(_) => Some(Self::Pending),
             Update::ChannelUpsert(channel) => Some(Self::Channel(channel.id)),

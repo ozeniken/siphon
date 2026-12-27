@@ -15,7 +15,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 26; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 27; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1157,6 +1157,55 @@ pub struct Snapshot {
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
     pub chat_rooms: Vec<ChatRoomView>,
+    /// The account's unclaimed drops, or `None` before they were first read.
+    pub drops: Option<Vec<DropView>>,
+}
+
+/// One drop the account has not claimed yet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DropView {
+    pub id: u128,
+    /// What the drop gives.
+    pub name: String,
+    pub campaign: String,
+    pub game: Option<String>,
+    /// The picture's content id, fetched with [`Request::GetAvatar`].
+    pub picture: Option<u128>,
+    /// How much of `goal` is done.
+    pub progress: u32,
+    pub goal: DropGoal,
+    pub state: DropState,
+    pub ends_at_ms: Option<i64>,
+    /// Where to link the game account this drop needs, while it is not linked.
+    pub link_url: Option<String>,
+}
+
+/// What a drop asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DropGoal {
+    Minutes(u32),
+    Subs(u32),
+}
+
+impl DropGoal {
+    #[must_use]
+    pub const fn amount(self) -> u32 {
+        match self {
+            Self::Minutes(amount) | Self::Subs(amount) => amount,
+        }
+    }
+}
+
+/// Where a drop stands.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DropState {
+    /// Another drop of the campaign has to be claimed first.
+    Locked,
+    InProgress,
+    Claimable,
+    Claiming,
+    /// Twitch turned the claim down, for this reason. It can be tried again.
+    Refused(String),
 }
 
 /// One entity-level change after a snapshot. Values are complete entities,
@@ -1205,6 +1254,8 @@ pub enum Update {
     /// The login state moved: enrollment started/progressed/finished, or
     /// the credential stopped working.
     Auth(AuthView),
+    /// The account's unclaimed drops, whole (see [`Snapshot::drops`]).
+    Drops(Option<Vec<DropView>>),
     /// One chat message in one room, upserted by `(channel, id)`: an enrich
     /// republish or a deletion replaces the row in place.
     ChatMessage(Box<ChatMessageView>),
@@ -1281,6 +1332,10 @@ pub enum Request {
     /// reports the outcome as log lines and a balance update.
     ClaimPoints {
         channel: u64,
+    },
+    /// Claim one finished drop. The outcome arrives as [`Update::Drops`].
+    ClaimDrop {
+        id: u128,
     },
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording

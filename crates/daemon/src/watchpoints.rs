@@ -66,7 +66,7 @@ const CLAIM_HASH: &str = "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1
 // once a claim is waiting, so a mangled one is refused here.
 const _: () = assert!(is_sha256_hex(CONTEXT_HASH) && is_sha256_hex(CLAIM_HASH));
 
-const fn is_sha256_hex(text: &str) -> bool {
+pub const fn is_sha256_hex(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -319,7 +319,7 @@ pub async fn post_authed(
 /// The `data` of one answer. Twitch reports a query it refused, or a persisted hash
 /// it does not know, as a 200 with `errors`; reading on would take the missing
 /// fields for zeros and empty lists.
-fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Value, String> {
+pub fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Value, String> {
     if status != 200 {
         return Err(format!("{what} returned {status}"));
     }
@@ -335,11 +335,11 @@ fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Valu
     }
 }
 
-fn as_u32(value: u64) -> u32 {
+pub fn as_u32(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn num_field(value: &Value, keys: &[&str]) -> Option<u64> {
+pub fn num_field(value: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|key| {
         let field = &value[*key];
         field
@@ -348,7 +348,7 @@ fn num_field(value: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 
-fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| value[*key].as_str())
 }
 
@@ -564,7 +564,7 @@ impl<'a> PointsPush<'a> {
 }
 
 /// The object a push keeps its fields in.
-fn push_fields(pubsub: &Value) -> &Value {
+pub fn push_fields(pubsub: &Value) -> &Value {
     let data = &pubsub["data"];
     if data.is_object() { data } else { pubsub }
 }
@@ -572,7 +572,7 @@ fn push_fields(pubsub: &Value) -> &Value {
 impl App {
     /// Whether the credit loop may run: a TV access token in hand and
     /// an account to credit. Signed out, watchpoints is inert.
-    const fn watchpoints_ready(&self) -> bool {
+    pub(crate) const fn watchpoints_ready(&self) -> bool {
         self.login_state.access.is_some() && self.config.account.is_some()
     }
 
@@ -638,7 +638,7 @@ impl App {
 
     /// Credentials snapshot for one job: access token, device id and
     /// session id, cloned off the app so the job owns them.
-    fn authed_parts(&mut self) -> Option<(String, u128, u128)> {
+    pub(crate) fn authed_parts(&mut self) -> Option<(String, u128, u128)> {
         if !self.watchpoints_ready() {
             return None;
         }
@@ -1289,7 +1289,7 @@ impl App {
         }
     }
 
-    /// Registers the two OAuth topics for the signed-in account (once,
+    /// Registers the OAuth topics for the signed-in account (once,
     /// under fresh handles). Subscribing waits for `authenticateResponse`
     /// ok — `subscribe_oauth_pending` on that path — because the server
     /// rejects OAuth topics before authentication.
@@ -1300,6 +1300,7 @@ impl App {
         for topic in [
             crate::hermes::Topic::CommunityPointsUser(user_id),
             crate::hermes::Topic::ViewerMilestones(user_id),
+            crate::hermes::Topic::UserDrops(user_id),
         ] {
             self.ensure_topic(topic);
         }
@@ -1327,6 +1328,7 @@ impl App {
                 topic,
                 crate::hermes::Topic::CommunityPointsUser(_)
                     | crate::hermes::Topic::ViewerMilestones(_)
+                    | crate::hermes::Topic::UserDrops(_)
             )
         });
     }
