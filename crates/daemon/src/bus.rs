@@ -19,7 +19,7 @@ use std::task::Poll;
 
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
-use siphon_shared::riffle::QualityRef;
+use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::Update;
 
 use crate::constants::LOG_CAP;
@@ -152,7 +152,7 @@ enum Key {
     Conn,
     Pending,
     Channel(u64),
-    Pipeline(u64, Option<QualityRef>),
+    Pipeline(StreamKey),
     Error,
     Update,
     ChatMessage(u64, String),
@@ -171,11 +171,8 @@ impl Key {
             Update::Pending(_) => Some(Self::Pending),
             Update::ChannelUpsert(channel) => Some(Self::Channel(channel.id)),
             Update::ChannelRemove(id) => Some(Self::Channel(*id)),
-            Update::PipelineUpsert(pipeline) => Some(Self::Pipeline(
-                pipeline.key.channel,
-                pipeline.key.quality.clone(),
-            )),
-            Update::PipelineRemove(key) => Some(Self::Pipeline(key.channel, key.quality.clone())),
+            Update::PipelineUpsert(pipeline) => Some(Self::Pipeline(pipeline.key.clone())),
+            Update::PipelineRemove(key) => Some(Self::Pipeline(key.clone())),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
             Update::ChatMessage(message) => {
@@ -223,6 +220,8 @@ impl Coalescer {
 #[cfg(test)]
 mod tests {
     use siphon_shared::riffle::ConnHealth;
+    use siphon_shared::riffle::PipelineState;
+    use siphon_shared::riffle::PipelineView;
 
     use super::*;
 
@@ -238,6 +237,38 @@ mod tests {
             Update::Conn(ConnHealth::Connecting)
         ));
         assert_eq!(pending[0].revision, 2);
+    }
+
+    /// A restream reuses the channel and the quality. The old broadcast's
+    /// removal must reach the window even when the new one starts before the
+    /// loop drains the queue.
+    #[test]
+    fn two_broadcasts_of_one_channel_are_separate_pipelines() {
+        let broadcast =
+            |id| StreamKey::new(7, None).with_stream(NonZeroU64::new(id).expect("a broadcast id"));
+        let started = |id| {
+            Update::PipelineUpsert(PipelineView {
+                key: broadcast(id),
+                title: String::new(),
+                variant: None,
+                state: PipelineState::Live,
+                recording: true,
+                live_edge_ms: None,
+                last_error: None,
+                disk: None,
+            })
+        };
+        let bus = Bus::new();
+        bus.publish(started(1));
+        bus.publish(Update::PipelineRemove(broadcast(1)));
+        bus.publish(started(2));
+
+        let pending = bus.take_pending();
+        assert_eq!(pending.len(), 2, "{pending:?}");
+        assert!(matches!(&pending[0].update, Update::PipelineRemove(key) if *key == broadcast(1)));
+        assert!(
+            matches!(&pending[1].update, Update::PipelineUpsert(view) if view.key == broadcast(2))
+        );
     }
 
     #[test]
