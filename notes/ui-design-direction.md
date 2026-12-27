@@ -2,9 +2,7 @@
 
 Status: the `16-manage-b2` design is ported to the ZGUI window
 (`crates/ui/src/app.rs`, `crates/ui/src/css.rs`). Home is the notifier desk;
-Watch is the viewing stage. The follow-ups requested after the port
-(TV device-flow login/logout, Preferred quality, 1280x720 default size, real
-points/streaks) are specified in `notes/ui-settings-login-points.md`.
+Watch is the viewing stage.
 
 The target is a dense desktop tool: square panels, rounded controls and chips,
 color where it carries meaning, and functional first. No em dashes in UI copy;
@@ -240,6 +238,5 @@ view-structure, Rust state or data-model changes need a compile.
 
 ## Open
 
-- A guest/watch-without-following API; account TV device-flow login/logout and
-  Preferred quality (see `ui-settings-login-points.md`); the 1280x720 default
-  window size; any texture/pattern pass is still not started.
+- A guest/watch-without-following API; any texture/pattern pass is still not
+  started.

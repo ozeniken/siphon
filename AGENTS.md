@@ -18,7 +18,7 @@ through `recordDir`; nothing records until a directory is configured.
 
 ## Notes
 
-- `architecture.md` — pipeline, scheduler, downloader, daemon, listeners.
+- `architecture.md` — the daemon loop, pipeline, scheduler, downloader, listeners.
 - `ts-demux.md` — access units, codec config, timestamps, seek points.
 - `daemon-mode.md` — daemon registry, capacity, stream lifecycle, session gotchas.
 - `tls-client-api.md` — the HTTP/1.1 + rustls client (and why it is unbuffered).
@@ -37,8 +37,6 @@ through `recordDir`; nothing records until a directory is configured.
 - `riffle.md` — the whole daemon↔UI protocol, in three parts: the media
   transport (lane, object framing and the datagram path built; the zero-copy
   pipe path not), the control plane, and the UI presentation path.
-- `daemon-one-loop.md` — the one-loop daemon: config, registry, listeners and
-  monitors owned by a single loop.
 - `nix-build.md` — the Nix payload, the clippy and installer derivations, and
   the pins behind them.
 - `points-and-drops.md` — channel points, watch streaks, and the Drops
@@ -52,9 +50,6 @@ through `recordDir`; nothing records until a directory is configured.
   the Watch dock is in `crates/ui`.
 - `emote-rendering.md` — animated, provider-agnostic emote rendering,
   modifiers, badges and cheermotes; what is left to check on screen.
-- `audio-sync.md` — findings of the removed `syncprobe` crate: cross-correlating co-located
-  broadcasts (PDT acquisition + continuous GCC-PHAT/Kalman offset/skew
-  tracking + warp) and the live-ring constraints.
 
 ## Commands
 
