@@ -426,6 +426,25 @@ impl ClientSettings {
     /// Current on-disk schema.
     pub const VERSION: u64 = 2;
 
+    /// The preset of the main stream, or of the other tiles.
+    #[must_use]
+    pub const fn preset(&self, main: bool) -> &PresetRef {
+        if main {
+            &self.video_preset
+        } else {
+            &self.tile_preset
+        }
+    }
+
+    /// Replaces what [`preset`](Self::preset) returns.
+    pub fn set_preset(&mut self, main: bool, preset: PresetRef) {
+        if main {
+            self.video_preset = preset;
+        } else {
+            self.tile_preset = preset;
+        }
+    }
+
     /// The values the renderer needs, without the rest of the document.
     #[must_use]
     pub const fn render(&self) -> RenderSettings {

@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Request;
+use siphon_shared::settings::PresetRef;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -46,6 +47,7 @@ use super::hue_signal;
 use super::name_signal;
 use super::player_menu::PlayerMenuProps;
 use super::seek_target;
+use super::settings_page::preset_options;
 use super::sync::SYNC_COLORS;
 use super::sync::sync_color_of;
 use super::tile_gradient;
@@ -173,6 +175,7 @@ pub(super) fn player_key(
     window: &WindowHandle,
     state: &UiState,
     view: &ViewState,
+    toasts: Option<&ToastQueue>,
 ) {
     let modifiers = ev.modifiers;
     if focus_is_text_entry() || modifiers.control() || modifiers.alt() || modifiers.meta() {
@@ -197,11 +200,31 @@ pub(super) fn player_key(
             "f" => toggle_fullscreen(window, wall),
             _ => return,
         },
+        Key::Character(key) if key.eq_ignore_ascii_case("p") => next_preset(state, toasts),
         _ => return,
     }
     wall.keys_used.set(true);
     wall.controls_idle.set(false);
     ev.prevent_default();
+}
+
+/// Gives the focused stream the next preset of the list, and says which.
+fn next_preset(state: &UiState, toasts: Option<&ToastQueue>) {
+    let chosen = state
+        .settings
+        .with_untracked(|settings| settings.preset(true).clone());
+    let options = preset_options(&state.presets, &chosen);
+    let at = options.iter().position(|(name, _)| name == chosen.name());
+    let next = at.map_or(0, |at| (at + 1) % options.len());
+    let Some((name, label)) = options.into_iter().nth(next) else {
+        return;
+    };
+    crate::settings::update(state.settings, |settings| {
+        settings.set_preset(true, PresetRef::from(name));
+    });
+    if let Some(toasts) = toasts {
+        toasts.push(Toast::new(label).duration(Duration::from_secs(2)));
+    }
 }
 
 #[component]
@@ -519,6 +542,7 @@ fn WallTile(
     let behind = Signal::derive_local(move || playback.with(Playback::behind_ms));
     let lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms));
     let alone = Signal::derive_local(move || layout.get().cols == 1);
+    let main = Signal::derive_local(move || focus.get() == Some(id));
     // Every tile binds its own surface handle from the wall registry;
     // the tick publishes each tile's bounds for the renderer's
     // per-tile video passes.
@@ -750,7 +774,7 @@ fn WallTile(
                             vector(class = "icon", prop:svg = ICON_CHAT)
                         }
                     }
-                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, open = menu_open)
+                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, main = main, open = menu_open)
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,

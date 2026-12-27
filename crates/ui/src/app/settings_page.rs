@@ -994,7 +994,7 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
 
 /// The options of a preset select: the built-in ones, the files, and `chosen`
 /// even when its file is gone, so the select never shows another one's name.
-fn preset_options(library: &Library, chosen: &PresetRef) -> Vec<(String, String)> {
+pub(super) fn preset_options(library: &Library, chosen: &PresetRef) -> Vec<(String, String)> {
     let mut options: Vec<(String, String)> = library
         .entries()
         .into_iter()

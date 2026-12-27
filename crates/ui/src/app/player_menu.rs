@@ -2,6 +2,9 @@
 //! setting; a row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
+use std::rc::Rc;
+
+use siphon_shared::settings::PresetRef;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -15,6 +18,7 @@ use zgui_ui_primitives::Side;
 
 use super::ViewState;
 use super::display_name_for;
+use super::settings_page::preset_options;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
@@ -25,6 +29,7 @@ use crate::riffle::UiState;
 enum Page {
     Main,
     Sync,
+    Preset,
 }
 
 /// The gear button of one stream and the menu it opens. `open` is held by the
@@ -37,6 +42,8 @@ pub(super) fn PlayerMenu(
     view: ViewState,
     /// Whether it is the only stream on the wall.
     alone: Signal<bool, LocalStorage>,
+    /// Whether it is the focused stream, which has a preset of its own.
+    main: Signal<bool, LocalStorage>,
     open: RwSignal<bool, LocalStorage>,
 ) -> impl IntoView {
     let state = StoredValue::new_local(state);
@@ -47,7 +54,7 @@ pub(super) fn PlayerMenu(
                 vector(class = "icon", prop:svg = ICON_GEAR)
             }
             PopoverContent(class = "player-menu", placement = Placement::new(Side::Top, Align::End)) {
-                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone)
+                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone, main = main)
             }
         }
     }
@@ -62,6 +69,7 @@ fn MenuPages(
     state: UiState,
     view: ViewState,
     alone: Signal<bool, LocalStorage>,
+    main: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
     let channels = state.channels;
@@ -128,6 +136,29 @@ fn MenuPages(
         UnsyncCallback::new(move |()| wall.with_value(|wall| wall.set_sync_color(id, color)))
     };
 
+    let settings = state.settings;
+    let library = StoredValue::new_local(Rc::clone(&state.presets));
+    let preset = Signal::derive_local(move || {
+        let main = main.get();
+        settings.with(|settings| settings.preset(main).clone())
+    });
+    let preset_title = Signal::derive_local(move || {
+        if main.get() {
+            "Preset".to_owned()
+        } else {
+            "Preset for small tiles".to_owned()
+        }
+    });
+    let presets = move || library.with_value(|library| preset_options(library, &preset.get()));
+    let preset_problems = move || library.with_value(|library| library.problems(&preset.get()));
+    let pick_preset = move |name: String| {
+        UnsyncCallback::new(move |()| {
+            let picked = PresetRef::from(name.clone());
+            let main = main.get_untracked();
+            crate::settings::update(settings, |settings| settings.set_preset(main, picked));
+        })
+    };
+
     view! {
         if move || page.get() == Page::Main {
             column(class = "menu-page") {
@@ -138,6 +169,11 @@ fn MenuPages(
                         open = UnsyncCallback::new(move |()| page.set(Page::Sync))
                     )
                 }
+                MenuRow(
+                    label = preset_title,
+                    value = Signal::derive_local(move || preset.get().label().to_owned()),
+                    open = UnsyncCallback::new(move |()| page.set(Page::Preset))
+                )
                 row(class = "menu-slider") {
                     text(class = "menu-label") {"Volume"}
                     Slider(value = set_volume, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "menu-fader")
@@ -167,6 +203,23 @@ fn MenuPages(
                     )
                 }
                 text(class = "menu-note") {{move || sync_note.get()}}
+            }
+        }
+        if move || page.get() == Page::Preset {
+            MenuPage(title = preset_title, back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
+                for option in presets, key = |option: &(String, String)| option.clone() {
+                    MenuChoice(
+                        label = option.1,
+                        chosen = {
+                            let name = option.0.clone();
+                            Signal::derive_local(move || preset.with(|preset| preset.name() == name))
+                        },
+                        choose = pick_preset(option.0)
+                    )
+                }
+                for problem in preset_problems, key = |problem: &String| problem.clone() {
+                    text(class = "menu-note s-problem") {{problem}}
+                }
             }
         }
     }

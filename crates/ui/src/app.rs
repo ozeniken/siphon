@@ -1896,6 +1896,7 @@ fn App(
                 && playback.with(|playback| playback.values().any(|stream| stream.playing))
         }
     });
+    let toasts = use_toaster();
     let dismiss = Rc::clone(&intents);
     let update = Rc::clone(&intents);
     let home_state = state.clone();
@@ -1928,7 +1929,7 @@ fn App(
                     }
                     ev.prevent_default();
                 } else if key_view.mode.get_untracked() == Mode::Watch {
-                    watch::player_key(ev, &key_window, &key_state, &key_view);
+                    watch::player_key(ev, &key_window, &key_state, &key_view, toasts.as_ref());
                 }
             }
         ) {

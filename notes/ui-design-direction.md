@@ -182,8 +182,9 @@ in `app.rs`.
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
   of the edge goes live.
 - Keys, for the focused stream: Left and Right 5 s, J and L 10 s, Up and Down
-  volume, End live, M mute, F full screen, Escape out of it. Text fields keep
-  their keys. Letters with Shift are left free.
+  volume, End live, M mute, F full screen, Shift+P the next video
+  preset, Escape out of it. Text fields keep
+  their keys. Other letters with Shift are left free.
 - The stream bar names the focused stream and holds `Add stream`, the live
   channels that are not on the wall.
 - Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected

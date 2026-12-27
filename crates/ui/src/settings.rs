@@ -44,13 +44,8 @@ impl Display {
     #[cfg(video_backend)]
     #[must_use]
     pub fn preset(&self, main: bool) -> siphon_shared::settings::PresetRef {
-        self.settings.with_untracked(|settings| {
-            if main {
-                settings.video_preset.clone()
-            } else {
-                settings.tile_preset.clone()
-            }
-        })
+        self.settings
+            .with_untracked(|settings| settings.preset(main).clone())
     }
 
     /// The one handle to the document, shared with the RPC state so both write
