@@ -177,6 +177,7 @@ pub const SHEET: &str = css!(
     flex: none;
 }
 .seg {
+    position: relative;
     flex: none;
     display: flex;
     align-items: center;
@@ -209,8 +210,41 @@ pub const SHEET: &str = css!(
 }
 .seg-btn.on,
 .right-tab-btn.on {
-    background-color: var(--ink);
     color: var(--paper);
+}
+/* The one mark of a chosen tab, in every row of tabs (`app/tabs.rs`). A
+   transition ends, so the window rests again once the pill has arrived. */
+.tab-pill {
+    position: absolute;
+    top: 0;
+    left: 0;
+    border-radius: 6px;
+    background-color: var(--raised);
+    pointer-events: none;
+}
+.tab-pill.slides {
+    transition-property: transform, width, height;
+    transition-duration: 180ms;
+    transition-timing-function: ease-out;
+}
+/* Placed from inside the border, but measured from outside it. */
+.seg > .tab-pill,
+.right-tabs > .tab-pill {
+    top: -1px;
+    left: -1px;
+    border-radius: 999px;
+    background-color: var(--ink);
+}
+.settings-tabs > .tab-pill {
+    border-radius: 8px;
+}
+.seg-btn,
+.right-tab-btn,
+.settings-nav__item,
+.chat-pill {
+    position: relative;
+    transition-property: color;
+    transition-duration: 180ms;
 }
 .account-group {
     display: flex;
@@ -532,6 +566,7 @@ pub const SHEET: &str = css!(
     overflow: hidden;
 }
 .right-tabs {
+    position: relative;
     flex: none;
     display: flex;
     gap: 2px;
@@ -1343,6 +1378,13 @@ pub const SHEET: &str = css!(
     flex-direction: column;
     gap: 2px;
 }
+.settings-tabs {
+    position: relative;
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
 .settings-nav__item {
     border: 0;
     background-color: transparent;
@@ -1362,7 +1404,7 @@ pub const SHEET: &str = css!(
     background-color: var(--panel);
 }
 .settings-nav__item.on {
-    background-color: var(--raised);
+    background-color: transparent;
     color: var(--ink);
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
@@ -2287,6 +2329,7 @@ pub const SHEET: &str = css!(
     color: var(--ink);
 }
 .chat-pills {
+    position: relative;
     flex: 1;
     min-width: 0;
     display: flex;
@@ -2310,9 +2353,8 @@ pub const SHEET: &str = css!(
 .chat-pill:hover {
     color: var(--ink);
 }
-.chat-pill.active {
+.chat-pill.on {
     color: var(--ink);
-    background-color: var(--raised);
 }
 .pill-dot {
     width: 8px;

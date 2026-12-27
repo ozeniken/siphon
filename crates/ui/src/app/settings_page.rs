@@ -42,6 +42,8 @@ use super::priorities::Earning;
 use super::priorities::PrioritiesPageProps;
 use super::priorities::standing;
 use super::send;
+use super::tabs::Tab;
+use super::tabs::TabBarProps;
 use crate::presets::Library;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
@@ -174,17 +176,18 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
     let page = view.settings.page;
     view! {
         row(class = "settings-view") {
-            column(class = "settings-nav", a11y:role = Role::TabList, a11y:label = "Settings sections") {
-                for item in move || Page::ALL.to_vec(), key = |item: &Page| item.label() {
-                    control(
-                        class = "settings-nav__item",
-                        class:on = move || page.get() == item,
-                        class:starts-group = item.starts_group(),
-                        tabindex = Focus::Sequential,
-                        a11y:role = Role::Tab,
-                        on:click = move |_| page.set(item)
-                    ) {{item.label()}}
-                }
+            column(class = "settings-nav") {
+                TabBar(
+                    class = "settings-tabs",
+                    tab_class = "settings-nav__item",
+                    label = "Settings sections",
+                    tabs = Page::ALL
+                        .map(|item| {
+                            Tab::new(move || item.label().to_owned(), page, item)
+                                .starting_group(item.starts_group())
+                        })
+                        .to_vec()
+                )
                 spacer()
                 for place in move || Place::ALL.to_vec(), key = |place: &Place| place.label() {
                     column(class = "place-key") {

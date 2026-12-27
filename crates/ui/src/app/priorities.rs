@@ -30,6 +30,8 @@ use super::ViewState;
 use super::channel_display_name;
 use super::format_balance;
 use super::settings_page::Place;
+use super::tabs::Tab;
+use super::tabs::TabBarProps;
 use crate::riffle::IntentSender;
 use crate::riffle::UiState;
 
@@ -213,22 +215,15 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
                 }
             }
             if move || narrow.get() {
-                row(class = "right-tabs", a11y:role = Role::TabList, a11y:label = "Priority list") {
-                    control(
-                        class = "right-tab-btn",
-                        class:on = move || shown.get() == Earning::Streaks,
-                        tabindex = Focus::Sequential,
-                        a11y:role = Role::Tab,
-                        on:click = move |_| shown.set(Earning::Streaks)
-                    ) {"Watch streaks"}
-                    control(
-                        class = "right-tab-btn",
-                        class:on = move || shown.get() == Earning::Points,
-                        tabindex = Focus::Sequential,
-                        a11y:role = Role::Tab,
-                        on:click = move |_| shown.set(Earning::Points)
-                    ) {"Channel points"}
-                }
+                TabBar(
+                    class = "right-tabs",
+                    tab_class = "right-tab-btn",
+                    label = "Priority list",
+                    tabs = vec![
+                        Tab::new(|| "Watch streaks".to_owned(), shown, Earning::Streaks),
+                        Tab::new(|| "Channel points".to_owned(), shown, Earning::Points),
+                    ]
+                )
             }
             row(class = "prio-lists") {
                 if move || !narrow.get() || shown.get() == Earning::Streaks {

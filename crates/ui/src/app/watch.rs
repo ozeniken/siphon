@@ -50,6 +50,8 @@ use super::seek_target;
 use super::settings_page::preset_options;
 use super::sync::SYNC_COLORS;
 use super::sync::sync_color_of;
+use super::tabs::TabPill;
+use super::tabs::TabPillMarkProps;
 use super::tile_gradient;
 use super::unread_since;
 use crate::format::format_count;
@@ -404,6 +406,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let bar_view = view.clone();
     let pick_state = state.clone();
     let pick_view = view.clone();
+    let chat_pill = TabPill::new();
     let pill_state = StoredValue::new_local(state.clone());
     let pill_view = StoredValue::new_local(view.clone());
     let dock_state = state.clone();
@@ -453,13 +456,15 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                     if move || members.get().len() < 2 {
                         text(class = "chat-title") {"Chat"}
                     } else {
-                        row(class = "chat-pills") {
+                        row(class = "chat-pills", a11y:role = Role::TabList, a11y:label = "Chats") {
+                            TabPillMark(pill = chat_pill)
                             for id in move || members.get(), key = |id: &u64| *id {
                                 ChatPill(
                                     id = id,
                                     state = pill_state.get_value(),
                                     view = pill_view.get_value(),
-                                    active = active_chat
+                                    active = active_chat,
+                                    pill = chat_pill
                                 )
                             }
                         }

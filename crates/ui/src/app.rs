@@ -93,6 +93,7 @@ mod recording;
 mod rewards;
 mod settings_page;
 mod sync;
+mod tabs;
 mod watch;
 
 use self::composer::ChatComposerProps;
@@ -109,6 +110,9 @@ use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::sync::SYNC_COLORS;
 use self::sync::SyncGroup;
+use self::tabs::Tab;
+use self::tabs::TabBarProps;
+use self::tabs::TabPill;
 use self::watch::Playback;
 use self::watch::WatchViewProps;
 
@@ -2253,35 +2257,16 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                 }
             }
 
-            row(class = "seg", a11y:role = Role::TabList, a11y:label = "Mode") {
-                control(
-                    class = "seg-btn",
-                    class:on = move || mode.get() == Mode::Home,
-                    tabindex = Focus::Sequential,
-                    a11y:role = Role::Tab,
-                    a11y:label = "Home",
-                    on:pointer_down = no_drag,
-                    on:click = move |_| mode.set(Mode::Home)
-                ) {"Home"}
-                control(
-                    class = "seg-btn",
-                    class:on = move || mode.get() == Mode::Watch,
-                    tabindex = Focus::Sequential,
-                    a11y:role = Role::Tab,
-                    a11y:label = "Watch",
-                    on:pointer_down = no_drag,
-                    on:click = move |_| mode.set(Mode::Watch)
-                ) {"Watch"}
-                control(
-                    class = "seg-btn",
-                    class:on = move || mode.get() == Mode::Settings,
-                    tabindex = Focus::Sequential,
-                    a11y:role = Role::Tab,
-                    a11y:label = "Settings",
-                    on:pointer_down = no_drag,
-                    on:click = move |_| mode.set(Mode::Settings)
-                ) {"Settings"}
-            }
+            TabBar(
+                class = "seg",
+                tab_class = "seg-btn",
+                label = "Mode",
+                tabs = vec![
+                    Tab::new(|| "Home".to_owned(), mode, Mode::Home),
+                    Tab::new(|| "Watch".to_owned(), mode, Mode::Watch),
+                    Tab::new(|| "Settings".to_owned(), mode, Mode::Settings),
+                ]
+            )
 
             row(class = "topbar-right") {
                 row(class = "account-group") {
@@ -2627,26 +2612,20 @@ fn HomeView(state: UiState, view: ViewState) -> impl IntoView {
                     }
 
                     column(class = "desk-right") {
-                        row(class = "right-tabs", a11y:role = Role::TabList, a11y:label = "Right column tabs") {
-                            control(
-                                class = "right-tab-btn",
-                                class:on = move || rail_tab.get() == RailTab::Recordings,
-                                tabindex = Focus::Sequential,
-                                on:click = move |_| rail_tab.set(RailTab::Recordings)
-                            ) {"Recordings"}
-                            control(
-                                class = "right-tab-btn",
-                                class:on = move || rail_tab.get() == RailTab::Drops,
-                                tabindex = Focus::Sequential,
-                                on:click = move |_| rail_tab.set(RailTab::Drops)
-                            ) {{move || drops.with(|drops| drops::tab_label(drops.as_deref()))}}
-                            control(
-                                class = "right-tab-btn",
-                                class:on = move || rail_tab.get() == RailTab::Notifications,
-                                tabindex = Focus::Sequential,
-                                on:click = move |_| rail_tab.set(RailTab::Notifications)
-                            ) {"Notifications"}
-                        }
+                        TabBar(
+                            class = "right-tabs",
+                            tab_class = "right-tab-btn",
+                            label = "Right column tabs",
+                            tabs = vec![
+                                Tab::new(|| "Recordings".to_owned(), rail_tab, RailTab::Recordings),
+                                Tab::new(
+                                    move || drops.with(|drops| drops::tab_label(drops.as_deref())),
+                                    rail_tab,
+                                    RailTab::Drops
+                                ),
+                                Tab::new(|| "Notifications".to_owned(), rail_tab, RailTab::Notifications),
+                            ]
+                        )
                         if move || rail_tab.get() == RailTab::Recordings {
                             RecordingsPanel(state = recordings_state.clone(), view = recordings_view.clone())
                         }
@@ -3383,8 +3362,12 @@ fn ChatPill(
     state: UiState,
     view: ViewState,
     active: Signal<Option<u64>, LocalStorage>,
+    pill: TabPill,
 ) -> impl IntoView {
     let wall = view.wall.clone();
+    let node = NodeRef::new();
+    let on = Signal::derive_local(move || active.get() == Some(id));
+    pill.follow(node, on);
     let channels = state.channels;
     let display_name = name_signal(channels, id);
     let hue = hue_signal(channels, id);
@@ -3401,8 +3384,10 @@ fn ChatPill(
     view! {
         control(
             class = "chat-pill",
-            class:active = move || active.get() == Some(id),
+            class:on = move || on.get(),
+            node_ref = node,
             tabindex = Focus::Sequential,
+            a11y:role = Role::Tab,
             a11y:label = move || format!("Chat {}", display_name.get()),
             on:click = choose
         ) {
