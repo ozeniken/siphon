@@ -3,20 +3,26 @@
 //! The lists are a preview: they live in the window and nothing reads them yet.
 //! The daemon still picks the two credited channels by itself.
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::Config;
 use siphon_shared::riffle::Request;
+use zgui::geom::DevicePx;
+use zgui::geom::Point;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
+use zgui::view::IntervalHandle;
+use zgui::vocab::Key;
+use zgui::vocab::NamedKey;
 use zgui_ui::prelude::*;
 
 use super::ChannelAvatarProps;
-use super::ICON_DOWN;
 use super::ICON_GRIP;
-use super::ICON_UP;
 use super::ListThumbProps;
 use super::ViewState;
 use super::channel_display_name;
@@ -26,6 +32,12 @@ use crate::riffle::UiState;
 /// Row height in `.prio-row`, which a drag divides its travel by.
 const ROW_HEIGHT: f32 = 44.0;
 
+/// How close to the edge of the list a held row starts to scroll it, and how
+/// far each tick scrolls.
+const SCROLL_EDGE: f32 = 36.0;
+const SCROLL_STEP: f32 = 7.0;
+const SCROLL_TICK: Duration = Duration::from_millis(16);
+
 /// What a list ranks channels for.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Earning {
@@ -33,64 +45,76 @@ pub(super) enum Earning {
     Points,
 }
 
-/// Where a channel stands in one list.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Zone {
-    /// At this position, counted from zero.
-    Ranked(usize),
-    Any,
-    Never,
-}
-
-/// One list. A channel in neither part is one of "any of these", so a newly
-/// followed channel needs no entry.
+/// One list: the order the user made, or nothing until they move a channel.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
-pub(super) struct Order {
-    ranked: Vec<u64>,
-    never: Vec<u64>,
-}
+pub(super) struct Order(Vec<u64>);
 
 impl Order {
-    pub(super) fn zone(&self, id: u64) -> Zone {
-        match self.ranked.iter().position(|&ranked| ranked == id) {
-            Some(at) => Zone::Ranked(at),
-            None if self.never.contains(&id) => Zone::Never,
-            None => Zone::Any,
-        }
+    /// Every followed channel in order. One this list has not seen yet comes
+    /// last, in the order the channels were added.
+    fn all(&self, followed: &[u64]) -> Vec<u64> {
+        let known = self.0.iter().filter(|id| followed.contains(id));
+        let new = followed.iter().filter(|id| !self.0.contains(id));
+        known.chain(new).copied().collect()
     }
 
-    /// Puts a channel at a position of the ranking, or at its end.
-    fn rank(&mut self, id: u64, at: usize) {
-        self.allow(id);
-        self.ranked.insert(at.min(self.ranked.len()), id);
-    }
-
-    fn allow(&mut self, id: u64) {
-        self.ranked.retain(|&ranked| ranked != id);
-        self.never.retain(|&never| never != id);
-    }
-
-    fn never(&mut self, id: u64) {
-        self.allow(id);
-        self.never.push(id);
+    /// Moves one channel to a position of the whole list.
+    fn put(&mut self, followed: &[u64], id: u64, at: usize) {
+        let mut all = self.all(followed);
+        all.retain(|&other| other != id);
+        all.insert(at.min(all.len()), id);
+        self.0 = all;
     }
 }
 
-/// A row on its way to another position.
+/// The followed channels, in the order they were added.
+fn followed(config: &Config) -> Vec<u64> {
+    config.channels.iter().map(|channel| channel.id).collect()
+}
+
+/// A row being dragged. Lengths are in CSS pixels.
 #[derive(Clone, Copy)]
 struct Drag {
+    id: u64,
     from: usize,
-    to: usize,
-    /// Where the pointer took hold.
+    /// Where the pointer took hold, and where it is.
     start: f32,
+    pointer: f32,
+    /// The list's scroll offset when the pointer took hold, and now.
+    scroll_start: f32,
+    scroll: f32,
 }
 
-/// The position a drag points at after moving `travel` pixels.
-fn drop_position(from: usize, travel: f32, count: usize) -> usize {
-    #[allow(clippy::cast_possible_truncation)]
-    let rows = (travel / ROW_HEIGHT).round() as isize;
-    from.saturating_add_signed(rows)
-        .min(count.saturating_sub(1))
+impl Drag {
+    /// How far the row is from its own place, kept inside the list.
+    fn travel(&self, count: usize) -> f32 {
+        #[allow(clippy::cast_precision_loss)]
+        let rows = |rows: usize| rows as f32 * ROW_HEIGHT;
+        let below = count.saturating_sub(self.from + 1);
+        (self.pointer - self.start + self.scroll - self.scroll_start)
+            .clamp(-rows(self.from), rows(below))
+    }
+
+    /// The position the row would take if it were let go now.
+    fn to(&self, count: usize) -> usize {
+        #[allow(clippy::cast_possible_truncation)]
+        let rows = (self.travel(count) / ROW_HEIGHT).round() as isize;
+        self.from.saturating_add_signed(rows)
+    }
+
+    /// How far the row at `at` moves to show the order this drag would make.
+    fn shift(&self, at: usize, count: usize) -> f32 {
+        let to = self.to(count);
+        if at == self.from {
+            self.travel(count)
+        } else if (self.from..=to).contains(&at) {
+            -ROW_HEIGHT
+        } else if (to..self.from).contains(&at) {
+            ROW_HEIGHT
+        } else {
+            0.0
+        }
+    }
 }
 
 /// The page's state, which lasts as long as the window.
@@ -115,33 +139,6 @@ impl Priorities {
 }
 
 type Row = RwSignal<ChannelView, LocalStorage>;
-
-/// The channels of the "any of these" part, in the order they would be tried.
-fn unranked(channels: &[Row], order: &Order, earning: Earning) -> Vec<Row> {
-    let mut rows = channels
-        .iter()
-        .filter(|row| order.zone(row.with(|channel| channel.id)) == Zone::Any)
-        .copied()
-        .collect::<Vec<_>>();
-    rows.sort_by_key(|row| {
-        row.with(|channel| match earning {
-            Earning::Streaks => std::cmp::Reverse(streak(channel)),
-            Earning::Points => std::cmp::Reverse(u32::from(channel.live)),
-        })
-    });
-    rows
-}
-
-fn listed(channels: &[Row], ids: &[u64]) -> Vec<Row> {
-    ids.iter()
-        .filter_map(|&id| {
-            channels
-                .iter()
-                .find(|row| row.with_untracked(|channel| channel.id == id))
-                .copied()
-        })
-        .collect()
-}
 
 fn streak(channel: &ChannelView) -> u32 {
     channel
@@ -245,39 +242,20 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
 }
 
 #[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
+#[allow(clippy::needless_pass_by_value)]
 fn PriorityList(state: UiState, priorities: Priorities, earning: Earning) -> impl IntoView {
-    let channels = state.channels;
-    let (order, title, sub, any) = match earning {
+    let (order, title, sub) = match earning {
         Earning::Streaks => (
             priorities.streaks,
             "Watch streaks",
             "These go first. A streak needs a few minutes per stream.",
-            "Then any of these, longest streak first",
         ),
         Earning::Points => (
             priorities.points,
             "Channel points",
             "These fill the places that streaks leave free.",
-            "Then any of these that are live",
         ),
     };
-    let drag = RwSignal::new_local(None::<Drag>);
-    let ranked_empty = Signal::derive_local(move || order.with(|order| order.ranked.is_empty()));
-    let any_empty = Signal::derive_local(move || {
-        channels
-            .get()
-            .iter()
-            .all(|row| order.with(|order| order.zone(row.with(|c| c.id)) != Zone::Any))
-    });
-    let never_empty = Signal::derive_local(move || order.with(|order| order.never.is_empty()));
-    let ranked_state = state.clone();
-    let any_state = state.clone();
-    let never_state = state.clone();
 
     view! {
         column(class = "panel prio-list") {
@@ -285,62 +263,108 @@ fn PriorityList(state: UiState, priorities: Priorities, earning: Earning) -> imp
                 text(class = "panel-title") {{title}}
                 text(class = "s-sub") {{sub}}
             }
-            ScrollArea(class = "scrollable") {
-                column(class = "list") {
-                    if move || earning == Earning::Points {
-                        row(class = "prio-watched") {
-                            text(class = "s-label") {"Channels I am watching go first"}
-                            Switch(size = SwitchSize::Sm, checked = priorities.watched_first)
-                        }
-                    }
-                    text(class = "prio-zone") {"In this order"}
-                    if move || ranked_empty.get() {
-                        text(class = "prio-empty") {"No channel ranked. Press Rank on one below."}
-                    }
-                    for channel in move || order.with(|order| listed(&channels.get(), &order.ranked)),
-                        key = |channel: &Row| channel.with_untracked(|c| c.id)
-                    {
-                        PriorityRow(
-                            state = ranked_state.clone(),
-                            order = order,
-                            drag = drag,
-                            earning = earning,
-                            channel = channel
-                        )
-                    }
-                    text(class = "prio-zone") {{any}}
-                    if move || any_empty.get() {
-                        text(class = "prio-empty") {"None"}
-                    }
-                    for channel in move || order.with(|order| unranked(&channels.get(), order, earning)),
-                        key = |channel: &Row| channel.with_untracked(|c| c.id)
-                    {
-                        PriorityRow(
-                            state = any_state.clone(),
-                            order = order,
-                            drag = drag,
-                            earning = earning,
-                            channel = channel
-                        )
-                    }
-                    if move || !never_empty.get() {
-                        text(class = "prio-zone") {"Never"}
-                    }
-                    for channel in move || order.with(|order| listed(&channels.get(), &order.never)),
-                        key = |channel: &Row| channel.with_untracked(|c| c.id)
-                    {
-                        PriorityRow(
-                            state = never_state.clone(),
-                            order = order,
-                            drag = drag,
-                            earning = earning,
-                            channel = channel
-                        )
-                    }
+            if move || earning == Earning::Points {
+                row(class = "prio-watched") {
+                    text(class = "s-label") {"Channels I am watching go first"}
+                    Switch(size = SwitchSize::Sm, checked = priorities.watched_first)
                 }
+            }
+            ScrollArea(class = "scrollable") {
+                PriorityRows(state = state, order = order, earning = earning)
                 ListThumb()
             }
         }
+    }
+}
+
+/// The rows of one list, inside its scroll area.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn PriorityRows(
+    state: UiState,
+    order: RwSignal<Order, LocalStorage>,
+    earning: Earning,
+) -> impl IntoView {
+    let channels = state.channels;
+    let config = state.config;
+    let drag = RwSignal::new_local(None::<Drag>);
+    let ids = Signal::derive_local(move || {
+        let followed = config.with(followed);
+        order.with(|order| order.all(&followed))
+    });
+    let rows = Signal::derive_local(move || {
+        let channels = channels.get();
+        ids.get()
+            .iter()
+            .filter_map(|&id| {
+                channels
+                    .iter()
+                    .find(|row| row.with_untracked(|channel| channel.id == id))
+                    .copied()
+            })
+            .collect::<Vec<_>>()
+    });
+    // Scrolls the list while a row is held near its edge.
+    let scroller = Rc::new(RefCell::new(None::<IntervalHandle>));
+    let empty = Signal::derive_local(move || rows.get().is_empty());
+
+    view! {
+        column(class = "list prio-rows", class:dragging = move || drag.get().is_some()) {
+            if move || empty.get() {
+                text(class = "empty-row") {"No channels yet. Add one under Home."}
+            }
+            for channel in move || rows.get(), key = |channel: &Row| channel.with_untracked(|c| c.id) {
+                PriorityRow(
+                    state = state.clone(),
+                    order = order,
+                    ids = ids,
+                    drag = drag,
+                    scroller = Rc::clone(&scroller),
+                    earning = earning,
+                    channel = channel
+                )
+            }
+        }
+    }
+}
+
+/// The scroll offset of the area this runs in, in CSS pixels.
+fn scroll_offset(area: Option<ScrollAreaContext>) -> f32 {
+    area.map_or(0.0, |area| {
+        area.position().offset.y.0 / area.viewport().scale().max(1.0)
+    })
+}
+
+/// One tick of a held row: scrolls when it is near an edge, and keeps the row
+/// under the pointer whatever scrolled the list.
+fn follow_scroll(area: Option<ScrollAreaContext>, drag: RwSignal<Option<Drag>, LocalStorage>) {
+    let (Some(area), Some(held)) = (area, drag.get_untracked()) else {
+        return;
+    };
+    let scale = area.viewport().scale().max(1.0);
+    let offset = scroll_offset(Some(area));
+    if let Some(bounds) = area.viewport().window_bounds() {
+        let top = bounds.origin.y.0 / scale;
+        let bottom = top + bounds.size.height.0 / scale;
+        let step = if held.pointer < top + SCROLL_EDGE {
+            -SCROLL_STEP
+        } else if held.pointer > bottom - SCROLL_EDGE {
+            SCROLL_STEP
+        } else {
+            0.0
+        };
+        if step != 0.0 {
+            area.viewport().scroll_to(
+                ScrollTarget::By(Point::new(DevicePx(0.0), DevicePx(step * scale))),
+                ScrollBehavior::Instant,
+            );
+        }
+    }
+    if (offset - held.scroll).abs() > f32::EPSILON {
+        drag.set(Some(Drag {
+            scroll: offset,
+            ..held
+        }));
     }
 }
 
@@ -349,19 +373,21 @@ fn PriorityList(state: UiState, priorities: Priorities, earning: Earning) -> imp
 fn PriorityRow(
     state: UiState,
     order: RwSignal<Order, LocalStorage>,
+    ids: Signal<Vec<u64>, LocalStorage>,
     drag: RwSignal<Option<Drag>, LocalStorage>,
+    scroller: Rc<RefCell<Option<IntervalHandle>>>,
     earning: Earning,
     channel: Row,
 ) -> impl IntoView {
+    let area = ScrollAreaContext::current();
+    let timers = Timers::current();
     let id = channel.with_untracked(|c| c.id);
+    let config = state.config;
     let name = Signal::derive_local(move || channel.with(channel_display_name));
     let live = Signal::derive_local(move || channel.with(|c| c.live));
-    let zone = Signal::derive_local(move || order.with(|order| order.zone(id)));
-    let position = Signal::derive_local(move || match zone.get() {
-        Zone::Ranked(at) => Some(at),
-        Zone::Any | Zone::Never => None,
-    });
-    let count = Signal::derive_local(move || order.with(|order| order.ranked.len()));
+    let position =
+        Signal::derive_local(move || ids.with(|ids| ids.iter().position(|&other| other == id)));
+    let count = Signal::derive_local(move || ids.with(Vec::len));
     let sub = Signal::derive_local(move || {
         channel.with(|channel| match earning {
             Earning::Streaks => match streak(channel) {
@@ -376,73 +402,93 @@ fn PriorityRow(
                 }),
         })
     });
-    let first = Signal::derive_local(move || position.get() == Some(0));
-    let last = Signal::derive_local(move || position.get().is_some_and(|at| at + 1 == count.get()));
-    let dragged = Signal::derive_local(move || {
-        drag.get()
-            .is_some_and(|drag| Some(drag.from) == position.get())
+    let held = Signal::derive_local(move || drag.get().is_some_and(|drag| drag.id == id));
+    let shift = Signal::derive_local(move || {
+        let held = drag.get()?;
+        let shift = held.shift(position.get()?, count.get());
+        (shift != 0.0).then(|| format!("translateY({shift:.1}px)"))
     });
-    let drop_above = Signal::derive_local(move || {
-        drag.get()
-            .is_some_and(|drag| drag.to < drag.from && Some(drag.to) == position.get())
+    // The number the row would have if the drag ended now.
+    let number = Signal::derive_local(move || {
+        let at = position.get().unwrap_or_default();
+        let count = count.get();
+        let at = drag.get().map_or(at, |held| match held.shift(at, count) {
+            _ if at == held.from => held.to(count),
+            shift if shift < 0.0 => at.saturating_sub(1),
+            shift if shift > 0.0 => at + 1,
+            _ => at,
+        });
+        (at + 1).to_string()
     });
-    let drop_below = Signal::derive_local(move || {
-        drag.get()
-            .is_some_and(|drag| drag.to > drag.from && Some(drag.to) == position.get())
-    });
-    let step = move |up: bool| {
-        if let Zone::Ranked(at) = zone.get_untracked() {
-            let to = if up { at.saturating_sub(1) } else { at + 1 };
-            order.update(|order| order.rank(id, to));
+    let put = move |at: usize| {
+        let followed = config.with_untracked(followed);
+        order.update(|order| order.put(&followed, id, at));
+    };
+    let let_go = {
+        let scroller = Rc::clone(&scroller);
+        move || {
+            scroller.borrow_mut().take();
+            drag.set(None);
         }
     };
+    let cancel = let_go.clone();
 
     view! {
-        row(
+        control(
             class = "prio-row",
-            class:dragged = move || dragged.get(),
-            class:drop-above = move || drop_above.get(),
-            class:drop-below = move || drop_below.get()
-        ) {
-            if move || position.get().is_some() {
-                control(
-                    class = "prio-grip",
-                    a11y:label = move || format!("Drag {}", name.get()),
-                    on:pointer_down = move |ev| {
-                        if let Zone::Ranked(from) = zone.get_untracked() {
-                            ev.capture_pointer();
-                            drag.set(Some(Drag { from, to: from, start: ev.position.y.0 }));
-                        }
-                    },
-                    on:pointer_move = move |ev| {
-                        if let Some(held) = drag.get_untracked() {
-                            let travel = ev.position.y.0 - held.start;
-                            let to = drop_position(held.from, travel, count.get_untracked());
-                            if to != held.to {
-                                drag.set(Some(Drag { to, ..held }));
-                            }
-                        }
-                    },
-                    on:pointer_up = move |ev| {
-                        ev.release_pointer();
-                        if let Some(held) = drag.get_untracked() {
-                            drag.set(None);
-                            if held.to != held.from {
-                                order.update(|order| order.rank(id, held.to));
-                            }
-                        }
-                    },
-                    on:pointer_cancel = move |ev| {
-                        ev.release_pointer();
-                        drag.set(None);
+            class:held = move || held.get(),
+            style:transform = move || shift.get(),
+            tabindex = Focus::Sequential,
+            a11y:label = move || format!("{}, number {}", name.get(), number.get()),
+            on:key_down = move |ev| {
+                let Some(at) = position.get_untracked() else { return };
+                match ev.key {
+                    Key::Named(NamedKey::ArrowUp) => put(at.saturating_sub(1)),
+                    Key::Named(NamedKey::ArrowDown) => put(at + 1),
+                    _ => return,
+                }
+                ev.prevent_default();
+            },
+            on:pointer_down = move |ev| {
+                let Some(from) = position.get_untracked() else { return };
+                ev.capture_pointer();
+                let pointer = ev.position.y.0;
+                let scroll = scroll_offset(area);
+                drag.set(Some(Drag {
+                    id,
+                    from,
+                    start: pointer,
+                    pointer,
+                    scroll_start: scroll,
+                    scroll,
+                }));
+                *scroller.borrow_mut() = timers
+                    .as_ref()
+                    .map(|timers| timers.set_interval(SCROLL_TICK, move || follow_scroll(area, drag)));
+            },
+            on:pointer_move = move |ev| {
+                if let Some(held) = drag.get_untracked() {
+                    drag.set(Some(Drag { pointer: ev.position.y.0, ..held }));
+                }
+            },
+            on:pointer_up = move |ev| {
+                ev.release_pointer();
+                let ended = drag.get_untracked();
+                let_go();
+                if let Some(held) = ended {
+                    let to = held.to(count.get_untracked());
+                    if to != held.from {
+                        put(to);
                     }
-                ) {
-                    vector(class = "icon", prop:svg = ICON_GRIP)
                 }
-                text(class = "prio-rank") {
-                    {move || position.get().map_or_else(String::new, |at| (at + 1).to_string())}
-                }
+            },
+            on:pointer_cancel = move |ev| {
+                ev.release_pointer();
+                cancel();
             }
+        ) {
+            vector(class = "icon prio-grip", prop:svg = ICON_GRIP)
+            text(class = "prio-rank") {{move || number.get()}}
             ChannelAvatar(state = state, channel = channel)
             column(class = "ch-main") {
                 row(class = "ch-name-line") {
@@ -457,56 +503,22 @@ fn PriorityRow(
                     text(class = "ch-meta") {{move || sub.get()}}
                 }
             }
-            if move || position.get().is_some() {
-                control(
-                    class = "icon-btn",
-                    class:disabled = move || first.get(),
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Move {} up", name.get()),
-                    on:click = move |_| step(true)
-                ) {
-                    vector(class = "icon", prop:svg = ICON_UP)
-                }
-                control(
-                    class = "icon-btn",
-                    class:disabled = move || last.get(),
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Move {} down", name.get()),
-                    on:click = move |_| step(false)
-                ) {
-                    vector(class = "icon", prop:svg = ICON_DOWN)
-                }
-                control(
-                    class = "btn btn-small",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Unrank {}", name.get()),
-                    on:click = move |_| order.update(|order| order.allow(id))
-                ) {"Unrank"}
-            }
-            if move || zone.get() == Zone::Any {
-                control(
-                    class = "btn btn-small",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Rank {}", name.get()),
-                    on:click = move |_| order.update(|order| order.rank(id, usize::MAX))
-                ) {"Rank"}
-                control(
-                    class = "btn btn-small",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Never use {}", name.get()),
-                    on:click = move |_| order.update(|order| order.never(id))
-                ) {"Never"}
-            }
-            if move || zone.get() == Zone::Never {
-                control(
-                    class = "btn btn-small",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Allow {}", name.get()),
-                    on:click = move |_| order.update(|order| order.allow(id))
-                ) {"Allow"}
-            }
         }
     }
+}
+
+/// Where a channel stands in one list, counted from one.
+pub(super) fn standing(
+    order: RwSignal<Order, LocalStorage>,
+    config: RwSignal<Config, LocalStorage>,
+    id: u64,
+) -> Option<usize> {
+    let followed = config.with(followed);
+    order
+        .with(|order| order.all(&followed))
+        .iter()
+        .position(|&other| other == id)
+        .map(|at| at + 1)
 }
 
 #[cfg(test)]
@@ -514,29 +526,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_channel_stands_in_one_place_only() {
+    fn channels_stand_in_add_order_until_they_are_moved() {
         let mut order = Order::default();
-        assert_eq!(order.zone(1), Zone::Any);
-        order.rank(1, usize::MAX);
-        order.rank(2, usize::MAX);
-        order.rank(3, 0);
-        assert_eq!(order.ranked, [3, 1, 2]);
-        order.rank(3, 2);
-        assert_eq!(order.ranked, [1, 2, 3]);
-        order.never(2);
-        assert_eq!(order.ranked, [1, 3]);
-        assert_eq!(order.zone(2), Zone::Never);
-        order.rank(2, 1);
-        assert_eq!(order.zone(2), Zone::Ranked(1));
-        order.allow(2);
-        assert_eq!(order.zone(2), Zone::Any);
+        assert_eq!(order.all(&[1, 2, 3]), [1, 2, 3]);
+        order.put(&[1, 2, 3], 3, 0);
+        assert_eq!(order.all(&[1, 2, 3]), [3, 1, 2]);
+        assert_eq!(order.all(&[1, 2, 3, 4]), [3, 1, 2, 4], "a new one is last");
+        assert_eq!(order.all(&[2, 3]), [3, 2], "a removed one leaves");
+        order.put(&[1, 2, 3], 3, 9);
+        assert_eq!(order.all(&[1, 2, 3]), [1, 2, 3]);
+    }
+
+    fn drag(from: usize, travel: f32) -> Drag {
+        Drag {
+            id: 1,
+            from,
+            start: 100.0,
+            pointer: 100.0 + travel,
+            scroll_start: 0.0,
+            scroll: 0.0,
+        }
     }
 
     #[test]
-    fn a_drag_stays_inside_the_ranking() {
-        assert_eq!(drop_position(1, 10.0, 4), 1);
-        assert_eq!(drop_position(1, ROW_HEIGHT * 1.6, 4), 3);
-        assert_eq!(drop_position(1, -900.0, 4), 0);
-        assert_eq!(drop_position(1, 900.0, 4), 3);
+    fn a_drag_stays_inside_the_list() {
+        assert_eq!(drag(1, 10.0).to(4), 1);
+        assert_eq!(drag(1, ROW_HEIGHT * 1.6).to(4), 3);
+        assert_eq!(drag(1, -900.0).to(4), 0);
+        assert_eq!(drag(1, 900.0).to(4), 3);
+        let scrolled = Drag {
+            scroll: ROW_HEIGHT,
+            ..drag(1, ROW_HEIGHT)
+        };
+        assert_eq!(scrolled.to(4), 3, "scrolling moves the row too");
+    }
+
+    #[test]
+    fn rows_make_room_for_the_held_one() {
+        let shifts = |drag: Drag| {
+            (0..4)
+                .map(|at| (drag.shift(at, 4) / ROW_HEIGHT).round())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(shifts(drag(0, ROW_HEIGHT * 2.0)), [2.0, -1.0, -1.0, 0.0]);
+        assert_eq!(shifts(drag(3, -ROW_HEIGHT * 2.0)), [0.0, 1.0, 1.0, -2.0]);
     }
 }

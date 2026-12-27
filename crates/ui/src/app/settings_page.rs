@@ -28,10 +28,9 @@ use super::click;
 use super::enter;
 use super::matches_filter;
 use super::on_enter;
-use super::priorities::Order;
 use super::priorities::Priorities;
 use super::priorities::PrioritiesPageProps;
-use super::priorities::Zone;
+use super::priorities::standing;
 use super::send;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
@@ -230,7 +229,7 @@ fn ChannelsPage(state: UiState, view: ViewState) -> impl IntoView {
                 }
             }
             if move || shown.get().is_none() {
-                text(class = "empty-row") {"No channels yet. Add one under Manage."}
+                text(class = "empty-row") {"No channels yet. Add one under Home."}
             }
             for channel in move || shown.get().into_iter().collect::<Vec<_>>(),
                 key = |channel: &RwSignal<ChannelView, LocalStorage>| channel.with_untracked(|c| c.id)
@@ -278,15 +277,6 @@ fn ChannelPick(
     }
 }
 
-/// Where a channel stands in one priority list, in words.
-fn standing(order: RwSignal<Order, LocalStorage>, id: u64) -> String {
-    match order.with(|order| order.zone(id)) {
-        Zone::Ranked(at) => format!("Number {}", at + 1),
-        Zone::Any => "Not ranked".to_owned(),
-        Zone::Never => "Never".to_owned(),
-    }
-}
-
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::too_many_lines)]
 fn ChannelSettings(
@@ -295,6 +285,7 @@ fn ChannelSettings(
     channel: RwSignal<ChannelView, LocalStorage>,
 ) -> impl IntoView {
     let id = channel.with_untracked(|c| c.id);
+    let config = state.config;
     let settings = state.settings;
     let page = view.settings.page;
     let priorities = view.settings.priorities;
@@ -357,10 +348,10 @@ fn ChannelSettings(
                     row(class = "setting-row last") {
                         column(class = "s-label") {
                             text(class = "s-label__name") {
-                                {move || format!("Watch streaks: {}", standing(priorities.streaks, id))}
+                                {move || format!("Watch streaks: number {}", standing(priorities.streaks, config, id).unwrap_or_default())}
                             }
                             text(class = "s-label__name") {
-                                {move || format!("Channel points: {}", standing(priorities.points, id))}
+                                {move || format!("Channel points: number {}", standing(priorities.points, config, id).unwrap_or_default())}
                             }
                         }
                         control(
@@ -372,18 +363,17 @@ fn ChannelSettings(
                     text(class = "settings-subhead") {"Recording"}
                     SettingSwitch(name = "Record when live", sub = "", checked = record, last = false)
                     PlannedRow(name = "Quality", value = "Default: Source", last = false)
-                    PlannedRow(name = "Start from", value = "Default: Beginning of stream", last = false)
-                    PlannedRow(name = "Vertical copy", value = "Default: Off", last = false)
+                    PlannedSwitch(name = "Vertical copy", on = false, last = false)
                     PlannedRow(name = "Keep", value = "Default: Forever", last = false)
                     PlannedRow(name = "Folder", value = "Default: recording directory", last = true)
                     text(class = "settings-subhead") {"Notifications"}
                     SettingSwitch(name = "Goes live", sub = "", checked = notify_live, last = false)
                     SettingSwitch(name = "Title or game changes", sub = "", checked = notify_titles, last = false)
-                    PlannedRow(name = "Sound", value = "Default: On", last = true)
+                    PlannedSwitch(name = "Sound", on = true, last = true)
                     text(class = "settings-subhead") {"Points"}
-                    PlannedRow(name = "Claim bonus chests", value = "Default: On", last = true)
+                    PlannedSwitch(name = "Claim bonus chests", on = true, last = true)
                     text(class = "settings-subhead") {"Video"}
-                    PlannedRow(name = "Preset", value = "Default: Default", last = false)
+                    PlannedRow(name = "Preset", value = "Same as everywhere", last = false)
                     PlannedRow(name = "Watch quality", value = "Default: Auto", last = true)
                 }
                 ListThumb()
@@ -504,7 +494,6 @@ fn RecordingSettings(state: UiState, view: ViewState) -> impl IntoView {
             }
         }
         PlannedRow(name = "Quality for Record when live", value = "Source", last = false)
-        PlannedRow(name = "Start from", value = "Beginning of stream", last = false)
         PlannedRow(name = "Keep", value = "Forever", last = false)
         PlannedRow(name = "Stop when free space is below", value = "50 GB", last = true)
     }
@@ -814,6 +803,18 @@ fn PlannedRow(name: &'static str, value: &'static str, last: bool) -> impl IntoV
             text(class = "s-label") {{name}}
             text(class = "planned__value") {{value}}
             text(class = "tag tag-planned") {"Planned"}
+        }
+    }
+}
+
+/// An on/off setting that is not built yet.
+#[component]
+fn PlannedSwitch(name: &'static str, on: bool, last: bool) -> impl IntoView {
+    view! {
+        row(class = "setting-row planned", class:last = last) {
+            text(class = "s-label") {{name}}
+            text(class = "tag tag-planned") {"Planned"}
+            Switch(checked = Binding::controlled(Signal::derive_local(move || on), |_| {}), disabled = true, a11y:label = name)
         }
     }
 }

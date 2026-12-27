@@ -1,7 +1,7 @@
 # UI design direction
 
 Status: the `16-manage-b2` design is ported to the ZGUI window
-(`crates/ui/src/app.rs`, `crates/ui/src/css.rs`). Manage is the notifier desk;
+(`crates/ui/src/app.rs`, `crates/ui/src/css.rs`). Home is the notifier desk;
 Watch is the viewing stage. The video decoder/player, Twitch chat and channel
 points are not wired yet, so Watch is a shell over live channels with honest
 empty states for those three. The follow-ups requested after the port
@@ -48,7 +48,7 @@ plain tool labels, no explanatory narration.
   `wdth` 85. Primary Emoji faces are prepended to the fallback stack at runtime
   (see `emoji_family`).
 - **Chillax** variable (`BrandFont`, ITF Free Font License 2.0) for the brand
-  wordmark, Manage/Watch/Settings segmented control, right-rail tabs and channel names.
+  wordmark, Home/Watch/Settings segmented control, right-rail tabs and channel names.
   `crates/ui/build.rs` downloads it into `OUT_DIR`; `SIPHON_CHILLAX_TTF`
   overrides; it is never committed.
 
@@ -57,7 +57,7 @@ plain tool labels, no explanatory narration.
 - 44px, paper background, one hairline bottom border. Left: logo (embedded
   `icons/icon.png` through `ImageBytes`), "Siphon" wordmark, divider, daemon
   status (pulsing green dot when connected, amber while connecting, pipeline
-  and recording counts — hidden below 900px). Center: Manage / Watch /
+  and recording counts — hidden below 900px). Center: Home / Watch /
   Settings segmented pill in a grey-4 track with the active segment paper-on-ink. Right: account
   login/avatar from `config.account` (dim grey avatar when signed out), then
   46px minimize / maximize-restore / close caption buttons. The logo/window
@@ -65,7 +65,7 @@ plain tool labels, no explanatory narration.
 - Below the bar: the dismissible error strip (`Update::Error`) and update
   banner (`UpdateView`) when present; both run in either mode.
 
-## Manage
+## Home
 
 - Two bounded columns inside a 1440px max-width wrap: channels panel grows,
   right rail is fixed 352px; both scroll internally, never the page. At
@@ -91,9 +91,13 @@ plain tool labels, no explanatory narration.
   - pin control on hover/focus (amber when pinned, adds a `Pinned` tag) plus a
     right-click ContextMenu accelerator for Pin/Settings/Remove.
 - Right rail pills: **Recordings**, **Notifications**.
-  - Recordings: live `PipelineView` rows (channel avatar/edge, title, variant
-    or quality, position, bytes, status Recording now / Complete /
-    Failed, Stop), empty row, and the pinned ad hoc form at the bottom:
+  - Recordings: live `PipelineView` rows (channel avatar/edge, name, title,
+    status Recording / Complete / Failed, Stop). Under it a timeline as wide as
+    the row, from the start of the broadcast to where it is now, with what is
+    on disk (`DiskView::saved`) filled in and the gaps left dark, then where
+    the recording and the stream are, how much is saved, size, quality, and
+    how much is missing or behind (`crates/ui/src/app/recording.rs`). Then the
+    empty row, and the pinned ad hoc form at the bottom:
     `Record once` login, free-text quality (Twitch variant id, optional; left
     empty for the default), `Portrait also` bound to `SetRecordDualFormat`, and
     Record. The form shows the daemon's config directory requirement error
@@ -105,7 +109,7 @@ plain tool labels, no explanatory narration.
 
 ## Settings
 
-- A third page beside Manage and Watch (`crates/ui/src/app/settings_page.rs`):
+- A third page beside Home and Watch (`crates/ui/src/app/settings_page.rs`):
   a 150px list of sections on the left, one section on the right. Sections:
   Priorities, Channels, then Recording, Notifications, Video, Chat, then
   Connections (Twitch account and remote daemon pairing).
@@ -114,10 +118,10 @@ plain tool labels, no explanatory narration.
   not. When one is built, the row becomes a normal one in the same place.
 - **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that hold
   the two credited places and the `Earn points and streaks` switch, then two
-  ranked lists, Watch streaks and Channel points. Each list has three parts:
-  "In this order", "Then any of these" and "Never". A channel nobody placed is
-  in the middle part, so a new channel needs no entry. Ranked rows move by
-  dragging the grip or with the arrows. Below 1020px one list shows at a time.
+  lists, Watch streaks and Channel points. Each holds every channel, in the
+  order they were added until rows are dragged. A new channel goes last. The
+  whole row drags, and the Up and Down keys move a focused one. Below 1020px
+  one list shows at a time.
   - The lists are a **preview**. They live in the window, are not saved, and
     the daemon does not read them; the page says so. The daemon's own rule is
     in `points-and-drops.md`.

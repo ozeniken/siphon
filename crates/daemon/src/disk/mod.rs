@@ -817,6 +817,7 @@ impl Disk {
                 .await
                 .into();
         }
+        self.note_resumed(snapshot.as_ref());
         if let Some(snapshot) = snapshot {
             self.next_run = self.next_run.max(snapshot.next_run);
             self.live.origin = snapshot.live_origin;
@@ -838,6 +839,25 @@ impl Disk {
             "disk: recording started"
         );
         Ok(())
+    }
+
+    /// Counts what an earlier process already recorded.
+    fn note_resumed(&self, snapshot: Option<&Snapshot>) {
+        let metrics = &self.options.metrics;
+        let mut saved = metrics.saved.borrow_mut();
+        let mut bytes = 0;
+        if let Some(snapshot) = snapshot {
+            bytes += snapshot.media_bytes;
+            for &(start, end) in &snapshot.covered {
+                saved.add(start, end);
+            }
+        }
+        for record in self.closed_runs.iter().flat_map(|run| &run.records) {
+            let start = u64::from(record.value.elapsed_ms);
+            saved.add(start, start + record_duration(&record.value));
+            bytes += u64::from(record.value.byte_length);
+        }
+        metrics.bytes.set(metrics.bytes.get() + bytes);
     }
 
     /// Take the DVR file as the canonical from now on. Without a live source the
@@ -1318,9 +1338,7 @@ impl Disk {
             canonical.segs.sync_data().await?;
             canonical.write_record(&Record::Segment(record)).await?;
             canonical.segs_end = in_flight.dst_offset + in_flight.written;
-            self.options
-                .metrics
-                .note_written(meta.start_ms.get(), in_flight.written);
+            self.options.metrics.note_written(&meta, in_flight.written);
             debug!(
                 sequence = meta.sequence,
                 bytes = in_flight.written,
@@ -1662,6 +1680,15 @@ impl Disk {
                 "disk: DVR/live alignment mismatch around run {}; leaving a zero-filled hole",
                 run.number
             ));
+            // The hole's media is in no file now.
+            for record in run.records.iter().map(|meta| &meta.value) {
+                let at = record_time(record, clock, self.live.origin);
+                if (parked.hole_start..hole_end).contains(&at) {
+                    let start = u64::from(record.elapsed_ms);
+                    let end = start + record_duration(record);
+                    self.options.metrics.saved.borrow_mut().remove(start, end);
+                }
+            }
             self.abandon_run(run, parked.hole_start, hole_end).await?;
             self.advance_past(timeline, hole_end, clock);
             return Ok(());

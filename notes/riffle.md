@@ -1194,7 +1194,7 @@ renderers genuinely differ.
 
 ## UI and video context
 
-The window has two modes selected from the top bar: **Manage** is a two-column
+The window has two modes selected from the top bar: **Home** is a two-column
 desk — the channels panel (per-row status ball, notify/record switches, Watch,
 pin/remove) with a tabbed right rail (**Recordings** with live `PipelineView`
 rows and the one-off `RecordOnce` form, **Notifications** with the client

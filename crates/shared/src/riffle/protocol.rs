@@ -13,7 +13,7 @@ use serde::Serialize;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 24; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 25; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -632,6 +632,18 @@ pub struct DiskView {
     pub bytes: u64,
     pub position_ms: u64,
     pub last_error: Option<String>,
+    /// The parts of the broadcast that are on disk, in order and apart. What
+    /// lies between two of them is missing, at least so far: the archive
+    /// playlist can still fill it.
+    pub saved: Vec<SavedSpan>,
+}
+
+/// One unbroken stretch of a recorded broadcast, in milliseconds since the
+/// broadcast began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 /// Why a stream event was published.

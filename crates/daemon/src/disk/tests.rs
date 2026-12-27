@@ -622,6 +622,14 @@ fn run_files(dir: &Path) -> usize {
         .count()
 }
 
+fn saved(metrics: &DiskMetrics) -> Vec<(u64, u64)> {
+    siphon_shared::riffle::DiskView::from(metrics)
+        .saved
+        .iter()
+        .map(|span| (span.start_ms, span.end_ms))
+        .collect()
+}
+
 /// Joined 12 s in, recorded until 42 s: the DVR supplies the start and the whole
 /// chunks at both edges, the run the middle.
 const COMPLETE: &str = "c0 c1 l10 l11 l12 l13 l14 l15 l16 l17 l18 l19 c4";
@@ -654,6 +662,7 @@ fn a_run_fills_the_hole_the_dvr_leaves_and_a_broken_chunk_is_fetched_again() {
         40_000,
         "DVR chunks count as progress"
     );
+    assert_eq!(saved(&metrics), [(0, 50_000)]);
     let segs = fs::metadata(canonical(dir.path()).segs)
         .expect("segs")
         .len();
@@ -803,8 +812,11 @@ fn a_pending_hole_is_copied_again_on_resume() {
         live: Vec::new(),
         ..complete()
     };
-    assert_eq!(resumed.run(dir.path()).0, None);
+    let (error, metrics) = resumed.run(dir.path());
+    assert_eq!(error, None);
     assert_eq!(media(dir.path()), COMPLETE);
+    assert_eq!(saved(&metrics), [(0, 50_000)]);
+    assert_eq!(metrics.bytes.get(), 3 * 100 + 10 * 40);
     assert_eq!(run_files(dir.path()), 0);
 }
 

@@ -510,8 +510,8 @@ pub const SHEET: &str = css!(
     pointer-events: none;
 }
 
-/* ============ Manage: two independent scrolling columns ============ */
-.manage-view {
+/* ============ Home: two independent scrolling columns ============ */
+.home-view {
     flex: 1 1 auto;
     min-height: 0;
     display: flex;
@@ -519,7 +519,7 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     background-color: var(--paper);
 }
-.manage-wrap {
+.home-wrap {
     max-width: 1440px;
     width: 100%;
     margin: 0 auto;
@@ -529,7 +529,7 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
 }
-.manage-grid {
+.home-grid {
     display: flex;
     gap: 10px;
     align-items: stretch;
@@ -932,19 +932,47 @@ pub const SHEET: &str = css!(
     letter-spacing: 0;
     text-transform: none;
 }
+.recording {
+    gap: 9px;
+    padding: 10px 14px 11px 11px;
+    border-bottom: 1px solid var(--line-2);
+    border-left: 3px solid var(--channel-color, transparent);
+}
 .rec-row {
     display: flex;
     gap: 9px;
-    padding: 7px 12px;
-    border-bottom: 1px solid var(--line-2);
-    border-left: 3px solid var(--channel-color, transparent);
-    border-radius: 0;
-    align-items: flex-start;
-    transition-property: background-color;
-    transition-duration: 150ms;
+    align-items: center;
 }
-.rec-row:hover {
-    background-color: var(--raised);
+.rec-body {
+    gap: 3px;
+}
+/* The whole broadcast, with what is saved filled in. */
+.rec-line {
+    position: relative;
+    height: 12px;
+    margin-bottom: 4px;
+    background-color: var(--line);
+    overflow: hidden;
+}
+.rec-piece {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 1px;
+    background-color: var(--ok-fg);
+}
+.rec-facts {
+    display: flex;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--ink-2);
+    white-space: nowrap;
+}
+.rec-facts.now {
+    color: var(--ink);
+}
+.rec-facts.missing {
+    color: var(--warn-fg);
 }
 .rec-avatar {
     width: 32px;
@@ -979,7 +1007,6 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     flex: none;
-    padding-top: 2px;
     display: inline-flex;
     align-items: center;
 }
@@ -987,7 +1014,7 @@ pub const SHEET: &str = css!(
     color: var(--ok-fg);
 }
 .rec-status.writing {
-    color: var(--warn-fg);
+    color: var(--ink-2);
 }
 .rec-status.failed {
     color: var(--amber);
@@ -1013,7 +1040,6 @@ pub const SHEET: &str = css!(
     font-size: 11.5px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
-    margin-top: 2px;
     height: 24px;
     display: inline-flex;
     align-items: center;
@@ -1465,66 +1491,49 @@ pub const SHEET: &str = css!(
     height: 40px;
     border-bottom: 1px solid var(--line-2);
 }
-.prio-zone {
-    display: block;
-    padding: 12px 12px 5px;
-    font-size: 12px;
-    color: var(--ink-3);
-    border-bottom: 1px solid var(--line-2);
-}
-.prio-empty {
-    display: block;
-    padding: 12px;
-    font-size: 12.5px;
-    color: var(--ink-3);
-    border-bottom: 1px solid var(--line-2);
-}
 /* `ROW_HEIGHT` in `priorities.rs` is this height. */
 .prio-row {
+    position: relative;
     box-sizing: border-box;
+    width: 100%;
     height: 44px;
+    border: 0;
+    border-radius: 0;
+    color: var(--ink);
+    text-align: left;
     display: flex;
     align-items: center;
-    gap: 6px;
-    padding: 0 14px 0 12px;
+    gap: 8px;
+    padding: 0 14px 0 10px;
+    background-color: var(--panel);
     border-bottom: 1px solid var(--line-2);
+    cursor: grab;
 }
 .prio-row .ch-main {
-    padding-left: 4px;
+    padding-left: 2px;
 }
 .prio-row:hover {
     background-color: var(--raised);
 }
-.prio-row.dragged {
+/* Only while dragging: on release the rows are already where they belong. */
+.prio-rows.dragging .prio-row {
+    transition-property: transform;
+    transition-duration: 120ms;
+    cursor: grabbing;
+}
+.prio-rows.dragging .prio-row.held {
+    transition-duration: 0ms;
+    z-index: 2;
     background-color: var(--raised);
-    opacity: 0.6;
-}
-.prio-row.drop-above {
-    box-shadow: inset 0 2px 0 var(--blue);
-}
-.prio-row.drop-below {
-    box-shadow: inset 0 -2px 0 var(--blue);
+    box-shadow: 0 4px 14px oklch(0 0 0 / 0.45);
 }
 .prio-grip {
-    flex: none;
-    width: 20px;
-    height: 32px;
-    margin-left: -6px;
-    border: 0;
-    background-color: transparent;
     color: var(--ink-3);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: grab;
-}
-.prio-grip:hover {
-    color: var(--ink);
 }
 .prio-rank {
     flex: none;
-    min-width: 16px;
-    text-align: center;
+    width: 18px;
+    text-align: right;
     font-size: 13px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
@@ -1534,32 +1543,6 @@ pub const SHEET: &str = css!(
     height: 28px;
     font-size: 11px;
 }
-.icon-btn {
-    flex: none;
-    width: 28px;
-    height: 28px;
-    border: 0;
-    border-radius: 6px;
-    background-color: transparent;
-    color: var(--ink-2);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-}
-.icon-btn:hover {
-    background-color: var(--line);
-    color: var(--ink);
-}
-.icon-btn.disabled {
-    opacity: 0.3;
-}
-.btn.btn-small {
-    flex: none;
-    height: 26px;
-    padding: 0 10px;
-    font-size: 12px;
-}
-
 /* Settings: one channel */
 .chan-page {
     display: flex;

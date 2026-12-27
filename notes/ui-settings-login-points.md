@@ -44,7 +44,7 @@ In `crates/ui/src/app.rs` (`run`, the `app()` builder) change:
 
 - `.with_size(1000.0, 760.0)` → `.with_size(1280.0, 720.0)`.
 - Keep `.with_min_size(840.0, 560.0)`.
-- Verify Manage and Watch at 1280×720 and at 840×560. At widths above 1020
+- Verify Home and Watch at 1280×720 and at 840×560. At widths above 1020
   the channel rows use the unwrapped layout; the right rail stays 352px and
   the wall (with the 320px chat dock) has 960px of width at 1280.
 
@@ -281,7 +281,7 @@ current placeholder:
      count, "Earning"/"Not earning" for the active channel or first two wall
      streams, bonus claim button; guest/unbacked message only when no account
      or no data.
-   - Manage channel rows: `· ◆ N pts` and flame streak count segments in the
+   - Home channel rows: `· ◆ N pts` and flame streak count segments in the
      live meta line when the channel has real data.
    - Notification/log entries for claims and streak confirmations.
 4. Login (section 3) is the prerequisite: no TV credential, no account, every
@@ -290,7 +290,7 @@ current placeholder:
 ## Verification checklist for the implementing agent
 
 - `crates/ui/src/app.rs` opens at 1280×720, min 840×560; screenshots of
-  Manage/Watch at both sizes, no page-level scroll in Manage.
+  Home/Watch at both sizes, no page-level scroll in Home.
 - Settings shows Preferred quality (persisted in `ui.json`, survives restart)
   and Log out/Log in; logout clears credentials/config and updates both top
   bar and Settings without restart.

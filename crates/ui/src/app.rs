@@ -1,4 +1,4 @@
-//! The ZGUI view: client-side top bar, the Manage desk, the Watch wall, and the
+//! The ZGUI view: client-side top bar, the Home desk, the Watch wall, and the
 //! renderer setup.
 
 use std::cell::Cell;
@@ -83,20 +83,23 @@ use crate::settings::Display;
 use crate::tray::TrayAction;
 
 mod priorities;
+mod recording;
 mod settings_page;
 
+use self::recording::Coverage;
+use self::recording::SavedPiece;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 
 /// Which workspace the window shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    Manage,
+    Home,
     Watch,
     Settings,
 }
 
-/// Which tab the right rail of Manage shows.
+/// Which tab the right rail of Home shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RailTab {
     Recordings,
@@ -1822,7 +1825,7 @@ fn App(
     });
     let _clock = StoredValue::new_local(clock);
 
-    let mode = RwSignal::new_local(Mode::Manage);
+    let mode = RwSignal::new_local(Mode::Home);
     let rail_tab = RwSignal::new_local(RailTab::Recordings);
     let filter = RwSignal::new_local(String::new());
     let draft = RwSignal::new_local(String::new());
@@ -1960,11 +1963,11 @@ fn App(
     let wall_escape = view_state.wall.clone();
     let dismiss = Rc::clone(&intents);
     let update = Rc::clone(&intents);
-    let manage_state = state.clone();
-    let manage_view = view_state.clone();
+    let home_state = state.clone();
+    let home_view = view_state.clone();
     let watch_state = state.clone();
     let watch_view = view_state.clone();
-    let manage_mode = view_state.mode;
+    let home_mode = view_state.mode;
     let watch_mode = view_state.mode;
     let settings_state = state.clone();
     let settings_view = view_state.clone();
@@ -2039,8 +2042,8 @@ fn App(
                 }
             }
 
-            if move || manage_mode.get() == Mode::Manage {
-                ManageView(state = manage_state.clone(), view = manage_view.clone())
+            if move || home_mode.get() == Mode::Home {
+                HomeView(state = home_state.clone(), view = home_view.clone())
             }
 
             if move || watch_mode.get() == Mode::Watch {
@@ -2290,13 +2293,13 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
             row(class = "seg", a11y:role = Role::TabList, a11y:label = "Mode") {
                 control(
                     class = "seg-btn",
-                    class:on = move || mode.get() == Mode::Manage,
+                    class:on = move || mode.get() == Mode::Home,
                     tabindex = Focus::Sequential,
                     a11y:role = Role::Tab,
-                    a11y:label = "Manage",
+                    a11y:label = "Home",
                     on:pointer_down = no_drag,
-                    on:click = move |_| mode.set(Mode::Manage)
-                ) {"Manage"}
+                    on:click = move |_| mode.set(Mode::Home)
+                ) {"Home"}
                 control(
                     class = "seg-btn",
                     class:on = move || mode.get() == Mode::Watch,
@@ -2489,7 +2492,7 @@ fn ListThumb() -> impl IntoView {
     clippy::redundant_clone,
     clippy::too_many_lines
 )]
-fn ManageView(state: UiState, view: ViewState) -> impl IntoView {
+fn HomeView(state: UiState, view: ViewState) -> impl IntoView {
     let channels = state.channels;
     let pending = state.pending;
     let count_note = Signal::derive_local(move || {
@@ -2534,9 +2537,9 @@ fn ManageView(state: UiState, view: ViewState) -> impl IntoView {
     let notifications_view = view.clone();
 
     view! {
-        column(class = "manage-view") {
-            column(class = "manage-wrap") {
-                row(class = "manage-grid") {
+        column(class = "home-view") {
+            column(class = "home-wrap") {
+                row(class = "home-grid") {
                     column(class = "panel channels-panel") {
                         row(class = "panel-head") {
                             text(class = "panel-title") {"Channels"}
@@ -3011,7 +3014,7 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                     }
                     if move || recordings(&pipelines.get()).is_empty() {
                         text(class = "empty-row") {
-                            "No recording is running. Pick a channel above and press Record once, or turn Record on in Channels."
+                            "Nothing is recording. Turn Record on for a channel, or record one once below."
                         }
                     }
                 }
@@ -3095,16 +3098,16 @@ fn RecordingRow(
             )
     });
     let avatar_bg = Signal::derive_local(move || format!("oklch(0.523 0.111 {:.1})", hue.get()));
-    let title_line = Signal::derive_local(move || {
-        let pipeline = pipeline.get();
-        let login = login.get();
-        let title = pipeline.title.trim();
-        if title.is_empty() {
-            login
-        } else {
-            format!("{login} · {title}")
-        }
+    let name = Signal::derive_local(move || {
+        let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
+        channels
+            .get()
+            .iter()
+            .find(|row| row.with_untracked(|channel| channel.id == channel_id))
+            .map_or_else(|| login.get(), |row| row.with(channel_display_name))
     });
+    let title =
+        Signal::derive_local(move || pipeline.with(|pipeline| pipeline.title.trim().to_owned()));
     let active = Signal::derive_local(move || {
         pipeline.with(|pipeline| {
             pipeline.recording || pipeline.disk.as_ref().is_some_and(|disk| disk.active)
@@ -3127,34 +3130,28 @@ fn RecordingRow(
         if failed.get().is_some() {
             "Failed".to_owned()
         } else if active.get() {
-            "Recording now".to_owned()
+            "Recording".to_owned()
         } else if has_disk.get() {
             "Complete".to_owned()
         } else {
             "Stopped".to_owned()
         }
     });
-    let meta_line = Signal::derive_local(move || {
-        let pipeline = pipeline.get();
-        let quality = pipeline
-            .key
-            .quality
-            .as_ref()
-            .map(ToString::to_string)
-            .or_else(|| pipeline.variant.clone())
-            .unwrap_or_else(|| "best".to_owned());
-        match &pipeline.disk {
-            Some(disk) => {
-                let bytes = format_bytes(disk.bytes);
-                let position = format_duration_ms(disk.position_ms);
-                if pipeline.recording || disk.active {
-                    format!("{position} · {bytes} and growing · {quality}")
-                } else {
-                    format!("{position} · {bytes} · {quality}")
-                }
-            }
-            None => quality,
-        }
+    let quality = Signal::derive_local(move || {
+        pipeline.with(|pipeline| {
+            pipeline
+                .key
+                .quality
+                .as_ref()
+                .map(ToString::to_string)
+                .or_else(|| pipeline.variant.clone())
+                .unwrap_or_else(|| "best".to_owned())
+        })
+    });
+    let coverage = Signal::derive_local(move || pipeline.with(Coverage::of));
+    let size = Signal::derive_local(move || {
+        let bytes = pipeline.with(|pipeline| pipeline.disk.as_ref().map_or(0, |disk| disk.bytes));
+        format_bytes(bytes)
     });
     let initials_sig = Signal::derive_local(move || initials(&login.get()));
     let stop_key = key.clone();
@@ -3169,11 +3166,11 @@ fn RecordingRow(
     });
 
     view! {
-        column(class = "recording") {
-            row(
-                class = "rec-row",
-                var:--channel-color = move || Some(edge_color.get())
-            ) {
+        column(
+            class = "recording",
+            var:--channel-color = move || Some(edge_color.get())
+        ) {
+            row(class = "rec-row") {
                 box(
                     class = "avatar rec-avatar",
                     style:background-color = move || Some(avatar_bg.get())
@@ -3185,8 +3182,10 @@ fn RecordingRow(
                     }
                 }
                 column(class = "rec-main") {
-                    text(class = "rec-title") {{move || title_line.get()}}
-                    text(class = "rec-meta") {{move || meta_line.get()}}
+                    text(class = "rec-title") {{move || name.get()}}
+                    if move || !title.get().is_empty() {
+                        text(class = "rec-meta") {{move || title.get()}}
+                    }
                     if move || failed.get().is_some() {
                         text(class = "rec-error") {{move || failed.get().unwrap_or_default()}}
                     }
@@ -3208,6 +3207,30 @@ fn RecordingRow(
                         on:click = move |_| stop.run(())
                     ) {"Stop"}
                 }
+            }
+            column(class = "rec-body") {
+                box(
+                    class = "rec-line",
+                    a11y:label = move || coverage.with(Coverage::saved_text)
+                ) {
+                    for piece in move || coverage.with(Coverage::pieces), key = |piece: &SavedPiece| piece.clone() {
+                        box(class = "rec-piece", style:left = Some(piece.left), style:width = Some(piece.width)) {}
+                    }
+                }
+                row(class = "rec-facts now") {
+                    text {{move || coverage.with(Coverage::recording_at)}}
+                    spacer()
+                    text {{move || coverage.with(Coverage::stream_at)}}
+                }
+                row(class = "rec-facts") {
+                    text {{move || coverage.with(Coverage::saved_text)}}
+                    spacer()
+                    text {{move || format!("{} · {}", size.get(), quality.get())}}
+                }
+                text(
+                    class = "rec-facts",
+                    class:missing = move || coverage.with(Coverage::is_incomplete)
+                ) {{move || coverage.with(Coverage::gaps)}}
             }
         }
     }
@@ -3621,7 +3644,7 @@ fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                             if move || members.get().is_empty() {
                                 text(class = "empty-row") {
                                     {move || if candidates.get().is_empty() {
-                                        "No live channel to watch yet. Add a live channel in Manage."
+                                        "No live channel to watch yet. Add a live channel under Home."
                                     } else {
                                         "Nothing on the wall. Add a stream below."
                                     }}
@@ -6287,8 +6310,6 @@ const ICON_CLOSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0
 const ICON_PIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>"#;
 const ICON_PIN_FILLED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.5" fill="currentColor"/></svg>"#;
 const ICON_PIN_SMALL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.7" fill="none"/></svg>"#;
-const ICON_UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 14.5l6-6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
-const ICON_DOWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_GRIP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 9h14M5 15h14" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_PLAY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12"><path d="M2 1.5L10.5 6L2 10.5Z" fill="currentColor"/></svg>"#;
 const ICON_SPEAKER: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" fill="none"/></svg>"#;
