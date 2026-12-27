@@ -85,6 +85,12 @@ through `recordDir`; nothing records until a directory is configured.
   The shipped binaries come from `nix build .#windows`, whose derivation sets
   `CARGO_PROFILE_RELEASE_LTO=fat` and `..._CODEGEN_UNITS=1`, so a Nix build is
   much slower than the local one and is worth backgrounding.
+- Release build beside the installed app: `cargo build --release --workspace
+  --features siphon-ui/video,siphon-shared/debug-id`. It uses the debug app id, so
+  it has its own daemon, tray icon ("Siphon Dev"), config and login, shared with
+  debug builds: run one of the two at a time. Take both executables from the same
+  build, because the UI starts the `siphon-daemon` beside it. The installer
+  derivation fails on such a build.
 - Tests: `cargo test --workspace`; CI runs `nix build .#linux-tests`, the same with `siphon-ui/video` on (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace
