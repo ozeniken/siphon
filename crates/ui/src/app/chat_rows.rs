@@ -120,7 +120,11 @@ mod tests {
                 badges: Vec::new(),
             },
             sent_at_ms,
-            kind: ChatKind::Normal,
+            kind: if user == 0 {
+                ChatKind::Notice(String::new())
+            } else {
+                ChatKind::Normal
+            },
             text: text.to_owned(),
             segments: Vec::new(),
             reply: None,
