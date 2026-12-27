@@ -2,6 +2,7 @@
 //! setting; a row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
+use siphon_shared::riffle::QualityView;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -17,6 +18,7 @@ use super::ViewState;
 use super::display_name_for;
 use super::preset_menu::PresetPageProps;
 use super::preset_menu::PresetRowProps;
+use super::recording_keys;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
@@ -26,6 +28,7 @@ use crate::riffle::UiState;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Main,
+    Quality,
     Sync,
     Preset,
 }
@@ -75,6 +78,7 @@ fn MenuPages(
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
     let channels = state.channels;
+    let pipelines = state.pipelines;
     let preset_state = StoredValue::new_local(state);
     let wall = StoredValue::new_local(view.wall.clone());
     let groups = view.wall.groups;
@@ -93,6 +97,53 @@ fn MenuPages(
         wall.with_value(|wall| wall.set_pan(id, value as f32));
     });
 
+    let qualities = Signal::derive_local(move || {
+        pipelines
+            .get()
+            .iter()
+            .find_map(|pipeline| {
+                pipeline.with(|pipeline| {
+                    (pipeline.key.channel == id && !pipeline.qualities.is_empty())
+                        .then(|| pipeline.qualities.clone())
+                })
+            })
+            .unwrap_or_default()
+    });
+    let picked = view.wall.quality;
+    // The best one plays when nothing was picked.
+    let playing = Signal::derive_local(move || {
+        let offered = qualities.get();
+        let picked = picked.with(|picked| picked.get(&id).cloned());
+        offered
+            .iter()
+            .find(|quality| Some(&quality.id) == picked.as_ref())
+            .or_else(|| offered.first())
+            .cloned()
+    });
+    let quality_value = Signal::derive_local(move || {
+        playing
+            .get()
+            .map_or_else(|| "Best".to_owned(), |quality| quality_name(&quality))
+    });
+    let quality_note = Signal::derive_local(move || {
+        if qualities.get().is_empty() {
+            Some("Waiting for the stream…")
+        } else if recording_keys(&pipelines.get(), id).is_empty() {
+            None
+        } else {
+            Some("The recording keeps its own quality. Another one here is a second download.")
+        }
+    });
+    let pick_quality = move |quality: Box<str>| {
+        UnsyncCallback::new(move |()| {
+            let best = qualities
+                .get_untracked()
+                .first()
+                .map(|best| best.id.clone());
+            let choice = (best.as_ref() != Some(&quality)).then(|| quality.clone());
+            wall.with_value(|wall| wall.set_quality(id, choice));
+        })
+    };
     let catch_up_sig = view.wall.catch_up;
     let catching_up = Signal::derive_local(move || catch_up_sig.with(|on| on.contains(&id)));
 
@@ -145,6 +196,11 @@ fn MenuPages(
     view! {
         if move || page.get() == Page::Main {
             column(class = "menu-page") {
+                MenuRow(
+                    label = "Quality",
+                    value = quality_value,
+                    open = UnsyncCallback::new(move |()| page.set(Page::Quality))
+                )
                 if move || !alone.get() {
                     MenuRow(
                         label = "Audio sync",
@@ -181,6 +237,24 @@ fn MenuPages(
                 }
             }
         }
+        if move || page.get() == Page::Quality {
+            MenuPage(title = "Quality", back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
+                for quality in move || qualities.get(), key = |quality: &QualityView| quality.id.clone() {
+                    MenuChoice(
+                        label = quality_name(&quality),
+                        note = Some(Signal::stored_local(bitrate(&quality))),
+                        chosen = {
+                            let own = quality.id.clone();
+                            Signal::derive_local(move || playing.get().is_some_and(|playing| playing.id == own))
+                        },
+                        choose = pick_quality(quality.id.clone())
+                    )
+                }
+                if move || quality_note.get().is_some() {
+                    text(class = "menu-note") {{move || quality_note.get().unwrap_or_default().to_owned()}}
+                }
+            }
+        }
         if move || page.get() == Page::Sync {
             MenuPage(title = "Audio sync", back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
                 MenuChoice(
@@ -208,6 +282,28 @@ fn MenuPages(
             )
         }
     }
+}
+
+/// What a quality is called: "720p60", or "1080p60 (source)". Twitch's own id
+/// says the lines and the frame rate, except for an old source's `chunked`.
+fn quality_name(quality: &QualityView) -> String {
+    let id = quality.id.trim_end_matches("-portrait");
+    let name = if id.starts_with(|first: char| first.is_ascii_digit()) {
+        id.to_owned()
+    } else {
+        format!("{}p", quality.height)
+    };
+    if quality.source {
+        format!("{name} (source)")
+    } else {
+        name
+    }
+}
+
+fn bitrate(quality: &QualityView) -> String {
+    quality.bandwidth.map_or_else(String::new, |bits| {
+        format!("{:.1} Mbps", f64::from(bits) / 1e6)
+    })
 }
 
 fn balance_label(balance: f64) -> String {
@@ -313,3 +409,26 @@ const ICON_GEAR: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const ICON_NEXT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_BACK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_TICK: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU16;
+
+    use super::*;
+
+    #[test]
+    fn a_quality_is_named_by_its_lines() {
+        let named = |id: &str, source| {
+            quality_name(&QualityView {
+                id: id.into(),
+                height: NonZeroU16::new(1080).expect("height"),
+                bandwidth: None,
+                source,
+            })
+        };
+        assert_eq!(named("720p60", false), "720p60");
+        assert_eq!(named("1080p60", true), "1080p60 (source)");
+        assert_eq!(named("chunked", true), "1080p (source)");
+        assert_eq!(named("1080p60-portrait", false), "1080p60");
+    }
+}

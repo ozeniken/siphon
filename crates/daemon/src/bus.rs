@@ -259,6 +259,7 @@ mod tests {
             |id| StreamKey::new(7, None).with_stream(NonZeroU64::new(id).expect("a broadcast id"));
         let started = |id| {
             Update::PipelineUpsert(PipelineView {
+                qualities: Vec::new(),
                 key: broadcast(id),
                 title: String::new(),
                 variant: None,
