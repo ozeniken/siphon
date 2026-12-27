@@ -14,6 +14,46 @@ is a task on that thread: there are no locks, no atomics and no `Send` bounds,
 and `!Send` futures are intentional (`clippy::future_not_send` is allowed
 crate-wide). The driver owns the threads (IOCP on Windows, io_uring on Linux).
 
+## The daemon loop
+
+`app.rs`. Everything that owns state runs in one loop: config, channels, the
+stream registry, the admin connections, Hermes, chat, points and timers. Only
+what has a life of its own is a task: a stream's scheduler, `Dvr`, disk recorder
+and lane producers, the downloader workers, HTTP requests. Tasks report back as a
+`JobDone` on a queue or through the bus, never by touching the loop's state.
+Because there is one owner, `snapshot` is a plain function: no reply channel, no
+timeout.
+
+- **Sockets.** Each pass selects, sockets first, over the reads of Hermes (and
+  its replacement while one is swapped in), chat, 7TV and BTTV, then a
+  `FuturesUnordered` of connection reads and writes, jobs and the bus wake, then
+  one deadline. The sockets are not in the set because one `WsStream` serves both
+  directions, and a send must not queue behind a read.
+- **Reads must be cancel-safe.** Whenever another branch wins, the loop drops
+  `next_text()`. The transport read therefore lives in the `WsStream`, and a
+  frame is consumed only once it is whole. Otherwise a dropped TLS read loses its
+  bytes, the next frame is garbage and the socket reconnects.
+- **Connections** are slots in the loop, each with at most one read and one write
+  in flight. Those operations own the stream half and the buffer and hand both
+  back, so nothing is borrowed across an `.await`. `riffle.md` ("Ordering and
+  backpressure") has the bus and the overflow rule.
+- **Slow requests.** Opening a lane and seeking resolve the channel and read the
+  archive in a task. `JobDone::Lane` brings the answer back with the
+  connection's id and the request's. What the client asks of the same lane
+  meanwhile waits in `Conn::lane_work`; a close, or a client that leaves, ends
+  the work.
+- **Timers.** There is no tick. The loop sleeps until the nearest deadline
+  (`next_deadline`), at most a minute, and checks for due ones on every pass,
+  whichever event won it: a loop that always has another event ready would
+  otherwise never reach its timer. Telemetry has a deadline only while a UI is
+  connected.
+- **Hermes liveness.** HTTP reads keep `IO_TIMEOUT`; the upgraded WebSocket
+  relies on missed keepalives instead (`HERMES_KEEPALIVE_MISSES`). Of the
+  subscription errors, ERR001, ERR002 and SUB006 are retried, SUB004 adopts the
+  subscription that already exists, and the rest are marked rejected.
+- **`--debug`** only points the endpoints at `servermock`. It changes no
+  behavior and is compiled out of release builds.
+
 ## Pipeline
 
 `play` and `daemon` build one `Stream` per variant:
@@ -70,7 +110,7 @@ append a second copy onto the same segment.
 ## `registry.rs`
 
 The stream registry behind `daemon` mode; `daemon-mode.md` has the lifecycle,
-URI and resolver, and `daemon-one-loop.md` the current design. In short: one
+URI and resolver. In short: one
 global `Client`, `ArenaSet` and downloader queue; a pipeline serves one quality of
 one broadcast, and lanes and the disk recorder are its consumers. There is no stream cap and no eviction: the arena bounds memory, and a
 missing slot fails one segment (`ArenaFull`) instead of aborting.
