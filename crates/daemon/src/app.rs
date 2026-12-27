@@ -52,6 +52,7 @@ use tracing::warn;
 use crate::bus::Bus;
 use crate::gql;
 use crate::gql::Baseline;
+use crate::gql::ChannelDetail;
 use crate::gql::GqlError;
 use crate::hermes::BaselineOutcome;
 use crate::hermes::SubState;
@@ -176,6 +177,8 @@ pub struct AppInit {
 pub enum JobDone {
     AddResolved(String, Box<Result<gql::FetchedChannel, GqlError>>),
     LiveRefreshed(u64, Result<gql::FetchedChannels, GqlError>),
+    /// A login turned out to be out of date: the channel as it is now.
+    Renamed(Box<ChannelDetail>),
     /// A delayed re-ask for a broadcast `stream-up` announced but GQL had
     /// not caught up with yet; the generation is the scheduling token.
     LiveRefreshRetry(u64, Generation),
@@ -1195,6 +1198,7 @@ impl App {
             JobDone::LiveRefreshed(id, result) => {
                 self.complete_live_refresh(id, result);
             }
+            JobDone::Renamed(user) => self.on_renamed(&user),
             JobDone::LiveRefreshRetry(id, epoch) => {
                 self.on_live_refresh_retry(id, epoch);
             }

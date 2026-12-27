@@ -774,8 +774,20 @@ impl App {
         }
     }
 
-    /// Stores the login a followed channel has now, when it changed on Twitch:
-    /// recording and playback resolve by login.
+    /// A request that needed a channel's login found it out of date.
+    pub(crate) fn on_renamed(&mut self, user: &ChannelDetail) {
+        self.follow_rename(user);
+        let config = self.channel_config(user.id);
+        if let Some(row) = self.channels_state.by_id.get_mut(&user.id) {
+            row.login.clone_from(&user.login);
+            row.display_name.clone_from(&user.display_name);
+            let view = row.view(config.as_ref());
+            self.bus.publish(Update::ChannelUpsert(Box::new(view)));
+        }
+    }
+
+    /// Stores the login a followed channel has now, when it changed on Twitch.
+    /// The stored one is only a cache, for the requests that take no id.
     fn follow_rename(&mut self, user: &ChannelDetail) {
         let Some(entry) = self
             .config

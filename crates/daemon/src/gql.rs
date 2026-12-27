@@ -17,6 +17,7 @@ use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::Presence;
 use thiserror::Error;
 
+use crate::app::JobDone;
 use crate::constants::DEFAULT_CLIENT_ID;
 use crate::constants::MAX_JSON;
 use crate::http::Client;
@@ -620,6 +621,37 @@ pub async fn fetch_channels(
             .join(", ")
     );
     Ok(fetched)
+}
+
+/// The channel `id` as Twitch has it now, if it answers.
+pub async fn fetch_by_id(
+    client: &Client,
+    client_id: Option<&str>,
+    id: u64,
+) -> Option<ChannelDetail> {
+    let fetched = fetch_channels(client, client_id, &[id]).await;
+    fetched
+        .inspect_err(|error| tracing::info!(target: "gql", "reading channel {id} failed: {error}"))
+        .ok()?
+        .users
+        .into_iter()
+        .find(|user| user.id == id)
+}
+
+/// The channel `id` when it no longer has `login`. A stored login is a cache:
+/// this is how a miss is filled, and the loop gets the answer to store.
+pub async fn fetch_renamed(
+    client: &Client,
+    client_id: Option<&str>,
+    jobs: &kanal::Sender<Box<JobDone>>,
+    id: u64,
+    login: &str,
+) -> Option<ChannelDetail> {
+    let user = fetch_by_id(client, client_id, id)
+        .await
+        .filter(|user| user.login != login)?;
+    let _ = jobs.send(Box::new(JobDone::Renamed(Box::new(user.clone()))));
+    Some(user)
 }
 
 fn parse_users(payload: &[u8]) -> Result<FetchedChannels, GqlError> {

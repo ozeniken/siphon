@@ -5,7 +5,6 @@ use std::num::NonZeroU64;
 use siphon_shared::riffle::QualityRef;
 use sonic_rs::JsonContainerTrait;
 use sonic_rs::JsonValueTrait;
-use sonic_rs::PointerTree;
 use sonic_rs::pointer;
 use thiserror::Error;
 
@@ -235,6 +234,10 @@ pub enum VariantPlaylistError {
     #[error("channel field is missing from token")]
     ChannelMissing,
 
+    /// The login belongs to somebody else by now.
+    #[error("the token is for channel {0}")]
+    WrongChannel(u64),
+
     #[error("manifest is not valid utf-8")]
     Utf8,
 
@@ -255,15 +258,60 @@ impl VariantPlaylistError {
             Self::NoVariants(_) | Self::Status(crate::http::StatusCode::NOT_FOUND)
         )
     }
+
+    /// Whether the login may be out of date: Twitch gives no token for a login
+    /// nobody has, and another channel's when somebody else took it.
+    #[must_use]
+    pub const fn is_stale_login(&self) -> bool {
+        matches!(self, Self::TokenMissing | Self::WrongChannel(_))
+    }
 }
 
-pub async fn fetch_variant_playlist(
+/// The answer to Twitch's `PlaybackAccessToken` query.
+#[derive(Debug, PartialEq, Eq)]
+struct PlaybackToken {
+    value: String,
+    signature: String,
+    /// The channel the token is for, by both its names.
+    login: String,
+    channel_id: u64,
+}
+
+impl PlaybackToken {
+    fn read(payload: &[u8]) -> Result<Self, VariantPlaylistError> {
+        let response: sonic_rs::Value = sonic_rs::from_slice(payload)?;
+        let token = &response["data"]["streamPlaybackAccessToken"];
+        let value = token["value"]
+            .as_str()
+            .ok_or(VariantPlaylistError::TokenMissing)?;
+        let signature = token["signature"]
+            .as_str()
+            .ok_or(VariantPlaylistError::SignatureMissing)?;
+        let fields: sonic_rs::Value = sonic_rs::from_str(value)?;
+        let (Some(login), Some(channel_id)) =
+            (fields["channel"].as_str(), fields["channel_id"].as_u64())
+        else {
+            return Err(VariantPlaylistError::ChannelMissing);
+        };
+        Ok(Self {
+            value: value.to_owned(),
+            signature: signature.to_owned(),
+            login: login.to_owned(),
+            channel_id,
+        })
+    }
+}
+
+/// The live master of the channel `login` names, and that channel's id. The
+/// query takes no id, so `channel` is what the token is checked against.
+async fn fetch_variant_playlist(
     client: &Client,
-    channel: &str,
+    login: &str,
+    channel: Option<u64>,
     client_id: &str,
     auth_token: Option<&str>,
     device_id: Option<u128>,
-) -> Result<String, VariantPlaylistError> {
+) -> Result<(u64, String), VariantPlaylistError> {
     let body = sonic_rs::to_vec(&sonic_rs::json!({
         "extensions": {
             "persistedQuery": {
@@ -275,7 +323,7 @@ pub async fn fetch_variant_playlist(
         "variables": {
             "isLive": true,
             "isVod": false,
-            "login": channel,
+            "login": login,
             "playerType": "site",
             "platform": "site",
             "vodID": ""
@@ -302,25 +350,10 @@ pub async fn fetch_variant_playlist(
         .await?;
     let payload = response.body.read_to_end(MAX_JSON).await?;
 
-    let mut tree = PointerTree::new();
-    tree.add_path(pointer!["data", "streamPlaybackAccessToken", "value"]);
-    tree.add_path(pointer!["data", "streamPlaybackAccessToken", "signature"]);
-
-    let parsed_json = sonic_rs::get_many(payload.as_slice(), &tree)?;
-
-    let token_value = parsed_json[0]
-        .as_str()
-        .ok_or(VariantPlaylistError::TokenMissing)?;
-
-    let signature = parsed_json[1]
-        .as_str()
-        .ok_or(VariantPlaylistError::SignatureMissing)?;
-
-    let token_channel = sonic_rs::get_from_str(token_value, pointer!["channel"])?;
-
-    let token_channel = token_channel
-        .as_str()
-        .ok_or(VariantPlaylistError::ChannelMissing)?;
+    let token = PlaybackToken::read(&payload)?;
+    if channel.is_some_and(|channel| channel != token.channel_id) {
+        return Err(VariantPlaylistError::WrongChannel(token.channel_id));
+    }
 
     let p_value = rand::random_range(0..9_999_999).to_string();
     let session_id = random_id();
@@ -343,16 +376,17 @@ pub async fn fetch_variant_playlist(
         ("player_version", PLAYER_VERSION),
         ("playlist_include_framerate", "true"),
         ("reassignments_supported", "true"),
-        ("sig", signature),
+        ("sig", token.signature.as_str()),
         ("supported_codecs", "av1,h265,h264"),
-        ("token", token_value),
+        ("token", token.value.as_str()),
         ("transcode_mode", "cbr_v1"),
         ("multigroup_video", "true"), // enables vertical variants
     ];
 
     let url = format!(
-        "{}/{token_channel}.m3u8?{}",
+        "{}/{}.m3u8?{}",
         crate::constants::hls_base(),
+        token.login,
         query_string(&params)
     );
 
@@ -362,7 +396,8 @@ pub async fn fetch_variant_playlist(
     }
     let body = response.body.read_to_end(MAX_MANIFEST).await?;
 
-    String::from_utf8(body).map_err(|_| VariantPlaylistError::Utf8)
+    let playlist = String::from_utf8(body).map_err(|_| VariantPlaylistError::Utf8)?;
+    Ok((token.channel_id, playlist))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,47 +652,73 @@ async fn choose_client_id<'a>(
     }
 }
 
-/// Resolve a channel's live master: its variants, the broadcast id, and
-/// what the master withheld (`com.amazon.ivs.unavailable-media`). A
-/// recording that is about to settle for less than the top rendition can
-/// say so instead of silently recording the cap. Parsing still logs the
-/// withheld list at warn.
+/// What a channel is broadcasting.
+#[derive(Debug)]
+pub struct Master {
+    pub channel_id: u64,
+    pub variants: Vec<Variant>,
+    pub broadcast_id: NonZeroU64,
+    /// What the master withheld (`com.amazon.ivs.unavailable-media`). A
+    /// recording that is about to settle for less than the top rendition can
+    /// say so instead of silently recording the cap.
+    pub unavailable: Vec<Unavailable>,
+}
+
+/// Resolve a channel's live master by its login. With `channel`, a login that
+/// names another channel is refused. Parsing logs the withheld list at warn.
 pub async fn resolve_variants(
     client: &Client,
     client_id: Option<&str>,
     auth_token: Option<&str>,
     device_id: Option<u128>,
-    channel: &str,
-) -> Result<(Vec<Variant>, NonZeroU64, Vec<Unavailable>), VariantPlaylistError> {
+    login: &str,
+    channel: Option<u64>,
+) -> Result<Master, VariantPlaylistError> {
     let client_id = choose_client_id(client, client_id, auth_token).await?;
 
-    let variant_playlist =
-        fetch_variant_playlist(client, channel, &client_id, auth_token, device_id).await?;
-    let withheld = unavailable_media(&variant_playlist);
-    log_unavailable_media(&withheld, "live");
+    let (channel_id, variant_playlist) =
+        fetch_variant_playlist(client, login, channel, &client_id, auth_token, device_id).await?;
+    let unavailable = unavailable_media(&variant_playlist);
+    log_unavailable_media(&unavailable, "live");
 
     let (variants, stream_id) = parse_variant_playlist(&variant_playlist);
     if variants.is_empty() {
-        return Err(VariantPlaylistError::NoVariants(channel.to_owned()));
+        return Err(VariantPlaylistError::NoVariants(login.to_owned()));
     }
 
-    let Some(stream_id) = stream_id else {
+    let broadcast_id = stream_id.unwrap_or_else(|| {
         // The broadcast id keys the on-disk files; a one-off session can live
         // without it, it just cannot resume.
         tracing::warn!("master playlist has no BROADCAST-ID, using a random stream id");
-        return Ok((
-            variants,
-            NonZeroU64::new(rand::random::<u64>()).unwrap_or(NonZeroU64::MIN),
-            withheld,
-        ));
-    };
+        NonZeroU64::new(rand::random::<u64>()).unwrap_or(NonZeroU64::MIN)
+    });
 
-    Ok((variants, stream_id, withheld))
+    Ok(Master {
+        channel_id,
+        variants,
+        broadcast_id,
+        unavailable,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both answers were read from Twitch on 2026-12-27.
+    #[test]
+    fn a_playback_token_says_whose_it_is() {
+        let token = PlaybackToken::read(
+            br#"{"data":{"streamPlaybackAccessToken":{"value":"{\"channel\":\"sunnys\",\"channel_id\":7}","signature":"s"}}}"#,
+        )
+        .expect("token");
+        assert_eq!((token.login.as_str(), token.channel_id), ("sunnys", 7));
+
+        let nobody = PlaybackToken::read(br#"{"data":{"streamPlaybackAccessToken":null}}"#)
+            .expect_err("no such login");
+        assert!(nobody.is_stale_login());
+        assert!(!nobody.is_offline());
+    }
 
     #[test]
     fn parses_stream_inf_with_quoted_codecs() {
