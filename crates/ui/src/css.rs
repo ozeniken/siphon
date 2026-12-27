@@ -2282,11 +2282,11 @@ pub const SHEET: &str = css!(
     width: 18px;
     height: 18px;
 }
-.pb-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 2px solid var(--ink-3);
+.pb-points,
+.pb-bits-icon {
+    width: 18px;
+    height: 18px;
+    color: oklch(0.78 0.13 300);
 }
 .pb-balance {
     color: var(--ink);
@@ -2298,7 +2298,6 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 7px;
     height: 28px;
-    margin-left: -6px;
     padding: 0 6px;
     border: 0;
     border-radius: 6px;
@@ -2309,8 +2308,9 @@ pub const SHEET: &str = css!(
     background-color: var(--raised);
 }
 .pb-bits {
-    color: oklch(0.78 0.13 300);
-    font-size: 13px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
 }
 .rewards {
     flex: 0 1 auto;
