@@ -9,6 +9,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::hash::BuildHasher as _;
+use std::hash::RandomState;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
@@ -243,17 +245,18 @@ pub struct PendingSocket {
 /// Recent server envelope ids, for cross-socket dedupe during the
 /// make-before-break overlap: the server may deliver the same notification
 /// on both sockets while the session migrates, and the official client
-/// drops the second copy by envelope id. FIFO-evicted at the cache size so
-/// the set is one fixed-size ring of ids, allocated by the messages
-/// themselves.
+/// drops the second copy by envelope id. Kept as hashes, so noting an id copies
+/// nothing, and FIFO-evicted at the cache size.
 pub struct EnvelopeCache {
-    seen: HashSet<String>,
-    order: VecDeque<String>,
+    hasher: RandomState,
+    seen: HashSet<u64>,
+    order: VecDeque<u64>,
 }
 
 impl EnvelopeCache {
     pub(crate) fn new() -> Self {
         Self {
+            hasher: RandomState::new(),
             seen: HashSet::new(),
             order: VecDeque::new(),
         }
@@ -261,10 +264,11 @@ impl EnvelopeCache {
 
     /// Records `id`; false when it was already recorded (a duplicate).
     pub(crate) fn note(&mut self, id: &str) -> bool {
-        if !self.seen.insert(id.to_owned()) {
+        let id = self.hasher.hash_one(id);
+        if !self.seen.insert(id) {
             return false;
         }
-        self.order.push_back(id.to_owned());
+        self.order.push_back(id);
         if self.order.len() > crate::constants::HERMES_ENVELOPE_CACHE
             && let Some(evicted) = self.order.pop_front()
         {
@@ -770,8 +774,20 @@ impl App {
         }
     }
 
-    /// Stores the login a followed channel has now, when it changed on Twitch:
-    /// recording and playback resolve by login.
+    /// A request that needed a channel's login found it out of date.
+    pub(crate) fn on_renamed(&mut self, user: &ChannelDetail) {
+        self.follow_rename(user);
+        let config = self.channel_config(user.id);
+        if let Some(row) = self.channels_state.by_id.get_mut(&user.id) {
+            row.login.clone_from(&user.login);
+            row.display_name.clone_from(&user.display_name);
+            let view = row.view(config.as_ref());
+            self.bus.publish(Update::ChannelUpsert(Box::new(view)));
+        }
+    }
+
+    /// Stores the login a followed channel has now, when it changed on Twitch.
+    /// The stored one is only a cache, for the requests that take no id.
     fn follow_rename(&mut self, user: &ChannelDetail) {
         let Some(entry) = self
             .config

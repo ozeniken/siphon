@@ -53,7 +53,9 @@ use crate::constants::RESOLVE_RETRY;
 use crate::disk::DiskOptions;
 use crate::disk::DiskOutput;
 use crate::downloader::FetchRequest;
+use crate::gql::fetch_renamed;
 use crate::http::Client;
+use crate::media::dvr;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
 use crate::media::lane::LaneConsumer;
@@ -75,6 +77,7 @@ use crate::storage::About;
 use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
+use crate::variant::VariantPlaylistError;
 use crate::variant::choose_variant;
 use crate::variant::has_video;
 use crate::variant::mock_dvr_url;
@@ -424,9 +427,12 @@ impl StreamRuntime {
         if self.dvr_spawned.replace(true) {
             return;
         }
-        crate::media::dvr::spawn(
+        dvr::spawn(
             Rc::clone(&self.client),
-            Some(self.data.login.clone()),
+            Some(dvr::Owner {
+                channel: self.data.id,
+                login: self.data.login.clone(),
+            }),
             Rc::clone(&self.dvr),
         );
     }
@@ -727,10 +733,9 @@ impl Registry {
             row.followed = true;
             row.record = channel.record;
             row.rules.clone_from(&channel.rules);
-            if row.login != channel.login {
-                row.login.clone_from(&channel.login);
-                row.data = None;
-            }
+            row.login.clone_from(&channel.login);
+            // A resolve that found the new login itself is not out of date.
+            row.data.take_if(|data| data.login != channel.login);
             row.title = Some(
                 channel
                     .display_name
@@ -1005,31 +1010,48 @@ impl Registry {
             .collect()
     }
 
-    /// Asks Twitch what a channel is broadcasting. The future borrows nothing,
-    /// so it can run in its own task.
+    /// Asks Twitch what a channel is broadcasting. The playback query takes a
+    /// login only, so one that turns out to be out of date is read again by id.
+    /// The future borrows nothing, so it can run in its own task.
     fn resolve(&self, channel: u64, row: &Channel) -> impl Future<Output = Resolved> + use<> {
         let client = Rc::clone(&self.client);
-        let login = row.login.clone();
-        let title = row.title.clone().unwrap_or_else(|| login.clone());
+        let mut login = row.login.clone();
+        let mut title = row.title.clone().unwrap_or_else(|| login.clone());
         let (client_id, auth_token, device_id) = self.playback_auth();
         let token = self.playback_token.borrow().clone();
+        let web_client_id = self.client_id.clone();
+        let jobs = self.jobs.clone();
         async move {
-            let resolved = resolve_variants(
-                &client,
-                Some(client_id.as_str()),
-                auth_token.as_deref(),
-                device_id,
-                &login,
-            )
-            .await;
+            let master = async |login: &str| {
+                resolve_variants(
+                    &client,
+                    Some(client_id.as_str()),
+                    auth_token.as_deref(),
+                    device_id,
+                    login,
+                    Some(channel),
+                )
+                .await
+            };
+            let mut resolved = master(&login).await;
+            if resolved
+                .as_ref()
+                .is_err_and(VariantPlaylistError::is_stale_login)
+                && let Some(user) =
+                    fetch_renamed(&client, web_client_id.as_deref(), &jobs, channel, &login).await
+            {
+                login = user.login;
+                title = user.display_name;
+                resolved = master(&login).await;
+            }
             let data = match resolved {
-                Ok((variants, broadcast_id, unavailable)) => Ok(Rc::new(ChannelData {
+                Ok(master) => Ok(Rc::new(ChannelData {
                     id: channel,
                     login,
                     title,
-                    variants,
-                    broadcast_id,
-                    unavailable,
+                    variants: master.variants,
+                    broadcast_id: master.broadcast_id,
+                    unavailable: master.unavailable,
                     authenticated: auth_token.is_some(),
                 })),
                 Err(error) if error.is_offline() => {
@@ -2308,6 +2330,17 @@ mod tests {
             assert_eq!(row.login, "sunnys2x");
             assert!(row.record);
             assert!(row.data.is_none(), "resolved under the old login");
+
+            // The resolve that found the rename has the new broadcast data.
+            registry.seed_channel("sunnys2x", 7, true, vec![debug_variant("mock")], OLD);
+            registry.sync_channels(&[siphon_shared::riffle::Channel {
+                id: 7,
+                login: "sunnys2x".to_owned(),
+                record: true,
+                ..Default::default()
+            }]);
+            let row = registry.channel_row(7).expect("followed");
+            assert!(row.data.is_some(), "that is kept");
 
             registry.set_record(7, false);
             assert!(registry.views().is_empty(), "the switch still stops it");

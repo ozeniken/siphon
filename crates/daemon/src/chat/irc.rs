@@ -6,34 +6,38 @@
 //! `IRCv3` escaping (`\:` for `;`, `\s` for a space, `\\` `\r` `\n`). Unknown tags and commands
 //! are ignored by the caller, never errors here.
 
+use std::borrow::Cow;
+
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatColor;
 
+use crate::chat::image::TwitchEmoteId;
+
 /// One parsed IRC line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IrcLine {
-    pub tags: Vec<(String, String)>,
-    pub prefix: Option<String>,
-    pub command: String,
-    pub params: Vec<String>,
-    pub trailing: Option<String>,
+pub struct IrcLine<'a> {
+    /// Only a value with an escape in it is copied.
+    tags: Vec<(&'a str, Cow<'a, str>)>,
+    prefix: Option<&'a str>,
+    pub command: &'a str,
+    pub params: Vec<&'a str>,
+    pub trailing: Option<&'a str>,
 }
 
-impl IrcLine {
+impl IrcLine<'_> {
     /// The (unescaped) value of one tag.
     #[must_use]
     pub fn tag(&self, key: &str) -> Option<&str> {
         self.tags
             .iter()
-            .find(|(name, _)| name == key)
-            .map(|(_, value)| value.as_str())
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| &**value)
     }
 
     /// The nick of the prefix (`alice!alice@alice.tmi.twitch.tv` -> `alice`).
     #[must_use]
     pub fn nick(&self) -> Option<&str> {
         self.prefix
-            .as_deref()
             .map(|prefix| prefix.split('!').next().unwrap_or(prefix))
     }
 }
@@ -47,7 +51,10 @@ pub fn split_frames(text: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Undo `IRCv3` tag escaping.
-fn unescape(value: &str) -> String {
+fn unescape(value: &str) -> Cow<'_, str> {
+    if !value.contains('\\') {
+        return Cow::Borrowed(value);
+    }
     let mut out = String::with_capacity(value.len());
     let mut chars = value.chars();
     while let Some(c) = chars.next() {
@@ -65,19 +72,19 @@ fn unescape(value: &str) -> String {
             Some(other) => out.push(other),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Parses one line. `None` only for a line with no command at all.
 #[must_use]
-pub fn parse_line(line: &str) -> Option<IrcLine> {
+pub fn parse_line(line: &str) -> Option<IrcLine<'_>> {
     let (tags, rest) = if let Some(after) = line.strip_prefix('@') {
         let (head, rest) = after.split_once(' ')?;
         let tags = head
             .split(';')
             .filter_map(|pair| {
                 let (key, value) = pair.split_once('=')?;
-                Some((key.to_owned(), unescape(value)))
+                Some((key, unescape(value)))
             })
             .collect();
         (tags, rest.trim_start())
@@ -86,7 +93,7 @@ pub fn parse_line(line: &str) -> Option<IrcLine> {
     };
     let (prefix, rest) = if let Some(after) = rest.strip_prefix(':') {
         let (head, rest) = after.split_once(' ')?;
-        (Some(head.to_owned()), rest.trim_start())
+        (Some(head), rest.trim_start())
     } else {
         (None, rest)
     };
@@ -97,22 +104,22 @@ pub fn parse_line(line: &str) -> Option<IrcLine> {
             let mut rest = tail;
             while !rest.is_empty() {
                 if let Some(text) = rest.strip_prefix(':') {
-                    trailing = Some(text.to_owned());
+                    trailing = Some(text);
                     break;
                 }
                 if let Some((token, after)) = rest.split_once(' ') {
                     if !token.is_empty() {
-                        params.push(token.to_owned());
+                        params.push(token);
                     }
                     rest = after.trim_start();
                 } else {
-                    params.push(rest.to_owned());
+                    params.push(rest);
                     break;
                 }
             }
-            (command.to_owned(), params, trailing)
+            (command, params, trailing)
         }
-        None => (rest.to_owned(), Vec::new(), None),
+        None => (rest, Vec::new(), None),
     };
     if command.is_empty() {
         return None;
@@ -159,7 +166,7 @@ pub fn parse_color(tag: &str) -> Option<ChatColor> {
 /// a range of the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwitchEmote {
-    pub id: String,
+    pub id: TwitchEmoteId,
     pub start: usize,
     pub end: usize,
 }
@@ -180,7 +187,7 @@ pub fn parse_emotes(tag: &str) -> Vec<TwitchEmote> {
                 continue;
             };
             out.push(TwitchEmote {
-                id: id.to_owned(),
+                id: id.into(),
                 start,
                 end,
             });
@@ -217,7 +224,7 @@ mod tests {
         assert_eq!(line.nick(), Some("alice"));
         assert_eq!(line.command, "PRIVMSG");
         assert_eq!(line.params, ["#pokimane"]);
-        assert_eq!(line.trailing.as_deref(), Some("hello Kappa world"));
+        assert_eq!(line.trailing, Some("hello Kappa world"));
         assert_eq!(
             parse_badges(line.tag("badges").expect("badges")),
             [
@@ -255,14 +262,14 @@ mod tests {
         .expect("line");
         assert_eq!(line.tag("reply-parent-msg-id"), Some("parent-1"));
         assert_eq!(line.tag("reply-thread-parent-msg-id"), Some("root-1"));
-        assert_eq!(line.trailing.as_deref(), Some("@Bob hi"));
+        assert_eq!(line.trailing, Some("@Bob hi"));
     }
 
     #[test]
     fn ping_and_numerics_parse_without_tags() {
         let ping = parse_line("PING :tmi.twitch.tv").expect("ping");
         assert_eq!(ping.command, "PING");
-        assert_eq!(ping.trailing.as_deref(), Some("tmi.twitch.tv"));
+        assert_eq!(ping.trailing, Some("tmi.twitch.tv"));
         let welcome = parse_line(":tmi.twitch.tv 001 alice :Welcome, GLHF!").expect("welcome");
         assert_eq!(welcome.command, "001");
         assert_eq!(welcome.params, ["alice"]);
@@ -281,7 +288,7 @@ mod tests {
         assert_eq!(
             parse_emotes("25:2-6"),
             [TwitchEmote {
-                id: "25".to_owned(),
+                id: TwitchEmoteId::Number(25),
                 start: 2,
                 end: 6
             }]

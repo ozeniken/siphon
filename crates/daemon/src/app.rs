@@ -53,6 +53,7 @@ use tracing::warn;
 use crate::bus::Bus;
 use crate::gql;
 use crate::gql::Baseline;
+use crate::gql::ChannelDetail;
 use crate::gql::GqlError;
 use crate::hermes::BaselineOutcome;
 use crate::hermes::SubState;
@@ -177,6 +178,8 @@ pub struct AppInit {
 pub enum JobDone {
     AddResolved(String, Box<Result<gql::FetchedChannel, GqlError>>),
     LiveRefreshed(u64, Result<gql::FetchedChannels, GqlError>),
+    /// A login turned out to be out of date: the channel as it is now.
+    Renamed(Box<ChannelDetail>),
     /// A delayed re-ask for a broadcast `stream-up` announced but GQL had
     /// not caught up with yet; the generation is the scheduling token.
     LiveRefreshRetry(u64, Generation),
@@ -257,7 +260,10 @@ pub enum JobDone {
     /// A chat socket connect attempt finished (or failed, `socket: None`).
     ChatConnectFinished(Generation, Option<Box<WsStream>>),
     /// One emote image download finished: its URL and picture, if any.
-    EmoteImageCached(String, Option<crate::chat::emote::CachedImage>),
+    EmoteImageCached(
+        crate::chat::image::ImageKey,
+        Option<crate::chat::emote::CachedImage>,
+    ),
     /// One third-party emote set load finished.
     ChatEmoteSet(crate::chat::SetKey, crate::chat::SetAnswer),
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
@@ -1200,6 +1206,7 @@ impl App {
             JobDone::LiveRefreshed(id, result) => {
                 self.complete_live_refresh(id, result);
             }
+            JobDone::Renamed(user) => self.on_renamed(&user),
             JobDone::LiveRefreshRetry(id, epoch) => {
                 self.on_live_refresh_retry(id, epoch);
             }
@@ -1297,8 +1304,8 @@ impl App {
             JobDone::ChatConnectFinished(generation, outcome) => {
                 self.complete_chat_connect(generation, outcome);
             }
-            JobDone::EmoteImageCached(image_url, cached) => {
-                self.on_emote_image_cached(&image_url, cached);
+            JobDone::EmoteImageCached(image, cached) => {
+                self.on_emote_image_cached(&image, cached);
             }
             JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),

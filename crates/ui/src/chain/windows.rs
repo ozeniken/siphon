@@ -1,19 +1,31 @@
 //! Which chain a Windows window presents with: the composition swapchain, or
 //! the Vulkan one where that is unavailable or has failed.
 
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use raw_window_handle::HasWindowHandle as _;
+use raw_window_handle::RawWindowHandle;
 use tracing::info;
 use tracing::warn;
+use windows::Win32::Foundation::HWND;
 use zgui::platform::GpuSurface;
 use zgui::platform::Surface;
 use zgui_render_wgpu::Gpu;
 
 use super::Acquired;
 use super::composition::Composition;
+use super::corners::Corners;
 use super::wsi;
 use crate::placebo::Placebo;
+
+fn corners(gpu_surface: &Arc<dyn GpuSurface>) -> Option<Corners> {
+    let RawWindowHandle::Win32(window) = gpu_surface.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(Corners::round(HWND(window.hwnd.get() as *mut c_void)))
+}
 
 enum Backend {
     Composition(Box<Composition>),
@@ -30,6 +42,8 @@ pub struct Chain {
     gpu_surface: Arc<dyn GpuSurface>,
     display: Rc<crate::settings::Display>,
     size: (u32, u32),
+    /// The window's own, so it outlives a change of backend.
+    _corners: Option<Corners>,
 }
 
 impl Chain {
@@ -50,6 +64,7 @@ impl Chain {
             gpu_surface: Arc::clone(gpu_surface),
             display: Rc::clone(display),
             size: (width, height),
+            _corners: corners(gpu_surface),
         };
         // SIPHON_PRESENT=vulkan: the Vulkan chain, to compare the two.
         if std::env::var_os("SIPHON_PRESENT").is_none_or(|value| value != "vulkan") {

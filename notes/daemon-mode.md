@@ -32,8 +32,12 @@ control plane at all.
 - `channel` is the Twitch **channel id**, not the login: the daemon owns the
   login↔id mapping (`config.channels[].id`), the pipeline is keyed by
   `(channel id, quality)`, and a login the daemon cannot resolve is `NotFound`.
-  The registry's channel rows are keyed by id too: a channel can be renamed on
-  Twitch, and the next GQL answer moves its row and config entry to the new login.
+  The registry's channel rows are keyed by id too. The stored login is only a
+  cache, for the Twitch requests that take no id (playback token, points
+  context, private DVR, IRC). A channel can be renamed on Twitch: any GQL answer
+  that shows another login replaces the stored one, on disk too. A request whose
+  answer is empty or names another channel id reads the channel by its id and
+  tries once more with the login it has now.
 - `quality` is a `STABLE-VARIANT-ID` (`chunked`, `720p60`, `audio_only`, ...).
   Missing means the first variant; an id the master playlist does not carry is a
   `BadRequest` naming the login.

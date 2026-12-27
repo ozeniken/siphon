@@ -194,6 +194,41 @@ struct StreamQueue {
     skipping: bool,
 }
 
+impl StreamQueue {
+    /// Sends the queued messages while the stream's channel takes them. False
+    /// when the queue should go: a stream without a player has nothing to wait
+    /// for, since players register before their stream is opened, so these are
+    /// a closed one's leftovers.
+    fn drain(&mut self, sinks: &FeedSinks, key: &StreamKey) -> bool {
+        let sender = sinks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned();
+        let Some(tx) = sender else {
+            return false;
+        };
+        while let Some(message) = self.messages.pop_front() {
+            let bytes = match &message {
+                FeedMsg::Packet(packet) => packet.bytes.len(),
+                FeedMsg::Config { .. } => 0,
+            };
+            // `try_send_option` leaves the message in place when it is not sent.
+            let mut message = Some(message);
+            match tx.try_send_option(&mut message) {
+                Ok(true) => self.bytes = self.bytes.saturating_sub(bytes),
+                Ok(false) => {
+                    self.messages.extend(message);
+                    self.messages.rotate_right(1);
+                    return true;
+                }
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+}
+
 /// Per-stream feed senders, registered by the app as players start and
 /// removed as they stop. One shared registry (not a receiver handed from
 /// player to player) is what makes multi-player fan-out structural: a
@@ -279,52 +314,19 @@ impl FeedSink {
         self.try_drain_key(&key);
     }
 
-    /// Sends one stream's queued messages while its channel takes them. A
-    /// stream without a player has nothing to wait for: players register before
-    /// their stream is opened, so these are a closed one's leftovers.
     fn try_drain_key(&mut self, key: &StreamKey) {
-        let sender = self
-            .sinks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(key)
-            .cloned();
-        let Some(tx) = sender else {
+        if let Some(queue) = self.queues.get_mut(key)
+            && !queue.drain(&self.sinks, key)
+        {
             self.queues.remove(key);
-            return;
-        };
-        let Some(queue) = self.queues.get_mut(key) else {
-            return;
-        };
-        while let Some(message) = queue.messages.pop_front() {
-            let bytes = match &message {
-                FeedMsg::Packet(packet) => packet.bytes.len(),
-                FeedMsg::Config { .. } => 0,
-            };
-            // `try_send_option` leaves the message in place when it is not sent.
-            let mut message = Some(message);
-            match tx.try_send_option(&mut message) {
-                Ok(true) => queue.bytes = queue.bytes.saturating_sub(bytes),
-                Ok(false) => {
-                    queue.messages.extend(message);
-                    queue.messages.rotate_right(1);
-                    return;
-                }
-                Err(_) => {
-                    self.queues.remove(key);
-                    return;
-                }
-            }
         }
     }
 
     /// Sends what every stream's channel has room for. Called by [`run`] on
     /// every pass.
     fn try_drain(&mut self) {
-        let keys: Vec<StreamKey> = self.queues.keys().cloned().collect();
-        for key in keys {
-            self.try_drain_key(&key);
-        }
+        self.queues
+            .retain(|key, queue| queue.drain(&self.sinks, key));
     }
 
     /// A lane's configuration arrived: queue it, then everything held

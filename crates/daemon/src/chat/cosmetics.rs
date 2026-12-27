@@ -15,6 +15,7 @@ use sonic_rs::Value;
 
 use crate::app::App;
 use crate::app::JobDone;
+use crate::chat::image::ImageKey;
 
 /// Chatters asked about in one request.
 const BATCH: usize = 25;
@@ -27,19 +28,18 @@ const SELECTION: &str = "style { activePaint { data { layers { ty { __typename .
 /// What one chatter wears.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Cosmetic {
-    /// The badge's picture URL.
-    badge: Option<String>,
+    badge: Option<ImageKey>,
     /// A gradient name paint, as CSS.
     paint: Option<String>,
-    /// An image name paint's picture URL, animated where the paint is.
-    picture: Option<String>,
+    /// An image name paint's picture, animated where the paint is.
+    picture: Option<ImageKey>,
     /// The paint's drop shadows as a CSS `text-shadow`.
     shadow: Option<String>,
 }
 
 impl Cosmetic {
-    fn pictures(&self) -> impl Iterator<Item = &str> {
-        self.badge.iter().chain(&self.picture).map(String::as_str)
+    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
+        self.badge.iter().chain(&self.picture)
     }
 }
 
@@ -58,10 +58,10 @@ impl Cosmetics {
         self.known.get(&user)?.as_ref()
     }
 
-    /// Whether a chatter's badge or paint is the picture at `url`.
-    pub fn wears(&self, user: u64, url: &str) -> bool {
+    /// Whether a chatter's badge or paint is `image`.
+    pub fn wears(&self, user: u64, image: &ImageKey) -> bool {
         self.get(user)
-            .is_some_and(|cosmetic| cosmetic.pictures().any(|own| own == url))
+            .is_some_and(|cosmetic| cosmetic.pictures().any(|own| own == image))
     }
 }
 
@@ -104,7 +104,7 @@ fn gradient(layer: &Value) -> Option<String> {
 
 /// An image layer's smallest `WebP`, which already stands taller than a line of
 /// chat: the one with the most frames, since stills are listed beside it.
-fn picture(layer: &Value) -> Option<String> {
+fn picture(layer: &Value) -> Option<ImageKey> {
     layer["ty"]["images"]
         .as_array()?
         .iter()
@@ -113,7 +113,7 @@ fn picture(layer: &Value) -> Option<String> {
         })
         .max_by_key(|image| image["frameCount"].as_u64())
         .and_then(|image| image["url"].as_str())
-        .map(str::to_owned)
+        .map(ImageKey::from)
 }
 
 /// Reads one `userByConnection` answer.
@@ -152,7 +152,7 @@ fn parse(user: &Value) -> Option<Cosmetic> {
                 })
                 .and_then(|image| image["url"].as_str())
         })
-        .map(str::to_owned);
+        .map(ImageKey::from);
     (badge.is_some() || paint.is_some() || picture.is_some()).then_some(Cosmetic {
         badge,
         paint,
@@ -231,14 +231,14 @@ impl App {
             .filter_map(|(user, cosmetic)| cosmetic.is_some().then_some(*user))
             .collect();
         cosmetics.known.extend(landed);
-        let pictures: Vec<String> = dressed
+        let pictures: Vec<ImageKey> = dressed
             .iter()
             .filter_map(|&user| self.chat.cosmetics.get(user))
             .flat_map(Cosmetic::pictures)
-            .map(str::to_owned)
+            .cloned()
             .collect();
-        for url in pictures {
-            self.kick_emote_image(&url);
+        for picture in &pictures {
+            self.kick_emote_image(picture);
         }
         let mut redraw: Vec<(u64, String)> = Vec::new();
         for (&channel, room) in &self.chat.rooms {
@@ -264,9 +264,10 @@ impl App {
         let Some(cosmetic) = self.chat.cosmetics.get(view.sender.id) else {
             return;
         };
-        let landed = |url: &Option<String>| {
-            url.as_ref()
-                .and_then(|url| self.chat.images.get(url))
+        let landed = |picture: &Option<ImageKey>| {
+            picture
+                .as_ref()
+                .and_then(|picture| self.chat.images.get(picture))
                 .map(|image| image.id)
         };
         view.sender.seven_tv = Some(Box::new(SevenTvStyle {
@@ -295,7 +296,7 @@ mod tests {
         assert_eq!(
             parse(&user),
             Some(Cosmetic {
-                badge: Some("b".to_owned()),
+                badge: Some("b".into()),
                 picture: None,
                 paint: Some("linear-gradient(90deg, #ff0000 0.00%, #0000ff 100.00%)".to_owned()),
                 shadow: Some("1px 2px 3px #000000".to_owned()),
@@ -312,7 +313,7 @@ mod tests {
         .expect("the fixture is JSON");
         assert_eq!(
             parse(&animated).and_then(|cosmetic| cosmetic.picture),
-            Some("moving".to_owned())
+            Some("moving".into())
         );
     }
 }
