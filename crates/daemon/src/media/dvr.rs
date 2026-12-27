@@ -4,7 +4,7 @@
 //! exposed as a separate DVR playlist. Finding that playlist is a port of
 //! twitch-dlp's `getM3u8.ts`:
 //!
-//! 1. `StreamMetadata` gives the channel id, broadcast id and start time.
+//! 1. The channel, read by its id, gives the broadcast id and start time.
 //! 2. If the broadcast already has a public archive, `PlaybackAccessToken` plus
 //!    usher's `/vod/v2/` endpoint yields a master playlist. Only its media
 //!    playlist URLs are kept; the master's playback signature does not reach
@@ -13,7 +13,7 @@
 //!    live and `1080p-portrait` archived), so `RESOLUTION` is the key. That
 //!    lets the master be fetched without waiting for the live pick.
 //! 3. Otherwise Twitch's private DVR path is probed on each VOD domain:
-//!    `sha1("{channel}_{stream_id}_{start}")[..20]_…/{rendition}/index-dvr.m3u8`,
+//!    `sha1("{login}_{stream_id}_{start}")[..20]_…/{rendition}/index-dvr.m3u8`,
 //!    where the source rendition's directory is `chunked` and every other one is
 //!    named after its id.
 //!
@@ -22,6 +22,7 @@
 
 use std::cell::Cell;
 use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -52,8 +53,6 @@ use crate::variant::parse_resolution;
 use crate::variant::unavailable_media;
 use crate::watch::Watch;
 
-const STREAM_METADATA_HASH: &str =
-    "b57f9b910f8cd1a4659d894fe7550ccc81ec9052c01e438b290fd66a040b9b93";
 const RECENT_BROADCASTS_HASH: &str =
     "a92c0ad34fdba9b3f5e6125dce4b0acc9373f2b2c06c74c92187749d12f73d4c";
 const PLAYBACK_TOKEN_HASH: &str =
@@ -232,7 +231,7 @@ pub struct Dvr {
 
 impl Dvr {
     /// The DVR of `variant`'s broadcast. `url` is supplied in debug mode;
-    /// otherwise the background task discovers it from the channel login.
+    /// otherwise the background task discovers it from the channel.
     #[must_use]
     pub fn new(variant: &Variant, url: Option<String>) -> Rc<Self> {
         let source = if url.is_some() {
@@ -326,14 +325,21 @@ impl Dvr {
     }
 }
 
+/// Whose broadcast to look for.
+pub struct Owner {
+    pub channel: u64,
+    /// The login the broadcast was found under: the private DVR's path names it.
+    pub login: String,
+}
+
 /// Discover the DVR playlist and keep it fresh, independently of the live
 /// scheduler. A failed discovery is retried; a failed refresh keeps the last
 /// good timeline.
-pub fn spawn(client: Rc<Client>, channel: Option<String>, dvr: Rc<Dvr>) {
+pub fn spawn(client: Rc<Client>, owner: Option<Owner>, dvr: Rc<Dvr>) {
     compio::runtime::spawn(async move {
-        let url = match (&dvr.fixed_url, &channel) {
+        let url = match (&dvr.fixed_url, &owner) {
             (Some(url), _) => Some(url.clone()),
-            (None, Some(channel)) => probe(&client, channel, &dvr).await,
+            (None, Some(owner)) => probe(&client, owner, &dvr).await,
             (None, None) => None,
         };
         let Some(url) = url else {
@@ -358,7 +364,7 @@ pub fn spawn(client: Rc<Client>, channel: Option<String>, dvr: Rc<Dvr>) {
 
 /// Look for the playlist at each of [`DISCOVERY_PROBES`]. `None` when none of
 /// them found one, or the DVR was stopped.
-async fn probe(client: &Client, channel: &str, dvr: &Dvr) -> Option<String> {
+async fn probe(client: &Client, owner: &Owner, dvr: &Dvr) -> Option<String> {
     let spawned = Instant::now();
     for probe in DISCOVERY_PROBES {
         // Waiting for a probe is not a retry: the outcome cannot change before
@@ -369,7 +375,7 @@ async fn probe(client: &Client, channel: &str, dvr: &Dvr) -> Option<String> {
         if dvr.stop.get() {
             return None;
         }
-        if let Some(url) = discover(client, channel, &dvr.variant).await {
+        if let Some(url) = discover(client, owner, &dvr.variant).await {
             debug!("dvr: playlist discovered");
             dvr.set_source(DvrSource::Found);
             return Some(url);
@@ -415,26 +421,11 @@ fn choose_variant<'a>(variants: &'a [DvrVariant], live: &LiveVariant) -> Option<
 }
 
 /// The URL of `live`'s DVR playlist, if the broadcast has published one.
-async fn discover(client: &Client, channel: &str, live: &LiveVariant) -> Option<String> {
-    let data = gql(
-        client,
-        "StreamMetadata",
-        &sonic_rs::json!({ "channelLogin": channel, "includeIsDJ": false }),
-        STREAM_METADATA_HASH,
-    )
-    .await?;
+async fn discover(client: &Client, owner: &Owner, live: &LiveVariant) -> Option<String> {
+    let channel = gql::fetch_by_id(client, None, owner.channel).await?;
+    let (stream_id, created_ms) = channel.stream_id.zip(channel.stream_start)?;
 
-    let user = data.pointer(pointer!["user"])?;
-    let user_id = user.pointer(pointer!["id"])?.as_str()?.to_owned();
-    let stream = user.pointer(pointer!["stream"])?;
-    if stream.is_null() {
-        return None;
-    }
-    let stream_id = stream.pointer(pointer!["id"])?.as_str()?.to_owned();
-    let created_at = stream.pointer(pointer!["createdAt"])?.as_str()?;
-    let created_ms = parse_iso_ms(created_at)?;
-
-    if let Some(variants) = public_vod(client, channel, &user_id, created_ms).await {
+    if let Some(variants) = public_vod(client, owner, created_ms).await {
         let chosen = choose_variant(&variants, live);
         debug!(
             live_variant = &*live.id,
@@ -449,8 +440,8 @@ async fn discover(client: &Client, channel: &str, live: &LiveVariant) -> Option<
 
     private_dvr(
         client,
-        channel,
-        &stream_id,
+        &owner.login,
+        stream_id,
         created_ms.div_euclid(1_000),
         live.private_dir(),
     )
@@ -463,14 +454,13 @@ async fn discover(client: &Client, channel: &str, live: &LiveVariant) -> Option<
 /// playlists; their URLs are unsigned and stable.
 async fn public_vod(
     client: &Client,
-    channel: &str,
-    user_id: &str,
+    owner: &Owner,
     stream_created_ms: i64,
 ) -> Option<Vec<DvrVariant>> {
     let data = gql(
         client,
         "FFZ_RecentBroadcasts",
-        &sonic_rs::json!({ "id": user_id, "type": "ARCHIVE", "sort": "TIME", "limit": 1 }),
+        &sonic_rs::json!({ "id": owner.channel.to_string(), "type": "ARCHIVE", "sort": "TIME", "limit": 1 }),
         RECENT_BROADCASTS_HASH,
     )
     .await?;
@@ -506,7 +496,8 @@ async fn public_vod(
     let session_id = random_id();
     let acmb = base64_encode(
         format!(
-            "{{\"AppVersion\":\"5a991ac6-7509-43f9-a4cb-3cc978734936\",\"ClientApp\":\"twilight\",\"URL\":\"https://www.twitch.tv/{channel}\"}}"
+            "{{\"AppVersion\":\"5a991ac6-7509-43f9-a4cb-3cc978734936\",\"ClientApp\":\"twilight\",\"URL\":\"https://www.twitch.tv/{}\"}}",
+            owner.login
         )
         .as_bytes(),
     );
@@ -586,13 +577,13 @@ fn parse_master(text: &str) -> Vec<DvrVariant> {
 /// domain, exactly like `getM3u8.ts`.
 async fn private_dvr(
     client: &Client,
-    channel: &str,
-    stream_id: &str,
+    login: &str,
+    stream_id: NonZeroU64,
     start_secs: i64,
     rendition: &str,
 ) -> Option<String> {
     for offset in [0i64, -1, 1] {
-        let (hash, vod_path) = dvr_path(channel, stream_id, start_secs, offset);
+        let (hash, vod_path) = dvr_path(login, stream_id, start_secs, offset);
         for domain in VOD_DOMAINS {
             let url = format!("{domain}/{hash}_{vod_path}/{rendition}/index-dvr.m3u8");
             if let Ok(response) = client.head(&url).await
@@ -606,9 +597,9 @@ async fn private_dvr(
 }
 
 /// Twitch's private DVR object name: the first 20 hex digits of the SHA-1 of
-/// `{channel}_{stream_id}_{start}`, plus the unhashed path.
-fn dvr_path(channel: &str, stream_id: &str, start_secs: i64, offset: i64) -> (String, String) {
-    let vod_path = format!("{channel}_{stream_id}_{}", start_secs + offset);
+/// `{login}_{stream_id}_{start}`, plus the unhashed path.
+fn dvr_path(login: &str, stream_id: NonZeroU64, start_secs: i64, offset: i64) -> (String, String) {
+    let vod_path = format!("{login}_{stream_id}_{}", start_secs + offset);
     let hash = hex(&sha1::digest(vod_path.as_bytes())[..10]);
     (hash, vod_path)
 }
@@ -762,11 +753,12 @@ https://cdn/1080p-portrait/index-dvr.m3u8
     #[cfg(not(miri))]
     #[test]
     fn builds_the_private_dvr_path() {
-        let (hash, path) = dvr_path("sunnys", "123", 1_794_119_852, 0);
+        let id = NonZeroU64::new(123).expect("nonzero");
+        let (hash, path) = dvr_path("sunnys", id, 1_794_119_852, 0);
         assert_eq!(hash, "22de0f875bc867cf4d8f");
         assert_eq!(path, "sunnys_123_1794119852");
 
-        let (hash, path) = dvr_path("sunnys", "123", 1_794_119_852, -1);
+        let (hash, path) = dvr_path("sunnys", id, 1_794_119_852, -1);
         assert_eq!(path, "sunnys_123_1794119851");
         assert_eq!(hash, hex(&sha1::digest(path.as_bytes())[..10]));
     }

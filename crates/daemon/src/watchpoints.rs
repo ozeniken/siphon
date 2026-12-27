@@ -34,6 +34,7 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::constants;
+use crate::gql::fetch_renamed;
 use crate::http::Client;
 use crate::http::Replay;
 use crate::utils::Generation;
@@ -457,27 +458,33 @@ async fn send_minute_watched(
 }
 
 /// Reads one channel's points context: balance plus any bonus claim
-/// waiting on it.
+/// waiting on it. The query takes a login only: `None` when `channel` is not
+/// the one that has it.
 async fn fetch_points_context(
     client: &Client,
     access: &str,
     device_id: u128,
     session_id: u128,
-    channel_login: &str,
-) -> Result<PointsContext, String> {
+    channel: u64,
+    login: &str,
+) -> Result<Option<PointsContext>, String> {
     let body = json!({
         "operationName": "ChannelPointsContext",
-        "variables": { "channelLogin": channel_login },
+        "variables": { "channelLogin": login },
         "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
     });
     let (status, value) =
         post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
     let data = answer_data("the points context", status, &value)?;
-    let points = &data["community"]["channel"]["self"]["communityPoints"];
-    Ok(PointsContext {
+    let community = &data["community"];
+    if num_field(community, &["id"]) != Some(channel) {
+        return Ok(None);
+    }
+    let points = &community["channel"]["self"]["communityPoints"];
+    Ok(Some(PointsContext {
         balance: num_field(points, &["balance"]).ok_or("the points context has no balance")?,
         claim_id: str_field(&points["availableClaim"], &["id"]).map(str::to_owned),
-    })
+    }))
 }
 
 /// Claims one bonus chest by id. The response shape is
@@ -1033,9 +1040,23 @@ impl App {
         };
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch;
+        let client_id = self.client_id.clone();
+        let jobs = self.jobs_tx.clone();
         self.spawn_job(async move {
-            let result =
-                fetch_points_context(&client, &access, device_id, session_id, &login).await;
+            let context = async |login: &str| {
+                fetch_points_context(&client, &access, device_id, session_id, channel_id, login)
+                    .await
+            };
+            let mut result = context(&login).await;
+            if matches!(result, Ok(None))
+                && let Some(user) =
+                    fetch_renamed(&client, client_id.as_deref(), &jobs, channel_id, &login).await
+            {
+                result = context(&user.login).await;
+            }
+            let result = result.and_then(|context| {
+                context.ok_or_else(|| format!("{login} is not channel {channel_id}"))
+            });
             JobDone::PointsContextFetched(epoch, channel_id, result)
         });
     }

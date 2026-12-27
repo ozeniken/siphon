@@ -382,35 +382,28 @@ impl App {
     }
 
     /// One channel's login, from the config or the tracked detail.
-    fn room_login(&self, channel: u64) -> Option<String> {
+    fn room_login(&self, channel: u64) -> Option<&str> {
         self.config
             .channels
             .iter()
             .find(|candidate| candidate.id == channel)
-            .map(|candidate| candidate.login.clone())
+            .map(|candidate| candidate.login.as_str())
             .or_else(|| {
                 self.channels_state
                     .by_id
                     .get(&channel)
-                    .map(|detail| detail.login.clone())
+                    .map(|detail| detail.login.as_str())
             })
     }
 
-    /// The channel id a `#login` names, from the same two sources.
-    fn channel_id_for_login(&self, login: &str) -> Option<u64> {
+    /// The room whose `JOIN` named `#login` on this socket.
+    fn joined_as(&self, login: &str) -> Option<u64> {
         let login = login.trim_start_matches('#');
-        self.config
-            .channels
+        let joined = &self.chat.socket.open()?.state.joined;
+        joined
             .iter()
-            .find(|candidate| candidate.login.eq_ignore_ascii_case(login))
-            .map(|candidate| candidate.id)
-            .or_else(|| {
-                self.channels_state
-                    .by_id
-                    .values()
-                    .find(|detail| detail.login.eq_ignore_ascii_case(login))
-                    .map(|detail| detail.id)
-            })
+            .find(|(_, join)| join.login.eq_ignore_ascii_case(login))
+            .map(|(&channel, _)| channel)
     }
 
     /// The snapshot's chat rooms: every desired room, recent ring last 100.
@@ -773,13 +766,24 @@ impl App {
             })
     }
 
+    /// The joined rooms whose channel has another login by now.
+    fn renamed_joins(&self, open: &Open<Irc>) -> Vec<u64> {
+        let renamed = |(&channel, join): (&u64, &Join)| {
+            let login = self.room_login(channel)?;
+            (self.chat.rooms.contains_key(&channel) && login != join.login).then_some(channel)
+        };
+        open.state.joined.iter().filter_map(renamed).collect()
+    }
+
     /// Sends the `PART`s and `JOIN`s that bring the live socket to the open
-    /// rooms. A room whose `JOIN` went unanswered is parted and joined again:
-    /// Twitch may ignore a second `JOIN` for a room it thinks we are in.
+    /// rooms. A renamed channel's room is left for the new one. A room whose
+    /// `JOIN` went unanswered is parted and joined again: Twitch may ignore
+    /// a second `JOIN` for a room it thinks we are in.
     async fn chat_sync_joins(&mut self, now: Instant) {
         let Some(open) = self.chat.socket.open() else {
             return;
         };
+        let renamed = self.renamed_joins(open);
         let overdue: BTreeMap<u64, (String, u32)> = self
             .unanswered_joins(open)
             .filter(|(_, join)| now >= join.retry_at)
@@ -790,7 +794,9 @@ impl App {
             .joined
             .iter()
             .filter(|(channel, _)| {
-                !self.chat.rooms.contains_key(channel) || overdue.contains_key(channel)
+                !self.chat.rooms.contains_key(channel)
+                    || overdue.contains_key(channel)
+                    || renamed.contains(channel)
             })
             .map(|(&channel, join)| (channel, join.login.clone()))
             .collect();
@@ -802,13 +808,21 @@ impl App {
                 !open.state.joined.contains_key(channel)
                     && !matches!(room.status, ChatRoomStatus::Failed(_))
             })
-            .filter_map(|(&channel, _)| Some((channel, (self.room_login(channel)?, 0))))
+            .map(|(&channel, _)| channel)
+            .chain(renamed.iter().copied())
+            .filter_map(|channel| Some((channel, (self.room_login(channel)?.to_owned(), 0))))
             .collect();
         for (channel, (login, unanswered)) in overdue {
             tracing::info!(target: "chat", "JOIN #{login} unanswered ({unanswered}); joining again");
-            // The channel may have been renamed since.
-            let login = self.room_login(channel).unwrap_or(login);
-            joins.insert(channel, (login, unanswered));
+            joins.entry(channel).or_insert((login, unanswered));
+        }
+        for channel in renamed {
+            tracing::info!(target: "chat", "room {channel} has another login; joining it again");
+            // Joining again, so that an unanswered `JOIN` is noticed.
+            if let Some(room) = self.chat.rooms.get_mut(&channel) {
+                room.status = ChatRoomStatus::Joining;
+            }
+            self.publish_room_state(channel);
         }
         for (channel, login) in parts {
             if !self.chat_send_line(&format!("PART #{login}")).await {
@@ -1315,7 +1329,7 @@ impl App {
             }
             None => None,
         };
-        let Some(login) = self.room_login(channel) else {
+        let Some(login) = self.room_login(channel).map(str::to_owned) else {
             return Err(RpcError::BadRequest("not in that chat room".to_owned()));
         };
         let (body, kind, msg_text) = match text.strip_prefix("/me ") {
@@ -2290,7 +2304,7 @@ impl App {
             "366" => {
                 // `366 <nick> <#channel> :End of /NAMES list`.
                 if let Some(raw) = line.params.get(1)
-                    && let Some(channel) = self.channel_id_for_login(raw)
+                    && let Some(channel) = self.joined_as(raw)
                 {
                     self.mark_joined(channel);
                 }
@@ -2299,11 +2313,11 @@ impl App {
         }
     }
 
-    /// The `#channel` a line names, resolved to a room id.
+    /// The room a line is about. Only some commands carry its id.
     fn irc_channel(&self, line: &irc::IrcLine<'_>) -> Option<u64> {
-        line.params
-            .first()
-            .and_then(|raw| self.channel_id_for_login(raw))
+        line.tag("room-id")
+            .and_then(|raw| raw.parse().ok())
+            .or_else(|| self.joined_as(line.params.first()?))
     }
 
     fn mark_joined(&mut self, channel: u64) {
@@ -2429,7 +2443,9 @@ impl App {
                 line.tag("source-room-id")
                     .and_then(|raw| raw.parse::<u64>().ok())
                     .and_then(|source_id| self.room_login(source_id))
-                    .map(|channel_login| SharedSource { channel_login })
+                    .map(|login| SharedSource {
+                        channel_login: login.to_owned(),
+                    })
             });
         let msg = ChatMsg {
             id: id.clone(),
@@ -3319,6 +3335,45 @@ mod tests {
                 .await;
             assert_eq!(app.chat.rooms[&2].status, ChatRoomStatus::Joined);
             assert!(app.chat_deadline().expect("quiet check") > due + CHAT_JOIN_TIMEOUT * 2);
+        });
+    }
+
+    #[test]
+    fn a_renamed_channels_room_is_joined_under_the_new_login() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = crate::app::tests::app();
+            app.config.chat_third_party_emotes = false;
+            app.config.channels.push(siphon_shared::riffle::Channel {
+                login: "nas".to_owned(),
+                id: 1,
+                ..Default::default()
+            });
+            app.chat.rooms.insert(1, Room::new(ChatRoomStatus::Joining));
+            app.login_state.access = Some("token".to_owned());
+            app.chat.account_login = Some("me".to_owned());
+            let generation = app.chat.socket.begin(Instant::now()).expect("due");
+            let (socket, mut server) = crate::http::ws::test_loopback().await;
+            app.complete_chat_connect(generation, Some(Box::new(socket)));
+            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
+            app.chat_sync_joins(Instant::now()).await;
+            assert_eq!(sent_lines(&mut server).await, ["JOIN #nas"]);
+            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas")
+                .await;
+
+            app.config.channels[0].login = "nas2".to_owned();
+            // The room's id says whose line it is, whatever the login.
+            app.handle_chat_text(
+                "@id=m1;room-id=1;user-id=7 :a!a@a.tmi.twitch.tv PRIVMSG #nas2 :hi",
+            )
+            .await;
+            assert_eq!(app.chat.rooms[&1].ring.len(), 1);
+
+            app.chat_sync_joins(Instant::now()).await;
+            assert_eq!(sent_lines(&mut server).await, ["PART #nas", "JOIN #nas2"]);
+            assert_eq!(app.chat.rooms[&1].status, ChatRoomStatus::Joining);
+            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas2")
+                .await;
+            assert_eq!(app.chat.rooms[&1].status, ChatRoomStatus::Joined);
         });
     }
 

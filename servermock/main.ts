@@ -822,11 +822,15 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
       return { data: { batchGetWatchStreaks: channels.map(mockStreakRow) } };
     }
     case "ChannelPointsContext": {
+      const wanted = String(variables?.channelLogin ?? "").toLowerCase();
+      const channel = MOCK_USERS.find((c) => c.login === wanted);
+      if (!channel) return { data: { community: null } };
       const availableClaim =
         !mockClaimed && totalMinuteWatched() >= 3 ? { id: "mock-claim-1" } : null;
       return {
         data: {
           community: {
+            id: channel.id,
             channel: {
               self: { communityPoints: { balance: mockBalance, availableClaim } },
             },
@@ -858,15 +862,19 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         },
       };
     }
-    case "PlaybackAccessToken":
+    case "PlaybackAccessToken": {
+      const wanted = String(variables?.login ?? "").toLowerCase();
+      const channel = MOCK_USERS.find((c) => c.login === wanted);
+      if (!channel) return { data: { streamPlaybackAccessToken: null } };
       return {
         data: {
           streamPlaybackAccessToken: {
-            value: JSON.stringify({ channel: MOCK_LOGIN }),
+            value: JSON.stringify({ channel: channel.login, channel_id: Number(channel.id) }),
             signature: "mock",
           },
         },
       };
+    }
     // The archive routes are not modeled; the daemon uses the mock's DVR paths.
     default:
       return { data: null };
