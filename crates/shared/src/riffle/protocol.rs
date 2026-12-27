@@ -15,7 +15,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 30; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 31; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -988,6 +988,12 @@ pub enum ChatKind {
     /// moderation action. The row's text is only what the chatter attached; a
     /// row with no sender is moderation.
     Notice(String),
+    /// Subs someone gave away, in Twitch's words. A gift to the community comes
+    /// first as a whole, without a recipient, and then once for each person.
+    Gift {
+        text: String,
+        recipient: Option<String>,
+    },
     /// A message the chatter paid channel points to have stand out.
     Highlighted,
     /// A channel-points reward someone redeemed, from Hermes. One that takes

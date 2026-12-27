@@ -3620,6 +3620,7 @@ fn highlight_class(msg: &ChatMessageView, account_login: Option<&str>) -> &'stat
     }
     match msg.kind {
         ChatKind::Announcement { .. } => "hl-announcement",
+        ChatKind::Gift { .. } => "hl-event",
         ChatKind::Notice(_) if msg.sender.id != 0 => "hl-event",
         ChatKind::Redemption { .. } | ChatKind::Highlighted => "hl-points",
         _ if msg.first_msg => "hl-first",
@@ -4622,7 +4623,7 @@ fn ChatMessageRow(
     // The line above the message: what happened, in Twitch's words.
     let (headline, accent) = match &msg.kind {
         ChatKind::Announcement { color } => (Some("Announcement".to_owned()), Some(color.clone())),
-        ChatKind::Notice(text) => (Some(text.clone()), None),
+        ChatKind::Notice(text) | ChatKind::Gift { text, .. } => (Some(text.clone()), None),
         _ => (None, None),
     };
     // A notice with nothing attached is its headline alone.
@@ -4637,6 +4638,15 @@ fn ChatMessageRow(
         headline.clone().unwrap_or_default()
     };
     let is_action = msg.kind == ChatKind::Action;
+    let gift = match &msg.kind {
+        ChatKind::Gift { text, recipient } => Some(GiftText::new(
+            text,
+            &msg.sender.display_name,
+            recipient.as_deref(),
+        )),
+        _ => None,
+    };
+    let is_gift = gift.is_some();
     // A redemption reads as a sentence after the name, and takes no reply.
     let redeemed = match &msg.kind {
         ChatKind::Redemption { reward, cost } => Some(format!("redeemed {reward} · {cost}")),
@@ -4735,7 +4745,10 @@ fn ChatMessageRow(
                     text {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
                 }
             }
-            if move || headline_cond {
+            if move || is_gift {
+                ChatGift(gift = gift.clone().unwrap_or_default(), sent = sent, show_ts = show_ts)
+            }
+            if move || headline_cond && !is_gift {
                 row(class = "chat-notice") {
                     if move || show_ts.get() && !has_message {
                         text(class = "chat-time") {{crate::format::clock(sent)}}
@@ -4850,6 +4863,61 @@ fn ChatMessageRow(
                         vector(class = "icon", prop:svg = ICON_PIN)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Twitch's sentence about a gifted sub, cut around the names in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GiftText {
+    /// Empty when the sentence does not start with it, as for an anonymous
+    /// gift.
+    giver: String,
+    middle: String,
+    recipient: String,
+    end: String,
+    /// The gift as a whole, before the row for each person.
+    whole: bool,
+}
+
+impl GiftText {
+    fn new(text: &str, giver: &str, recipient: Option<&str>) -> Self {
+        let (giver, rest) = text
+            .strip_prefix(giver)
+            .map_or(("", text), |rest| (giver, rest));
+        let (middle, name, end) = recipient
+            .and_then(|name| {
+                let (middle, end) = rest.split_once(&format!(" to {name}"))?;
+                Some((format!("{middle} to "), name, end))
+            })
+            .unwrap_or_else(|| (rest.to_owned(), "", ""));
+        Self {
+            giver: giver.to_owned(),
+            middle,
+            recipient: name.to_owned(),
+            end: end.to_owned(),
+            whole: recipient.is_none(),
+        }
+    }
+}
+
+/// A gifted sub, or the gift to the community that the next rows belong to.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn ChatGift(gift: GiftText, sent: i64, show_ts: Signal<bool, LocalStorage>) -> impl IntoView {
+    let whole = gift.whole;
+    view! {
+        row(class = "chat-gift", class:whole = move || whole) {
+            vector(class = "icon gift-icon", prop:svg = ICON_GIFT)
+            row(class = "gift-text") {
+                if move || show_ts.get() {
+                    text(class = "chat-time") {{crate::format::clock(sent)}}
+                }
+                text(class = "gift-name") {{gift.giver}}
+                text {{gift.middle}}
+                text(class = "gift-name") {{gift.recipient}}
+                text {{gift.end}}
             }
         }
     }
@@ -5589,6 +5657,7 @@ const ICON_FS_EXPAND: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 const ICON_FS_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 6h5V1M15 6h-5V1M10 15v-5h5M6 15v-5H1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_GIFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3.5 8.5h17v4h-17zM5 12.5v8h14v-8M12 8.5v12M12 8.5C9.5 8.5 7 7.5 7 5.5S10.5 3 12 8.5C13.5 3 17 3.5 17 5.5S14.5 8.5 12 8.5" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4V4h11v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
 const ICON_DROPS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
@@ -5598,6 +5667,36 @@ const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gift_is_cut_around_the_names_in_it() {
+        let person = GiftText::new("A gifted a Tier 1 sub to Bee!", "A", Some("Bee"));
+        assert_eq!(
+            (
+                &*person.giver,
+                &*person.middle,
+                &*person.recipient,
+                &*person.end
+            ),
+            ("A", " gifted a Tier 1 sub to ", "Bee", "!")
+        );
+        let whole = GiftText::new("A is gifting 5 Tier 1 Subs!", "A", None);
+        assert_eq!(
+            (&*whole.giver, &*whole.middle),
+            ("A", " is gifting 5 Tier 1 Subs!")
+        );
+        assert!(whole.whole);
+        // Neither name is where it is looked for.
+        let unknown = GiftText::new(
+            "An anonymous user gifted a sub!",
+            "AnAnonymousGifter",
+            Some("B"),
+        );
+        assert_eq!(
+            (&*unknown.giver, &*unknown.middle),
+            ("", "An anonymous user gifted a sub!")
+        );
+    }
+
     #[test]
     fn the_catch_up_floor_rises_when_audio_runs_dry_and_settles_back() {
         let start = std::time::Instant::now();
