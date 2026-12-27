@@ -23,38 +23,49 @@ wait for the drawing on the GPU.
 
 ## In a border drag
 
-From the first new size, frames go into four DirectComposition textures of the
-monitor's size instead, which grow in steps of 256 if the window outgrows them.
-Four is one on screen, one being drawn, and the two the compositor was counted
-holding after they were replaced.
-
-They are reused strictly oldest first, and a new one is not drawn until DWM has
-taken the last commit. A texture's available fence is not enough by itself. DWM
-raises it when it starts the frame that no longer shows the texture, and the GPU
-can still be reading it for the frame before. On two monitors of unequal rate
-(320 and 144 Hz, say) DWM plans for that overlap, so it is not only a late
-frame's problem. At one commit per DWM frame, the oldest texture is at least one
-frame past its fence. The cost is that a second commit inside one refresh waits
-for the next.
+The same manager, with three buffers of the monitor's size, which grow in steps
+of 256 if the window outgrows them. They are made on the first `WM_SIZING` of the
+drag, before the window has changed size, and go when it ends. The window clips
+what it does not cover.
 
 DWM hands out a synchronization object for each size step. The window procedure
-takes it, has the toolkit draw the new size, and the commit of that frame carries
-the object. DWM then applies the frame and the new size together. A step waits at
-most 100 ms for its frame, then lets the window go without it.
+takes it and has the toolkit draw the new size. The frame is then shown like this:
 
-The step is let go from a message posted to the window, not from `WM_SIZE`. The
-window has a redirection bitmap, and for such a window a step that completes
-inside `WM_SIZE` leaves its one second timeout running. A pause in the drag then
-lets it fire, and the rest of the drag is not synchronized. A window made with
-`WS_EX_NOREDIRECTIONBITMAP`, as the prototype's was, does not have the problem;
-ZGUI has no option for it.
+1. `SetSynchronization(object)` on the composition device: its next commit
+   belongs to the resize step.
+2. `NtDCompositionSynchronize` names that commit with a new id.
+3. `SetSyncId(id)`, present, `SetSyncId(0)`: the present belongs to the commit.
+4. `Commit`, then `SetSynchronization(null)`.
 
-The rest surface is set to premultiplied alpha during a drag. That keeps it off a
-display plane: a present once got stuck when a drag started on one. The frames
-are opaque either way.
+DWM then applies the frame and the new size together. An id is good for one
+commit, and there has to be a commit before the next is asked for. A frame that
+answers no step carries none. A step waits at most 100 ms for its frame, then lets
+the window go without it.
 
-Buffers wider than 4096 clipped 3 to 36% of a drag's frames in the prototype. The
-cause is unknown, so a drag's buffers only get wider than that when the window is.
+This is what ikenaim does (`crates/ikenaim/src/comp.rs`, 293766b), which grew out
+of the same prototype. Until 2026-12-27 Siphon used composition textures in a
+drag, as the prototype once did, because the prototype's drag on the manager let
+frames run ahead of the window. The cause was one id reused for a whole drag. With
+a new one per step, ikenaim's scripted drags cut no frames in SDR, and 3 in one
+left-edge drag in HDR. Two sets of buffers, their hand-over at both ends of a drag
+and the textures' reuse rules are gone with them.
+
+Each step is let go with `LayoutCompleted`, from a message posted to the window
+right after `WM_SIZE`. The window has a redirection bitmap, and for such a window
+doing it inside `WM_SIZE` leaves the step's one second timeout running. A pause in
+the drag then lets it fire, and the rest of the drag is not synchronized.
+
+ikenaim creates its window without that bitmap (`WS_EX_NOREDIRECTIONBITMAP`) and
+measured about twice the peak `WM_SIZE` rate. Siphon keeps the bitmap: the
+maintainer decided on 2026-12-27 that the difference is not worth a ZGUI change.
+
+The surface is set to premultiplied alpha during a drag. That keeps it off a
+display plane, where a present once got stuck when a drag started, and where one
+with an id is never released. The frames are opaque either way.
+
+Buffers wider than 4096 clipped 3 to 36% of a drag's frames in the prototype, on
+composition textures. The cause is unknown and the manager's buffers were not
+measured that wide, so they only get wider than that when the window is.
 
 ## What the disassembly says
 
@@ -63,21 +74,20 @@ run) backs the points above, and these:
 
 - A commit tagged with the resize object has to be made before the step is let
   go. One made later is shown untagged.
-- Composition textures can never reach independent flip. A drag is always
-  composed.
-- A sync id (`SetSyncId` on the presentation manager) names one commit and stays
-  set until it is changed. A present that carries one into independent flip is
-  never released. This chain sets none. A drag on the manager itself would need a
-  new id for each step, cleared after each present.
+- The kernel holds the present until its commit is delivered, and the commit until
+  the present has finished on the GPU.
+- A second id for the same commit is refused. Composition textures take one for
+  themselves, so they cannot share a commit with a present that has one.
 - An ordinary manager's present waits for DWM's previous frame on the GPU before
-  it frees a buffer, so the buffers at rest need nothing more than their event.
+  it frees a buffer, so the buffers need nothing more than their event.
 - No 4096 limit was found that explains the clipping.
 
 ## Private interfaces
 
-The resize object (user32 ordinals 2614, 2615, 2538) and the D3D12 present calls
-(slots of three undocumented COM interfaces) are not documented by Microsoft and
-can change in any Windows release. `BUILDS` in `composition.rs` lists the builds
+The resize object (user32 ordinals 2614, 2615, 2538), the D3D12 present and sync
+id calls (slots of two undocumented COM interfaces), `NtDCompositionSynchronize`
+and where the composition device keeps its channel handle are not documented by
+Microsoft and can change in any Windows release. `BUILDS` in `composition.rs` lists the builds
 that may use them: 26100, where they were tested, and 26200, which shares its
 system files but was not tested. Every other build gets the Vulkan chain. To add
 one, check those ordinals and slots against its symbols first.
@@ -92,10 +102,22 @@ monitor the window is on, and subscribes again when the window changes monitor o
 the monitors change. The event reports the SDR white level, the peak and whether
 HDR is on; nothing polls. Every report asks for a frame.
 
-A chain presents in HDR when the setting is not `Off` and that monitor is in HDR
-(`wants_hdr`), checked before each frame. When the answer flips, the composition
-chain makes new buffers (`B8G8R8A8` sRGB, or `R10G10B10A2` PQ/BT.2020) and the
-Vulkan chain hints libplacebo to pick a new surface format.
+A new window waits up to 500 ms for the first report, so its first frame is
+already in the display's format. A display that is not in HDR is given SDR white
+as its peak, because Windows shows nothing brighter there.
+
+`wants_hdr` decides before each frame: never when the setting is `Off`, always
+when it is `On`, and with `Auto` when that monitor is in HDR. When the answer
+flips, the composition chain makes new buffers (`B8G8R8A8` sRGB, or `R10G10B10A2`
+PQ/BT.2020) and the Vulkan chain hints libplacebo to pick a new surface format.
+The composition chain leaves it until the end of a resize.
+
+Compared with ikenaim (2026-12-27): both read the same event and present the same
+PQ format. The first report, the SDR peak and `On` came from there. Siphon already
+did more on two points: it asks again when the monitors change, and drops late
+events from a monitor the window has left. ikenaim's Gran Turismo 7 tone mapper is
+for its own rendered light; a stream is mastered video, which libplacebo maps. Its
+scRGB output takes twice the memory for no gain here.
 
 ## Corners and border
 
@@ -111,6 +133,8 @@ one on a light desktop too.
 - Drag every border and corner, slowly and fast.
 - Hold still for two seconds in the middle of a drag, then go on. The frame and
   the window should still move together.
+- Resize by the left and top edges with HDR on, watching the opposite edge.
 - Move the window between an HDR and an SDR monitor, both ways.
+- Set HDR to On with the window on an SDR monitor.
 - Turn HDR on and off in Windows settings, and move the SDR brightness slider.
 - Maximize, minimize, restore, sleep and wake the display.

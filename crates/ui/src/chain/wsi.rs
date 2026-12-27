@@ -48,13 +48,6 @@ pub struct Chain {
     /// The display settings, re-read per frame so an HDR change is followed
     /// without the renderer knowing settings exist.
     display: Rc<crate::settings::Display>,
-    /// The Win32 window the display subscription is subclassed on; zero on
-    /// other platforms, where there is no subscription to remove.
-    #[cfg_attr(
-        not(windows),
-        expect(dead_code, reason = "the field exists only for Drop on Windows")
-    )]
-    hwnd: usize,
     /// The surface format and color space last logged, so a recreation (or a
     /// format the driver swaps under us) is in the log once, not per frame.
     logged: Cell<Option<SurfaceColors>>,
@@ -118,9 +111,6 @@ impl Chain {
             .window_handle()
             .map_err(|error| eros::error!("window handle: {error}"))?;
         let surface_ext = khr::surface::Instance::new(&entry, instance);
-        // The Win32 handle, kept for the display subscription below; the
-        // Wayland side has no display to follow.
-        let mut hwnd_raw = 0usize;
         let vk_surface = match (raw_display.as_raw(), window.as_raw()) {
             (RawDisplayHandle::Wayland(raw), RawWindowHandle::Wayland(window)) => {
                 let wayland_ext = khr::wayland_surface::Instance::new(&entry, instance);
@@ -135,7 +125,6 @@ impl Chain {
             (RawDisplayHandle::Windows(_), RawWindowHandle::Win32(window)) => {
                 let win32_ext = khr::win32_surface::Instance::new(&entry, instance);
                 let hwnd = window.hwnd.get();
-                hwnd_raw = hwnd as usize;
                 let hinstance = window.hinstance.map_or_else(
                     || {
                         #[cfg(windows)]
@@ -218,13 +207,6 @@ impl Chain {
             hint(swapchain, true);
         }
 
-        // Follow the display's SDR white and peak from here on; the values
-        // begin at the standing defaults until WinRT answers.
-        #[cfg(windows)]
-        if hwnd_raw != 0 {
-            super::display::watch(hwnd_raw, Arc::clone(surface));
-        }
-
         let mut this = Self {
             _entry: entry,
             surface: Arc::clone(surface),
@@ -235,7 +217,6 @@ impl Chain {
             height,
             hdr,
             display: Rc::clone(display),
-            hwnd: hwnd_raw,
             logged: Cell::new(None),
         };
         this.resize(width, height);
@@ -349,10 +330,6 @@ impl Chain {
 
 impl Drop for Chain {
     fn drop(&mut self) {
-        #[cfg(windows)]
-        if self.hwnd != 0 {
-            super::display::unwatch(self.hwnd);
-        }
         // SAFETY: the swapchain, instance and surface all came from the calls
         // above and are destroyed once, in reverse order of creation.
         unsafe {
