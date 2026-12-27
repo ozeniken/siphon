@@ -1832,8 +1832,8 @@ pub const SHEET: &str = css!(
     color: var(--paper);
 }
 .wall-tile.compact .tile-volume.tile-volume,
-.wall-tile.tiny .tile-behind,
-.wall-tile.tiny .tile-live {
+.wall-tile.tiny .tile-solo,
+.wall-tile.tiny .tile-live__word {
     display: none;
 }
 
