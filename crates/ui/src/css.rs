@@ -670,7 +670,7 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     text-overflow: ellipsis;
 }
-.channel-row.narrow .ch-toggles {
+.channel-row.narrow .ch-record {
     margin-left: auto;
 }
 .ch-missing {
@@ -825,29 +825,21 @@ pub const SHEET: &str = css!(
     text-overflow: ellipsis;
     font-variation-settings: "wght" 400, "wdth" 85;
 }
-.ch-toggles {
-    display: flex;
-    gap: 14px;
+.ch-record {
     flex: none;
-    align-items: flex-start;
-    /* The row centers this box (switch + caption) on the Watch button;
-       the top margin re-centers on the switch track itself, dropping it
-       by half the caption block once flex centering is accounted for. */
-    margin-top: 16px;
 }
-.toggle-unit {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 3px;
+.record-row-btn {
+    min-width: 86px;
 }
-.toggle-caption {
-    font-size: 9.5px;
-    font-variation-settings: "wght" 800, "wdth" 92;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    color: var(--ink-3);
-    white-space: nowrap;
+.record-mark {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background-color: var(--red);
+}
+.record-mark.stop {
+    border-radius: 1px;
+    background-color: var(--ink);
 }
 .watch-row-btn {
     flex: none;

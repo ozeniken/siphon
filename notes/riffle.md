@@ -1195,7 +1195,7 @@ renderers genuinely differ.
 ## UI and video context
 
 The window has two modes selected from the top bar: **Home** is a two-column
-desk — the channels panel (per-row status ball, notify/record switches, Watch,
+desk — the channels panel (per-row status ball, Record, Settings, Watch,
 pin/remove) with a tabbed right rail (**Recordings** with live `PipelineView`
 rows and the one-off `RecordOnce` form, **Notifications** with the client
 notices and the daemon log ring, **Settings** with the word filter, display,

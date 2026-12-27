@@ -82,8 +82,11 @@ plain tool labels, no explanatory narration.
     title or "No title";
   - meta line: game · viewers · `Collab X` · uptime while live, or game · last
     live while offline; error text in amber when the row has an error;
-  - `Record` pill switch (`Request::SetRecord`) and a `Settings` button that
-    opens the channel under Settings, where its notification switches are;
+  - live rows show a `Record` button that records only the current stream
+    (`Request::RecordOnce`, at the Record once quality) and is `Stop` while it
+    records;
+  - a `Settings` button opens the channel under Settings, where recording every
+    stream (`Request::SetRecord`) and its notification switches are;
   - live rows show `▶ Watch` (promotes the stream to the Watch anchor and
     switches mode); offline/error rows show the status word; `×` removes with
     an 8s Undo toast (a real re-add; pref switches are kept, and `Record` is

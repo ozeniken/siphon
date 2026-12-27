@@ -2679,12 +2679,8 @@ fn ChannelRow(
     let edge_color = Signal::derive_local(move || chat_css_color(channel.with(|c| c.chat_color)));
     let avatar_bg = Signal::derive_local(move || format!("oklch(0.540 0.110 {:.1})", hue.get()));
     let live = Signal::derive_local(move || channel.with(|c| c.live));
-    let recording = Signal::derive_local(move || {
-        channel.with(|c| c.live && c.record)
-            || state.pipelines.get().iter().any(|pipeline| {
-                pipeline.with(|pipeline| pipeline.key.channel == id && is_recorded(pipeline))
-            })
-    });
+    let recording =
+        Signal::derive_local(move || !recording_keys(&state.pipelines.get(), id).is_empty());
     let error =
         Signal::derive_local(move || channel.with(|c| channel_error(c, &state.pipelines.get())));
     let resolve_error = Signal::derive_local(move || channel.with(|c| c.error.clone()));
@@ -2749,13 +2745,23 @@ fn ChannelRow(
         }
     });
 
-    let record = Binding::controlled(Signal::derive_local(move || channel.with(|c| c.record)), {
+    // Records the stream that is live now, or stops that. Recording every
+    // stream of a channel is one of its settings.
+    let record = UnsyncCallback::new({
         let intents = Rc::clone(&view.intents);
-        move |on: bool| {
-            intents.send(Request::SetRecord {
-                channel: id,
-                record: on,
-            });
+        let pipelines = state.pipelines;
+        let settings = state.settings;
+        move |()| {
+            let keys = recording_keys(&pipelines.get_untracked(), id);
+            if keys.is_empty() {
+                intents.send(Request::RecordOnce {
+                    login: login.get_untracked(),
+                    quality: settings.get_untracked().preferred_quality.quality_ref(),
+                });
+            }
+            for key in keys {
+                intents.send(Request::PipelineStop { key, force: false });
+            }
         }
     });
 
@@ -2851,10 +2857,21 @@ fn ChannelRow(
                             class:err-meta = move || error.get().is_some()
                         ) {{move || meta.get()}}
                     }
-                    row(class = "ch-toggles") {
-                        column(class = "toggle-unit") {
-                            Switch(size = SwitchSize::Sm, checked = record)
-                            text(class = "toggle-caption") {"Record"}
+                    row(class = "ch-record") {
+                        if move || live.get() {
+                            control(
+                                class = "btn record-row-btn",
+                                tabindex = Focus::Sequential,
+                                a11y:role = Role::Button,
+                                a11y:label = move || {
+                                    let action = if recording.get() { "Stop recording" } else { "Record" };
+                                    format!("{action} {}", display_name.get())
+                                },
+                                on:click = move |_| record.run(())
+                            ) {
+                                box(class = "record-mark", class:stop = move || recording.get()) {}
+                                text {{move || if recording.get() { "Stop" } else { "Record" }}}
+                            }
                         }
                     }
                     control(
@@ -3014,7 +3031,7 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                     }
                     if move || recordings(&pipelines.get()).is_empty() {
                         text(class = "empty-row") {
-                            "Nothing is recording. Turn Record on for a channel, or record one once below."
+                            "Nothing is recording. Press Record on a live channel, or turn on Record when live in its settings."
                         }
                     }
                 }
@@ -6202,6 +6219,22 @@ fn login_for(
         .iter()
         .find(|row| row.get().id == channel)
         .map_or_else(String::default, |row| row.get().login)
+}
+
+/// The pipelines of a channel that are being recorded.
+fn recording_keys(
+    pipelines: &[RwSignal<PipelineView, LocalStorage>],
+    channel: u64,
+) -> Vec<StreamKey> {
+    pipelines
+        .iter()
+        .filter_map(|pipeline| {
+            pipeline.with(|pipeline| {
+                (pipeline.key.channel == channel && pipeline.recording)
+                    .then(|| pipeline.key.clone())
+            })
+        })
+        .collect()
 }
 
 fn recordings(
