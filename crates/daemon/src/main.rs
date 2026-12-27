@@ -66,7 +66,7 @@ use crate::registry::Recording as RegistryRecording;
 use crate::registry::Registry;
 use crate::spool::ConsumerWake;
 use crate::spool::WakeSet;
-use crate::variant::Unavailable;
+use crate::variant::Master;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::resolve_variants;
@@ -248,8 +248,12 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     // which is how a daemon start learns it without a command-line secret.
     let auth_token = auth::resolve(args.auth_token.clone()).await;
 
-    let (variants, broadcast_id, unavailable) =
-        resolve_record_variants(cfg, auth_token.as_deref(), &client, &login, args).await?;
+    let Master {
+        channel_id,
+        variants,
+        broadcast_id,
+        unavailable,
+    } = resolve_record_variants(cfg, auth_token.as_deref(), &client, &login, args).await?;
     if args.list {
         list_variants(&login, &variants);
         return Ok(());
@@ -275,7 +279,10 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         let dvr = media::dvr::Dvr::new(variant, variant::mock_dvr_url(variant));
         media::dvr::spawn(
             Rc::clone(&client),
-            (!debug).then(|| login.clone()),
+            (!debug).then(|| media::dvr::Owner {
+                channel: channel_id,
+                login: login.clone(),
+            }),
             Rc::clone(&dvr),
         );
         dvr
@@ -377,10 +384,6 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
-/// What a recording starts from: the live master's variants, the broadcast id
-/// and what the master withheld.
-type Resolved = (Vec<Variant>, std::num::NonZeroU64, Vec<Unavailable>);
-
 /// Resolve the live master, waiting for `stream-up` when the channel is offline
 /// (an error with `--list`).
 async fn resolve_record_variants(
@@ -389,11 +392,25 @@ async fn resolve_record_variants(
     client: &Rc<Client>,
     login: &str,
     args: &Record,
-) -> Result<Resolved, Box<dyn std::error::Error>> {
+) -> Result<Master, Box<dyn std::error::Error>> {
     if let Some(variants) = debug_channel(cfg) {
-        return Ok((variants, std::num::NonZeroU64::MIN, Vec::new()));
+        return Ok(Master {
+            channel_id: 0,
+            variants,
+            broadcast_id: std::num::NonZeroU64::MIN,
+            unavailable: Vec::new(),
+        });
     }
-    let resolve = || resolve_variants(client, cfg.client_id.as_deref(), auth_token, None, login);
+    let resolve = || {
+        resolve_variants(
+            client,
+            cfg.client_id.as_deref(),
+            auth_token,
+            None,
+            login,
+            None,
+        )
+    };
     match resolve().await {
         Ok(resolved) => return Ok(resolved),
         Err(error) if error.is_offline() => {}
@@ -425,7 +442,7 @@ async fn resolve_record_variants(
     let mut audio_only = None;
     for _ in 0..30 {
         if let Ok(resolved) = resolve().await {
-            if variant::has_video(&resolved.0) {
+            if variant::has_video(&resolved.variants) {
                 return Ok(resolved);
             }
             audio_only = Some(resolved);

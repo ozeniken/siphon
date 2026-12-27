@@ -148,8 +148,10 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
 - Cap: Twitch allows 100 concurrent rooms per account. The wall caps at 9,
   but the daemon still guards: past 100 the extras stay
   `ChatRoomStatus::Failed("chat room limit")` and it logs.
-- A room's login comes from `channels_state.by_id` at join time; rejoins
-  after reconnect re-read it (renames then just work).
+- A room's login comes from `channels_state.by_id` at join time. When the
+  channel is renamed, the room is parted and joined again under the new login.
+  Lines are matched to rooms by their `room-id` tag, and the few without one by
+  the login the room was joined under.
 - Hermes chat topics register on the same 0→1 / 1→0 edges:
   `Topic::PinnedChatUpdates(id)`, `Topic::PredictionsChannel(id)`,
   `Topic::Polls(id)` added to `hermes::Topic` (public, not OAuth-gated),
