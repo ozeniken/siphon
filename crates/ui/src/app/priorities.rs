@@ -382,7 +382,8 @@ fn PriorityRow(
     let sub = Signal::derive_local(move || {
         channel.with(|channel| match earning {
             Earning::Streaks => match streak(channel) {
-                0 => "No streak".to_owned(),
+                // Also what a streak not read yet looks like.
+                0 => String::new(),
                 streak => format!("Streak {streak}"),
             },
             Earning::Points => channel
