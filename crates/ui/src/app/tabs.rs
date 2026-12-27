@@ -64,22 +64,21 @@ impl TabPill {
         });
         let _effect = StoredValue::new_local(effect);
     }
-}
 
-/// The pill itself, drawn under the tabs: the first child of their row.
-#[component]
-#[allow(clippy::unused_self)] // From the macro: the props are not a `self` here.
-pub(super) fn TabPillMark(pill: TabPill) -> impl IntoView {
-    let place = move || pill.0.get().map(|pill| pill.place);
-    view! {
-        if move || pill.0.get().is_some() {
-            box(
-                class = "tab-pill",
-                class:slides = move || pill.0.get().is_some_and(|pill| pill.slides),
-                style:transform = move || place().map(|at| format!("translate({}px, {}px)", at.x, at.y)),
-                style:width = move || place().map(|at| format!("{}px", at.width)),
-                style:height = move || place().map(|at| format!("{}px", at.height))
-            ) {}
+    /// The pill itself, drawn under the tabs: the first child of their row.
+    pub(super) fn mark(self) -> impl IntoView {
+        let pill = self.0;
+        let place = move || pill.get().map(|pill| pill.place);
+        view! {
+            if move || pill.get().is_some() {
+                box(
+                    class = "tab-pill",
+                    class:slides = move || pill.get().is_some_and(|pill| pill.slides),
+                    style:transform = move || place().map(|at| format!("translate({}px, {}px)", at.x, at.y)),
+                    style:width = move || place().map(|at| format!("{}px", at.width)),
+                    style:height = move || place().map(|at| format!("{}px", at.height))
+                ) {}
+            }
         }
     }
 }
@@ -128,7 +127,7 @@ pub(super) fn TabBar(
     let tabs = StoredValue::new_local(tabs);
     view! {
         box(class = class, a11y:role = Role::TabList, a11y:label = label) {
-            TabPillMark(pill = pill)
+            { pill.mark() }
             for index in move || (0..count).collect::<Vec<_>>(), key = |index: &usize| *index {
                 TabButton(class = tab_class, tab = tabs.with_value(|tabs| tabs[index]), pill = pill)
             }

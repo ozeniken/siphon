@@ -51,7 +51,6 @@ use super::settings_page::preset_options;
 use super::sync::SYNC_COLORS;
 use super::sync::sync_color_of;
 use super::tabs::TabPill;
-use super::tabs::TabPillMarkProps;
 use super::tile_gradient;
 use super::unread_since;
 use crate::format::format_count;
@@ -457,7 +456,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         text(class = "chat-title") {"Chat"}
                     } else {
                         row(class = "chat-pills", a11y:role = Role::TabList, a11y:label = "Chats") {
-                            TabPillMark(pill = chat_pill)
+                            { chat_pill.mark() }
                             for id in move || members.get(), key = |id: &u64| *id {
                                 ChatPill(
                                     id = id,

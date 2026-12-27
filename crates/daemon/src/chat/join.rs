@@ -1,8 +1,11 @@
 //! The one query a room makes when it is joined: its badges and cheermotes,
-//! poll, pin, predictions and, signed in, its recent messages.
+//! poll, pin, predictions, hype train, shared chat and, signed in, its recent
+//! messages and the account's own ban.
 
 use std::rc::Rc;
 
+use siphon_shared::riffle::HypeTrainView;
+use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionView;
 use sonic_rs::JsonContainerTrait as _;
@@ -13,20 +16,24 @@ use super::ChatMsg;
 use super::Moved;
 use super::PREDICTION_FIELDS;
 use super::Pin;
+use super::live;
 use super::twitch_art;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
 use crate::app::JobDone;
 
-/// `{PREDICTION}` stands for [`PREDICTION_FIELDS`]. History has its own alias
+/// `{PREDICTION}` stands for [`PREDICTION_FIELDS`] and `{SHARED}` for
+/// [`live::SHARED_FIELDS`]. History has its own alias
 /// so that a refusal nulls it alone.
-const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version title imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
+const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $userID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version title imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } hypeTrain { execution { expiresAt isGoldenKappaTrain progress { progression goal level { value } } } } } sharedChatSession(channelID: $channelID) { {SHARED} } ban: chatRoomBanStatus(channelID: $channelID, userID: $userID) @include(if: $history) { isPermanent expiresAt } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
 
 /// What the join query answered. Twitch can fail one half and answer the
 /// other.
 pub struct Joined {
     user: Option<UserPart>,
     channel: Option<ChannelPart>,
+    shared_with: Vec<String>,
+    own_ban: Option<OwnBan>,
     /// Absent signed out: Twitch refuses anonymous callers.
     history: Option<Result<Vec<ChatMsg>, String>>,
 }
@@ -39,17 +46,20 @@ struct UserPart {
 struct ChannelPart {
     pin: Option<Pin>,
     prediction: Option<PredictionView>,
+    train: Option<HypeTrainView>,
 }
 
 async fn post(
     client: &crate::http::Client,
     auth: Option<&ChatGqlAuth>,
     channel: u64,
+    account: u64,
 ) -> Result<sonic_rs::Value, String> {
     let body = sonic_rs::json!({
         "operationName": "SiphonChatJoin",
-        "variables": { "channelID": channel.to_string(), "history": auth.is_some() },
-        "query": QUERY.replace("{PREDICTION}", PREDICTION_FIELDS),
+        "variables": { "channelID": channel.to_string(), "userID": account.to_string(), "history": auth.is_some() },
+        "query": QUERY.replace("{PREDICTION}", PREDICTION_FIELDS)
+            .replace("{SHARED}", live::SHARED_FIELDS),
     });
     let (status, value) = super::post_chat_gql(client, auth, &body).await?;
     if status != 200 {
@@ -62,13 +72,14 @@ async fn fetch(
     client: &crate::http::Client,
     auth: Option<&ChatGqlAuth>,
     channel: u64,
+    account: u64,
 ) -> Result<Joined, String> {
-    let (value, signed_in) = match post(client, auth, channel).await {
+    let (value, signed_in) = match post(client, auth, channel, account).await {
         Ok(value) => (value, auth.is_some()),
         // A token Twitch no longer takes must not hide the public parts.
         Err(error) if auth.is_some() => {
             tracing::info!(target: "chat", "join query for {channel} {error}; asking signed out");
-            (post(client, None, channel).await?, false)
+            (post(client, None, channel, account).await?, false)
         }
         Err(error) => return Err(error),
     };
@@ -82,7 +93,10 @@ async fn fetch(
         channel: (!data["channel"].is_null()).then(|| ChannelPart {
             pin: super::pin_from_gql(&data["channel"]),
             prediction: super::prediction_from_channel(&data["channel"]),
+            train: live::train_from_execution(&data["channel"]["hypeTrain"]["execution"]),
         }),
+        shared_with: live::shared_with(&data["sharedChatSession"], channel),
+        own_ban: live::ban_from_gql(&data["ban"]),
         history,
     })
 }
@@ -112,9 +126,10 @@ impl App {
             room.moved = Moved::default();
         }
         let auth = self.chat_gql_auth();
+        let account = self.chat.account_id;
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let joined = fetch(&client, auth.as_ref(), channel).await;
+            let joined = fetch(&client, auth.as_ref(), channel, account).await;
             JobDone::ChatJoined(channel, joined.map(Box::new))
         });
     }
@@ -139,7 +154,10 @@ impl App {
         if let Some(part) = joined.channel {
             self.on_chat_pin_snapshot(channel, part.pin);
             self.on_chat_prediction_found(channel, part.prediction);
+            self.on_hype_train_found(channel, part.train);
         }
+        self.on_shared_chat_found(channel, joined.shared_with);
+        self.on_own_ban_found(channel, joined.own_ban);
         if let Some(poll) = poll {
             self.on_chat_poll_snapshot(channel, poll);
         }

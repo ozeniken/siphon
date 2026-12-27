@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use siphon_shared::riffle::ChatRoomStatus;
+use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::Request;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -21,6 +22,7 @@ use super::ChatPointsProps;
 use super::SentChat;
 use super::ViewState;
 use super::truncate;
+use crate::highlights::countdown;
 use crate::riffle::UiState;
 
 /// Sent messages kept for the Up key.
@@ -92,6 +94,8 @@ pub(super) fn ChatComposer(
     view: ViewState,
     room: ActiveRoom,
     active: Signal<Option<u64>, LocalStorage>,
+    /// The dock's clock, which ticks every second.
+    now: RwSignal<i64, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
     let intents = Rc::clone(&view.intents);
@@ -101,8 +105,16 @@ pub(super) fn ChatComposer(
     let needs_chat_login =
         Signal::derive_local(move || auth.with(|auth| auth.account.is_some() && !auth.chat_edit));
     let status = Signal::derive_local(move || room.with(|room| room.status.clone()));
+    let own_ban = Signal::derive_local(move || {
+        room.with(|room| room.own_ban)
+            .flatten()
+            .filter(|ban| match ban {
+                OwnBan::Banned => true,
+                OwnBan::Timeout { until_ms } => *until_ms > now.get(),
+            })
+    });
     let disabled = Signal::derive_local(move || {
-        status.get() != Some(ChatRoomStatus::Joined) || !chat_edit.get()
+        status.get() != Some(ChatRoomStatus::Joined) || !chat_edit.get() || own_ban.get().is_some()
     });
     let send_chat: Rc<dyn Fn(bool)> = {
         let wall = wall.clone();
@@ -165,6 +177,13 @@ pub(super) fn ChatComposer(
     });
     let _refused_effect = StoredValue::new_local(refused_effect);
     let placeholder = Signal::derive_local(move || {
+        match own_ban.get() {
+            Some(OwnBan::Banned) => return "You are banned from this chat".to_owned(),
+            Some(OwnBan::Timeout { until_ms }) => {
+                return format!("Timed out for {}", countdown(until_ms, now.get()));
+            }
+            None => {}
+        }
         match status.get() {
             Some(ChatRoomStatus::Joined) if !chat_edit.get() => "Log in again to send chat",
             Some(ChatRoomStatus::Joined) | None => "Send a message",

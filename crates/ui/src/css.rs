@@ -3117,30 +3117,80 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     background-color: var(--raised);
 }
-.chat-pin-card,
-.chat-card {
+.chat-highlights {
     margin: 8px 8px 0;
-    padding: 8px 10px;
     background-color: var(--dark-3);
     border-radius: 6px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
     flex: none;
 }
+.highlight-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 32px;
+    padding: 0 4px;
+}
+.highlight-title {
+    flex: 1;
+    min-width: 0;
+    padding-left: 4px;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.highlight-status {
+    flex: none;
+    font-size: 11px;
+    color: var(--ink-3);
+    white-space: nowrap;
+}
+.highlight-btn {
+    width: 22px;
+    height: 24px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 5px;
+    color: var(--ink-2);
+}
+.highlight-btn:hover {
+    color: var(--ink);
+    background-color: var(--line);
+}
+.chat-highlights.hidden,
+.highlight-btn.hidden {
+    display: none;
+}
+.highlight-btn .icon {
+    width: 14px;
+    height: 14px;
+}
+.highlight-body {
+    padding: 2px 10px 9px;
+}
+.highlight-note {
+    font-size: 12px;
+    color: var(--ink-2);
+}
+.chat-pin-card,
+.chat-poll,
+.chat-prediction {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
 .pin-head,
-.card-head,
 .outcome-head,
 .thread-head {
     display: flex;
     align-items: center;
     gap: 6px;
-}
-.pin-label {
-    font-size: 12px;
-    font-variation-settings: "wght" 700, "wdth" 92;
-    font-weight: 700;
-    color: var(--ink-2);
 }
 .pin-by {
     font-size: 12px;
@@ -3173,39 +3223,12 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
-.pin-expiry {
-    font-size: 10.5px;
-    color: var(--ink-3);
-}
 .card-title {
     flex: 1 1 auto;
     min-width: 0;
     font-size: 13px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
-}
-.card-fold {
-    width: 20px;
-    height: 20px;
-    flex: none;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
-    border: 0;
-    border-radius: 4px;
-    background-color: transparent;
-    color: var(--ink-3);
-}
-.card-fold:hover {
-    color: var(--ink);
-}
-.card-fold.closed .icon {
-    transform: rotate(-90deg);
-}
-.card-status {
-    font-size: 11px;
-    color: var(--ink-3);
 }
 .chat-outcome {
     position: relative;

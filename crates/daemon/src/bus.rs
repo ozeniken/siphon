@@ -160,6 +160,8 @@ enum Key {
     ChatPin(u64),
     ChatPrediction(u64),
     ChatPoll(u64),
+    ChatRaid(u64),
+    ChatHypeTrain(u64),
     ChatRoom(u64),
     Bits,
     Rewards(u64),
@@ -188,6 +190,8 @@ impl Key {
             Update::ChatPin { channel, .. } => Some(Self::ChatPin(*channel)),
             Update::ChatPrediction { channel, .. } => Some(Self::ChatPrediction(*channel)),
             Update::ChatPoll { channel, .. } => Some(Self::ChatPoll(*channel)),
+            Update::ChatRaid { channel, .. } => Some(Self::ChatRaid(*channel)),
+            Update::ChatHypeTrain { channel, .. } => Some(Self::ChatHypeTrain(*channel)),
             Update::ChatRoomState { channel, .. } => Some(Self::ChatRoom(*channel)),
             Update::Bits(_) => Some(Self::Bits),
             Update::Rewards { channel, .. } => Some(Self::Rewards(*channel)),
@@ -303,6 +307,8 @@ mod tests {
             room_state: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            own_ban: None,
+            shared_with: Vec::new(),
             points_icon: None,
         });
         bus.publish(Update::ChatNotice {

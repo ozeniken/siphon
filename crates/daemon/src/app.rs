@@ -298,6 +298,8 @@ pub enum JobDone {
     ChatPinActionDone(u64, Result<(), String>),
     /// A prediction snapshot fetch finished.
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
+    /// The other channels in a room's shared chat, `None` if asking failed.
+    ChatSharedWith(u64, Option<Vec<String>>),
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
@@ -1372,6 +1374,11 @@ impl App {
             JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
+            }
+            JobDone::ChatSharedWith(channel, names) => {
+                if let Some(names) = names {
+                    self.set_shared_with(channel, names);
+                }
             }
             JobDone::ChatPredictionBetDone(channel, result) => match result {
                 Ok(()) => {

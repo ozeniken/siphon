@@ -170,6 +170,9 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
   registered/unregistered through the existing `sub_ids` /
   `pending_unsubscribes` machinery. `Topic::PredictionsUser(account_id)` is
   OAuth-gated like the points topics and registers on login.
+- `Topic::Raid`, `Topic::HypeTrain` and `Topic::SharedChat` register the same
+  way, and `Topic::ChatUser(account_id)` like `PredictionsUser`
+  (`chat/live.rs`).
 - `drop_channel` (Hermes) and logout both call into chat teardown: part the
   room, drop topics, or full teardown on logout (socket closes, rooms
   clear, statuses publish `SignedOut`).
@@ -389,6 +392,26 @@ exactly like a channel row:
   anonymously (probed 2026-12-22 with no poll running, so the populated shape
   has not been seen live). Voting is the GQL `voteInPoll` mutation;
   display-only in v1, voting rides the same probe as betting.
+
+### Raids, hype trains, shared chat and own bans
+
+`chat/live.rs` reads four Hermes topics. Raid and hype train payloads were
+recorded live on 2026-12-27; shared chat and own
+moderation payloads are known only from Twitch's own script.
+
+- Raids (`raid.<channel>`): `raid_update_v2` every second or so while it
+  gathers, then `raid_go_v2` or `raid_cancel_v2`. It leaves by itself 90 s
+  after it was made, or earlier if the streamer says so. A raid already under
+  way when the room is joined shows with its next update.
+- Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
+  end. The UI hides a train when its time is up, whether or not an end came.
+- Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels
+  by ID only, so each one makes the daemon ask GQL for the names.
+- Own timeouts and bans (`chatrooms-user-v1.<account>`): the composer is off
+  and says how long is left. A `CLEARCHAT` naming the account says the same, in
+  case Hermes is down. Only the topic tells of an unban.
+
+The join query reads the hype train, the shared chat and the ban.
 
 ### Emotes
 
@@ -666,12 +689,17 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   reply), Pin/Unpin (when allowed). Thread view is an overlay panel in the
   dock listing root + replies (ring-filtered by thread root id), live
   appending while open, composer replies into the thread.
-- **Pin card**: fixed block under the points bar: "Pinned by X", sender +
-  text (segments, clamped), expiry countdown, hide button (client-local,
+- **Bar above the chat** (`highlights.rs`, `ChatHighlights`): the pin,
+  prediction, poll, raid, hype train and shared chat share one bar and show one
+  at a time. A chevron on each side goes through them, and a third hides all
+  but the bar's one line. What has just started comes to the front, except
+  while a bet is being typed.
+- **Pin card**: "Pinned by X", sender +
+  text (segments, clamped), expiry countdown, dismiss button (client-local,
   keyed by pin message id; a new pin un-hides), and for moderators the
   Unpin / Unpin-after menu. The pinned message also stays in the scrollback
   where it was sent.
-- **Prediction/poll card**: block under the pin card: title, countdown to
+- **Prediction/poll card**: title, countdown to
   lock, outcome rows (name, % bar from points, users/points counts, your
   pick marked), top predictors after lock, winner highlight + points won
   when resolved. Resolved/cancelled cards stay until dismissed or the next

@@ -28,10 +28,13 @@ use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::HypeTrainView;
+use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionStatus;
 use siphon_shared::riffle::PredictionView;
+use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::ReplyRef;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RoomModes;
@@ -63,6 +66,7 @@ pub mod irc;
 mod join;
 pub use join::Joined;
 mod link;
+mod live;
 mod sets;
 pub use sets::SetAnswer;
 pub use sets::SetKey;
@@ -230,9 +234,14 @@ pub struct Room {
     /// How our own messages look here, from `USERSTATE`: Twitch never sends
     /// them back to us.
     own_look: Option<OwnLook>,
+    own_ban: Option<OwnBan>,
+    /// The other channels in this room's shared chat, by name.
+    shared_with: Vec<String>,
     pinned: Option<Pin>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
+    raid: Option<RaidView>,
+    train: Option<HypeTrainView>,
     moved: Moved,
     pub emotes: emote::RoomEmotes,
 }
@@ -240,10 +249,17 @@ pub struct Room {
 /// What Hermes has changed since the room was last queried. The query's answer
 /// is older than that, so it leaves those alone.
 #[derive(Default)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each part of the room moves on its own"
+)]
 struct Moved {
     pin: bool,
     prediction: bool,
     poll: bool,
+    train: bool,
+    shared: bool,
+    own_ban: bool,
 }
 
 /// A room's pinned message. It is rendered when it is published, since its
@@ -267,9 +283,13 @@ impl Room {
             own_vip: false,
             last_sent: String::new(),
             own_look: None,
+            own_ban: None,
+            shared_with: Vec::new(),
             pinned: None,
             prediction: None,
             poll: None,
+            raid: None,
+            train: None,
             moved: Moved::default(),
             emotes: emote::RoomEmotes::default(),
         }
@@ -442,10 +462,14 @@ impl App {
                 room_state: room.modes,
                 own_mod: room.own_mod,
                 own_vip: room.own_vip,
+                own_ban: room.own_ban,
+                shared_with: room.shared_with.clone(),
                 points_icon: self.points_icon(room),
                 pinned: self.pin_view(channel, room),
                 prediction: room.prediction.clone(),
                 poll: room.poll.clone(),
+                raid: room.raid.clone(),
+                train: room.train.clone(),
                 recent,
             });
         }
@@ -585,6 +609,8 @@ impl App {
             room_state: room.modes,
             own_mod: room.own_mod,
             own_vip: room.own_vip,
+            own_ban: room.own_ban,
+            shared_with: room.shared_with.clone(),
             points_icon: self.points_icon(room),
         });
     }
@@ -635,6 +661,12 @@ impl App {
                     .await;
                 self.register_topic(crate::hermes::Topic::PointsChannel(*channel))
                     .await;
+                self.register_topic(crate::hermes::Topic::Raid(*channel))
+                    .await;
+                self.register_topic(crate::hermes::Topic::HypeTrain(*channel))
+                    .await;
+                self.register_topic(crate::hermes::Topic::SharedChat(*channel))
+                    .await;
                 self.start_join_query(*channel);
                 self.spawn_points_context(*channel);
             }
@@ -667,6 +699,9 @@ impl App {
             self.unregister_topic(crate::hermes::Topic::PredictionsChannel(channel));
             self.unregister_topic(crate::hermes::Topic::Polls(channel));
             self.unregister_topic(crate::hermes::Topic::PointsChannel(channel));
+            self.unregister_topic(crate::hermes::Topic::Raid(channel));
+            self.unregister_topic(crate::hermes::Topic::HypeTrain(channel));
+            self.unregister_topic(crate::hermes::Topic::SharedChat(channel));
         }
     }
 
@@ -968,10 +1003,12 @@ impl App {
                 self.start_join_query(channel);
             }
         }
-        // Own-bet live events ride the OAuth-gated user topic.
+        // Own bets, timeouts and bans ride OAuth-gated user topics.
         if self.chat.account_id != 0 {
             let account_id = self.chat.account_id;
             self.register_topic(crate::hermes::Topic::PredictionsUser(account_id))
+                .await;
+            self.register_topic(crate::hermes::Topic::ChatUser(account_id))
                 .await;
         }
         // Our own 7TV personal emote set (if the account has one) is public:
@@ -993,6 +1030,7 @@ impl App {
         if self.chat.account_id != 0 {
             let account_id = self.chat.account_id;
             self.unregister_topic(crate::hermes::Topic::PredictionsUser(account_id));
+            self.unregister_topic(crate::hermes::Topic::ChatUser(account_id));
             self.chat.personal.remove_owner(account_id);
         }
         self.chat.account_login = None;
@@ -1020,6 +1058,7 @@ impl App {
                 room.own_mod = false;
                 room.own_vip = false;
                 room.own_look = None;
+                room.own_ban = None;
             }
             self.publish_room_state(channel);
             if bet_cleared {
@@ -2542,6 +2581,7 @@ impl App {
             self.publish_chat_message(channel, &id);
         }
         self.note_clearchat(channel, line);
+        self.note_own_clearchat(channel, line);
     }
 
     /// The row saying what a `CLEARCHAT` did.
