@@ -164,11 +164,19 @@ in `app.rs`.
   the stream bar and the chat follow it, and tiles keep their places.
 - Everything that belongs to one stream is on that stream's picture, shown while
   the pointer is there: name and remove on top; seek bar, mute, volume, Solo,
-  time behind live, `Skip to live`, `Catch up`, chat and full screen at the
-  bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
+  time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
+  at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
   the volume slider, then Solo and the word LIVE. The time behind live is always
   there; it is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
+- The settings menu (`app/player_menu.rs`) opens from the gear and works like
+  YouTube's: a row for each setting with its value (`MenuRow`), and a page of
+  choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
+  that several can be compared. The controls stay on screen while it is open. It
+  holds the sync group (from two streams on), volume up to 150% and balance.
+- Sync groups are four vivid colors. A stream is in one or none, its color shows
+  beside its name, and picking the color is the whole gesture: the group lines
+  itself up (see `riffle.md`).
 - The seek bar runs from the start of the broadcast to the live edge. A drag
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
@@ -176,12 +184,10 @@ in `app.rs`.
 - Keys, for the focused stream: Left and Right 5 s, J and L 10 s, Up and Down
   volume, End live, M mute, F full screen, Escape out of it. Text fields keep
   their keys. Letters with Shift are left free.
-- The stream bar names the focused stream and holds what is about the wall:
-  `Add stream` (the live channels that are not on it) and, from two streams on,
-  `Mix and sync` (volume up to 150%, balance, solo, mute and the sync groups).
+- The stream bar names the focused stream and holds `Add stream`, the live
+  channels that are not on the wall.
 - Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected
-  live channels; sync groups, each with a color, members, synced and syncing
-  flags and a shift table; per-stream mute, solo, gain, pan and catch up; the
+  live channels; the four sync groups with their members; per-stream mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
   background under the pointer with Reply, Thread and Pin floating at the right.

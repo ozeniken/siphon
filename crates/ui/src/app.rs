@@ -69,8 +69,6 @@ use zgui_ui_tokens::prelude::*;
 use crate::css::SHEET;
 use crate::css::THEME_CSS;
 use crate::decode::AudioTap;
-use crate::decode::CAPTURE_RATE;
-use crate::decode::align;
 use crate::emote::Piece;
 use crate::emote::compose;
 use crate::format::format_ago;
@@ -87,9 +85,11 @@ use crate::tray::TrayAction;
 
 mod composer;
 mod hover;
+mod player_menu;
 mod priorities;
 mod recording;
 mod settings_page;
+mod sync;
 mod watch;
 
 use self::composer::ChatComposerProps;
@@ -101,6 +101,8 @@ use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
+use self::sync::SYNC_COLORS;
+use self::sync::SyncGroup;
 use self::watch::Playback;
 use self::watch::WatchViewProps;
 
@@ -180,6 +182,8 @@ struct Tile {
     last_sent_ms: Option<i64>,
     /// Catch-up servo state (see [`CatchUp`]).
     catch_up: CatchUp,
+    /// The last [`Tile::audio_gaps`].
+    known_gaps: u64,
 }
 
 impl Tile {
@@ -197,7 +201,23 @@ impl Tile {
             last_heartbeat: now,
             last_sent_ms: None,
             catch_up: CatchUp::default(),
+            known_gaps: 0,
         }
+    }
+
+    /// How many times its audio had a gap or lost a part.
+    fn audio_gaps(&self) -> u64 {
+        let stats = self.player.stats();
+        stats.underruns.saturating_add(stats.audio_samples_dropped)
+    }
+
+    /// Whether it plays at normal speed with no seek on its way, so that a
+    /// sync group can measure it.
+    fn is_steady(&self) -> bool {
+        self.wanted_seek.is_none()
+            && self.pending_seek.is_none()
+            && (self.catch_up.current_speed - 1.0).abs() <= f32::EPSILON
+            && self.player.stats().video_frames > 0
     }
 
     /// Where it is playing, in broadcast milliseconds.
@@ -510,6 +530,7 @@ impl WatchContext {
             .taps
             .borrow_mut()
             .insert(key.channel, player.tap());
+        self.wall.invalidate_member(key.channel);
         self.intents.send(Request::StreamOpen {
             key: key.clone(),
             playback: playback_at(PlaybackPosition::Live),
@@ -685,9 +706,22 @@ impl WatchContext {
             self.send_seek(key, tile);
             self.apply_seek(key, tile);
             self.steer_catch_up(key, tile);
+            // A gap in its audio moves it against the rest of its sync group.
+            let gaps = tile.audio_gaps();
+            if gaps != tile.known_gaps {
+                tile.known_gaps = gaps;
+                self.wall.invalidate_member(key.channel);
+            }
             self.heartbeat(key, tile);
             waiting |= tile.player.slot().is_waiting();
         }
+        self.wall
+            .run_sync(&self.state.channels.get_untracked(), |id| {
+                let mut tiles = current.tiles.iter();
+                tiles
+                    .find(|(key, _)| key.channel == id)
+                    .map(|(_, tile)| tile.is_steady())
+            });
         self.report(&mut current);
         // Only a draw takes a frame from its slot, and only a change on screen
         // makes ZGUI draw.
@@ -1042,39 +1076,6 @@ fn arm_watch(
     *slot.borrow_mut() = Some(handle);
 }
 
-/// One sync group on the Watch wall. `shifts_ms` records the output delay
-/// applied to each member, in milliseconds relative to the group's latest
-/// stream; the group can sit in a signal as plain integers.
-#[derive(Clone, PartialEq, Eq, Debug)]
-struct SyncGroup {
-    id: u64,
-    color_index: usize,
-    members: Vec<u64>,
-    synced: bool,
-    /// The listening pass this group is in, if any.
-    syncing: Option<u64>,
-    shifts_ms: Vec<(u64, u64)>,
-}
-
-impl SyncGroup {
-    /// Forgets the measured delays, and any pass that is measuring them: its
-    /// timer finds another pass, or none, and does nothing.
-    fn reset(&mut self) {
-        self.synced = false;
-        self.syncing = None;
-        self.shifts_ms.clear();
-    }
-}
-
-/// The colors a sync group chip cycles through.
-const GROUP_COLORS: [&str; 5] = [
-    "oklch(0.716 0.158 153.0)",
-    "oklch(0.709 0.159 293.5)",
-    "oklch(0.758 0.159 55.9)",
-    "oklch(0.797 0.134 211.5)",
-    "oklch(0.725 0.175 349.8)",
-];
-
 /// The largest number of streams the wall holds.
 const WALL_CAP: usize = 9;
 
@@ -1135,9 +1136,8 @@ struct ChatRowItem {
 struct Wall {
     anchor: RwSignal<Option<u64>, LocalStorage>,
     selected: RwSignal<Vec<u64>, LocalStorage>,
-    groups: RwSignal<Vec<SyncGroup>, LocalStorage>,
-    group_sel: RwSignal<Vec<u64>, LocalStorage>,
-    editing: RwSignal<Option<u64>, LocalStorage>,
+    /// The audio sync groups, one for each color (see [`sync`]).
+    groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
     muted: RwSignal<HashMap<u64, bool>, LocalStorage>,
     solo: RwSignal<HashMap<u64, bool>, LocalStorage>,
     gain: RwSignal<HashMap<u64, f32>, LocalStorage>,
@@ -1181,8 +1181,6 @@ struct Wall {
     /// Whether a key was used last: the focused stream shows its controls then,
     /// wherever the pointer is.
     keys_used: RwSignal<bool, LocalStorage>,
-    last_action: RwSignal<String, LocalStorage>,
-    group_seq: RwSignal<u64, LocalStorage>,
     /// Per-tile surface nodes, by channel id (created at tile mount).
     tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
     /// The streams kept at the live edge by playing them faster.
@@ -1196,6 +1194,7 @@ struct Wall {
     restore_maximized: Rc<Cell<bool>>,
     /// Per-stream audio output taps, for sync-group listening and delays.
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
+    /// The number of the last listening pass.
     listen_seq: Rc<Cell<u64>>,
 }
 
@@ -1204,9 +1203,7 @@ impl Wall {
         Self {
             anchor: RwSignal::new_local(None),
             selected: RwSignal::new_local(Vec::new()),
-            groups: RwSignal::new_local(Vec::new()),
-            group_sel: RwSignal::new_local(Vec::new()),
-            editing: RwSignal::new_local(None),
+            groups: RwSignal::new_local(Default::default()),
             muted: RwSignal::new_local(HashMap::new()),
             solo: RwSignal::new_local(HashMap::new()),
             gain: RwSignal::new_local(HashMap::new()),
@@ -1230,8 +1227,6 @@ impl Wall {
             folded_cards: RwSignal::new_local(HashSet::new()),
             controls_idle: RwSignal::new_local(false),
             keys_used: RwSignal::new_local(false),
-            last_action: RwSignal::new_local("Select streams to sync their audio.".to_owned()),
-            group_seq: RwSignal::new_local(0),
             tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
             catch_up: RwSignal::new_local(HashSet::new()),
             playback: RwSignal::new_local(Rc::new(HashMap::new())),
@@ -1299,8 +1294,6 @@ impl Wall {
         let anchor = focused(&rest, self.anchor.get_untracked());
         self.anchor.set(anchor);
         self.selected.set(rest);
-        self.group_sel
-            .update(|selected| selected.retain(|m| *m != id));
         self.muted.update(|map| {
             map.remove(&id);
         });
@@ -1316,7 +1309,7 @@ impl Wall {
         self.catch_up.update(|on| {
             on.remove(&id);
         });
-        self.remove_from_groups(id, None);
+        self.set_sync_color(id, None);
         if self.active_chat.get_untracked() == Some(id) {
             self.active_chat.set(anchor);
         }
@@ -1333,28 +1326,6 @@ impl Wall {
         self.selected.set(order);
         self.anchor.set(Some(id));
         self.active_chat.set(Some(id));
-    }
-
-    fn toggle_select(&self, id: u64) {
-        let mut selected = self.group_sel.get_untracked();
-        if let Some(position) = selected.iter().position(|member| *member == id) {
-            selected.remove(position);
-        } else {
-            selected.push(id);
-        }
-        let count = selected.len();
-        self.group_sel.set(selected);
-        self.last_action.set(if count > 0 {
-            format!("{count} selected.")
-        } else {
-            "Selection cleared.".to_owned()
-        });
-    }
-
-    fn clear_selection(&self) {
-        self.group_sel.set(Vec::new());
-        self.editing.set(None);
-        self.last_action.set("Selection cleared.".to_owned());
     }
 
     fn toggle_mute(&self, id: u64) {
@@ -1422,187 +1393,6 @@ impl Wall {
 
     fn pan_for(&self, id: u64) -> f32 {
         self.pan.get_untracked().get(&id).copied().unwrap_or(0.0)
-    }
-
-    /// Drops the measured alignment of any group containing `id`: its tap is
-    /// gone (removed, stopped, or its lane ended) or its playback moved, so
-    /// the group must not claim to be synced.
-    fn invalidate_member(&self, id: u64) {
-        let stale = |group: &SyncGroup| {
-            group.members.contains(&id) && (group.synced || group.syncing.is_some())
-        };
-        let groups = self.groups.get_untracked();
-        if !groups.iter().any(stale) {
-            return;
-        }
-        if groups
-            .iter()
-            .any(|group| stale(group) && group.syncing.is_some())
-        {
-            self.last_action
-                .set("Listening stopped: a stream in the group changed.".to_owned());
-        }
-        self.groups.update(|groups| {
-            for group in groups.iter_mut().filter(|group| stale(group)) {
-                group.reset();
-            }
-        });
-    }
-
-    fn clear_delays(&self, members: &[u64]) {
-        let taps = self.taps.borrow();
-        for member in members {
-            if let Some(tap) = taps.get(member) {
-                tap.clear_delay();
-            }
-        }
-    }
-
-    fn remove_from_groups(&self, id: u64, except: Option<u64>) {
-        let mut groups = self.groups.get_untracked();
-        let affected: Vec<u64> = groups
-            .iter()
-            .filter(|group| Some(group.id) != except && group.members.contains(&id))
-            .flat_map(|group| group.members.iter().copied())
-            .collect();
-        self.clear_delays(&affected);
-        for group in &mut groups {
-            if Some(group.id) != except && group.members.contains(&id) {
-                group.members.retain(|member| *member != id);
-                group.reset();
-            }
-        }
-        groups.retain(|group| Some(group.id) == except || group.members.len() >= 2);
-        if let Some(editing) = self.editing.get_untracked()
-            && !groups.iter().any(|group| group.id == editing)
-        {
-            self.editing.set(None);
-            self.group_sel.set(Vec::new());
-        }
-        self.groups.set(groups);
-    }
-
-    fn load_group(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
-        let Some(group) = self
-            .groups
-            .get_untracked()
-            .into_iter()
-            .find(|group| group.id == id)
-        else {
-            return;
-        };
-        let members = self.members(channels);
-        let selected: Vec<u64> = members
-            .into_iter()
-            .filter(|member| group.members.contains(member))
-            .collect();
-        self.editing.set(Some(id));
-        self.last_action
-            .set(format!("Group loaded. {} selected.", selected.len()));
-        self.group_sel.set(selected);
-    }
-
-    /// The members of one group, or none when it is gone.
-    fn group_members(&self, id: u64) -> Vec<u64> {
-        self.groups
-            .get_untracked()
-            .into_iter()
-            .find(|group| group.id == id)
-            .map_or_else(Vec::new, |group| group.members)
-    }
-
-    fn delete_group(&self, id: u64) {
-        self.clear_delays(&self.group_members(id));
-        self.groups
-            .update(|groups| groups.retain(|group| group.id != id));
-        if self.editing.get_untracked() == Some(id) {
-            self.editing.set(None);
-            self.group_sel.set(Vec::new());
-        }
-        self.last_action.set("Group deleted.".to_owned());
-    }
-
-    fn unsync_group(&self, id: u64) {
-        self.clear_delays(&self.group_members(id));
-        self.groups.update(|groups| {
-            if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
-                group.reset();
-            }
-        });
-        self.last_action
-            .set("Group unsynced. Not synced.".to_owned());
-    }
-
-    /// Commits the current selection as a new group, or updates the loaded
-    /// group. Returns the id of a group that needs a listening pass.
-    fn commit_group(&self, channels: &[RwSignal<ChannelView, LocalStorage>]) -> Option<u64> {
-        let wall_members = self.members(channels);
-        let selection = self.group_sel.get_untracked();
-        let selected: Vec<u64> = wall_members
-            .into_iter()
-            .filter(|member| selection.contains(member))
-            .collect();
-        if selected.len() < 2
-            || self
-                .groups
-                .get_untracked()
-                .iter()
-                .any(|group| group.syncing.is_some())
-        {
-            return None;
-        }
-        if let Some(editing_id) = self.editing.get_untracked() {
-            let editing = self
-                .groups
-                .get_untracked()
-                .into_iter()
-                .find(|group| group.id == editing_id)?;
-            let changed = editing.members != selected;
-            let was_synced = editing.synced;
-            if changed || !was_synced {
-                self.clear_delays(&editing.members);
-            }
-            for member in &selected {
-                self.remove_from_groups(*member, Some(editing_id));
-            }
-            self.groups.update(|groups| {
-                if let Some(group) = groups.iter_mut().find(|group| group.id == editing_id) {
-                    group.members = selected;
-                    if changed || !was_synced {
-                        group.reset();
-                    }
-                }
-            });
-            self.group_sel.set(Vec::new());
-            self.editing.set(None);
-            if !changed && was_synced {
-                self.last_action
-                    .set("Group unchanged. Still synced.".to_owned());
-            } else {
-                self.last_action
-                    .set("Group updated. Not synced.".to_owned());
-            }
-            return None;
-        }
-        for member in &selected {
-            self.remove_from_groups(*member, None);
-        }
-        let seq = self.group_seq.get_untracked() + 1;
-        self.group_seq.set(seq);
-        let color_index = usize::try_from(seq - 1).unwrap_or(0) % GROUP_COLORS.len();
-        let id = seq;
-        self.groups.update(|groups| {
-            groups.push(SyncGroup {
-                id,
-                color_index,
-                members: selected,
-                synced: false,
-                syncing: None,
-                shifts_ms: Vec::new(),
-            });
-        });
-        self.group_sel.set(Vec::new());
-        Some(id)
     }
 }
 
@@ -3557,214 +3347,6 @@ fn NotificationRow(note: crate::riffle::Notice, now: RwSignal<i64, LocalStorage>
     clippy::redundant_clone,
     clippy::too_many_lines
 )]
-fn GroupChip(group: SyncGroup, state: UiState, view: ViewState) -> impl IntoView {
-    let wall = view.wall.clone();
-    let channels = state.channels;
-    let id = group.id;
-    let editing_sig = wall.editing;
-    let color = GROUP_COLORS[group.color_index % GROUP_COLORS.len()].to_owned();
-    let editing = Signal::derive_local(move || editing_sig.get() == Some(id));
-    let names = Signal::derive_local({
-        let members = group.members.clone();
-        move || {
-            let list = channels.get();
-            members
-                .iter()
-                .map(|member| display_name_for(&list, *member))
-                .collect::<Vec<_>>()
-                .join(" + ")
-        }
-    });
-    let syncing = group.syncing.is_some();
-    let synced = group.synced;
-    let status_text = if syncing {
-        "Listening."
-    } else if synced {
-        "Synced"
-    } else {
-        "Not synced"
-    };
-    let sync_label = if syncing {
-        "Listening."
-    } else if synced {
-        "Unsync"
-    } else {
-        "Sync"
-    };
-    let load = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let list = channels.get_untracked();
-            wall.load_group(&list, id);
-        }
-    };
-    let sync_click = {
-        let wall = wall.clone();
-        let timers = Timers::current();
-        move |_: &mut EventCx<'_, events::Click>| {
-            if syncing {
-                return;
-            }
-            if synced {
-                wall.unsync_group(id);
-            } else {
-                begin_listening(&wall, channels, id, timers.clone());
-            }
-        }
-    };
-    let delete_click = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.delete_group(id)
-    };
-
-    view! {
-        row(class = "group-chip-unit") {
-            control(
-                class = "group-chip",
-                class:editing = move || editing.get(),
-                tabindex = Focus::Sequential,
-                var:--gcolor = Some(color.clone()),
-                on:click = load
-            ) {
-                box(class = "group-bar", style:background-color = Some(color.clone())) {}
-                text(class = "group-names") {{move || names.get()}}
-                text(class = "group-status", class:synced = move || synced) {{status_text}}
-            }
-            control(
-                class = "group-sync-btn",
-                class:disabled = move || syncing,
-                tabindex = Focus::Sequential,
-                on:click = sync_click
-            ) {
-                text {{sync_label}}
-            }
-            control(
-                class = "group-del",
-                tabindex = Focus::Sequential,
-                a11y:label = "Delete group",
-                on:click = delete_click
-            ) {
-                text {"×"}
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
-fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
-    let wall = view.wall.clone();
-    let channels = state.channels;
-    let group_sel_sig = wall.group_sel;
-    let muted_sig = wall.muted;
-    let solo_sig = wall.solo;
-    let display_name = name_signal(channels, id);
-    let hue = hue_signal(channels, id);
-    let swatch = Signal::derive_local(move || format!("oklch(0.592 0.156 {:.1})", hue.get()));
-    let selected = Signal::derive_local(move || group_sel_sig.get().contains(&id));
-    let group_color = group_color_signal(wall.groups, id);
-    let muted = Signal::derive_local(move || muted_sig.get().get(&id).copied().unwrap_or(false));
-    let soloed = Signal::derive_local(move || solo_sig.get().get(&id).copied().unwrap_or(false));
-    let toggle_select = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.toggle_select(id)
-    };
-    let toggle_mute = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.toggle_mute(id)
-    };
-    let toggle_solo = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.toggle_solo(id)
-    };
-    let gain_sig = wall.gain;
-    let pan_sig = wall.pan;
-    let gain = Binding::controlled(
-        Signal::derive_local(move || {
-            f64::from(gain_sig.with(|gain| gain.get(&id).copied().unwrap_or(1.0)))
-        }),
-        {
-            let wall = wall.clone();
-            move |value: f64| wall.set_gain(id, value as f32)
-        },
-    );
-    let pan = Binding::controlled(
-        Signal::derive_local(move || {
-            f64::from(pan_sig.with(|pan| pan.get(&id).copied().unwrap_or(0.0)))
-        }),
-        {
-            let wall = wall.clone();
-            move |value: f64| wall.set_pan(id, value as f32)
-        },
-    );
-
-    view! {
-        row(class = "wall-chip-unit") {
-            control(
-                class = "wall-chip",
-                class:selected = move || selected.get(),
-                tabindex = Focus::Sequential,
-                a11y:label = move || format!("Select {} for a sync group", display_name.get()),
-                on:click = toggle_select
-            ) {
-                box(class = "wall-chip-check") {
-                    text {{move || if selected.get() { "✓" } else { "" }}}
-                }
-                box(class = "wall-swatch", style:background-color = move || Some(swatch.get())) {}
-                box(class = "wall-chip-name") {
-                    text {{move || display_name.get()}}
-                }
-                if move || group_color.get().is_some() {
-                    box(
-                        class = "wall-chip-gdot",
-                        style:background-color = move || group_color.get()
-                    ) {}
-                }
-            }
-            control(
-                class = "wall-solo",
-                class:is-solo = move || soloed.get(),
-                tabindex = Focus::Sequential,
-                a11y:label = move || if soloed.get() { "Unsolo" } else { "Solo" },
-                on:click = toggle_solo
-            ) {
-                text {"S"}
-            }
-            control(
-                class = "wall-mute",
-                class:is-muted = move || muted.get(),
-                tabindex = Focus::Sequential,
-                a11y:label = move || if muted.get() { "Unmute" } else { "Mute" },
-                on:click = toggle_mute
-            ) {
-                if move || muted.get() {
-                    vector(class = "icon", prop:svg = ICON_SPEAKER_MUTED)
-                } else {
-                    vector(class = "icon", prop:svg = ICON_SPEAKER)
-                }
-            }
-            column(class = "wall-mix") {
-                text(class = "wall-mix-label") {"Volume"}
-                Slider(value = gain, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "wall-fader")
-            }
-            column(class = "wall-mix") {
-                text(class = "wall-mix-label") {"Balance"}
-                Slider(value = pan, min = -1.0, max = 1.0, step = 0.05, label = "Balance", class = "wall-fader")
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
 fn ChatPill(
     id: u64,
     state: UiState,
@@ -5374,181 +4956,6 @@ fn plain_text(segment: &ChatSegment) -> String {
     }
 }
 
-fn begin_listening(
-    wall: &Wall,
-    channels: RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>,
-    id: u64,
-    timers: Option<Timers>,
-) {
-    let Some(group) = wall
-        .groups
-        .get_untracked()
-        .into_iter()
-        .find(|group| group.id == id)
-    else {
-        return;
-    };
-    if group.members.len() < 2
-        || wall
-            .groups
-            .get_untracked()
-            .iter()
-            .any(|group| group.syncing.is_some())
-    {
-        return;
-    }
-    let members = group.members;
-    let seq = wall.listen_seq.get() + 1;
-    wall.listen_seq.set(seq);
-    let list = channels.get_untracked();
-    let mut missing = Vec::new();
-    {
-        let target = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS).ceil() as usize;
-        let from = std::time::Instant::now();
-        let taps = wall.taps.borrow();
-        for member in &members {
-            let Some(tap) = taps.get(member) else {
-                missing.push(display_name_for(&list, *member));
-                continue;
-            };
-            tap.begin_capture(seq, target, from);
-        }
-    }
-    if !missing.is_empty() {
-        wall.last_action.set(format!(
-            "Could not sync: {} not playing on the wall.",
-            missing.join(", ")
-        ));
-        return;
-    }
-    wall.groups.update(|groups| {
-        if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
-            group.syncing = Some(seq);
-        }
-    });
-    wall.last_action
-        .set("Listening. Comparing audio.".to_owned());
-    tracing::debug!(target: "media", group = id, streams = members.len(), "sync group listening");
-    let finish = {
-        let wall = wall.clone();
-        move || {
-            let current = wall.groups.with_untracked(|groups| {
-                groups
-                    .iter()
-                    .any(|group| group.id == id && group.syncing == Some(seq))
-            });
-            if !current {
-                let taps = wall.taps.borrow();
-                for tap in members.iter().filter_map(|member| taps.get(member)) {
-                    let _ = tap.take_capture(seq);
-                }
-                return;
-            }
-            let list = channels.get_untracked();
-            let mut captures: Vec<(u64, Vec<f32>)> = Vec::new();
-            let mut failures = Vec::new();
-            {
-                let taps = wall.taps.borrow();
-                for member in &members {
-                    let name = display_name_for(&list, *member);
-                    let Some(tap) = taps.get(member) else {
-                        failures.push(format!("{name} is not playing"));
-                        continue;
-                    };
-                    let audio = tap.take_capture(seq).unwrap_or_default();
-                    let needed = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS * 0.7) as usize;
-                    if audio.len() < needed {
-                        failures.push(format!("{name} had a gap in its audio, try again"));
-                        continue;
-                    }
-                    captures.push((*member, audio));
-                }
-            }
-            let mut delays: Vec<(u64, u64)> = Vec::new();
-            if failures.is_empty() {
-                let reference_name = display_name_for(&list, captures[0].0);
-                let others: Vec<&[f32]> = captures[1..]
-                    .iter()
-                    .map(|(_, samples)| samples.as_slice())
-                    .collect();
-                let found = align::find_lags(&captures[0].1, &others, CAPTURE_RATE);
-                let mut lags: Vec<(u64, i64)> = vec![(captures[0].0, 0)];
-                for ((member, _), found) in captures[1..].iter().zip(found) {
-                    let name = display_name_for(&list, *member);
-                    let Some((lag, _corr)) = found else {
-                        failures.push(format!(
-                            "no shared audio between {reference_name} and {name}"
-                        ));
-                        continue;
-                    };
-                    let lag_ms = lag.saturating_mul(1000) / i64::from(CAPTURE_RATE);
-                    lags.push((*member, lag_ms));
-                }
-                if failures.is_empty() {
-                    let latest = lags.iter().map(|(_, lag)| *lag).max().unwrap_or(0);
-                    for (member, lag) in &lags {
-                        let delay_ms = u64::try_from(latest - lag).unwrap_or(0);
-                        delays.push((*member, delay_ms));
-                    }
-                }
-            }
-            let mut sentence = String::new();
-            let mut applied = false;
-            wall.groups.update(|groups| {
-                if let Some(group) = groups.iter_mut().find(|group| group.id == id) {
-                    applied = true;
-                    group.syncing = None;
-                    if failures.is_empty() {
-                        group.synced = true;
-                        group.shifts_ms.clone_from(&delays);
-                        let mut parts = Vec::new();
-                        let taps = wall.taps.borrow();
-                        for (member, delay_ms) in &delays {
-                            if let Some(tap) = taps.get(member) {
-                                tap.delay_by(Duration::from_millis(*delay_ms));
-                            }
-                            tracing::debug!(
-                                target: "media",
-                                group = id,
-                                member,
-                                delay_ms,
-                                "group sync delay"
-                            );
-                            if *delay_ms > 0 {
-                                let name = display_name_for(&list, *member);
-                                parts.push(format!(
-                                    "{name} delayed by {:.2} s.",
-                                    *delay_ms as f64 / 1000.0
-                                ));
-                            }
-                        }
-                        drop(taps);
-                        sentence = if parts.is_empty() {
-                            "Group synced: already aligned.".to_owned()
-                        } else {
-                            format!("Group synced. {}", parts.join(" "))
-                        };
-                    } else {
-                        group.reset();
-                        sentence = format!("Could not sync: {}.", failures.join("; "));
-                    }
-                }
-            });
-            if applied {
-                tracing::debug!(target: "media", group = id, result = %sentence, "sync group result");
-                wall.last_action.set(sentence);
-            }
-        }
-    };
-    if let Some(timers) = timers {
-        let handle =
-            timers.set_timeout(Duration::from_secs_f64(align::CAPTURE_SECS + 0.25), finish);
-        std::mem::forget(handle);
-    } else {
-        finish();
-    }
-}
-
 /// What the wall shows, in order: the anchor, then selected live streams.
 fn compute_wall_members(
     channels: &[RwSignal<ChannelView, LocalStorage>],
@@ -5657,21 +5064,6 @@ fn hue_signal(
             || fallback_hue(id),
             |row| row.with(|channel| chat_hue(channel.chat_color)),
         )
-    })
-}
-
-/// The color of the sync group a stream is in, if any.
-fn group_color_signal(
-    groups: RwSignal<Vec<SyncGroup>, LocalStorage>,
-    id: u64,
-) -> Signal<Option<String>, LocalStorage> {
-    Signal::derive_local(move || {
-        groups.with(|groups| {
-            groups
-                .iter()
-                .find(|group| group.members.contains(&id))
-                .map(|group| GROUP_COLORS[group.color_index % GROUP_COLORS.len()].to_owned())
-        })
     })
 }
 
