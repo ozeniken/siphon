@@ -3222,8 +3222,8 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             ScrollArea(class = "scrollable") {
                 column(class = "list") {
                     for pipeline in move || recordings(&pipelines.get()), key = |pipeline: &RwSignal<PipelineView, LocalStorage>| {
-                        let key = pipeline.get_untracked().key;
-                        (key.channel, key.quality)
+                        // The broadcast too: a streamer who starts over has two.
+                        pipeline.with_untracked(|pipeline| pipeline.key.clone())
                     } {
                         RecordingRow(
                             state = row_state.clone(),
