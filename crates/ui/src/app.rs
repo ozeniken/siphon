@@ -1560,6 +1560,9 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
         .with_min_size(840.0, 560.0)
         .with_resizable(true)
         .with_decorations(Decorations::None)
+        // The window is dark whatever the desktop is, so the border Windows
+        // draws around it has to be the dark one too.
+        .with_theme(zgui::platform::ColorScheme::Dark)
         .with_compose_ahead(ComposeAhead::Always)
         .with_stylesheet(sheet);
 
