@@ -28,6 +28,7 @@ use kanal::AsyncSender;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::DiskView;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::QualityRef;
@@ -291,12 +292,13 @@ pub struct ChannelData {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LanePlace {
     /// End of the newest live segment, in broadcast milliseconds.
-    pub position_ms: u64,
-    /// The oldest position this runtime can still serve, or `0` when it is not
-    /// known yet (nothing published, or the runtime is gone).
-    pub window_start_ms: u64,
-    /// Playlist sequence of the newest live segment, or `0`.
-    pub sequence: u64,
+    /// `None` while there is none.
+    pub position_ms: Option<u64>,
+    /// The oldest position this runtime can still serve, once anything is
+    /// published.
+    pub window_start_ms: Option<u64>,
+    /// Playlist sequence of the newest live segment.
+    pub sequence: Option<u64>,
 }
 
 /// One running pipeline.
@@ -490,9 +492,9 @@ impl StreamRuntime {
             let first = window.first().map(|segment| segment.meta.start_ms.get());
             let last = window.last();
             (
-                last.map_or(0, |segment| segment.meta.end_ms().get()),
+                last.map(|segment| segment.meta.end_ms().get()),
                 first,
-                last.map_or(0, |segment| segment.meta.sequence),
+                last.map(|segment| segment.meta.sequence),
             )
         };
         let dvr_start_ms = self.dvr.snapshot().and_then(|timeline| {
@@ -502,9 +504,8 @@ impl StreamRuntime {
                 .map(|segment| segment.meta.start_ms.get())
         });
         let window_start_ms = match (dvr_start_ms, live_start_ms) {
-            (Some(dvr), Some(live)) => dvr.min(live),
-            (Some(dvr), None) => dvr,
-            (None, live) => live.unwrap_or(0),
+            (Some(dvr), Some(live)) => Some(dvr.min(live)),
+            (dvr, live) => dvr.or(live),
         };
         LanePlace {
             position_ms,
@@ -1269,9 +1270,9 @@ impl Registry {
         );
         self.bus.log_channel(
             LogLevel::Info,
-            "recording",
+            LogSource::Recording,
             format!("recording started ({})", runtime.quality_label()),
-            Some(runtime.data.login.clone()),
+            Some(runtime.data.id),
             Some(broadcast_id),
         );
         self.publish_pipeline(runtime);
@@ -1324,9 +1325,9 @@ impl Registry {
         }
         self.bus.log_channel(
             LogLevel::Info,
-            "recording",
+            LogSource::Recording,
             "recording stopped",
-            Some(runtime.data.login.clone()),
+            Some(runtime.data.id),
             Some(runtime.data.broadcast_id),
         );
         self.publish_pipeline(runtime);
@@ -1406,9 +1407,9 @@ impl Registry {
         }) {
             self.bus.log_channel(
                 LogLevel::Error,
-                "variant",
+                LogSource::Variant,
                 message.clone(),
-                Some(data.login.clone()),
+                None,
                 Some(data.broadcast_id),
             );
             if let Some(notify) = &self.notify {
@@ -1617,10 +1618,10 @@ impl Registry {
         self.runtime(key).map(|runtime| runtime.place())
     }
 
-    /// The oldest position `key`'s pipeline can still serve; `0` when unknown.
+    /// The oldest position `key`'s pipeline can still serve, when known.
     #[must_use]
-    pub fn window_start_ms(&self, key: &StreamKey) -> u64 {
-        self.place(key).map_or(0, |place| place.window_start_ms)
+    pub fn window_start_ms(&self, key: &StreamKey) -> Option<u64> {
+        self.place(key)?.window_start_ms
     }
 
     /// Recording was turned off for a channel: stop the disk, keep viewers.

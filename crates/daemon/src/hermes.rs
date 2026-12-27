@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::riffle::Update;
@@ -594,7 +595,7 @@ impl App {
             Err(error) => {
                 self.bus.log(
                     LogLevel::Error,
-                    "hermes",
+                    LogSource::Hermes,
                     format!("GQL baseline failed: {error}"),
                 );
                 tracing::error!(target: "hermes", "GQL baseline failed: {error}");
@@ -648,7 +649,7 @@ impl App {
             }
             self.bus.log(
                 LogLevel::Error,
-                "channel",
+                LogSource::Channel,
                 format!("Twitch no longer returns {} ({id})", channel.login),
             );
             self.set_presence(id, Presence::Missing);
@@ -673,11 +674,14 @@ impl App {
     /// Logs a state Twitch is not supposed to produce and that we cannot
     /// assert on here: we have no access to its backend to verify the premise.
     /// The log is the evidence when the row later looks impossible.
-    fn impossible(&self, what: &str, login: Option<String>, stream_id: Option<NonZeroU64>) {
-        let message = format!("impossible: {what}");
+    fn impossible(&self, what: &str, login: Option<&str>, stream_id: Option<NonZeroU64>) {
+        let message = login.map_or_else(
+            || format!("impossible: {what}"),
+            |login| format!("impossible: {what} ({login})"),
+        );
         tracing::error!(target: "hermes", "{message}");
         self.bus
-            .log_channel(LogLevel::Error, "hermes", message, login, stream_id);
+            .log_channel(LogLevel::Error, LogSource::Hermes, message, None, stream_id);
     }
 
     /// Surfaces GQL parse impossibilities the same way `impossible` surfaces
@@ -687,7 +691,7 @@ impl App {
     pub(crate) fn report_impossibles(&self, notes: Vec<gql::ImpossibleNote>) {
         for note in notes {
             self.bus
-                .log_channel(LogLevel::Error, "gql", note.message, note.login, None);
+                .log_channel(LogLevel::Error, LogSource::Gql, note.0, None, None);
         }
     }
 
@@ -756,13 +760,12 @@ impl App {
             );
             self.bus.log_channel(
                 LogLevel::Info,
-                "hermes",
+                LogSource::Hermes,
                 format!(
-                    "{} stream {} started at {started}",
-                    user.login,
+                    "stream {} started at {started}",
                     stream_id_label(user.stream_id)
                 ),
-                Some(user.login.clone()),
+                Some(user.id),
                 user.stream_id,
             );
         }
@@ -824,7 +827,7 @@ impl App {
         entry.display_name = Some(user.display_name.clone());
         self.bus.log(
             LogLevel::Info,
-            "channel",
+            LogSource::Channel,
             format!("{old} is now {}", user.login),
         );
         self.sync_channels();
@@ -933,7 +936,7 @@ impl App {
         self.schedule_reconnect(up, attempt);
         self.bus.log(
             LogLevel::Error,
-            "hermes",
+            LogSource::Hermes,
             "disconnected from Twitch, reconnecting",
         );
         self.publish_conn_health();
@@ -1300,7 +1303,7 @@ impl App {
                     );
                     self.bus.log(
                         LogLevel::Info,
-                        "hermes",
+                        LogSource::Hermes,
                         format!("subscription to {topic} rejected ({detail}), retrying"),
                     );
                 } else if code == Some(SUBSCRIPTION_EXISTS) {
@@ -1748,12 +1751,11 @@ impl App {
         let title_changed = user.stream_title.as_deref() != Some(status.as_str());
         let game_changed = game.as_deref() != user.game.as_ref().map(|game| game.name.as_str());
         let game_id = pubsub["game_id"].as_u64();
-        let login = user.login.clone();
         let stream_id = user.stream_id;
         if game_changed && game_id.is_none() {
             self.impossible(
                 "game changed without a game_id",
-                Some(login.clone()),
+                Some(&user.login),
                 stream_id,
             );
         }
@@ -1787,9 +1789,9 @@ impl App {
         if !changes.is_empty() {
             self.bus.log_channel(
                 LogLevel::Info,
-                "hermes",
+                LogSource::Hermes,
                 changes.join(", "),
-                Some(login),
+                Some(id),
                 stream_id,
             );
         }
@@ -1838,12 +1840,11 @@ impl App {
                     self.impossible("stream-up for an untracked channel", None, None);
                     return;
                 };
-                let login = user.login.clone();
                 let stream_id = user.stream_id;
                 if user.live {
                     self.impossible(
                         "stream-up for a channel already marked live",
-                        Some(login.clone()),
+                        Some(&user.login),
                         stream_id,
                     );
                 }
@@ -1870,8 +1871,13 @@ impl App {
                     self.publish_event(StreamEventKind::Live, None, view);
                 }
                 self.publish_conn_health();
-                self.bus
-                    .log_channel(LogLevel::Info, "hermes", "is live", Some(login), stream_id);
+                self.bus.log_channel(
+                    LogLevel::Info,
+                    LogSource::Hermes,
+                    "is live",
+                    Some(id),
+                    stream_id,
+                );
                 if channel.as_ref().is_some_and(|channel| channel.record) {
                     self.registry.monitor_live(id);
                 }
@@ -1895,7 +1901,7 @@ impl App {
                 if !user.live {
                     self.impossible(
                         "stream-down for a channel already marked offline",
-                        Some(user.login.clone()),
+                        Some(&user.login),
                         user.stream_id,
                     );
                 }
@@ -1912,7 +1918,6 @@ impl App {
         let Some(user) = self.channels_state.by_id.get_mut(&id) else {
             return;
         };
-        let login = user.login.clone();
         let stream_id = user.stream_id;
         user.live = false;
         // The episode is over: the next broadcast must announce
@@ -1943,9 +1948,9 @@ impl App {
         self.publish_event(StreamEventKind::Offline, None, view);
         self.bus.log_channel(
             LogLevel::Info,
-            "hermes",
+            LogSource::Hermes,
             "went offline",
-            Some(login),
+            Some(id),
             stream_id,
         );
         self.hermes_state.retries.remove(&id);

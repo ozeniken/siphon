@@ -1,6 +1,7 @@
 //! The card that names the emote or badge under the pointer and shows it
 //! larger. The chat dock has one, whatever the number of pictures in it.
 
+use std::num::NonZeroU16;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -24,8 +25,8 @@ const HALF_CARD: f32 = 126.0;
 pub(super) struct Named {
     pub image: Option<u128>,
     pub name: String,
-    /// The picture's own size, or zeros when it is not known.
-    pub size: (u16, u16),
+    /// The picture's own size, when known.
+    pub size: Option<(NonZeroU16, NonZeroU16)>,
 }
 
 #[derive(Clone)]
@@ -98,11 +99,11 @@ impl Hover {
 }
 
 /// The size a picture is drawn at on the card.
-fn drawn(size: (u16, u16)) -> (f32, f32) {
-    let (width, height) = (f32::from(size.0), f32::from(size.1));
-    if width <= 0.0 || height <= 0.0 {
+fn drawn(size: Option<(NonZeroU16, NonZeroU16)>) -> (f32, f32) {
+    let Some((width, height)) = size else {
         return (PICTURE_HEIGHT, PICTURE_HEIGHT);
-    }
+    };
+    let (width, height) = (f32::from(width.get()), f32::from(height.get()));
     let scale = (PICTURE_HEIGHT / height).min(PICTURE_WIDTH / width);
     (width * scale, height * scale)
 }
@@ -159,10 +160,11 @@ mod tests {
 
     #[test]
     fn a_picture_keeps_its_shape_on_the_card() {
-        assert_eq!(drawn((56, 56)), (64.0, 64.0));
-        assert_eq!(drawn((36, 36)), (64.0, 64.0));
-        let (width, height) = drawn((384, 64));
+        let size = |width, height| NonZeroU16::new(width).zip(NonZeroU16::new(height));
+        assert_eq!(drawn(size(56, 56)), (64.0, 64.0));
+        assert_eq!(drawn(size(36, 36)), (64.0, 64.0));
+        let (width, height) = drawn(size(384, 64));
         assert!((width - 220.0).abs() < 0.01 && height < 37.0);
-        assert_eq!(drawn((0, 0)), (64.0, 64.0));
+        assert_eq!(drawn(None), (64.0, 64.0));
     }
 }

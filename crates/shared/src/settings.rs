@@ -438,10 +438,9 @@ pub struct ClientSettings {
     pub tile_preset: PresetRef,
     pub notifications: Notifications,
     pub chat: ChatClientPrefs,
-    /// Per-channel preferences, keyed by the channel id as text so the JSON
-    /// object keys are what a person would write. Sparse: an entry exists only
+    /// Per-channel preferences, by channel id. Sparse: an entry exists only
     /// where this client deviates from [`ChannelPrefs::default`].
-    pub channels: BTreeMap<String, ChannelPrefs>,
+    pub channels: BTreeMap<u64, ChannelPrefs>,
     pub connections: Vec<Connection>,
     /// The `id` of the connection in use.
     pub active_connection: ConnectionId,
@@ -482,20 +481,16 @@ impl ClientSettings {
     /// This client's preferences for one channel, or the defaults.
     #[must_use]
     pub fn channel(&self, id: u64) -> ChannelPrefs {
-        self.channels
-            .get(&id.to_string())
-            .copied()
-            .unwrap_or_default()
+        self.channels.get(&id).copied().unwrap_or_default()
     }
 
     /// Writes one channel's preferences, dropping the entry when it has become
     /// the default again so the file does not accumulate no-op rows.
     pub fn set_channel(&mut self, id: u64, prefs: ChannelPrefs) {
-        let key = id.to_string();
         if prefs == ChannelPrefs::default() {
-            self.channels.remove(&key);
+            self.channels.remove(&id);
         } else {
-            self.channels.insert(key, prefs);
+            self.channels.insert(id, prefs);
         }
     }
 

@@ -24,6 +24,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Priorities;
 use siphon_shared::riffle::StreakAttempt;
 use siphon_shared::riffle::Update;
@@ -997,7 +998,7 @@ impl App {
         for login in achieved_logins {
             self.bus.log(
                 LogLevel::Info,
-                "watchpoints",
+                LogSource::Watchpoints,
                 format!("watch streak counted on {login}"),
             );
         }
@@ -1144,14 +1145,14 @@ impl App {
                 self.watchpoints.claim_channels.remove(&channel_id);
                 self.bus.log(
                     LogLevel::Info,
-                    "watchpoints",
+                    LogSource::Watchpoints,
                     format!("claimed +{} points on {login}", outcome.earned),
                 );
             }
             Err(error) => {
                 self.bus.log(
                     LogLevel::Error,
-                    "watchpoints",
+                    LogSource::Watchpoints,
                     format!("claim on {login} failed: {error}"),
                 );
             }
@@ -1271,7 +1272,7 @@ impl App {
                 .map_or_else(|| channel_id.to_string(), |detail| detail.login.clone());
             self.bus.log(
                 LogLevel::Info,
-                "watchpoints",
+                LogSource::Watchpoints,
                 format!("watch streak counted on {login} ({source})"),
             );
         }

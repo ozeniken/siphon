@@ -1081,7 +1081,7 @@ mod tests {
                 timescale: 90_000,
                 width: 1920,
                 height: 1080,
-                origin_ms: 0,
+                origin_ms: None,
             }),
             audio: None,
         }

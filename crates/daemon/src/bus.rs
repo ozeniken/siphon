@@ -17,8 +17,10 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::task::Poll;
 
+use siphon_shared::riffle::ChatRowId;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::Update;
 
@@ -55,8 +57,8 @@ impl Bus {
     }
 
     /// Appends one event with no stream identity.
-    pub fn log(&self, level: LogLevel, target: &str, message: impl Into<String>) {
-        self.log_channel(level, target, message, None, None);
+    pub fn log(&self, level: LogLevel, source: LogSource, message: impl Into<String>) {
+        self.log_channel(level, source, message, None, None);
     }
 
     /// Appends one event and queues it for every connected UI.
@@ -66,9 +68,9 @@ impl Bus {
     pub fn log_channel(
         &self,
         level: LogLevel,
-        target: &str,
+        source: LogSource,
         message: impl Into<String>,
-        login: Option<String>,
+        channel: Option<u64>,
         stream_id: Option<NonZeroU64>,
     ) {
         let seq = self.next_log.get();
@@ -77,9 +79,9 @@ impl Bus {
             seq,
             at_ms: crate::time::now_ms(),
             level,
-            target: target.to_owned(),
+            source,
             message: message.into(),
-            login,
+            channel,
             stream_id,
         };
         {
@@ -156,7 +158,7 @@ enum Key {
     Pipeline(StreamKey),
     Error,
     Update,
-    ChatMessage(u64, String),
+    ChatRow(u64, ChatRowId),
     ChatPin(u64),
     ChatPrediction(u64),
     ChatPoll(u64),
@@ -181,9 +183,7 @@ impl Key {
             Update::PipelineRemove(key) => Some(Self::Pipeline(key.clone())),
             Update::Error(_) => Some(Self::Error),
             Update::Update(_) => Some(Self::Update),
-            Update::ChatMessage(message) => {
-                Some(Self::ChatMessage(message.channel, message.id.clone()))
-            }
+            Update::ChatRow(row) => Some(Self::ChatRow(row.channel(), row.id())),
             Update::ChatPin { channel, .. } => Some(Self::ChatPin(*channel)),
             Update::ChatPrediction { channel, .. } => Some(Self::ChatPrediction(*channel)),
             Update::ChatPoll { channel, .. } => Some(Self::ChatPoll(*channel)),
@@ -289,15 +289,17 @@ mod tests {
         use siphon_shared::riffle::ChatKind;
         use siphon_shared::riffle::ChatMessageView;
         use siphon_shared::riffle::ChatRoomStatus;
+        use siphon_shared::riffle::ChatRow;
         use siphon_shared::riffle::ChatUserView;
+        use siphon_shared::riffle::MessageId;
         use siphon_shared::riffle::RoomModes;
 
         let message = |id: &str, text: &str| ChatMessageView {
             channel: 7,
-            id: id.to_owned(),
+            id: MessageId::from_twitch(id),
             sender: ChatUserView {
                 seven_tv: None,
-                id: 1,
+                id: NonZeroU64::new(1),
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
                 color: Some(ChatColor::Twitch(0)),
@@ -314,9 +316,15 @@ mod tests {
             source: None,
         };
         let bus = Bus::new();
-        bus.publish(Update::ChatMessage(Box::new(message("a", "1"))));
-        bus.publish(Update::ChatMessage(Box::new(message("a", "2"))));
-        bus.publish(Update::ChatMessage(Box::new(message("b", "1"))));
+        bus.publish(Update::ChatRow(Box::new(ChatRow::Message(message(
+            "a", "1",
+        )))));
+        bus.publish(Update::ChatRow(Box::new(ChatRow::Message(message(
+            "a", "2",
+        )))));
+        bus.publish(Update::ChatRow(Box::new(ChatRow::Message(message(
+            "b", "1",
+        )))));
         bus.publish(Update::ChatPin {
             channel: 7,
             pinned: None,
@@ -357,7 +365,7 @@ mod tests {
         let messages: Vec<&ChatMessageView> = pending
             .iter()
             .filter_map(|broadcast| match &broadcast.update {
-                Update::ChatMessage(message) => Some(&**message),
+                Update::ChatRow(row) => row.message(),
                 _ => None,
             })
             .collect();
@@ -365,7 +373,7 @@ mod tests {
         assert!(
             messages
                 .iter()
-                .any(|message| message.id == "a" && message.text == "2")
+                .any(|message| message.id == MessageId::from_twitch("a") && message.text == "2")
         );
         assert_eq!(
             pending
@@ -380,8 +388,8 @@ mod tests {
     #[test]
     fn append_only_updates_are_not_coalesced() {
         let bus = Bus::new();
-        bus.log(LogLevel::Info, "t", "one");
-        bus.log(LogLevel::Info, "t", "two");
+        bus.log(LogLevel::Info, LogSource::App, "one");
+        bus.log(LogLevel::Info, LogSource::App, "two");
         let pending = bus.take_pending();
         assert_eq!(pending.len(), 2);
         assert!(!bus.has_pending());

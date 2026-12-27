@@ -817,7 +817,7 @@ mod tests {
                 width: WIDTH,
                 height: HEIGHT,
                 timescale: 90_000,
-                origin_ms: 0,
+                origin_ms: None,
             },
             device,
         )

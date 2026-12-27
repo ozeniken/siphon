@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
-use siphon_shared::riffle::ChatMessageView;
+use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::SevenTvStyle;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
@@ -195,11 +197,9 @@ async fn fetch(
 
 impl App {
     /// Notes a chatter to look up, unless already known.
-    pub(super) fn want_cosmetic(&mut self, user: u64) {
-        if user == 0
-            || !self.config.chat_third_party_emotes
-            || self.chat.cosmetics.known.contains_key(&user)
-        {
+    pub(super) fn want_cosmetic(&mut self, user: NonZeroU64) {
+        let user = user.get();
+        if !self.config.chat_third_party_emotes || self.chat.cosmetics.known.contains_key(&user) {
             return;
         }
         self.chat.cosmetics.queue.insert(user);
@@ -250,17 +250,14 @@ impl App {
         for picture in &pictures {
             self.kick_emote_image(picture);
         }
-        let mut redraw: Vec<(u64, String)> = Vec::new();
+        let of = |user: NonZeroU64| dressed.contains(&user.get());
+        self.republish_redemptions(of);
+        let mut redraw: Vec<(u64, MessageId)> = Vec::new();
         for (&channel, room) in &self.chat.rooms {
             redraw.extend(
-                room.ring
-                    .iter()
-                    .filter(|id| {
-                        room.messages
-                            .get(*id)
-                            .is_some_and(|msg| dressed.contains(&msg.sender.id))
-                    })
-                    .map(|id| (channel, id.clone())),
+                room.ring_messages()
+                    .filter(|msg| msg.sender.id.is_some_and(of))
+                    .map(|msg| (channel, msg.id.clone())),
             );
         }
         for (channel, id) in redraw {
@@ -269,9 +266,9 @@ impl App {
         self.start_cosmetics();
     }
 
-    /// Puts the sender's paint and badge on an outgoing view.
-    pub(super) fn dress(&self, view: &mut ChatMessageView) {
-        let Some(cosmetic) = self.chat.cosmetics.get(view.sender.id) else {
+    /// Puts a chatter's paint and badge on an outgoing view.
+    pub(super) fn dress(&self, chatter: &mut ChatUserView) {
+        let Some(cosmetic) = chatter.id.and_then(|id| self.chat.cosmetics.get(id.get())) else {
             return;
         };
         let landed = |picture: &Option<ImageKey>| {
@@ -280,7 +277,7 @@ impl App {
                 .and_then(|picture| self.chat.images.get(picture))
                 .map(|image| image.id)
         };
-        view.sender.seven_tv = Some(Box::new(SevenTvStyle {
+        chatter.seven_tv = Some(Box::new(SevenTvStyle {
             badge: landed(&cosmetic.badge),
             badge_title: cosmetic.badge_title.clone(),
             image: landed(&cosmetic.picture),

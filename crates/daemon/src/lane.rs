@@ -394,8 +394,8 @@ impl Lane {
     /// `Paused` is real now: it means the producer has pushed the whole of the
     /// client's buffer and is waiting for the playhead to advance.
     #[must_use]
-    pub fn state(&self, now: Instant, window_start_ms: u64) -> LaneState {
-        if window_start_ms > 0 && self.position_ms() < window_start_ms {
+    pub fn state(&self, now: Instant, window_start_ms: Option<u64>) -> LaneState {
+        if window_start_ms.is_some_and(|start| self.position_ms() < start) {
             return LaneState::Starved;
         }
         let buffer = u64::from(self.handle.buffer_ms());
@@ -406,7 +406,7 @@ impl Lane {
     }
 
     #[must_use]
-    pub fn view(&self, now: Instant, window_start_ms: u64) -> LaneView {
+    pub fn view(&self, now: Instant, window_start_ms: Option<u64>) -> LaneView {
         LaneView {
             key: self.key.clone(),
             state: self.state(now, window_start_ms),
@@ -503,7 +503,12 @@ impl Lanes {
 
     /// One lane's row.
     #[must_use]
-    pub fn view(&self, key: &StreamKey, now: Instant, window_start_ms: u64) -> Option<LaneView> {
+    pub fn view(
+        &self,
+        key: &StreamKey,
+        now: Instant,
+        window_start_ms: Option<u64>,
+    ) -> Option<LaneView> {
         self.lanes
             .get(key)
             .map(|lane| lane.view(now, window_start_ms))
@@ -515,7 +520,7 @@ impl Lanes {
     pub fn views(
         &self,
         now: Instant,
-        window_start_ms: impl Fn(&StreamKey) -> u64,
+        window_start_ms: impl Fn(&StreamKey) -> Option<u64>,
     ) -> Vec<LaneView> {
         self.lanes
             .values()
@@ -578,7 +583,7 @@ mod tests {
 
         let rate_two = start + Duration::from_secs(2);
         assert_eq!(
-            lanes.view(&key(7), rate_two, 0).unwrap().playhead_ms,
+            lanes.view(&key(7), rate_two, None).unwrap().playhead_ms,
             12_000
         );
 
@@ -591,7 +596,7 @@ mod tests {
             start,
         );
         assert_eq!(
-            lanes.view(&key(7), rate_two, 0).unwrap().playhead_ms,
+            lanes.view(&key(7), rate_two, None).unwrap().playhead_ms,
             11_000
         );
 
@@ -604,7 +609,7 @@ mod tests {
             rate_two,
         );
         assert_eq!(
-            lanes.view(&key(7), rate_two, 0).unwrap().playhead_ms,
+            lanes.view(&key(7), rate_two, None).unwrap().playhead_ms,
             20_000
         );
     }
@@ -630,7 +635,7 @@ mod tests {
             start,
         ));
 
-        let view = lanes.view(&key(7), start, 0).unwrap();
+        let view = lanes.view(&key(7), start, None).unwrap();
         assert_eq!(view.position_ms, 1_000);
         let handle = lanes.handle(&key(7)).unwrap();
         assert_eq!(handle.playback().unwrap().rate(), 2.0);
@@ -649,8 +654,8 @@ mod tests {
         );
         assert!(lanes.remove(&key(7)));
         assert!(!lanes.contains(&key(7)));
-        assert!(lanes.view(&key(7), Instant::now(), 0).is_none());
-        assert_eq!(lanes.views(Instant::now(), |_| 0).len(), 0);
+        assert!(lanes.view(&key(7), Instant::now(), None).is_none());
+        assert_eq!(lanes.views(Instant::now(), |_| None).len(), 0);
         // Closing twice is not an error, it is just nothing left to release.
         assert!(!lanes.remove(&key(7)));
     }
@@ -670,15 +675,15 @@ mod tests {
         );
 
         assert_eq!(
-            lanes.view(&key(7), start, 0).unwrap().state,
+            lanes.view(&key(7), start, None).unwrap().state,
             LaneState::Attached
         );
         assert_eq!(
-            lanes.view(&key(7), start, 10_000).unwrap().state,
+            lanes.view(&key(7), start, Some(10_000)).unwrap().state,
             LaneState::Attached
         );
         assert_eq!(
-            lanes.view(&key(7), start, 10_001).unwrap().state,
+            lanes.view(&key(7), start, Some(10_001)).unwrap().state,
             LaneState::Starved
         );
     }
@@ -771,11 +776,11 @@ mod tests {
         assert_eq!(handle.dropped_video(), 2);
         assert_eq!(handle.dropped_audio(), 1);
 
-        let view = lanes.view(&key(7), start, 0).unwrap();
+        let view = lanes.view(&key(7), start, None).unwrap();
         assert_eq!(view.dropped_video, 2);
         assert!(view.recovering, "a video drop now is a smear now");
         let after = start + Duration::from_secs(RECOVERY_MS / 1_000 + 1);
-        assert!(!lanes.view(&key(7), after, 0).unwrap().recovering);
+        assert!(!lanes.view(&key(7), after, None).unwrap().recovering);
     }
 
     /// A GOP-aligned start moves the estimate back and forgets what was sent:
@@ -832,16 +837,16 @@ mod tests {
             .unwrap()
             .note_sent(Track::Video, 1_000);
         assert_eq!(
-            lanes.view(&key(7), start, 0).unwrap().state,
+            lanes.view(&key(7), start, None).unwrap().state,
             LaneState::Paused
         );
         assert_eq!(
-            lanes.view(&key(7), start, 0).unwrap().buffered_ahead_ms,
+            lanes.view(&key(7), start, None).unwrap().buffered_ahead_ms,
             1_000
         );
         // Starvation outranks a full buffer: nothing can be sent at all.
         assert_eq!(
-            lanes.view(&key(7), start, 1).unwrap().state,
+            lanes.view(&key(7), start, Some(1)).unwrap().state,
             LaneState::Starved
         );
     }

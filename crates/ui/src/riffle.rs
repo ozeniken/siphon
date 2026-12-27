@@ -21,9 +21,9 @@ use std::time::Instant;
 
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
-use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Client;
@@ -1317,7 +1317,7 @@ fn pinned_ids(document: &ClientSettings) -> Vec<u64> {
         .channels
         .iter()
         .filter(|(_, prefs)| prefs.pinned)
-        .filter_map(|(id, _)| id.parse().ok())
+        .map(|(id, _)| *id)
         .collect()
 }
 
@@ -1446,9 +1446,8 @@ impl UiState {
             if let Some(icon) = room.points_icon {
                 self.ensure_emote(icon);
             }
-            for message in &room.recent {
-                self.ensure_emotes_in(&message.segments);
-                self.ensure_badges(&message.sender);
+            for row in &room.recent {
+                self.ensure_pictures(row);
             }
             if let Some(pinned) = &room.pinned {
                 self.ensure_emotes_in(&pinned.message.segments);
@@ -1610,22 +1609,33 @@ impl UiState {
         self.chat_rooms.set(Rc::new(next));
     }
 
-    /// Applies one chat message to its room's ring: dedupe by id, cap the
-    /// ring, and let a deletion tombstone replace the row in place.
-    fn apply_chat_message(&self, message: ChatMessageView) {
+    /// Makes sure the pictures one chat row draws are cached or asked for.
+    fn ensure_pictures(&self, row: &ChatRow) {
+        match row {
+            ChatRow::Message(message) => {
+                self.ensure_emotes_in(&message.segments);
+                self.ensure_badges(&message.sender);
+            }
+            ChatRow::Redemption(redemption) => self.ensure_badges(&redemption.user),
+            ChatRow::Moderation(_) => {}
+        }
+    }
+
+    /// Applies one row to its room's ring: dedupe by id, cap the ring, and let
+    /// a deletion tombstone replace the row in place.
+    fn apply_chat_row(&self, row: ChatRow) {
         const RING_CAP: usize = 200;
 
-        self.ensure_emotes_in(&message.segments);
-        self.ensure_badges(&message.sender);
-        let channel = message.channel;
-        self.upsert_chat_room(channel, |room| {
-            if let Some(existing) = room.recent.iter_mut().find(|m| m.id == message.id) {
-                *existing = message;
+        self.ensure_pictures(&row);
+        let id = row.id();
+        self.upsert_chat_room(row.channel(), |room| {
+            if let Some(existing) = room.recent.iter_mut().find(|known| known.id() == id) {
+                *existing = row;
             } else {
                 let at = room
                     .recent
-                    .partition_point(|m| m.sent_at_ms <= message.sent_at_ms);
-                room.recent.insert(at, message);
+                    .partition_point(|known| known.at_ms() <= row.at_ms());
+                room.recent.insert(at, row);
                 if room.recent.len() > RING_CAP {
                     let drop = room.recent.len() - RING_CAP;
                     room.recent.drain(..drop);
@@ -1844,7 +1854,7 @@ impl UiState {
                 }
                 self.set_drops(drops);
             }
-            Update::ChatMessage(message) => self.apply_chat_message(*message),
+            Update::ChatRow(row) => self.apply_chat_row(*row),
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
                     self.ensure_emotes_in(&pinned.message.segments);
@@ -2013,6 +2023,10 @@ mod tests {
     use siphon_shared::riffle::LaneState;
     use zgui::reactive::Mounted;
     use zgui::reactive::install;
+
+    use siphon_shared::riffle::ChatMessageView;
+    use siphon_shared::riffle::ChatRowId;
+    use siphon_shared::riffle::MessageId;
 
     use super::*;
 
@@ -2294,10 +2308,10 @@ mod tests {
     fn chat_msg(id: &str, text: &str, channel: u64) -> ChatMessageView {
         ChatMessageView {
             channel,
-            id: id.to_owned(),
+            id: MessageId::from_twitch(id),
             sender: ChatUserView {
                 seven_tv: None,
-                id: 1,
+                id: std::num::NonZeroU64::new(1),
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
                 color: None,
@@ -2331,21 +2345,25 @@ mod tests {
     fn chat_messages_upsert_dedupe_and_tombstone() {
         mounted(|| {
             let state = state();
-            state.apply(Update::ChatMessage(Box::new(chat_msg("m1", "hello", 7))));
-            state.apply(Update::ChatMessage(Box::new(chat_msg("m2", "world", 7))));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(chat_msg(
+                "m1", "hello", 7,
+            )))));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(chat_msg(
+                "m2", "world", 7,
+            )))));
             let mut edited = chat_msg("m1", "hello!", 7);
             edited.segments = vec![ChatSegment::Text("hello!".to_owned())];
-            state.apply(Update::ChatMessage(Box::new(edited)));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(edited))));
             let room = room_row(&state, 7);
             assert_eq!(room.recent.len(), 2);
-            assert_eq!(room.recent[0].text, "hello!");
+            assert_eq!(room.recent[0].message().expect("a message").text, "hello!");
 
             let mut deleted = chat_msg("m2", "world", 7);
             deleted.deleted = true;
-            state.apply(Update::ChatMessage(Box::new(deleted)));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(deleted))));
             let room = room_row(&state, 7);
             assert_eq!(room.recent.len(), 2);
-            assert!(room.recent[1].deleted);
+            assert!(room.recent[1].message().expect("a message").deleted);
         });
     }
 
@@ -2372,7 +2390,9 @@ mod tests {
             });
             assert!(room_row(&state, 7).pinned.is_none());
 
-            state.apply(Update::ChatMessage(Box::new(chat_msg("live", "x", 7))));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(chat_msg(
+                "live", "x", 7,
+            )))));
             state.reset(Snapshot {
                 chat_rooms: vec![ChatRoomView {
                     channel: 7,
@@ -2388,13 +2408,16 @@ mod tests {
                     poll: None,
                     raid: None,
                     train: None,
-                    recent: vec![chat_msg("snap", "from snapshot", 7)],
+                    recent: vec![ChatRow::Message(chat_msg("snap", "from snapshot", 7))],
                 }],
                 ..Snapshot::default()
             });
             let room = room_row(&state, 7);
             assert_eq!(room.recent.len(), 1);
-            assert_eq!(room.recent[0].id, "snap");
+            assert_eq!(
+                room.recent[0].id(),
+                ChatRowId::Message(MessageId::from_twitch("snap"))
+            );
         });
     }
 
@@ -2413,18 +2436,17 @@ mod tests {
                 picture: siphon_shared::riffle::EmotePicture {
                     image: 9,
                     code: "Kappa".to_owned(),
-                    width: 56,
-                    height: 56,
+                    size: None,
                 },
                 zero_width: false,
             }];
-            state.apply(Update::ChatMessage(Box::new(msg.clone())));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(msg.clone()))));
             let asked = intent_rx.try_recv().unwrap().expect("a request");
             assert!(
                 matches!(asked, Intent::Rpc(Request::GetEmoteImage { id: 9 })),
                 "asked: {asked:?}"
             );
-            state.apply(Update::ChatMessage(Box::new(msg)));
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(msg))));
             assert!(
                 intent_rx.try_recv().unwrap().is_none(),
                 "a second message must not ask twice"

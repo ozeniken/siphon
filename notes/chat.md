@@ -212,7 +212,7 @@ Commands handled:
 
 - `PING` → `PONG` with the same argument, immediately. Twitch sends one only
   every few minutes, so we ping it ourselves in a quiet room.
-- `PRIVMSG` → build `ChatMsg`; publish `Update::ChatMessage`. `/me` arrives
+- `PRIVMSG` → build `ChatMsg`; publish `Update::ChatRow`. `/me` arrives
   as `\x01ACTION …\x01`: strip the wrapper, `kind = Action`, and emote
   ranges are relative to the text after it ("emote positions should be
   considered to begin after `\001ACTION `", Twitch's IRC guide).
@@ -222,7 +222,8 @@ Commands handled:
   map. Shared-chat copies carry `source-*` tags.
 - `CLEARMSG` (`target-msg-id`) → mark that ring message deleted, republish.
 - `CLEARCHAT` (optional trailing user + `target-user-id`, `ban-duration`) →
-  room clear, or tombstone that user's messages; republish the room state.
+  room clear, or tombstone that user's messages; either way the room gets a
+  `ChatRow::Moderation` of its own, whose words the window writes.
 - `ROOMSTATE` → modes into `RoomStateView`, republish room status.
 - `USERSTATE` → own role flags for the room (enables the pin menu);
   `GLOBALUSERSTATE` → own emote-set ids (informational in v1).
@@ -600,27 +601,31 @@ unauthenticated):
 
 ## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 16 for emote shape)
 
-New types in `protocol.rs`, all ids typed (channel `u64`, message UUID
-`String`, image ids `u128`):
+New types in `protocol.rs`, all ids typed (channel `u64`, message ids
+`MessageId`, which holds Twitch's UUID as a number, image ids `u128`):
 
 ```rust
 pub struct ChatBadge { pub set: String, pub version: String }
-pub struct ChatUserView { id, login, display_name, color: Option<ChatColor>,
+pub struct ChatUserView { id: Option<NonZeroU64>, login, display_name, color: Option<ChatColor>,
                           badges: Vec<ChatBadge>, is_mod/vip/subscriber derived }
 pub enum ChatSegment { Text(String),
                        Emote { picture: EmotePicture, zero_width: bool },
                        Modifier { code: String, effects: u32,
                                   picture: Option<EmotePicture> },
-                       // EmotePicture { image, code, width, height, animated }
+                       // EmotePicture { image, code, size: Option<_> }
                        Mention { login: String, display_name: String },
                        Link { address: String } }  // as typed; see chat/address.rs
-pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,
-                      sender_login, sender_display_name, body: String }
+pub struct ReplyRef { parent_id: MessageId, thread_root_id: Option<MessageId>,
+                      sender: Option<NonZeroU64>, sender_display_name, body: String }
 pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind
                              (Normal|Action|Announcement|Notice{..}), text: String (raw, for search/copy),
                              segments, reply: Option<ReplyRef>, bits: Option<u32>,
                              first_msg: bool, deleted: bool,
                              source: Option<SharedSource{channel_login}> }
+pub enum ModerationAction { Clear, Timeout { user, seconds: NonZeroU32 }, Ban(user) }
+pub struct ModerationView { channel, at_ms, action }
+pub struct RedemptionView { channel, id: u128, at_ms, user, reward, title, cost }
+pub enum ChatRow { Message, Moderation, Redemption }   // one row of the chat
 pub struct PinnedChatView { message: ChatMessageView, pin_id,
                             pinned_by_display_name, ends_at_ms: Option<i64> }
 pub enum PredictionStatus { Active, Locked, ResolvePending, Resolved, CancelPending, Canceled }
@@ -629,16 +634,16 @@ pub struct PredictionOutcomeView { id, title, color: OutcomeColor, points: u64, 
 pub struct PredictionView { id, title, status, outcomes, winning_outcome_id: Option<String>,
                             locks_at_ms: Option<i64>,
                             your_bet: Option<YourBet{outcome_id, points, won}> }
-pub struct PollView { id, title, status, choices: Vec<PollChoiceView{id,title,
+pub struct PollView { id, title, active: bool, choices: Vec<PollChoiceView{id,title,
                              votes_total}>,
                       total_votes }
 pub enum ChatRoomStatus { Joining, Joined, Failed(String), SignedOut }
 pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll,
-                          recent: Vec<ChatMessageView> }   // snapshot only
+                          recent: Vec<ChatRow> }   // snapshot only
 ```
 
-Updates (entity-level, coalescing keys in `bus.rs`): `ChatMessage` keyed by
-`(channel, id)` so enrich/delete republishes replace in place;
+Updates (entity-level, coalescing keys in `bus.rs`): `ChatRow` keyed by
+`(channel, ChatRowId)` so enrich/delete republishes replace in place;
 `ChatPin(channel, Option<PinnedChatView>)`, `ChatPrediction(channel,
 Option<PredictionView>)`, `ChatPoll(channel, Option<PollView>)`,
 `ChatRoomState(channel, ChatRoomStatus + modes)` — all keyed by channel.
@@ -647,7 +652,7 @@ broadcasts composite frames to all; per-connection filtering is a later
 optimization if fast chats ever make it matter — the wall is ≤9 rooms).
 
 Requests: `ChatSetRooms(Vec<u64>)`, `ChatSend { channel, text,
-reply_to: Option<String> }`, `ChatPin { channel, message_id,
+reply_to: Option<MessageId> }`, `ChatPin { channel, message_id,
 duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 `ChatPinSetDuration { channel, duration_secs: Option<u32> }`,
 `PredictionPlaceBet { channel, prediction_id, outcome_id, points }`
@@ -663,7 +668,7 @@ in the UI.
 State in `crates/ui/src/riffle.rs` (`UiState`): one
 `chat_rooms: Rows<ChatRoomView>` keyed by channel (the channels/pipelines
 pattern), plus `emote_images` + in-flight set mirroring `avatars`
-(`ensure_emote(id)` called whenever a `ChatMessage` upsert lands; the
+(`ensure_emote(id)` called whenever a `ChatRow` upsert lands; the
 existing avatar self-heal semantics — forget failed ids, retry on next
 publish — apply verbatim). Wall-local state stays on `Wall` in `app.rs`:
 `reply_draft`, `open_thread`, per-channel unread counts, hidden pin id.
@@ -759,7 +764,7 @@ in the same panel.
   pin/prediction/poll payloads, segment resolution priority and zero-width
   stacking, send-gate spacing, protocol round-trips, bus coalescing keys.
 - Loop integration over the existing loopback `WsStream` test helper and
-  servermock: join → `PRIVMSG` in → `ChatMessage` update out; `ChatSend`
+  servermock: join → `PRIVMSG` in → `ChatRow` update out; `ChatSend`
   → captured `PRIVMSG`; Hermes pin event → `ChatPin` update.
 - UI state tests in `riffle.rs` style: message upsert/dedupe, deleted
   tombstone, pin replace/clear, snapshot ring reset, emote ensure-once.

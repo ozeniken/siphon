@@ -145,8 +145,7 @@ mod tests {
         EmotePicture {
             image,
             code: format!("e{image}"),
-            width: 56,
-            height: 56,
+            size: None,
         }
     }
 

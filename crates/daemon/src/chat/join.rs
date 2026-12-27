@@ -2,6 +2,7 @@
 //! poll, pin, predictions, hype train, shared chat and, signed in, its recent
 //! messages and the account's own ban.
 
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use siphon_shared::riffle::HypeTrainView;
@@ -53,11 +54,13 @@ async fn post(
     client: &crate::http::Client,
     auth: Option<&ChatGqlAuth>,
     channel: u64,
-    account: u64,
+    account: Option<NonZeroU64>,
 ) -> Result<sonic_rs::Value, String> {
+    // The query insists on a user, and answers for nobody when told 0.
+    let user = account.map_or(0, NonZeroU64::get);
     let body = sonic_rs::json!({
         "operationName": "SiphonChatJoin",
-        "variables": { "channelID": channel.to_string(), "userID": account.to_string(), "history": auth.is_some() },
+        "variables": { "channelID": channel.to_string(), "userID": user.to_string(), "history": auth.is_some() },
         "query": QUERY.replace("{PREDICTION}", PREDICTION_FIELDS)
             .replace("{SHARED}", live::SHARED_FIELDS),
     });
@@ -72,7 +75,7 @@ async fn fetch(
     client: &crate::http::Client,
     auth: Option<&ChatGqlAuth>,
     channel: u64,
-    account: u64,
+    account: Option<NonZeroU64>,
 ) -> Result<Joined, String> {
     let (value, signed_in) = match post(client, auth, channel, account).await {
         Ok(value) => (value, auth.is_some()),

@@ -12,6 +12,8 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -137,7 +139,7 @@ pub struct EmoteDef {
 #[derive(Debug, Default)]
 pub struct PersonalEmotes {
     /// The signed-in account, whose sets are never the ones to go.
-    pub own: u64,
+    pub own: Option<NonZeroU64>,
     /// Twitch user id -> set ids entitled to that user.
     pub by_owner: HashMap<u64, HashSet<String>>,
     /// Set id -> owning Twitch user ids.
@@ -163,7 +165,7 @@ impl PersonalEmotes {
     /// is 500; room channel sets and entitlement subscriptions share it).
     pub const MAX_SETS: usize = 256;
 
-    pub fn new(own: u64) -> Self {
+    pub fn new(own: Option<NonZeroU64>) -> Self {
         Self {
             own,
             ..Self::default()
@@ -192,9 +194,9 @@ impl PersonalEmotes {
                 .order
                 .iter()
                 .position(|id| {
-                    self.by_set
-                        .get(id.as_str())
-                        .is_none_or(|owners| !owners.contains(&self.own))
+                    self.by_set.get(id.as_str()).is_none_or(|owners| {
+                        !self.own.is_some_and(|own| owners.contains(&own.get()))
+                    })
                 })
                 .and_then(|at| self.order.remove(at))
             else {
@@ -356,8 +358,8 @@ pub fn still_url(url: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedImage {
     pub id: u128,
-    pub width: u16,
-    pub height: u16,
+    /// Width and height, when the file could be read.
+    pub size: Option<(NonZeroU16, NonZeroU16)>,
 }
 
 impl CachedImage {
@@ -365,8 +367,7 @@ impl CachedImage {
         EmotePicture {
             image: self.id,
             code: code.to_owned(),
-            width: self.width,
-            height: self.height,
+            size: self.size,
         }
     }
 }
@@ -1190,11 +1191,7 @@ mod tests {
     use super::*;
 
     const fn cached(id: u128) -> CachedImage {
-        CachedImage {
-            id,
-            width: 56,
-            height: 28,
-        }
+        CachedImage { id, size: None }
     }
 
     #[test]
@@ -1481,7 +1478,7 @@ mod tests {
 
     #[test]
     fn personal_sets_evict_the_oldest_but_never_ours() {
-        let mut personal = PersonalEmotes::new(1);
+        let mut personal = PersonalEmotes::new(NonZeroU64::new(1));
         for owner in 1..=u64::try_from(PersonalEmotes::MAX_SETS).expect("small") {
             personal.add_entitlement(owner, &format!("SET-{owner}"));
         }

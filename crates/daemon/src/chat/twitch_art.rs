@@ -228,14 +228,7 @@ mod tests {
 
     #[test]
     fn cheer_tokens_split_the_text_around_them() {
-        let images = HashMap::from([(
-            "c/cheer/1.gif".into(),
-            CachedImage {
-                id: 7,
-                width: 56,
-                height: 56,
-            },
-        )]);
+        let images = HashMap::from([("c/cheer/1.gif".into(), CachedImage { id: 7, size: None })]);
         let segments = apply_cheers(
             vec![ChatSegment::Text("go cheer5 now".to_owned())],
             &TwitchArt::default(),

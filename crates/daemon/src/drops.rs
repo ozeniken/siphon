@@ -21,6 +21,7 @@ use siphon_shared::riffle::DropGoal;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::Update;
 use sonic_rs::Value;
@@ -803,14 +804,14 @@ impl App {
                     list.retain(|drop| drop.id != id);
                 }
                 self.bus
-                    .log(LogLevel::Info, "drops", format!("claimed {name}"));
+                    .log(LogLevel::Info, LogSource::Drops, format!("claimed {name}"));
             }
             Err(reason) => {
                 let before = self.drops.refused.get(&id);
                 if before.is_none_or(|refusal| refusal.reason != reason) {
                     self.bus.log(
                         LogLevel::Error,
-                        "drops",
+                        LogSource::Drops,
                         format!("claiming {name} failed: {reason}"),
                     );
                 }

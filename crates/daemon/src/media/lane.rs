@@ -852,7 +852,7 @@ pub struct LaneProducer<S: Sink> {
     config: ConfigSink,
     /// The last configuration sent and the origin stamped into it, so a segment
     /// that changes neither sends nothing. The configuration here keeps origin 0.
-    sent_config: Option<(StreamConfig, i64)>,
+    sent_config: Option<(StreamConfig, Option<i64>)>,
     /// Whether the playhead estimate has been anchored to the broadcast
     /// timeline. A seek-at-open anchors it in `app` (the GOP keyframe);
     /// a live open anchors it at the first access unit (see `feed_units`).
@@ -1405,8 +1405,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         let origin_ms = self
             .demux
             .video_offset(container)
-            .or_else(|| self.sent_config.as_ref().map(|(_, origin)| *origin))
-            .unwrap_or(0);
+            .or_else(|| self.sent_config.as_ref().and_then(|(_, origin)| *origin));
         let unchanged = self.sent_config.as_ref().is_some_and(|(sent, origin)| {
             sent.video.as_ref() == video && sent.audio.as_ref() == audio && *origin == origin_ms
         });
@@ -2085,7 +2084,7 @@ mod tests {
             );
             let view = harness
                 .lanes
-                .view(&StreamKey::new(1, None), Instant::now(), 0)
+                .view(&StreamKey::new(1, None), Instant::now(), None)
                 .expect("lane");
             assert!(view.dropped_video > 0);
             assert!(view.recovering, "a video drop now is a smear now");
@@ -2112,7 +2111,7 @@ mod tests {
             let (lane, config) = &configs[0];
             assert_eq!(*lane, 3, "the number the objects' headers carry");
             let video = config.video.as_ref().expect("the TS fixture has video");
-            assert_ne!(video.origin_ms, 0, "the origin is known from the start");
+            let origin_ms = video.origin_ms.expect("the origin is known from the start");
             assert_eq!(video.codec, VideoCodec::H264);
             assert_eq!(video.timescale, 90_000);
             assert!(video.width > 0 && video.height > 0);
@@ -2133,7 +2132,7 @@ mod tests {
             until(|| harness.sent_configs().len() == 2).await;
             let mut again = harness.sent_configs()[1].1.clone();
             let moved = again.video.as_mut().expect("video config");
-            assert_eq!(moved.origin_ms, video.origin_ms + 4_000);
+            assert_eq!(moved.origin_ms, Some(origin_ms + 4_000));
             moved.origin_ms = video.origin_ms;
             assert_eq!(&again, config);
             harness.stop();
@@ -2205,7 +2204,7 @@ mod tests {
             );
             let view = harness
                 .lanes
-                .view(&StreamKey::new(1, None), now, 0)
+                .view(&StreamKey::new(1, None), now, None)
                 .expect("lane");
             assert_eq!(
                 view.state,

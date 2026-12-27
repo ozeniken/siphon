@@ -387,7 +387,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         changed = true;
                     }
                     if let Some(last) = room.recent.last() {
-                        seen.insert(room.channel, (last.id.clone(), last.sent_at_ms));
+                        seen.insert(room.channel, (last.id(), last.at_ms()));
                     }
                 });
             }

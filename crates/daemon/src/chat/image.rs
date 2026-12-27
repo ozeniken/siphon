@@ -4,6 +4,8 @@
 use std::fmt;
 use std::rc::Rc;
 
+use siphon_shared::riffle::parse_uuid;
+
 const EMOTE_V2: &str = "emotesv2_";
 const BADGES: &str = "https://static-cdn.jtvnw.net/badges/v1/";
 const BADGE_SIZE: &str = "/2";
@@ -60,7 +62,7 @@ impl ImageKey {
     pub fn badge(url: &str) -> Self {
         url.strip_prefix(BADGES)
             .and_then(|rest| rest.strip_suffix(BADGE_SIZE))
-            .and_then(uuid)
+            .and_then(parse_uuid)
             .map_or_else(|| Self::from(url), Self::TwitchBadge)
     }
 }
@@ -106,22 +108,6 @@ fn hex(text: &str) -> Option<u128> {
     (text.len() == 32 && text.bytes().all(digit))
         .then(|| u128::from_str_radix(text, 16).ok())
         .flatten()
-}
-
-/// Reads a lower-case, hyphenated UUID.
-fn uuid(text: &str) -> Option<u128> {
-    let mut digits = [0; 32];
-    let mut parts = text.split('-');
-    let mut at = 0;
-    for len in [8, 4, 4, 4, 12] {
-        let part = parts.next().filter(|part| part.len() == len)?;
-        digits[at..at + len].copy_from_slice(part.as_bytes());
-        at += len;
-    }
-    if parts.next().is_some() {
-        return None;
-    }
-    hex(std::str::from_utf8(&digits).ok()?)
 }
 
 #[cfg(test)]

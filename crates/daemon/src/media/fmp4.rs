@@ -757,7 +757,7 @@ fn parse_video_entry(id: u32, timescale: u32, entry: &IsoBox<'_>) -> Result<Trac
             timescale,
             width,
             height,
-            origin_ms: 0,
+            origin_ms: None,
         }),
     })
 }

@@ -197,7 +197,7 @@ not.
 - `crates/daemon/src/chat/emote.rs` — **Twitch** image URL helper + resolution of Twitch ranges into segments; the rest of the file is third-party providers (out of scope here). The uncommitted work adds `EmoteDef.modifier_flags`, `PersonalEmotes.bttv_personal` and FFZ effect application — all third-party.
 - `crates/daemon/src/hermes.rs` — `Topic` enum including the four public chat topics and `PredictionsUser`.
 - `crates/daemon/src/watchpoints.rs` — points, streaks, balance, claims.
-- `crates/shared/src/riffle/protocol.rs` — `Chat*View` types, `FFZ_EFFECT_*`, `Update::{ChatMessage,ChatPin,ChatPrediction,ChatPoll,ChatRoomState,ChatNotice}`, `Request::{ChatSetRooms,ChatSend,ChatPin,…}`.
+- `crates/shared/src/riffle/protocol.rs` — `Chat*View` types, `FFZ_EFFECT_*`, `Update::{ChatRow,ChatPin,ChatPrediction,ChatPoll,ChatRoomState,ChatNotice}`, `Request::{ChatSetRooms,ChatSend,ChatPin,…}`.
 - `crates/ui/src/app.rs` / `css.rs` / `riffle.rs` — Watch dock, composer, pin/prediction/poll cards, thread panel, message rows, badge chips, emote effects.
 
 ## Prioritized gap list

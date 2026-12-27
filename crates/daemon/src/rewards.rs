@@ -12,12 +12,15 @@ use futures_util::future::try_join;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::EmoteModifier;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::RewardEmoteView;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardState;
 use siphon_shared::riffle::RewardView;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::Update;
+use siphon_shared::riffle::Uuid;
+use siphon_shared::riffle::parse_uuid;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -373,25 +376,6 @@ fn parse_emote(raw: &Value) -> Option<RewardEmoteView> {
     })
 }
 
-fn parse_uuid(text: &str) -> Option<u128> {
-    let digits: String = text.split('-').collect();
-    (digits.len() == 32 && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .then(|| u128::from_str_radix(&digits, 16).ok())
-        .flatten()
-}
-
-fn format_uuid(id: u128) -> String {
-    let hex = format!("{id:032x}");
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hex[..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..]
-    )
-}
-
 /// The mutation that redeems a reward: its body, and the field that answers.
 /// `Err` says what is missing.
 fn redemption(
@@ -431,7 +415,7 @@ fn redemption(
                 "cost": cost,
                 "pricingType": "POINTS",
                 "prompt": reward.prompt,
-                "rewardID": format_uuid(id),
+                "rewardID": Uuid(id).to_string(),
                 "title": reward.title,
                 "transactionID": transaction,
             });
@@ -830,7 +814,7 @@ impl App {
                 .map_or("a reward", |known| known.view.title.as_str());
             self.bus.log(
                 LogLevel::Info,
-                "rewards",
+                LogSource::Rewards,
                 format!("redeemed {title} on {}", self.channel_name(channel)),
             );
         }
@@ -1012,7 +996,10 @@ mod tests {
     #[test]
     fn a_uuid_reads_back_as_it_was_spelled() {
         let text = "07911f94-d679-4011-9232-a5ce473cc3be";
-        assert_eq!(parse_uuid(text).map(format_uuid).as_deref(), Some(text));
+        assert_eq!(
+            parse_uuid(text).map(|id| Uuid(id).to_string()).as_deref(),
+            Some(text)
+        );
         assert_eq!(parse_uuid("7:CELEBRATION"), None);
     }
 

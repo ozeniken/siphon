@@ -1034,7 +1034,7 @@ mod tests {
             // A one-shot recording is a pipeline, not a stored preference.
             let response = client
                 .request(Request::RecordOnce {
-                    login: "sunnys".to_owned(),
+                    channel: 7,
                     quality: None,
                 })
                 .await

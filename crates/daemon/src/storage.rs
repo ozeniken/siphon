@@ -20,6 +20,7 @@ use serde::Serialize;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::Keep;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 
 use crate::app::App;
 use crate::app::JobDone;
@@ -291,7 +292,7 @@ impl App {
         for about in deleted {
             self.bus.log(
                 LogLevel::Info,
-                "recording",
+                LogSource::Recording,
                 format!(
                     "deleted an old recording of {}: {}",
                     about.login, about.title

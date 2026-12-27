@@ -6,6 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::riffle::ChatUserView;
+
 use super::emote::EmoteSet;
 use super::emote::Provider;
 use crate::app::App;
@@ -222,15 +224,15 @@ impl App {
                 if *provider == Provider::Ffz {
                     self.chat.globals.ffz_supporters = set.supporters;
                     // Messages that arrived before the list did.
-                    let senders: Vec<(u64, String)> = self
+                    let senders: Vec<ChatUserView> = self
                         .chat
                         .rooms
                         .values()
                         .flat_map(|room| room.messages.values())
-                        .map(|msg| (msg.sender.id, msg.sender.login.clone()))
+                        .map(|msg| msg.sender.clone())
                         .collect();
-                    for (owner, login) in senders {
-                        self.note_ffz_supporter(owner, &login);
+                    for sender in &senders {
+                        self.note_ffz_supporter(sender);
                     }
                 }
                 self.chat.globals.sets.replace(*provider, set.emotes);

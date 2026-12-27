@@ -44,7 +44,7 @@ function replay(client: Client, channel: string): void {
   );
   sendLine(
     client,
-    `@badges=;color=#1E90FF;display-name=MockFan;id=${msgId()};reply-parent-display-name=MockFan;reply-parent-msg-body=hello Kappa world;reply-parent-msg-id=${firstId};reply-parent-user-id=424242;reply-parent-user-login=mockfan;reply-thread-parent-msg-id=${firstId};reply-thread-parent-user-login=mockfan;tmi-sent-ts=${now};user-id=424242;user-type= :mockfan!mockfan@mockfan.tmi.twitch.tv PRIVMSG #${channel} :@MockFan nice one`,
+    `@badges=;color=#1E90FF;display-name=MockFan;id=${msgId()};reply-parent-display-name=MockFan;reply-parent-msg-body=hello\\sKappa\\sworld;reply-parent-msg-id=${firstId};reply-parent-user-id=424242;reply-parent-user-login=mockfan;reply-thread-parent-msg-id=${firstId};reply-thread-parent-user-login=mockfan;tmi-sent-ts=${now};user-id=424242;user-type= :mockfan!mockfan@mockfan.tmi.twitch.tv PRIVMSG #${channel} :@MockFan nice one`,
   );
   sendLine(
     client,
@@ -83,7 +83,16 @@ function replay(client: Client, channel: string): void {
   );
   sendLine(
     client,
-    `@login=spammer;room-id=1;target-msg-id=${doomed};tmi-sent-ts=${now} :tmi.twitch.tv CLEARMSG #${channel} :buy things`,
+    `@login=spammer;target-msg-id=${doomed};tmi-sent-ts=${now} :tmi.twitch.tv CLEARMSG #${channel} :buy things`,
+  );
+  // A chatter who is timed out.
+  sendLine(
+    client,
+    `@badges=;display-name=Rowdy;id=${msgId()};tmi-sent-ts=${now};user-id=555;user-type= :rowdy!rowdy@rowdy.tmi.twitch.tv PRIVMSG #${channel} :this chat is terrible`,
+  );
+  sendLine(
+    client,
+    `@ban-duration=5400;target-user-id=555;tmi-sent-ts=${now + 1} :tmi.twitch.tv CLEARCHAT #${channel} :rowdy`,
   );
 }
 

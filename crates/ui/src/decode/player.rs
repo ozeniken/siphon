@@ -629,7 +629,7 @@ impl Player {
             video_reopens: 0,
             audio_broken: false,
             config: None,
-            origin_ms: 0,
+            origin_ms: None,
             discard_before_ms: i64::MIN,
             pending_anchor_ms: None,
             pending: VecDeque::new(),
@@ -1025,8 +1025,8 @@ struct Runner {
     /// The last configuration seen, to reopen from after an error.
     config: Option<StreamConfig>,
     /// The container origin (`VideoConfig::origin_ms`) that the clock's
-    /// offset was anchored under; zero while unknown.
-    origin_ms: i64,
+    /// offset was anchored under, once known.
+    origin_ms: Option<i64>,
     /// Discard decoded video before this broadcast-ms position (a seek).
     discard_before_ms: i64,
     /// A seek's start, to anchor the clock offset on the next frame.
@@ -1206,7 +1206,7 @@ impl Runner {
     }
 
     fn on_config(&mut self, config: StreamConfig) {
-        let origin_ms = config.video.as_ref().map_or(0, |video| video.origin_ms);
+        let origin_ms = config.video.as_ref().and_then(|video| video.origin_ms);
         // An origin-only re-send (the producer's anchor correction, once per
         // segment on TS lanes) must not flush the decoders.
         let same = self.config.as_ref().is_some_and(|old| {
@@ -1222,10 +1222,9 @@ impl Runner {
         }
         self.config = Some(config);
         if same {
-            if origin_ms != 0 {
-                if self.origin_ms != 0 {
-                    self.clock
-                        .shift_offset(origin_ms.saturating_sub(self.origin_ms));
+            if let Some(new) = origin_ms {
+                if let Some(old) = self.origin_ms {
+                    self.clock.shift_offset(new.saturating_sub(old));
                 }
                 self.origin_ms = origin_ms;
             }
@@ -1314,7 +1313,11 @@ impl Runner {
         else {
             return;
         };
-        let offset = self.clock.offset_ms().unwrap_or(video.origin_ms);
+        let offset = self
+            .clock
+            .offset_ms()
+            .or(video.origin_ms)
+            .unwrap_or_default();
         let pts_ms = ticks_to_ms(packet.pts, video.timescale).saturating_add(offset);
         self.counters.newest_ms.fetch_max(pts_ms, Ordering::Relaxed);
     }
@@ -1334,7 +1337,7 @@ impl Runner {
         self.held.clear();
         self.awaiting_config = false;
         self.clock.clear();
-        self.origin_ms = 0;
+        self.origin_ms = None;
         // A decoder given up on gets another chance.
         self.video_reopens = 0;
         if let Some(tempo) = self.tempo.as_mut() {
@@ -1495,7 +1498,8 @@ impl Runner {
                     .config
                     .as_ref()
                     .and_then(|config| config.video.as_ref())
-                    .map_or(0, |video| video.origin_ms),
+                    .and_then(|video| video.origin_ms)
+                    .unwrap_or_default(),
             };
             self.counters
                 .last_put_pts

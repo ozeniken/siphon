@@ -129,20 +129,6 @@ pub fn is_impossible(entry: &LogEntry) -> bool {
     entry.level == LogLevel::Error && entry.message.starts_with("impossible:")
 }
 
-/// The toast an [`is_impossible`] entry becomes.
-/// No settings gate: these are diagnostics about Twitch states nobody
-/// opted into, and muting them per-channel would need an identity the
-/// entry does not carry beyond its login.
-// Only the Windows toast thread (and tests) consume this: see `NotifyEvent`.
-#[allow(dead_code)]
-pub fn decide_impossible(entry: &LogEntry) -> (String, String) {
-    let summary = entry.login.as_ref().map_or_else(
-        || "Siphon: impossible state".to_owned(),
-        |login| format!("[{login}] impossible state"),
-    );
-    (summary, entry.message.clone())
-}
-
 /// Starts the toast thread and returns the sender the RPC worker clones
 /// transitions into. `None` when the thread could not start: the window's
 /// notification center still records every transition, only the OS toast is
@@ -186,13 +172,13 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                     }
                     NotifyEvent::Impossible(entry) => {
                         let settings = siphon_shared::settings::load(crate::service::APP_ID);
-                        let (summary, body) = decide_impossible(&entry);
+                        // No other switch: nobody asked for these.
                         show(
-                            &summary,
-                            &body,
+                            "Siphon: impossible state",
+                            &entry.message,
                             settings.notifications.sound,
                             None,
-                            entry.login.as_deref(),
+                            None,
                         );
                     }
                 }
@@ -485,52 +471,28 @@ mod tests {
         assert!(decide(&settings, &event(StreamEventKind::Offline, false), None).is_none());
     }
 
-    fn log_entry(level: LogLevel, message: &str, login: Option<&str>) -> LogEntry {
+    fn log_entry(level: LogLevel, message: &str) -> LogEntry {
         LogEntry {
             seq: 1,
             at_ms: 1_000_000,
             level,
-            target: "hermes".to_owned(),
+            source: siphon_shared::riffle::LogSource::Hermes,
             message: message.to_owned(),
-            login: login.map(str::to_owned),
+            channel: None,
             stream_id: None,
         }
     }
 
     #[test]
     fn every_impossible_toasts_but_nothing_else_does() {
-        let with_login = log_entry(
-            LogLevel::Error,
-            "impossible: GQL user without id (someone)",
-            Some("someone"),
-        );
-        assert!(is_impossible(&with_login));
-        assert_eq!(
-            decide_impossible(&with_login),
-            (
-                "[someone] impossible state".to_owned(),
-                "impossible: GQL user without id (someone)".to_owned(),
-            )
-        );
-
-        let anonymous = log_entry(
-            LogLevel::Error,
-            "impossible: reconnect message without a url",
-            None,
-        );
-        assert_eq!(
-            decide_impossible(&anonymous),
-            (
-                "Siphon: impossible state".to_owned(),
-                "impossible: reconnect message without a url".to_owned(),
-            )
-        );
-
+        let impossible = "impossible: reconnect message without a url";
+        assert!(is_impossible(&log_entry(LogLevel::Error, impossible)));
         // The prefix alone is not enough, nor is the level alone: both
         // daemon impossible helpers stamp error + prefix together.
-        let info = log_entry(LogLevel::Info, "impossible: not an error", None);
-        assert!(!is_impossible(&info));
-        let other_error = log_entry(LogLevel::Error, "disconnected from Twitch", None);
-        assert!(!is_impossible(&other_error));
+        assert!(!is_impossible(&log_entry(LogLevel::Info, impossible)));
+        assert!(!is_impossible(&log_entry(
+            LogLevel::Error,
+            "disconnected from Twitch"
+        )));
     }
 }

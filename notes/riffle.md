@@ -811,18 +811,19 @@ therefore differs per window, which is the point. There is no separate
 `pins.json`.
 
 `LogEntry` is the daemon's bounded event ring (`LOG_CAP`, 512): `seq`, `at_ms`,
-level, subsystem target, message, and the stream identity beside it (`login`,
-`stream_id`) so the Notifications tab's Logs section can correlate a line with the recording on disk. `Update::Log` is append-only and never coalesced. The ringlives on the bus, not the app, so the registry can log a recording start/stop
+level, `LogSource`, message, and the stream identity beside it (`channel`, which is
+set only when the message does not name the channel, and `stream_id`) so the Notifications tab's Logs section can correlate a line with the recording on disk. `Update::Log` is append-only and never coalesced. The ring lives on the bus, not the app, so the registry can log a recording start/stop
 and the snapshot still carries the whole history.
 
 Requests:
 
-- intents: `AddLogin { login }`, `RemoveChannel`, `SetRecordDir(Option<String>)`,
+- intents: `AddLogin { login }` for a name somebody typed, `AddChannel(id)` for
+  putting a removed channel back, `RemoveChannel`, `SetRecordDir(Option<String>)`,
   `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`,
   `SetRecordingRules(RecordingRules)`, `SetChannelRules { channel, rules }`,
   `SetPriorities(Priorities)`, `ClearError`,
   `ApplyUpdate`, `PipelineStop { key, force }`,
-  `RecordOnce { login, quality }`. The
+  `RecordOnce { channel, quality }`. The
   notification switches and the word filter are not here: they are client
   settings, written to the client's own `ui.json`;
 - queries: `GetSnapshot`, `GetAvatar { id }`, `GetEmoteImage { id }`.

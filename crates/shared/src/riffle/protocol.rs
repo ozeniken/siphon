@@ -6,6 +6,7 @@
 //! the shape and the frame codec.
 
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 
 use serde::Deserialize;
@@ -15,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 31; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 32; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -162,8 +163,8 @@ pub struct VideoConfig {
     /// `ticks * 1000 / timescale + origin_ms`. The client adds it
     /// when reporting consumed position for flow control (its own
     /// frame pts are container-based; the daemon's playhead is
-    /// broadcast-based). Zero until the producer's anchor is known.
-    pub origin_ms: i64,
+    /// broadcast-based). `None` until the producer's anchor is known.
+    pub origin_ms: Option<i64>,
 }
 
 /// Audio configuration: raw AAC, no ADTS, with the `AudioSpecificConfig` in
@@ -908,6 +909,38 @@ pub enum LogLevel {
     Error,
 }
 
+/// Subsystem that produced a log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogSource {
+    App,
+    Auth,
+    Channel,
+    Drops,
+    Gql,
+    Hermes,
+    Recording,
+    Rewards,
+    Variant,
+    Watchpoints,
+}
+
+impl std::fmt::Display for LogSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::App => "app",
+            Self::Auth => "auth",
+            Self::Channel => "channel",
+            Self::Drops => "drops",
+            Self::Gql => "gql",
+            Self::Hermes => "hermes",
+            Self::Recording => "recording",
+            Self::Rewards => "rewards",
+            Self::Variant => "variant",
+            Self::Watchpoints => "watchpoints",
+        })
+    }
+}
+
 /// One line of the daemon's event log.
 ///
 /// The stream identity is carried beside the message rather than folded into
@@ -921,10 +954,10 @@ pub struct LogEntry {
     /// Milliseconds since the unix epoch.
     pub at_ms: i64,
     pub level: LogLevel,
-    /// Subsystem that produced the line (`hermes`, `recording`, `notify`, ...).
-    pub target: String,
+    pub source: LogSource,
     pub message: String,
-    pub login: Option<String>,
+    /// The channel it is about, unless the message names it.
+    pub channel: Option<u64>,
     pub stream_id: Option<NonZeroU64>,
 }
 
@@ -964,7 +997,8 @@ pub struct SevenTvStyle {
 /// A chat sender as the UI renders them: identity, chosen color, badges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatUserView {
-    pub id: u64,
+    /// `None` when Twitch did not say.
+    pub id: Option<NonZeroU64>,
     pub login: String,
     pub display_name: String,
     /// Twitch's `color` tag, packed as `0xRRGGBB`; `None` when the sender
@@ -982,11 +1016,10 @@ pub enum ChatKind {
     Normal,
     /// An `/me` action (`PRIVMSG` with the `ACTION` wrapper).
     Action,
-    /// An announcement, with its accent as a CSS colour.
-    Announcement { color: String },
-    /// An event Twitch words itself (a sub, a raid, a watch streak) or a
-    /// moderation action. The row's text is only what the chatter attached; a
-    /// row with no sender is moderation.
+    /// An announcement, with its accent.
+    Announcement { color: ChatColor },
+    /// An event Twitch words itself (a sub, a raid, a watch streak). The row's
+    /// text is only what the chatter attached.
     Notice(String),
     /// Subs someone gave away, in Twitch's words. A gift to the community comes
     /// first as a whole, without a recipient, and then once for each person.
@@ -996,9 +1029,83 @@ pub enum ChatKind {
     },
     /// A message the chatter paid channel points to have stand out.
     Highlighted,
-    /// A channel-points reward someone redeemed, from Hermes. One that takes
-    /// a message is followed by that message over IRC.
-    Redemption { reward: String, cost: u64 },
+}
+
+/// What names one chat message.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(variant_size_differences, reason = "a UUID is 16 bytes")]
+pub enum MessageId {
+    /// Twitch's own, a UUID. `Display` spells it as Twitch does.
+    Twitch(u128),
+    /// A message sent from here, by its nonce: Twitch never echoes our own
+    /// `PRIVMSG`.
+    Local(u128),
+    /// One of Twitch's that is not a lower-case, hyphenated UUID.
+    Other(Box<str>),
+}
+
+impl MessageId {
+    /// Reads the id Twitch gave a message.
+    #[must_use]
+    pub fn from_twitch(text: &str) -> Self {
+        parse_uuid(text).map_or_else(|| Self::Other(text.into()), Self::Twitch)
+    }
+
+    /// Twitch does not know this one, so it can be neither answered nor pinned.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+}
+
+impl std::fmt::Display for MessageId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Twitch(id) => Uuid(*id).fmt(formatter),
+            Self::Local(nonce) => write!(formatter, "local:{nonce:x}"),
+            Self::Other(text) => formatter.write_str(text),
+        }
+    }
+}
+
+/// Reads a lower-case, hyphenated UUID, the only spelling [`Uuid`] gives
+/// back.
+#[must_use]
+pub fn parse_uuid(text: &str) -> Option<u128> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    let mut id = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let digit = match (at, byte) {
+            (8 | 13 | 18 | 23, b'-') => continue,
+            (8 | 13 | 18 | 23, _) => return None,
+            (_, b'0'..=b'9') => byte - b'0',
+            (_, b'a'..=b'f') => byte - b'a' + 10,
+            _ => return None,
+        };
+        id = (id << 4) | u128::from(digit);
+    }
+    Some(id)
+}
+
+/// Writes a UUID in lower case with hyphens.
+pub struct Uuid(pub u128);
+
+impl std::fmt::Display for Uuid {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = self.0;
+        write!(
+            formatter,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            id >> 96,
+            (id >> 80) & 0xffff,
+            (id >> 64) & 0xffff,
+            (id >> 48) & 0xffff,
+            id & 0xffff_ffff_ffff
+        )
+    }
 }
 
 /// FFZ modifier-effect flags (`modifier_flags` in the FFZ API).
@@ -1036,9 +1143,9 @@ pub struct EmotePicture {
     pub image: u128,
     /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
     pub code: String,
-    /// The picture's pixel size; both zero when the daemon could not read it.
-    pub width: u16,
-    pub height: u16,
+    /// The picture's width and height in pixels, when the daemon could read
+    /// them.
+    pub size: Option<(NonZeroU16, NonZeroU16)>,
 }
 
 /// One inline piece of a chat message, in display order.
@@ -1083,10 +1190,11 @@ pub enum ChatSegment {
 pub struct ReplyRef {
     /// The **direct parent's** room-local id: replying names this message,
     /// never the thread root.
-    pub parent_id: String,
+    pub parent_id: MessageId,
     /// The thread root's id, when Twitch named one.
-    pub thread_root_id: Option<String>,
-    pub sender_login: String,
+    pub thread_root_id: Option<MessageId>,
+    /// Who wrote the parent.
+    pub sender: Option<NonZeroU64>,
     pub sender_display_name: String,
     pub body: String,
 }
@@ -1102,9 +1210,7 @@ pub struct SharedSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessageView {
     pub channel: u64,
-    /// The room-local message id, or `local:<nonce>` for a message this
-    /// daemon sent over IRC (Twitch never echoes our own `PRIVMSG`).
-    pub id: String,
+    pub id: MessageId,
     pub sender: ChatUserView,
     /// Milliseconds since the unix epoch (`tmi-sent-ts`).
     pub sent_at_ms: i64,
@@ -1119,6 +1225,120 @@ pub struct ChatMessageView {
     /// placeholder, never silently vanished.
     pub deleted: bool,
     pub source: Option<SharedSource>,
+}
+
+/// What a moderator did to the chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModerationAction {
+    /// The whole chat was cleared.
+    Clear,
+    Timeout {
+        user: ModeratedUser,
+        seconds: NonZeroU32,
+    },
+    Ban(ModeratedUser),
+}
+
+/// Whom a timeout or ban hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeratedUser {
+    pub id: NonZeroU64,
+    pub display_name: String,
+}
+
+/// A timeout, a ban or a cleared chat, as a row of the chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationView {
+    pub channel: u64,
+    /// Milliseconds since the unix epoch.
+    pub at_ms: i64,
+    pub action: ModerationAction,
+}
+
+/// A channel-points reward someone redeemed, as a row of the chat. One that
+/// takes a message is followed by that message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedemptionView {
+    pub channel: u64,
+    /// Twitch's id of this redemption.
+    pub id: u128,
+    /// Milliseconds since the unix epoch.
+    pub at_ms: i64,
+    pub user: ChatUserView,
+    pub reward: RewardId,
+    pub title: String,
+    pub cost: u64,
+}
+
+/// One row of a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    variant_size_differences,
+    clippy::large_enum_variant,
+    reason = "nearly every row is a message"
+)]
+pub enum ChatRow {
+    Message(ChatMessageView),
+    Moderation(ModerationView),
+    Redemption(RedemptionView),
+}
+
+/// What tells the rows of one chat apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChatRowId {
+    Message(MessageId),
+    /// When, and whom it hit.
+    Moderation(i64, Option<NonZeroU64>),
+    Redemption(u128),
+}
+
+impl ModerationView {
+    #[must_use]
+    pub const fn id(&self) -> ChatRowId {
+        let user = match &self.action {
+            ModerationAction::Clear => None,
+            ModerationAction::Timeout { user, .. } | ModerationAction::Ban(user) => Some(user.id),
+        };
+        ChatRowId::Moderation(self.at_ms, user)
+    }
+}
+
+impl ChatRow {
+    #[must_use]
+    pub fn id(&self) -> ChatRowId {
+        match self {
+            Self::Message(message) => ChatRowId::Message(message.id.clone()),
+            Self::Moderation(moderation) => moderation.id(),
+            Self::Redemption(redemption) => ChatRowId::Redemption(redemption.id),
+        }
+    }
+
+    #[must_use]
+    pub const fn channel(&self) -> u64 {
+        match self {
+            Self::Message(message) => message.channel,
+            Self::Moderation(moderation) => moderation.channel,
+            Self::Redemption(redemption) => redemption.channel,
+        }
+    }
+
+    /// Milliseconds since the unix epoch.
+    #[must_use]
+    pub const fn at_ms(&self) -> i64 {
+        match self {
+            Self::Message(message) => message.sent_at_ms,
+            Self::Moderation(moderation) => moderation.at_ms,
+            Self::Redemption(redemption) => redemption.at_ms,
+        }
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> Option<&ChatMessageView> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Moderation(_) | Self::Redemption(_) => None,
+        }
+    }
 }
 
 /// The channel's pinned message, from the Hermes pin topic (seeded by the
@@ -1161,6 +1381,14 @@ pub struct TopPredictor {
     pub points_won: Option<u64>,
 }
 
+/// How a bet ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BetResult {
+    Won,
+    Lost,
+    Refunded,
+}
+
 /// The signed-in account's own bet on a prediction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YourBet {
@@ -1168,8 +1396,8 @@ pub struct YourBet {
     pub points: u64,
     /// Points won; `None` while pending (lost bets report `Some(0)`).
     pub points_won: Option<u64>,
-    /// The result type once settled (`WIN`, `LOSE`, `REFUND`, ...).
-    pub result: Option<String>,
+    /// Once settled.
+    pub result: Option<BetResult>,
 }
 
 /// One prediction outcome with its totals.
@@ -1208,9 +1436,8 @@ pub struct PollChoiceView {
 pub struct PollView {
     pub id: String,
     pub title: String,
-    /// Twitch's status string (`ACTIVE`, `TERMINATED`, ...), kept verbatim:
-    /// the poll vocabulary is not yet fully enumerated by probes.
-    pub status: String,
+    /// It still takes votes.
+    pub active: bool,
     pub choices: Vec<PollChoiceView>,
     pub total_votes: u64,
 }
@@ -1293,7 +1520,7 @@ pub struct ChatRoomView {
     pub raid: Option<RaidView>,
     /// Can outlive its `expires_at_ms`.
     pub train: Option<HypeTrainView>,
-    pub recent: Vec<ChatMessageView>,
+    pub recent: Vec<ChatRow>,
 }
 
 /// Everything the UI needs for one frame. Built on demand from app state.
@@ -1416,9 +1643,9 @@ pub enum Update {
     Auth(AuthView),
     /// The account's unclaimed drops, whole (see [`Snapshot::drops`]).
     Drops(Option<Vec<DropView>>),
-    /// One chat message in one room, upserted by `(channel, id)`: an enrich
-    /// republish or a deletion replaces the row in place.
-    ChatMessage(Box<ChatMessageView>),
+    /// One row of one room, upserted by its channel and [`ChatRow::id`]: an
+    /// enrich republish or a deletion replaces the row in place.
+    ChatRow(Box<ChatRow>),
     /// A room's pinned message moved (`None` = unpinned).
     ChatPin {
         channel: u64,
@@ -1483,11 +1710,14 @@ pub enum Update {
 /// `Update`. Queries return their result in the `Response`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
-    /// Follow a login. The client's per-channel switches live in its own
-    /// settings, so an undone removal restores them without the daemon knowing.
+    /// Follow the channel somebody typed the name of. Every other request names
+    /// a channel by its id.
     AddLogin {
         login: String,
     },
+    /// Follow a channel again. The client's per-channel switches live in its own
+    /// settings, so an undone removal restores them without the daemon knowing.
+    AddChannel(u64),
     RemoveChannel(u64),
     /// Keep a channel that is [`Presence::Missing`].
     KeepChannel(u64),
@@ -1550,7 +1780,7 @@ pub enum Request {
     /// Record this stream only; nothing is persisted and it ends at
     /// `stream-down`.
     RecordOnce {
-        login: String,
+        channel: u64,
         quality: Option<QualityRef>,
     },
     /// Attach a lane on this connection and set its initial position, rate and
@@ -1593,12 +1823,12 @@ pub enum Request {
     ChatSend {
         channel: u64,
         text: String,
-        reply_to: Option<String>,
+        reply_to: Option<MessageId>,
     },
     /// Pin one message in a room (moderator/broadcaster, server-enforced).
     ChatPin {
         channel: u64,
-        message_id: String,
+        message_id: MessageId,
         duration_secs: Option<u32>,
     },
     /// Re-time the room's current pin.
@@ -1802,13 +2032,30 @@ mod tests {
     }
 
     #[test]
+    fn a_message_id_is_spelled_back_as_twitch_spelled_it() {
+        for text in [
+            "033d267c-203a-4345-8c31-2f14271814a4",
+            "033D267C-203A-4345-8C31-2F14271814A4",
+            "033d267c203a43458c312f14271814a4",
+            "033d267c-203a-4345-8c31-2f14271814a+",
+            "root",
+        ] {
+            assert_eq!(MessageId::from_twitch(text).to_string(), text);
+        }
+        assert_eq!(
+            MessageId::from_twitch("00000000-0000-0000-0000-0000000000ff"),
+            MessageId::Twitch(255)
+        );
+    }
+
+    #[test]
     fn chat_views_round_trip_through_postcard() {
         let message = ChatMessageView {
             channel: 7,
-            id: "m1".to_owned(),
+            id: MessageId::from_twitch("033d267c-203a-4345-8c31-2f14271814a4"),
             sender: ChatUserView {
                 seven_tv: None,
-                id: 42,
+                id: NonZeroU64::new(42),
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
                 color: Some(ChatColor::Twitch(0xff_0000)),
@@ -1828,8 +2075,7 @@ mod tests {
                     picture: EmotePicture {
                         image: 9,
                         code: "Kappa".to_owned(),
-                        width: 56,
-                        height: 56,
+                        size: NonZeroU16::new(56).map(|side| (side, side)),
                     },
                     zero_width: false,
                 },
@@ -1848,9 +2094,9 @@ mod tests {
                 },
             ],
             reply: Some(ReplyRef {
-                parent_id: "p1".to_owned(),
-                thread_root_id: Some("root".to_owned()),
-                sender_login: "bob".to_owned(),
+                parent_id: MessageId::Local(5),
+                thread_root_id: Some(MessageId::from_twitch("root")),
+                sender: NonZeroU64::new(43),
                 sender_display_name: "Bob".to_owned(),
                 body: "parent".to_owned(),
             }),
@@ -1908,13 +2154,13 @@ mod tests {
                     outcome_id: "o1".to_owned(),
                     points: 10,
                     points_won: None,
-                    result: Some("REFUND".to_owned()),
+                    result: Some(BetResult::Refunded),
                 }),
             }),
             poll: Some(PollView {
                 id: "poll".to_owned(),
                 title: "Q".to_owned(),
-                status: "ACTIVE".to_owned(),
+                active: true,
                 choices: vec![PollChoiceView {
                     id: "c1".to_owned(),
                     title: "A".to_owned(),
@@ -1937,7 +2183,20 @@ mod tests {
                 expires_at_ms: 6,
                 golden_kappa: false,
             }),
-            recent: vec![message],
+            recent: vec![
+                ChatRow::Message(message),
+                ChatRow::Moderation(ModerationView {
+                    channel: 7,
+                    at_ms: 1,
+                    action: ModerationAction::Timeout {
+                        user: ModeratedUser {
+                            id: NonZeroU64::MIN,
+                            display_name: "Bob".to_owned(),
+                        },
+                        seconds: NonZeroU32::MIN,
+                    },
+                }),
+            ],
         };
         let snapshot = Snapshot {
             chat_rooms: vec![room],

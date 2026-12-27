@@ -2,6 +2,7 @@
 //! signed-in account's own timeouts and bans there. Hermes tells all of it;
 //! the join query says what was already under way.
 
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use siphon_shared::riffle::HypeTrainView;
@@ -258,7 +259,9 @@ impl App {
 
     /// One Hermes payload about the signed-in account.
     pub(crate) fn on_own_moderation(&mut self, pubsub: &sonic_rs::Value) {
-        if let Some((channel, ban)) = own_ban_change(pubsub, self.chat.account_id) {
+        if let Some(account_id) = self.chat.account_id
+            && let Some((channel, ban)) = own_ban_change(pubsub, account_id.get())
+        {
             self.set_own_ban(channel, ban);
         }
     }
@@ -272,8 +275,8 @@ impl App {
             .is_some_and(|source| source.parse() != Ok(channel));
         let target = line
             .tag("target-user-id")
-            .and_then(|raw| raw.parse::<u64>().ok());
-        if elsewhere || self.chat.account_id == 0 || target != Some(self.chat.account_id) {
+            .and_then(|raw| raw.parse::<NonZeroU64>().ok());
+        if elsewhere || target.is_none() || target != self.chat.account_id {
             return;
         }
         let seconds = line
@@ -439,7 +442,7 @@ mod tests {
             app.chat
                 .rooms
                 .insert(7, Room::new(super::super::ChatRoomStatus::Joined));
-            app.chat.account_id = 42;
+            app.chat.account_id = NonZeroU64::new(42);
             for (line, ban) in [
                 (
                     "@ban-duration=60;room-id=7;target-user-id=43;tmi-sent-ts=1000 :tmi.twitch.tv CLEARCHAT #nas :other",

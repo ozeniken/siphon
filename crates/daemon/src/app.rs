@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
 use siphon_shared::riffle::PlaybackPosition;
@@ -178,6 +180,8 @@ pub struct AppInit {
 /// One message for the loop's queue.
 pub enum JobDone {
     AddResolved(String, Box<Result<gql::FetchedChannel, GqlError>>),
+    /// The channel a [`Request::AddChannel`] named.
+    ChannelFound(u64, Result<gql::FetchedChannels, GqlError>),
     LiveRefreshed(u64, Result<gql::FetchedChannels, GqlError>),
     /// A login turned out to be out of date: the channel as it is now.
     Renamed(Box<ChannelDetail>),
@@ -479,7 +483,10 @@ impl App {
         };
         // Chat seeds its identity from the config cache before the move.
         let chat_account_login = config.account.as_ref().map(|account| account.login.clone());
-        let chat_account_id = config.account.as_ref().map_or(0, |account| account.user_id);
+        let chat_account_id = config
+            .account
+            .as_ref()
+            .and_then(|account| NonZeroU64::new(account.user_id));
         // A stored TV credential is validated once at startup (the loop's
         // first pass spawns it, via `refresh_due`), so the socket
         // authenticates and points can credit from the first cycle.
@@ -1252,6 +1259,9 @@ impl App {
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(login, *result).await;
             }
+            JobDone::ChannelFound(id, result) => {
+                self.complete_add_channel(id, result).await;
+            }
             JobDone::LiveRefreshed(id, result) => {
                 self.complete_live_refresh(id, result);
             }
@@ -1428,6 +1438,10 @@ impl App {
                 self.request_add_login(&login);
                 Ok(Response::Ack)
             }
+            Request::AddChannel(channel) => {
+                self.request_add_channel(channel);
+                Ok(Response::Ack)
+            }
             Request::RemoveChannel(channel) => self.apply_remove_channel(channel),
             Request::KeepChannel(channel) => self.apply_keep_channel(channel),
             Request::SetRecordDir(dir) => {
@@ -1508,7 +1522,7 @@ impl App {
                 self.registry.stop_pipeline(&key, force);
                 Ok(Response::Ack)
             }
-            Request::RecordOnce { login, quality } => self.apply_record_once(&login, quality),
+            Request::RecordOnce { channel, quality } => self.apply_record_once(channel, quality),
             Request::StreamOpen { key, playback } => {
                 return self.lane_request(conn, asker, key, LaneRequest::Open(playback));
             }
@@ -1532,7 +1546,7 @@ impl App {
                 text,
                 reply_to,
             } => {
-                self.handle_chat_send(channel, &text, reply_to.as_deref())
+                self.handle_chat_send(channel, &text, reply_to.as_ref())
                     .await
             }
             Request::ChatPin {
@@ -1809,7 +1823,7 @@ impl App {
                 .clamp(crate::lane::MIN_BUFFER_MS, crate::lane::MAX_BUFFER_MS),
         );
         let target_ms = position_of(playback.position, place, current_ms, buffer_ms);
-        let live_edge_ms = place.map(|place| place.position_ms);
+        let live_edge_ms = place.and_then(|place| place.position_ms);
         // The estimate starts where the daemon will actually serve, so a starved
         // check and the push rule agree with the first access unit.
         let position_ms = point.map_or(target_ms, |point| point.start_pts_ms);
@@ -1911,7 +1925,7 @@ impl App {
             PlaybackPosition::Absolute { .. } => current_ms,
         };
         let position_ms = position_of(playback.position, place, current_ms, buffer_ms);
-        let live_edge_ms = place.map(|place| place.position_ms);
+        let live_edge_ms = place.and_then(|place| place.position_ms);
         let (dropped_video, dropped_audio, sent_ms, ahead_ms) =
             conn.lanes.handle(key).map_or((0, 0, 0, 0), |handle| {
                 (
@@ -2021,14 +2035,14 @@ impl App {
         // honored as asked.
         let started = point.unwrap_or_else(|| StreamStarted {
             start_pts_ms: position_of(target, place, None, 0),
-            start_sequence: place.map_or(0, |place| place.sequence),
+            start_sequence: place.and_then(|place| place.sequence).unwrap_or(0),
             trimmed: true,
         });
         let start = Start {
             sequence: started.start_sequence,
             pts_ms: started.start_pts_ms,
         };
-        let live_edge_ms = place.map(|place| place.position_ms);
+        let live_edge_ms = place.and_then(|place| place.position_ms);
         if !conn.lanes.begin_at(key, start, live_edge_ms, now) {
             return Err(RpcError::NotFound);
         }
@@ -2051,7 +2065,7 @@ impl App {
         now: Instant,
         place: Option<LanePlace>,
     ) -> bool {
-        let window_start_ms = place.map_or(0, |place| place.window_start_ms);
+        let window_start_ms = place.and_then(|place| place.window_start_ms);
         let Some(view) = conn.lanes.view(key, now, window_start_ms) else {
             return true;
         };
@@ -2126,7 +2140,8 @@ impl App {
     pub fn set_error(&mut self, message: impl Into<String>) {
         let message = message.into();
         tracing::info!(target: "app", "{message}");
-        self.bus.log(LogLevel::Error, "app", message.clone());
+        self.bus
+            .log(LogLevel::Error, LogSource::App, message.clone());
         self.error = Some(message.clone());
         self.bus.publish(Update::Error(Some(message)));
     }
@@ -2310,6 +2325,37 @@ impl App {
         });
     }
 
+    /// Follows a channel by its id, under whatever login it has now.
+    fn request_add_channel(&mut self, id: u64) {
+        self.clear_error();
+        let client = Rc::clone(&self.client);
+        let client_id = self.client_id.clone();
+        self.spawn_job(async move {
+            let result = gql::fetch_channels(&client, client_id.as_deref(), &[id]).await;
+            JobDone::ChannelFound(id, result)
+        });
+    }
+
+    async fn complete_add_channel(
+        &mut self,
+        id: u64,
+        result: Result<gql::FetchedChannels, GqlError>,
+    ) {
+        match result {
+            Ok(fetched) => {
+                self.report_impossibles(fetched.impossibles);
+                match fetched.users.into_iter().find(|user| user.id == id) {
+                    Some(user) => self.follow(user).await,
+                    None => self.set_error(format!("Twitch no longer returns channel {id}")),
+                }
+            }
+            Err(error) => {
+                tracing::info!(target: "config", "channel resolution failed: {error}");
+                self.set_error(format!("failed to add channel {id} again: {error}"));
+            }
+        }
+    }
+
     pub(crate) async fn complete_add_login(
         &mut self,
         login: String,
@@ -2339,36 +2385,7 @@ impl App {
                         user.id,
                         user.display_name
                     );
-                    if self
-                        .config
-                        .channels
-                        .iter()
-                        .any(|existing| existing.id == user.id)
-                    {
-                        return;
-                    }
-                    let id = user.id;
-                    self.bus.log(
-                        LogLevel::Info,
-                        "channel",
-                        format!("added {} ({})", user.login, id),
-                    );
-                    self.config.channels.push(siphon_shared::riffle::Channel {
-                        rules: ChannelRules::default(),
-                        login: user.login.clone(),
-                        id,
-                        display_name: Some(user.display_name.clone()),
-                        record: false,
-                        presence: Presence::Found,
-                    });
-                    self.publish_config();
-                    self.track_channel(user);
-                    self.queue_save();
-                    self.ensure_subs(id);
-                    self.sync_channels();
-                    if self.hermes_state.socket.welcomed() {
-                        self.subscribe_channel(id).await;
-                    }
+                    self.follow(user).await;
                 } else {
                     tracing::info!(
                         target: "config",
@@ -2381,6 +2398,40 @@ impl App {
                 tracing::info!(target: "config", "channel resolution failed: {error}");
                 self.set_error(format!("failed to resolve {login}: {error}"));
             }
+        }
+    }
+
+    /// Adds a channel to the followed ones, unless it is there.
+    async fn follow(&mut self, user: ChannelDetail) {
+        if self
+            .config
+            .channels
+            .iter()
+            .any(|existing| existing.id == user.id)
+        {
+            return;
+        }
+        let id = user.id;
+        self.bus.log(
+            LogLevel::Info,
+            LogSource::Channel,
+            format!("added {} ({})", user.login, id),
+        );
+        self.config.channels.push(siphon_shared::riffle::Channel {
+            rules: ChannelRules::default(),
+            login: user.login.clone(),
+            id,
+            display_name: Some(user.display_name.clone()),
+            record: false,
+            presence: Presence::Found,
+        });
+        self.publish_config();
+        self.track_channel(user);
+        self.queue_save();
+        self.ensure_subs(id);
+        self.sync_channels();
+        if self.hermes_state.socket.welcomed() {
+            self.subscribe_channel(id).await;
         }
     }
 
@@ -2398,7 +2449,7 @@ impl App {
         self.sync_channels();
         self.bus.log(
             LogLevel::Info,
-            "channel",
+            LogSource::Channel,
             format!("removed {} ({})", removed.login, removed.id),
         );
         self.channels_state.unseen.remove(&channel);
@@ -2438,23 +2489,18 @@ impl App {
 
     fn apply_record_once(
         &self,
-        login: &str,
+        channel: u64,
         quality: Option<siphon_shared::riffle::QualityRef>,
     ) -> Result<Response, RpcError> {
-        let login = login.trim().to_lowercase();
-        if login.is_empty() {
-            return Err(RpcError::BadRequest("empty login".to_owned()));
-        }
-        let Some(channel) = self.config.channels.iter().find(|c| c.login == login) else {
+        if !self.config.channels.iter().any(|known| known.id == channel) {
             return Err(RpcError::NotFound);
-        };
-        if !self.registry.can_record(channel.id) {
+        }
+        if !self.registry.can_record(channel) {
             return Err(RpcError::Failed(
                 "recording needs an output directory".to_owned(),
             ));
         }
-        self.registry
-            .record_once(StreamKey::new(channel.id, quality));
+        self.registry.record_once(StreamKey::new(channel, quality));
         Ok(Response::Ack)
     }
 
@@ -2480,7 +2526,7 @@ impl App {
         self.queue_save();
         self.bus.log(
             LogLevel::Info,
-            "channel",
+            LogSource::Channel,
             format!(
                 "recording {} for {login}",
                 if record { "enabled" } else { "disabled" }
@@ -2557,18 +2603,20 @@ fn position_of(
         // drop whole (measured: 540 video AUs at the first heartbeat).
         // Anchoring one buffer behind the edge keeps the estimate
         // continuous while the push rule still forwards on arrival.
-        PlaybackPosition::Live => match place {
-            Some(place) if place.position_ms > 0 => place
-                .position_ms
-                .saturating_sub(buffer_ms)
-                // Never move the estimate backward: the window's edge can
-                // lag what the producer already sent (segments dispatch
-                // to consumers before the window publishes them), and a
-                // backward re-anchor balloons `ahead` and pauses the
-                // producer for the whole regression (measured: 20 s).
-                .max(current_ms.unwrap_or(0)),
-            _ => current_ms.unwrap_or(0),
-        },
+        PlaybackPosition::Live => {
+            let current_ms = current_ms.unwrap_or(0);
+            let edge_ms = place.and_then(|place| place.position_ms);
+            edge_ms.map_or(current_ms, |edge_ms| {
+                edge_ms
+                    .saturating_sub(buffer_ms)
+                    // Never move the estimate backward: the window's edge can
+                    // lag what the producer already sent (segments dispatch
+                    // to consumers before the window publishes them), and a
+                    // backward re-anchor balloons `ahead` and pauses the
+                    // producer for the whole regression (measured: 20 s).
+                    .max(current_ms)
+            })
+        }
         PlaybackPosition::Absolute { pts_ms } => pts_ms,
     }
 }
@@ -2752,8 +2800,8 @@ pub mod tests {
         app
     }
 
-    const fn broadcast(id: u64) -> Option<std::num::NonZeroU64> {
-        std::num::NonZeroU64::new(id)
+    const fn broadcast(id: u64) -> Option<NonZeroU64> {
+        NonZeroU64::new(id)
     }
 
     /// Hands the app the answer to a baseline it starts now, after `meanwhile`
@@ -3036,13 +3084,17 @@ pub mod tests {
     fn a_live_report_without_a_place_keeps_the_current_estimate() {
         let place = |position_ms: u64| {
             Some(LanePlace {
-                position_ms,
-                window_start_ms: 0,
-                sequence: 0,
+                position_ms: Some(position_ms),
+                ..LanePlace::default()
             })
         };
         assert_eq!(
-            position_of(PlaybackPosition::Live, place(0), Some(131_461), 0),
+            position_of(
+                PlaybackPosition::Live,
+                Some(LanePlace::default()),
+                Some(131_461),
+                0
+            ),
             131_461
         );
         // A live report anchors one buffer behind the edge, so a heartbeat
@@ -3150,7 +3202,7 @@ pub mod tests {
             7,
             false,
             vec![crate::variant::debug_variant("mock")],
-            std::num::NonZeroU64::MIN,
+            NonZeroU64::MIN,
         );
     }
 

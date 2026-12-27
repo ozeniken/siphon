@@ -2,6 +2,7 @@
 //! has right now.
 
 use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::PredictionStatus;
 use siphon_shared::riffle::PredictionView;
 use siphon_shared::riffle::RaidView;
@@ -39,7 +40,7 @@ impl Card {
     /// itself, so that nothing else follows the clock.
     pub fn of_room(
         room: &ChatRoomView,
-        hidden_pin: Option<&str>,
+        hidden_pin: Option<&MessageId>,
         now: impl Fn() -> i64,
     ) -> Vec<Self> {
         Self::ALL
@@ -58,7 +59,7 @@ impl Card {
                 Self::Pin => room
                     .pinned
                     .as_ref()
-                    .is_some_and(|pinned| hidden_pin != Some(&*pinned.message.id)),
+                    .is_some_and(|pinned| hidden_pin != Some(&pinned.message.id)),
                 Self::SharedChat => !room.shared_with.is_empty(),
             })
             .collect()
@@ -103,9 +104,9 @@ impl Card {
                 .prediction
                 .as_ref()
                 .map(|found| prediction_status(found, now)),
-            Self::Poll => room.poll.as_ref().map(|poll| match poll.status.as_str() {
-                "ACTIVE" => "Live".to_owned(),
-                _ => "Ended".to_owned(),
+            Self::Poll => room.poll.as_ref().map(|poll| {
+                let status = if poll.active { "Live" } else { "Ended" };
+                status.to_owned()
             }),
             Self::HypeTrain => room
                 .train
@@ -215,7 +216,7 @@ mod tests {
             poll: Some(PollView {
                 id: "poll".to_owned(),
                 title: "Which?".to_owned(),
-                status: "ACTIVE".to_owned(),
+                active: true,
                 choices: Vec::new(),
                 total_votes: 0,
             }),
