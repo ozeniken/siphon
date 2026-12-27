@@ -56,9 +56,8 @@ const CONFIRM_AFTER_MS: i64 = 10 * 60 * 1_000;
 /// whose channel stays offline settles neither way, and is persisted.
 const CONFIRM_UNTIL_MS: i64 = 40 * 60 * 1_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// `ChannelPointsContext` persisted hash (measured working; the catalog
-/// in twitch-gql-queries carries a newer one).
-const CONTEXT_HASH: &str = "374314de591e69925fce3ddc2bcf085796f56ebb8cad67a0daa3165c03adc345";
+/// `ChannelPointsContext` persisted hash, as Twitch's page sent it on 2026-12-27.
+const CONTEXT_HASH: &str = "33884dcfeab64eb44c2d61255145643cf69ea993e0c6c2ecb0fa46238586a111";
 /// `ClaimCommunityPoints` persisted hash from the queries catalog.
 const CLAIM_HASH: &str = "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0";
 
@@ -66,7 +65,7 @@ const CLAIM_HASH: &str = "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1
 // once a claim is waiting, so a mangled one is refused here.
 const _: () = assert!(is_sha256_hex(CONTEXT_HASH) && is_sha256_hex(CLAIM_HASH));
 
-const fn is_sha256_hex(text: &str) -> bool {
+pub const fn is_sha256_hex(text: &str) -> bool {
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -140,6 +139,12 @@ impl Watchpoints {
     #[must_use]
     pub const fn next_cycle(&self) -> Instant {
         self.next_cycle
+    }
+
+    /// Which sign-in a job starting now belongs to.
+    #[must_use]
+    pub const fn epoch(&self) -> Generation {
+        self.epoch
     }
 }
 
@@ -319,7 +324,7 @@ pub async fn post_authed(
 /// The `data` of one answer. Twitch reports a query it refused, or a persisted hash
 /// it does not know, as a 200 with `errors`; reading on would take the missing
 /// fields for zeros and empty lists.
-fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Value, String> {
+pub fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Value, String> {
     if status != 200 {
         return Err(format!("{what} returned {status}"));
     }
@@ -339,7 +344,7 @@ fn as_u32(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-fn num_field(value: &Value, keys: &[&str]) -> Option<u64> {
+pub fn num_field(value: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|key| {
         let field = &value[*key];
         field
@@ -348,7 +353,7 @@ fn num_field(value: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 
-fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
+pub fn str_field<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|key| value[*key].as_str())
 }
 
@@ -467,6 +472,15 @@ async fn send_minute_watched(
     )
 }
 
+/// The query for one channel's points: balance, bonus chest and rewards.
+pub fn points_context_query(login: &str) -> Value {
+    json!({
+        "operationName": "ChannelPointsContext",
+        "variables": { "channelLogin": login, "includeGoalTypes": ["CREATOR", "BOOST"] },
+        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
+    })
+}
+
 /// Reads one channel's points context: balance plus any bonus claim
 /// waiting on it.
 async fn fetch_points_context(
@@ -476,11 +490,7 @@ async fn fetch_points_context(
     session_id: u128,
     channel_login: &str,
 ) -> Result<PointsContext, String> {
-    let body = json!({
-        "operationName": "ChannelPointsContext",
-        "variables": { "channelLogin": channel_login },
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
-    });
+    let body = points_context_query(channel_login);
     let (status, value) =
         post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
     let data = answer_data("the points context", status, &value)?;
@@ -604,6 +614,7 @@ impl App {
             epoch,
             ..Watchpoints::default()
         };
+        self.reset_rewards();
         if !self.config.watchpoints.attempts.is_empty() {
             self.config.watchpoints.attempts.clear();
             self.queue_save();
@@ -638,7 +649,7 @@ impl App {
 
     /// Credentials snapshot for one job: access token, device id and
     /// session id, cloned off the app so the job owns them.
-    fn authed_parts(&mut self) -> Option<(String, u128, u128)> {
+    pub(crate) fn authed_parts(&mut self) -> Option<(String, u128, u128)> {
         if !self.watchpoints_ready() {
             return None;
         }
@@ -1246,7 +1257,7 @@ impl App {
         self.sync_points_detail(channel_id);
     }
 
-    fn set_balance(&mut self, channel_id: u64, balance: u64) {
+    pub(crate) fn set_balance(&mut self, channel_id: u64, balance: u64) {
         if self.watchpoints.balances.insert(channel_id, balance) != Some(balance) {
             self.sync_points_detail(channel_id);
         }
@@ -1300,9 +1311,11 @@ impl App {
         for topic in [
             crate::hermes::Topic::CommunityPointsUser(user_id),
             crate::hermes::Topic::ViewerMilestones(user_id),
+            crate::hermes::Topic::UserBits(user_id),
         ] {
             self.ensure_topic(topic);
         }
+        self.spawn_bits_read();
     }
 
     /// Sends the registered OAuth subscriptions that have not been sent
@@ -1327,6 +1340,7 @@ impl App {
                 topic,
                 crate::hermes::Topic::CommunityPointsUser(_)
                     | crate::hermes::Topic::ViewerMilestones(_)
+                    | crate::hermes::Topic::UserBits(_)
             )
         });
     }

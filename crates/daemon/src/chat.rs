@@ -990,7 +990,7 @@ impl App {
 
     /// Kicks one emote image download (deduped against the landed map and
     /// the in-flight set).
-    fn kick_emote_image(&mut self, image_url: &str) {
+    pub(crate) fn kick_emote_image(&mut self, image_url: &str) {
         if self.chat.images.contains_key(image_url)
             || !self.chat.images_pending.insert(image_url.to_owned())
         {
@@ -1026,6 +1026,7 @@ impl App {
             return;
         };
         self.chat.images.insert(image_url.to_owned(), image);
+        self.on_reward_picture(image_url);
         for (&channel, room) in &self.chat.rooms {
             if room.emotes.twitch.points_icon.as_deref() == Some(image_url) {
                 self.publish_room_state(channel);

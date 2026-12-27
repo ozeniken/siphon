@@ -31,6 +31,7 @@ use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::Snapshot;
@@ -224,6 +225,17 @@ pub enum JobDone {
         String,
         Result<crate::watchpoints::ClaimOutcome, String>,
     ),
+    /// The account's Bits were read.
+    BitsRead(Generation, Result<Option<u64>, String>),
+    /// One channel's rewards were read.
+    RewardsRead(Generation, u64, Result<crate::rewards::RewardsRead, String>),
+    /// Twitch answered to a redemption, or did not.
+    RewardRedeemed(
+        Generation,
+        u64,
+        RewardId,
+        Result<crate::rewards::Redeemed, String>,
+    ),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -372,6 +384,9 @@ pub struct App {
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
+    /// Channel point rewards and the Bits balance; the handlers live in
+    /// `rewards.rs`.
+    pub(crate) rewards: crate::rewards::Rewards,
 
     /// The update subsystem's state (offer, job in flight, next check);
     /// its handlers live in `update.rs`.
@@ -506,6 +521,7 @@ impl App {
             },
             chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
             watchpoints: crate::watchpoints::Watchpoints::default(),
+            rewards: crate::rewards::Rewards::default(),
             updates: update::Updates::default(),
             last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
@@ -1235,6 +1251,13 @@ impl App {
             JobDone::ClaimFinished(epoch, channel_id, claim_id, result) => {
                 self.on_claim_finished(epoch, channel_id, claim_id, result);
             }
+            JobDone::BitsRead(epoch, result) => self.on_bits_read(epoch, result),
+            JobDone::RewardsRead(epoch, channel, result) => {
+                self.on_rewards_read(epoch, channel, result);
+            }
+            JobDone::RewardRedeemed(epoch, channel, reward, result) => {
+                self.on_reward_redeemed(epoch, channel, reward, result);
+            }
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
@@ -1407,6 +1430,19 @@ impl App {
             }
             Request::ClaimPoints { channel } => {
                 self.claim_asked(channel);
+                Ok(Response::Ack)
+            }
+            Request::GetRewards { channel } => {
+                self.read_rewards(channel);
+                Ok(Response::Ack)
+            }
+            Request::RedeemReward {
+                channel,
+                reward,
+                cost,
+                input,
+            } => {
+                self.redeem_reward(channel, reward, cost, input.as_deref());
                 Ok(Response::Ack)
             }
             Request::ClearError => {
@@ -1988,6 +2024,7 @@ impl App {
             update: self.updates.offer.as_ref().map(update::update_view),
             auth: self.login_state.view.clone(),
             chat_rooms: self.chat_snapshot_rooms(),
+            bits: self.rewards.bits,
         }
     }
 

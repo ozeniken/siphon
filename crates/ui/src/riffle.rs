@@ -35,6 +35,8 @@ use siphon_shared::riffle::Pairing;
 use siphon_shared::riffle::PipelineView;
 pub use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RewardId;
+use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -969,6 +971,12 @@ pub struct UiState {
     pub emotes: Pictures,
     /// The latest refused-send notice per channel, for the composer line.
     pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
+    /// The account's Bits, once read.
+    pub bits: RwSignal<Option<u64>, LocalStorage>,
+    /// What each channel offers for its points, or why it could not be read.
+    pub rewards: RwSignal<Rc<HashMap<u64, Result<RewardsView, String>>>, LocalStorage>,
+    /// How the last redemption of each reward went.
+    pub redemptions: RwSignal<Rc<HashMap<(u64, RewardId), Redemption>>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
     /// for it without the frame loop waiting.
     intents: IntentSender,
@@ -976,6 +984,15 @@ pub struct UiState {
     muted: Rc<RefCell<HashMap<u64, i64>>>,
     /// The next notification-center id.
     notice_seq: Rc<Cell<u64>>,
+}
+
+/// How redeeming a reward is going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Redemption {
+    Waiting,
+    /// The name of the emote Twitch picked, when it picks one.
+    Done(Option<String>),
+    Refused(String),
 }
 
 /// One kind of picture, by content id: where each one's bytes live in this
@@ -1219,6 +1236,9 @@ impl UiState {
             chat_rooms: RwSignal::new_local(Rc::new(Vec::new())),
             emotes: Pictures::new(PictureKind::Emote, IntentSender::fetch_emote),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
+            bits: RwSignal::new_local(state.bits),
+            rewards: RwSignal::new_local(Rc::new(HashMap::new())),
+            redemptions: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
             notice_seq: Rc::new(Cell::new(1)),
@@ -1241,6 +1261,30 @@ impl UiState {
         // Whatever the old connection never answered is still unanswered.
         self.avatars.forget_requests();
         self.emotes.forget_requests();
+        // The new daemon has read no rewards yet, and says nothing about a
+        // redemption the old one had under way.
+        self.rewards.set(Rc::new(HashMap::new()));
+        let mut redemptions = (*self.redemptions.get_untracked()).clone();
+        for redemption in redemptions.values_mut() {
+            if matches!(redemption, Redemption::Waiting) {
+                *redemption = Redemption::Refused(
+                    "The connection dropped, so the points may be spent. Check your balance \
+                     before you try again."
+                        .to_owned(),
+                );
+            }
+        }
+        self.redemptions.set(Rc::new(redemptions));
+    }
+
+    pub fn redemption_sent(&self, channel: u64, reward: RewardId) {
+        self.set_redemption(channel, reward, Redemption::Waiting);
+    }
+
+    fn set_redemption(&self, channel: u64, reward: RewardId, redemption: Redemption) {
+        let mut redemptions = (*self.redemptions.get_untracked()).clone();
+        redemptions.insert((channel, reward), redemption);
+        self.redemptions.set(Rc::new(redemptions));
     }
 
     /// Everything, from a snapshot: a new connection, or a resync of this one.
@@ -1290,6 +1334,7 @@ impl UiState {
         }
         sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
         self.logs.set(Rc::new(state.logs));
+        self.bits.set(state.bits);
     }
 
     /// Re-derives the pinned set after a change to the settings document.
@@ -1647,6 +1692,27 @@ impl UiState {
                 let mut notices = (*self.chat_notices.get_untracked()).clone();
                 notices.insert(channel, message);
                 self.chat_notices.set(Rc::new(notices));
+            }
+            Update::Bits(bits) => self.bits.set(bits),
+            Update::Rewards { channel, rewards } => {
+                if let Ok(offered) = &rewards {
+                    let pictures = offered.rewards.iter().map(|reward| reward.image);
+                    let emotes = offered.emotes.iter().map(|emote| emote.image);
+                    for image in pictures.chain(emotes).flatten() {
+                        self.ensure_emote(image);
+                    }
+                }
+                let mut all = (*self.rewards.get_untracked()).clone();
+                all.insert(channel, rewards);
+                self.rewards.set(Rc::new(all));
+            }
+            Update::RewardRedeemed {
+                channel,
+                reward,
+                result,
+            } => {
+                let redemption = result.map_or_else(Redemption::Refused, Redemption::Done);
+                self.set_redemption(channel, reward, redemption);
             }
         }
     }

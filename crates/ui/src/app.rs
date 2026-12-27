@@ -86,11 +86,14 @@ use crate::tray::TrayAction;
 
 mod priorities;
 mod recording;
+mod rewards;
 mod settings_page;
 mod watch;
 
 use self::recording::Coverage;
 use self::recording::SavedPiece;
+use self::rewards::RewardsPanelProps;
+use self::rewards::RewardsUi;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::watch::Playback;
@@ -1113,6 +1116,8 @@ struct Wall {
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
+    /// The rewards panel.
+    rewards: RewardsUi,
     /// Whether the chat dock is put away outside full screen.
     chat_closed: RwSignal<bool, LocalStorage>,
     /// Whether the chat list is scrolled away from its newest message.
@@ -1161,6 +1166,7 @@ impl Wall {
             chat_open: RwSignal::new_local(false),
             chat_draft: RwSignal::new_local(String::new()),
             reply_draft: RwSignal::new_local(None),
+            rewards: RewardsUi::new(),
             sent_chat: Rc::new(RefCell::new(None)),
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
@@ -4066,6 +4072,7 @@ fn ChatDockBody(
                 wall.reply_draft.set(None);
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
+                wall.rewards.close();
             }
         }
     });
@@ -4110,6 +4117,9 @@ fn ChatDockBody(
     let list_view = view.clone();
     let points_state = state.clone();
     let points_view = view.clone();
+    let rewards_state = state.clone();
+    let rewards_view = view.clone();
+    let rewards_open = wall.rewards.open;
     let chat_scrolled = wall.chat_scrolled;
     let chat_jump = wall.chat_jump;
     let folded = wall.folded_cards;
@@ -4188,6 +4198,9 @@ fn ChatDockBody(
                 on:click = move |_| chat_jump.update(|jumps| *jumps = jumps.wrapping_add(1))
             ) {"Chat paused. Go to newest"}
             }
+            if move || rewards_open.get() {
+                RewardsPanel(state = rewards_state.clone(), view = rewards_view.clone(), room = room)
+            }
             if move || reply_draft_sig.get().is_some() {
                 row(class = "chat-reply-strip") {
                     text(class = "chat-reply-label") {{move || reply_draft_sig.get().map_or_else(String::new, |draft| {
@@ -4233,7 +4246,8 @@ fn ChatDockBody(
     }
 }
 
-/// The channel points of the room in the dock, and the bonus chest while one is
+/// The channel points of the room in the dock, which open its rewards, the
+/// account's Bits, and the bonus chest while one is
 /// open.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
@@ -4270,17 +4284,40 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
         })
     });
     let intents = Rc::clone(&view.intents);
+    let rewards = view.wall.rewards;
+    let bits = state.bits;
 
     view! {
         row(class = "points-bar") {
             if move || balance.get().is_some() {
-                image(
-                    class = "pb-icon",
-                    class:hidden = move || icon.get().is_none(),
-                    src = move || icon.get()
-                )
-                box(class = "pb-dot", class:hidden = move || icon.get().is_some()) {}
-                text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+                control(
+                    class = "pb-open",
+                    class:open = move || rewards.open.get(),
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || format!(
+                        "{} channel points, show rewards",
+                        balance.get().map_or_else(String::new, format_balance)
+                    ),
+                    on:click = move |_| if rewards.open.get_untracked() {
+                        rewards.close();
+                    } else {
+                        rewards.open.set(true);
+                    }
+                ) {
+                    image(
+                        class = "pb-icon",
+                        class:hidden = move || icon.get().is_none(),
+                        src = move || icon.get()
+                    )
+                    box(class = "pb-dot", class:hidden = move || icon.get().is_some()) {}
+                    text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+                }
+            }
+            if move || bits.get().is_some() {
+                text(
+                    class = "pb-bits",
+                    a11y:label = move || format!("{} Bits", format_balance(bits.get().unwrap_or_default()))
+                ) {{move || format!("◆ {}", format_balance(bits.get().unwrap_or_default()))}}
             }
             if move || streak.get().is_some() {
                 text(class = "pb-streak") {{move || format!("🔥 {}", streak.get().unwrap_or_default())}}
