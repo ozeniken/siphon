@@ -6,13 +6,21 @@
 
 use std::path::PathBuf;
 
-/// Names this program's directories, endpoint and window. Debug builds use a
-/// separate id, so a debug daemon runs beside the installed app without sharing
-/// its channels.
-#[cfg(debug_assertions)]
-pub const APP_ID: &str = "com.iken.siphon.debug";
-#[cfg(not(debug_assertions))]
-pub const APP_ID: &str = "com.iken.siphon";
+/// Whether this build goes by the debug id: every debug build, and a release
+/// build made with the `debug-id` feature.
+pub const DEBUG_ID: bool = cfg!(any(debug_assertions, feature = "debug-id"));
+
+/// Names this program's directories, endpoint and window. A build with the
+/// debug id runs beside the installed app without sharing its daemon, login or
+/// channels.
+///
+/// `nix/windows-installer.nix` looks for the debug id in the executables it
+/// packages, so the two have to be changed together.
+pub const APP_ID: &str = if DEBUG_ID {
+    "com.iken.siphon.debug"
+} else {
+    "com.iken.siphon"
+};
 
 /// The endpoint for one app id: a pipe name on Windows, a socket path on Unix.
 ///
