@@ -940,9 +940,9 @@ pub struct UiState {
     /// The lanes this connection has attached, one row each. The daemon writes
     /// them straight to this connection, so the list is per window.
     pub lanes: RwSignal<Rc<Vec<RwSignal<LaneView, LocalStorage>>>, LocalStorage>,
-    /// The last `StreamStarted` the daemon answered a seek with. A lane's real
+    /// The last `StreamStarted` the daemon answered each lane with. Its real
     /// start is the daemon's to decide, not the target the client asked for.
-    pub started: RwSignal<Option<(StreamKey, StreamStarted)>, LocalStorage>,
+    pub started: Rc<RefCell<HashMap<StreamKey, StreamStarted>>>,
     /// What the receive half has assembled so far: its counters and the last
     /// unit's lane and `pts`. Counted on this side of the connection.
     pub media: RwSignal<Option<MediaView>, LocalStorage>,
@@ -1216,7 +1216,7 @@ impl UiState {
             pending: RwSignal::new_local(Rc::new(state.pending)),
             pipelines: RwSignal::new_local(Rc::new(Vec::new())),
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
-            started: RwSignal::new_local(None),
+            started: Rc::default(),
             media: RwSignal::new_local(None),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1670,7 +1670,9 @@ impl UiState {
             UiEvent::Update(update) => self.apply(*update),
             UiEvent::Avatar { id, path } => self.avatars.answer(id, path),
             UiEvent::EmoteImage { id, path } => self.emotes.answer(id, path),
-            UiEvent::Started { key, started } => self.started.set(Some((key, started))),
+            UiEvent::Started { key, started } => {
+                self.started.borrow_mut().insert(key, started);
+            }
             UiEvent::Media(view) => {
                 if self.media.get_untracked() != Some(view) {
                     self.media.set(Some(view));

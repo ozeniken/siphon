@@ -125,6 +125,12 @@ mod stub {
         pub const fn new() -> Self {
             Self
         }
+
+        #[must_use]
+        #[allow(clippy::unused_self)]
+        pub const fn is_waiting(&self) -> bool {
+            false
+        }
     }
 
     impl Default for VideoSlot {

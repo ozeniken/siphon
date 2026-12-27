@@ -439,7 +439,9 @@ impl PictureRenderer {
         {
             image.color.hdr.max_luma = loaded.preset.reference_white.unwrap_or(white);
         }
-        if let Some(peak) = loaded.preset.target_peak {
+        if let Some(peak) = loaded.preset.target_peak
+            && (white.is_some() || !loaded.preset.needs_hdr())
+        {
             target.color.hdr.max_luma = peak;
         }
         let mut params = loaded.preset.options.params();
@@ -1009,6 +1011,12 @@ mod tests {
             ),
             0.5,
             "broken",
+        );
+        // An SDR target has no room for the preset's peak.
+        flat(
+            &draw(&placebo, &library, "expand", 0.5, false, &[]),
+            0.5,
+            "expand, in SDR",
         );
         // PQ for 200 nits, the interface's white, and for 600, the peak.
         flat(

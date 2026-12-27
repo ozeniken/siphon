@@ -60,6 +60,14 @@ pub struct Preset {
     problems: Vec<String>,
 }
 
+impl Preset {
+    /// Whether it asks for more than an SDR picture's 203 nits. On a window in
+    /// SDR that peak could only darken the picture, so it is left out there.
+    pub fn needs_hdr(&self) -> bool {
+        self.target_peak.is_some_and(|peak| peak > 203.0)
+    }
+}
+
 /// One preset in a menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -80,11 +88,13 @@ pub struct Library {
     /// What the GPU made of a preset's shaders, which only the renderer finds
     /// out, and whether there is news in it.
     shader_problems: RefCell<HashMap<PresetRef, Vec<String>>>,
-    shader_news: Cell<bool>,
+    news: Cell<bool>,
     /// Set by the watcher's thread.
     changed: Arc<AtomicBool>,
     /// The channel whose stream gets the main preset.
     main: Cell<Option<u64>>,
+    /// Whether the window is in HDR, as far as the renderer has said.
+    hdr: Cell<bool>,
     /// Watches for as long as it is held.
     _watcher: Option<notify::RecommendedWatcher>,
 }
@@ -121,9 +131,10 @@ impl Library {
             entries: RefCell::new(built_in()),
             built: RefCell::new(HashMap::new()),
             shader_problems: RefCell::new(HashMap::new()),
-            shader_news: Cell::new(false),
+            news: Cell::new(false),
             changed: Arc::new(AtomicBool::new(false)),
             main: Cell::new(None),
+            hdr: Cell::new(true),
             _watcher: None,
         }
     }
@@ -144,7 +155,7 @@ impl Library {
             self.built.borrow_mut().clear();
             self.shader_problems.borrow_mut().clear();
         }
-        if self.shader_news.take() || changed {
+        if self.news.take() || changed {
             self.revision.update(|revision| *revision += 1);
         }
     }
@@ -158,7 +169,11 @@ impl Library {
     /// The lines of a preset that were skipped, and why. Follows the folder.
     pub fn problems(&self, preset: &PresetRef) -> Vec<String> {
         self.revision.get();
-        let mut problems = self.get(preset).problems.clone();
+        let built = self.get(preset);
+        let mut problems = built.problems.clone();
+        if built.needs_hdr() && !self.hdr.get() {
+            problems.push("made for HDR, and this window is not in HDR".to_owned());
+        }
         if let Some(shaders) = self.shader_problems.borrow().get(preset) {
             problems.extend_from_slice(shaders);
         }
@@ -193,7 +208,7 @@ impl Library {
             all.insert(preset.clone(), problems.to_vec())
         };
         if old.unwrap_or_default() != problems {
-            self.shader_news.set(true);
+            self.news.set(true);
         }
     }
 
@@ -207,8 +222,16 @@ impl Library {
             if !known.contains(&problem) {
                 tracing::warn!(target: "presets", "{}: {problem}", preset.name());
                 known.push(problem);
-                self.shader_news.set(true);
+                self.news.set(true);
             }
+        }
+    }
+
+    /// Says whether the window is in HDR, which some presets need.
+    #[cfg(video_backend)]
+    pub fn set_hdr(&self, hdr: bool) {
+        if self.hdr.replace(hdr) != hdr {
+            self.news.set(true);
         }
     }
 
@@ -1292,5 +1315,19 @@ mod tests {
         assert_eq!(shaders(), Some(vec!["it failed".to_owned()]));
         library.set_shader_problems(&preset, &[]);
         assert_eq!(shaders(), None);
+    }
+
+    #[cfg(video_backend)]
+    #[test]
+    fn a_preset_for_hdr_says_so_in_sdr() {
+        let folder = Folder::new("hdr");
+        folder.write("bright", "target-peak=600\n");
+        folder.write("dim", "target-peak=100\n");
+        let library = Library::open(folder.0.clone());
+        let problems = |name: &str| library.problems(&PresetRef::from(name.to_owned())).len();
+        library.set_hdr(true);
+        assert_eq!((problems("bright"), problems("dim")), (0, 0));
+        library.set_hdr(false);
+        assert_eq!((problems("bright"), problems("dim")), (1, 0));
     }
 }

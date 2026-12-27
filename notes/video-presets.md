@@ -43,7 +43,7 @@ a value one libplacebo version lacks is reported instead of breaking the build.
 | `deband`, `deband-*` | Same numbers as mpv: threshold is divided by 16.384 and grain by 8.192 |
 | `dither`, `error-diffusion`, `temporal-dither`, `dither-size-fruit` | `fruit` is blue noise. `dither-depth` takes only `auto` and `no` |
 | `tone-mapping`, `tone-mapping-*`, `inverse-tone-mapping`, `gamut-mapping-mode`, `hdr-*` | Same, without `tone-mapping-visualize` and `tone-mapping-max-boost` |
-| `target-peak`, `hdr-reference-white` | Set on the frames, not in the options. `auto` is what the display reports and the Windows SDR brightness |
+| `target-peak`, `hdr-reference-white` | Set on the frames, not in the options. `auto` is what the display reports and the Windows SDR brightness. A peak over 203 nits is left out while the window is in SDR, and Settings says so |
 | `brightness`, `contrast`, `saturation`, `gamma`, `hue` | mpv's -100 to 100 |
 | `glsl-shader`, `glsl-shaders`, `glsl-shaders-append`, `glsl-shader-opts` | libplacebo reads mpv's shader format. An option may be `shader/name` |
 | `libplacebo-opts` | libplacebo's own names, applied last |
