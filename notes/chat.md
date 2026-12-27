@@ -19,6 +19,18 @@ composer. Deviations from the plan as written:
   optimization). On join a set's disk copy is shown first and then fetched
   again; a fetch that fails is retried with backoff (`chat/sets.rs`).
 - Polls are display-only.
+- A link carries its whole address and opens in the browser. Only `http(s)`
+  addresses, `www.` ones and bare names with a common ending count, and an
+  address that could read as another one (a user name before an `@`, text
+  direction characters) stays text (`chat/address.rs`).
+- Twitch refuses a message that repeats the last one for 30 seconds. The
+  daemon sends a repeat with its first space doubled, or an invisible mark at
+  its end, as Chatterino does, and shows it as typed. The mark is cut from
+  messages that come in.
+- The badge names come with the badge pictures (`title` in both queries), the
+  7TV badge's from its style.
+- Up and Down in the composer walk the last 50 messages sent from the window;
+  Ctrl+Enter sends and keeps the text (`ui/src/app/composer.rs`).
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
   "needs a fresh sign-in" composer notice, never a silent no-op. The
   composer is disabled when `AuthView.chat_edit` is false.
@@ -574,7 +586,7 @@ pub enum ChatSegment { Text(String),
                                   picture: Option<EmotePicture> },
                        // EmotePicture { image, code, width, height, animated }
                        Mention { login: String, display_name: String },
-                       Link { host: String } }   // link/mention detection from text runs
+                       Link { address: String } }  // as typed; see chat/address.rs
 pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,
                       sender_login, sender_display_name, body: String }
 pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind

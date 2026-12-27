@@ -203,6 +203,10 @@ in `app.rs`.
   gets one of Twitch's fifteen defaults by name. Pins, polls and predictions are
   cards above the list, and the last two fold. Points and the bonus chest sit
   under the composer. Scrolling up pauses the list and offers a way back.
+- A link opens in the browser on a click. An emote or badge under the pointer
+  shows larger with its name, on one card the whole dock shares
+  (`app/hover.rs`). Message text can be selected, and each message has a copy
+  button.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
   the wall alone. The chat button brings the dock back beside it. On Windows,

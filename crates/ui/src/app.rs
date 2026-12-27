@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
@@ -82,7 +83,9 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod composer;
 mod drops;
+mod hover;
 mod player_menu;
 mod preset_menu;
 mod priorities;
@@ -91,7 +94,12 @@ mod settings_page;
 mod sync;
 mod watch;
 
+use self::composer::ChatComposerProps;
+use self::composer::SentHistory;
 use self::drops::DropsPanelProps;
+use self::hover::Hover;
+use self::hover::HoverCardProps;
+use self::hover::Named;
 use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::settings_page::SettingsDeskProps;
@@ -1150,6 +1158,8 @@ struct Wall {
     reply_draft: RwSignal<Option<ChatReplyDraft>, LocalStorage>,
     /// The message last sent, until it can no longer be refused.
     sent_chat: Rc<RefCell<Option<SentChat>>>,
+    /// The messages Up and Down bring back.
+    sent_history: Rc<RefCell<SentHistory>>,
     /// The room the dock last showed: what the three fields around this one
     /// name belongs to it.
     dock_room: Rc<Cell<Option<u64>>>,
@@ -1211,6 +1221,7 @@ impl Wall {
             chat_draft: RwSignal::new_local(String::new()),
             reply_draft: RwSignal::new_local(None),
             sent_chat: Rc::new(RefCell::new(None)),
+            sent_history: Rc::new(RefCell::new(SentHistory::default())),
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
@@ -3026,8 +3037,8 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
             ScrollArea(class = "scrollable") {
                 column(class = "list") {
                     for pipeline in move || recordings(&pipelines.get()), key = |pipeline: &RwSignal<PipelineView, LocalStorage>| {
-                        let key = pipeline.get_untracked().key;
-                        (key.channel, key.quality)
+                        // The broadcast too: a streamer who starts over has two.
+                        pipeline.with_untracked(|pipeline| pipeline.key.clone())
                     } {
                         RecordingRow(
                             state = row_state.clone(),
@@ -3418,6 +3429,7 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     mix(&[u8::from(msg.deleted)]);
     for badge in &msg.sender.badges {
         mix(&badge.image.unwrap_or(0).to_le_bytes());
+        mix(badge.title.as_deref().unwrap_or_default().as_bytes());
     }
     if let Some(style) = &msg.sender.seven_tv {
         mix(&style.badge.unwrap_or(0).to_le_bytes());
@@ -3463,9 +3475,9 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                 mix(b"m");
                 mix(login.as_bytes());
             }
-            ChatSegment::Link { host } => {
+            ChatSegment::Link { address } => {
                 mix(b"l");
-                mix(host.as_bytes());
+                mix(address.as_bytes());
             }
         }
     }
@@ -3488,6 +3500,15 @@ fn badge_chip(set: &str) -> Option<&'static str> {
         "bot-badge" => Some("BOT"),
         _ => None,
     }
+}
+
+/// What a badge is called: Twitch's title, or the name of its set until that is
+/// known.
+fn badge_name(badge: &ChatBadge) -> String {
+    badge
+        .title
+        .clone()
+        .unwrap_or_else(|| badge.set.replace(['-', '_'], " "))
 }
 
 /// Truncates to `n` chars with an ellipsis.
@@ -3622,7 +3643,6 @@ fn ChatDockBody(
     active: Signal<Option<u64>, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
-    let intents = Rc::clone(&view.intents);
     let room = ActiveRoom {
         rooms: state.chat_rooms,
         active,
@@ -3640,76 +3660,6 @@ fn ChatDockBody(
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
     let images = state.emotes.paths;
-    let chat_edit = Signal::derive_local({
-        let auth = state.auth;
-        move || auth.with(|auth| auth.chat_edit)
-    });
-    let needs_chat_login = Signal::derive_local({
-        let auth = state.auth;
-        move || auth.with(|auth| auth.account.is_some() && !auth.chat_edit)
-    });
-    let composer_disabled = Signal::derive_local(move || {
-        room.with(|room| room.status != ChatRoomStatus::Joined)
-            .unwrap_or(true)
-            || !chat_edit.get()
-    });
-    let send_chat: Rc<dyn Fn()> = {
-        let wall = wall.clone();
-        let intents = Rc::clone(&intents);
-        let state = state.clone();
-        Rc::new(move || {
-            let Some(channel) = active.get_untracked() else {
-                return;
-            };
-            let draft = wall.chat_draft.get_untracked();
-            let text = draft.trim();
-            if text.is_empty() || composer_disabled.get_untracked() {
-                return;
-            }
-            let reply = wall.reply_draft.get_untracked();
-            state.clear_chat_notice(channel);
-            intents.send(Request::ChatSend {
-                channel,
-                text: text.to_owned(),
-                reply_to: reply.as_ref().map(|reply| reply.parent_id.clone()),
-            });
-            *wall.sent_chat.borrow_mut() = Some(SentChat {
-                channel,
-                text: text.to_owned(),
-                reply,
-                at: std::time::Instant::now(),
-            });
-            wall.chat_draft.set(String::new());
-            wall.reply_draft.set(None);
-        })
-    };
-    // A refused message goes back into the composer, unless something else is
-    // being written there by now.
-    let refused_effect = RenderEffect::new({
-        let wall = wall.clone();
-        let notices = state.chat_notices;
-        move |_previous: Option<()>| {
-            let notices = notices.get();
-            let mut sent = wall.sent_chat.borrow_mut();
-            if !sent
-                .as_ref()
-                .is_some_and(|sent| notices.contains_key(&sent.channel))
-            {
-                return;
-            }
-            // Any chat action raises a notice, so this one may be about
-            // something else.
-            if let Some(sent) = sent.take()
-                && sent.at.elapsed() < CHAT_ANSWER
-                && active.get_untracked() == Some(sent.channel)
-                && wall.chat_draft.with_untracked(String::is_empty)
-            {
-                wall.chat_draft.set(sent.text);
-                wall.reply_draft.set(sent.reply);
-            }
-        }
-    });
-    let _refused_effect = StoredValue::new_local(refused_effect);
     // A reply, an open thread and a chosen outcome each name something in one
     // room.
     let room_effect = RenderEffect::new({
@@ -3725,24 +3675,6 @@ fn ChatDockBody(
     });
     let _room_effect = StoredValue::new_local(room_effect);
     let status = Signal::derive_local(move || room.with(|room| room.status.clone()));
-    let placeholder = Signal::derive_local(move || {
-        match status.get() {
-            Some(ChatRoomStatus::Joined) if !chat_edit.get() => "Log in again to send chat",
-            Some(ChatRoomStatus::Joined) | None => "Send a message",
-            Some(ChatRoomStatus::Joining) => "Joining chat…",
-            Some(ChatRoomStatus::Failed(_)) => "Chat unavailable",
-            Some(ChatRoomStatus::SignedOut) => "Sign in to chat",
-        }
-        .to_owned()
-    });
-    let notice = Signal::derive_local({
-        let notices = state.chat_notices;
-        move || {
-            let id = active.get()?;
-            notices.get().get(&id).cloned()
-        }
-    });
-    let reply_draft_sig = wall.reply_draft;
     let poll_sig = Signal::derive_local(move || room.with(|room| room.poll.clone()).flatten());
     let poll_choice_ids = Signal::derive_local({
         move || {
@@ -3762,14 +3694,17 @@ fn ChatDockBody(
     let thread_view = view.clone();
     let list_state = state.clone();
     let list_view = view.clone();
-    let points_state = state.clone();
-    let points_view = view.clone();
+    let composer_state = state.clone();
+    let composer_view = view.clone();
+    let hover = Hover::new();
+    provide_local_context(hover);
+    let dock = NodeRef::new();
     let chat_scrolled = wall.chat_scrolled;
     let chat_jump = wall.chat_jump;
     let folded = wall.folded_cards;
 
     view! {
-        column(class = "chat-body") {
+        column(class = "chat-body", node_ref = dock) {
             ChatPinCard(state = pin_state, view = pin_view, room = room, account_id = account_id)
             ChatPredictionCard(state = pred_state, view = pred_view, room = room)
             if move || poll_sig.get().is_some() {
@@ -3842,47 +3777,8 @@ fn ChatDockBody(
                 on:click = move |_| chat_jump.update(|jumps| *jumps = jumps.wrapping_add(1))
             ) {"Chat paused. Go to newest"}
             }
-            if move || reply_draft_sig.get().is_some() {
-                row(class = "chat-reply-strip") {
-                    text(class = "chat-reply-label") {{move || reply_draft_sig.get().map_or_else(String::new, |draft| {
-                        format!("Replying to {}: {}", draft.sender_display_name, truncate(&draft.body, 48))
-                    })}}
-                    control(
-                        class = "chat-reply-clear",
-                        tabindex = Focus::Sequential,
-                        a11y:label = "Cancel reply",
-                        on:click = move |_| reply_draft_sig.set(None)
-                    ) {"Clear"}
-                }
-            }
-            if move || needs_chat_login.get() {
-                text(class = "composer-notice") {"Chat sending needs a fresh sign-in (chat:edit)."}
-            }
-            if move || notice.get().is_some() {
-                text(class = "composer-notice") {{move || notice.get().unwrap_or_default()}}
-            }
-            column(class = "chat-composer") {
-                Input(
-                    value = wall.chat_draft,
-                    placeholder = placeholder,
-                    disabled = composer_disabled,
-                    class = "chat-input",
-                    on:key_down = {
-                        let send_chat = Rc::clone(&send_chat);
-                        move |ev| on_enter(ev, || send_chat())
-                    }
-                )
-                row(class = "composer-row") {
-                    ChatPoints(state = points_state, view = points_view, room = room)
-                    spacer()
-                    control(
-                        class = "chat-send",
-                        class:disabled = composer_disabled,
-                        tabindex = Focus::Sequential,
-                        on:click = move |_| send_chat()
-                    ) {"Chat"}
-                }
-            }
+            ChatComposer(state = composer_state, view = composer_view, room = room, active = active)
+            HoverCard(state = state, hover = hover, dock = dock)
         }
     }
 }
@@ -4529,6 +4425,15 @@ fn ChatMessageRow(
     };
     // A notice with nothing attached is its headline alone.
     let has_message = headline.is_none() || !msg.text.is_empty();
+    // A message that can only be read: there is no longer one to answer or pin,
+    // or Twitch has not named it yet.
+    let fixed = deleted || is_local || !has_message;
+    let has_text = has_message || headline.is_some();
+    let copied = if has_message {
+        msg.text.clone()
+    } else {
+        headline.clone().unwrap_or_default()
+    };
     let is_action = msg.kind == ChatKind::Action;
     // A redemption reads as a sentence after the name, and takes no reply.
     let redeemed = match &msg.kind {
@@ -4545,6 +4450,10 @@ fn ChatMessageRow(
     let sent = msg.sent_at_ms;
     let style = msg.sender.seven_tv.clone().unwrap_or_default();
     let seven_tv_badge = style.badge;
+    let seven_tv_title = style
+        .badge_title
+        .clone()
+        .unwrap_or_else(|| "7TV badge".to_owned());
     let settings = state.settings;
     // Plain closures: a signal made per row can be read after its row is gone.
     let show_badges = move || settings.with(|s| s.chat.seven_tv_badges);
@@ -4583,15 +4492,20 @@ fn ChatMessageRow(
         )
     });
     // A badge draws its picture, or its text chip until that arrives.
-    let chips: Vec<(usize, Option<u128>, String)> = badges
+    let chips: Vec<(usize, Option<u128>, String, String)> = badges
         .iter()
         .filter_map(|badge| {
             let label = badge_chip(&badge.set);
-            (label.is_some() || badge.image.is_some())
-                .then(|| (badge.image, label.unwrap_or_default().to_owned()))
+            (label.is_some() || badge.image.is_some()).then(|| {
+                (
+                    badge.image,
+                    label.unwrap_or_default().to_owned(),
+                    badge_name(badge),
+                )
+            })
         })
         .enumerate()
-        .map(|(index, (image, label))| (index, image, label))
+        .map(|(index, (image, label, name))| (index, image, label, name))
         .collect();
     let reply_cond = reply_text.clone();
     let headline_cond = headline.is_some();
@@ -4631,11 +4545,11 @@ fn ChatMessageRow(
                 if move || show_ts.get() {
                     text(class = "chat-time") {{crate::format::clock(sent)}}
                 }
-                for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String)| chip.0 {
-                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), images = images)
+                for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String, String)| chip.0 {
+                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), images = images)
                 }
                 if move || seven_tv_badge.is_some() && show_badges() {
-                    ChatBadgeView(picture = seven_tv_badge, label = String::new(), images = images)
+                    ChatBadgeView(picture = seven_tv_badge, label = String::new(), name = seven_tv_title.clone(), images = images)
                 }
                 text(
                     class = "chat-sender",
@@ -4657,11 +4571,23 @@ fn ChatMessageRow(
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
             }
-            if move || !deleted && !is_local && has_message {
+            if move || has_text {
                 row(class = "chat-msg-actions") {
                     control(
                         class = "msg-action",
-                        class:hidden = move || is_redemption,
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Copy message",
+                        on:click = {
+                            let clipboard = use_clipboard();
+                            let copied = copied.clone();
+                            move |_| clipboard.set_text(ClipboardKind::Standard, copied.clone())
+                        }
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_COPY)
+                    }
+                    control(
+                        class = "msg-action",
+                        class:hidden = move || is_redemption || fixed,
                         tabindex = Focus::Sequential,
                         a11y:label = "Reply",
                         on:click = {
@@ -4677,7 +4603,7 @@ fn ChatMessageRow(
                     }
                     control(
                         class = "msg-action",
-                        class:hidden = move || !item.has_thread,
+                        class:hidden = move || !item.has_thread || fixed,
                         tabindex = Focus::Sequential,
                         a11y:label = "View thread",
                         on:click = {
@@ -4689,7 +4615,7 @@ fn ChatMessageRow(
                     }
                     control(
                         class = "msg-action",
-                        class:hidden = move || !item.is_pinned,
+                        class:hidden = move || !item.is_pinned || fixed,
                         tabindex = Focus::Sequential,
                         a11y:label = "Unpin",
                         on:click = {
@@ -4704,7 +4630,7 @@ fn ChatMessageRow(
                     }
                     control(
                         class = "msg-action",
-                        class:hidden = move || item.is_pinned || !item.can_pin,
+                        class:hidden = move || item.is_pinned || !item.can_pin || fixed,
                         tabindex = Focus::Sequential,
                         a11y:label = "Pin",
                         on:click = {
@@ -4732,14 +4658,33 @@ fn ChatMessageRow(
 fn ChatBadgeView(
     picture: Option<u128>,
     label: String,
+    name: String,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
+    let named = Named {
+        image: picture,
+        name,
+        size: (0, 0),
+    };
+    let (enter, leave) = Hover::over(named.clone());
+    let (chip_enter, chip_leave) = Hover::over(named);
     let source = move || picture.and_then(|id| images.with(|map| map.get(&id).cloned()));
     let loaded = move || picture.is_some_and(|id| images.with(|map| map.contains_key(&id)));
     let unlabelled = label.is_empty();
     view! {
-        image(class = "chat-badge-image", class:hidden = move || !loaded(), src = source)
-        text(class = "chat-badge", class:hidden = move || unlabelled || loaded()) {{label}}
+        image(
+            class = "chat-badge-image",
+            class:hidden = move || !loaded(),
+            src = source,
+            on:pointer_enter = enter,
+            on:pointer_leave = leave
+        )
+        text(
+            class = "chat-badge",
+            class:hidden = move || unlabelled || loaded(),
+            on:pointer_enter = chip_enter,
+            on:pointer_leave = chip_leave
+        ) {{label}}
     }
 }
 
@@ -4943,19 +4888,37 @@ fn ChatPieceView(
 ) -> impl IntoView {
     view! {
         { match piece {
+            Piece::Plain(ChatSegment::Link { address }) => {
+                let url = link_url(&address);
+                view! {
+                    box(class = "chat-seg") {
+                        text(
+                            class = "chat-link",
+                            on:click = move |_| crate::notify::open_browser(&url)
+                        ) {{address}}
+                    }
+                }
+            }
             Piece::Plain(segment) => view! {
                 box(class = "chat-seg") {
                     text(class = plain_class(&segment)) {{plain_text(&segment)}}
                 }
             },
             Piece::Emote { base, effects, overlays } => {
+                let (enter, leave) = Hover::over(Named {
+                    image: Some(base.image),
+                    name: emote_names(&base, &overlays),
+                    size: (base.width, base.height),
+                });
                 let stack_width = emote_size(base.width, base.height, effects)
                     .map(|(width, _)| format!("{width}px"));
                 view! {
                     box(
                         class = "emote-stack",
                         class:zero-space = move || effects & BTTV_EFFECT_ZERO_SPACE != 0,
-                        style:width = move || stack_width.clone()
+                        style:width = move || stack_width.clone(),
+                        on:pointer_enter = enter,
+                        on:pointer_leave = leave
                     ) {
                         ChatEmoteView(picture = base, effects = effects, images = images)
                         for item in move || overlays.iter().cloned().enumerate().collect::<Vec<_>>(), key = |item: &(usize, EmotePicture)| item.0 {
@@ -4968,10 +4931,33 @@ fn ChatPieceView(
     }
 }
 
+/// An emote's name, with those drawn over it.
+fn emote_names(base: &EmotePicture, overlays: &[EmotePicture]) -> String {
+    overlays.iter().fold(base.code.clone(), |mut names, over| {
+        names.push_str(" + ");
+        names.push_str(&over.code);
+        names
+    })
+}
+
+/// The page a link opens. An address typed without a scheme gets `https`, so
+/// nothing but a web page can come out of this.
+fn link_url(address: &str) -> String {
+    let web = ["https://", "http://"].into_iter().any(|scheme| {
+        address
+            .get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    if web {
+        address.to_owned()
+    } else {
+        format!("https://{address}")
+    }
+}
+
 const fn plain_class(segment: &ChatSegment) -> &'static str {
     match segment {
         ChatSegment::Mention { .. } => "chat-mention",
-        ChatSegment::Link { .. } => "chat-link",
         ChatSegment::Cheer { bits, .. } => match *bits {
             10_000.. => "chat-cheer red",
             5000.. => "chat-cheer blue",
@@ -4988,7 +4974,7 @@ fn plain_text(segment: &ChatSegment) -> String {
     match segment {
         ChatSegment::Text(text) => text.clone(),
         ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
-        ChatSegment::Link { host } => host.clone(),
+        ChatSegment::Link { address } => address.clone(),
         ChatSegment::Emote { picture, .. } => picture.code.clone(),
         ChatSegment::Modifier { code, .. } => code.clone(),
         ChatSegment::Cheer { bits, .. } => bits.to_string(),
@@ -5397,6 +5383,7 @@ const ICON_FS_EXPAND: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox=
 const ICON_FS_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 6h5V1M15 6h-5V1M10 15v-5h5M6 15v-5H1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4V4h11v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
@@ -5512,6 +5499,14 @@ mod tests {
             deleted: false,
             source: None,
         }
+    }
+
+    #[test]
+    fn a_link_only_opens_web_pages() {
+        assert_eq!(link_url("twitch.tv/a"), "https://twitch.tv/a");
+        assert_eq!(link_url("HTTP://a.tv"), "HTTP://a.tv");
+        assert_eq!(link_url("https://a.tv"), "https://a.tv");
+        assert_eq!(link_url("file:///a"), "https://file:///a");
     }
 
     #[test]
