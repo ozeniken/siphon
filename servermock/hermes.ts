@@ -49,21 +49,6 @@ function notifyPayload(client: Client, sub: Subscription, payload: object): void
   });
 }
 
-/** A viewer spending channel points on a custom reward. */
-function redemption(): object {
-  return {
-    type: "reward-redeemed",
-    data: {
-      redemption: {
-        id: crypto.randomUUID(),
-        redeemed_at: new Date().toISOString(),
-        user: { id: "424242", login: "mockfan", display_name: "MockFan" },
-        reward: { id: crypto.randomUUID(), title: "Hydrate!", cost: 500 },
-      },
-    },
-  };
-}
-
 /**
  * Confirms one `subscribe`, echoing the id the client chose, and schedules what
  * that topic replays.
@@ -91,9 +76,6 @@ function handleSubscribe(
     type: "subscribeResponse",
     subscribeResponse: { result: "ok", subscription: { id, topic } },
   });
-  if (topic.startsWith("community-points-channel-v1.")) {
-    later(client, 3_000, () => notifyPayload(client, sub, redemption()));
-  }
 
   if (topic.startsWith("pinned-chat-updates-v1.")) {
     // One pin shortly after subscribing, in the shape Twitch sends (the
@@ -169,6 +151,20 @@ function handleSubscribe(
             { id: "mock-choice-a", title: "A", total_votes: 0, votes_bits: 0, votes_channel_points: 0, voters: 0 },
             { id: "mock-choice-b", title: "B", total_votes: 0, votes_bits: 0, votes_channel_points: 0, voters: 0 },
           ],
+        },
+      });
+    });
+  } else if (topic.startsWith("community-points-channel-v1.")) {
+    later(client, 800, () => {
+      notifyPayload(client, sub, {
+        type: "reward-redeemed",
+        data: {
+          redemption: {
+            id: crypto.randomUUID(),
+            user: { id: "424242", login: "mockfan", display_name: "MockFan" },
+            reward: { id: "00000000-0000-4000-8000-000000000001", title: "Hydrate!", cost: 25 },
+            redeemed_at: new Date().toISOString(),
+          },
         },
       });
     });

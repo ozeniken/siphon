@@ -12,6 +12,7 @@ use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
+use zgui::reactive::UnsyncCallback;
 use zgui::vocab::Key;
 use zgui::vocab::NamedKey;
 use zgui_ui::prelude::*;
@@ -21,8 +22,13 @@ use super::CHAT_ANSWER;
 use super::ChatPointsProps;
 use super::SentChat;
 use super::ViewState;
+use super::cheer::CheerMenuProps;
+use super::identity::IdentityMenuProps;
+use super::tray::TraySignals;
+use super::tray::TrayStripProps;
 use super::truncate;
 use crate::highlights::countdown;
+use crate::riffle::Redemption;
 use crate::riffle::UiState;
 
 /// Sent messages kept for the Up key.
@@ -116,6 +122,9 @@ pub(super) fn ChatComposer(
     let disabled = Signal::derive_local(move || {
         status.get() != Some(ChatRoomStatus::Joined) || !chat_edit.get() || own_ban.get().is_some()
     });
+    let tray = wall.tray;
+    let (wall_draft, wall_reply) = (wall.chat_draft, wall.reply_draft);
+    let trays = TraySignals::new(tray, &state, room, now);
     let send_chat: Rc<dyn Fn(bool)> = {
         let wall = wall.clone();
         let state = state.clone();
@@ -123,6 +132,21 @@ pub(super) fn ChatComposer(
             let Some(channel) = active.get_untracked() else {
                 return;
             };
+            if tray.tray.with_untracked(Option::is_some) {
+                // The daemon answers a cheer or a redemption by itself.
+                let ready = !disabled.get_untracked()
+                    && trays.progress.get_untracked() != Some(Redemption::Waiting);
+                if ready
+                    && let Some(Ok(request)) = trays.request.get_untracked()
+                    && intents.send(request)
+                {
+                    match tray.tray.get_untracked().and_then(|tray| tray.reward()) {
+                        Some(reward) => state.redemption_sent(channel, reward),
+                        None => state.cheer_sent(channel),
+                    }
+                }
+                return;
+            }
             let draft = wall.chat_draft.get_untracked();
             let text = draft.trim();
             if text.is_empty() || disabled.get_untracked() {
@@ -149,6 +173,37 @@ pub(super) fn ChatComposer(
             wall.reply_draft.set(None);
         })
     };
+    // What was paid for is out, so the box is for plain messages again. A
+    // refused one stays as it was written.
+    let paid_effect = RenderEffect::new(move |waited: Option<bool>| {
+        let progress = trays.progress.get();
+        if waited == Some(true) && matches!(progress, Some(Redemption::Done(_))) {
+            tray.tray.set(None);
+            wall_draft.set(String::new());
+        }
+        progress == Some(Redemption::Waiting)
+    });
+    let _paid_effect = StoredValue::new_local(paid_effect);
+    // A tray and a reply are two uses of the one box: the later one stands.
+    let one_use = RenderEffect::new(move |before: Option<(bool, bool)>| {
+        let now = (
+            tray.tray.with(Option::is_some),
+            wall_reply.with(Option::is_some),
+        );
+        if now == (true, true) {
+            if before.is_some_and(|before| before.0) {
+                tray.tray.set(None);
+            } else {
+                wall_reply.set(None);
+            }
+        }
+        // What was chosen elsewhere goes on in the box.
+        if now.0 && before.is_some_and(|before| !before.0) {
+            field.focus();
+        }
+        now
+    });
+    let _one_use = StoredValue::new_local(one_use);
     // A refused message goes back into the composer, unless something else is
     // being written there by now.
     let refused_effect = RenderEffect::new({
@@ -186,6 +241,7 @@ pub(super) fn ChatComposer(
         }
         match status.get() {
             Some(ChatRoomStatus::Joined) if !chat_edit.get() => "Log in again to send chat",
+            Some(ChatRoomStatus::Joined) if tray.tray.with(Option::is_some) => "Your message",
             Some(ChatRoomStatus::Joined) | None => "Send a message",
             Some(ChatRoomStatus::Joining) => "Joining chat…",
             Some(ChatRoomStatus::Failed(_)) => "Chat unavailable",
@@ -226,7 +282,19 @@ pub(super) fn ChatComposer(
         ev.prevent_default();
     };
 
+    let write_cheer = UnsyncCallback::new(move |text: String| {
+        write(field, draft, text);
+        field.focus();
+    });
+    let blocked = Signal::derive_local(move || {
+        disabled.get() || trays.waiting() || matches!(trays.request.get(), Some(Err(_)))
+    });
+    let strip_state = state.clone();
+
     view! {
+        if move || tray.tray.with(Option::is_some) {
+            TrayStrip(state = strip_state.clone(), room = room, ui = tray, signals = trays)
+        }
         if move || reply_draft.get().is_some() {
             row(class = "chat-reply-strip") {
                 text(class = "chat-reply-label") {{move || reply_draft.get().map_or_else(String::new, |draft| {
@@ -247,23 +315,27 @@ pub(super) fn ChatComposer(
             text(class = "composer-notice") {{move || notice.get().unwrap_or_default()}}
         }
         column(class = "chat-composer") {
-            Input(
-                node_ref = field,
-                value = draft,
-                placeholder = placeholder,
-                disabled = disabled,
-                class = "chat-input",
-                on:key_down = on_key
-            )
+            row(class = "message-box", class:disabled = disabled) {
+                IdentityMenu(state = state.clone(), view = view.clone(), room = room)
+                Input(
+                    node_ref = field,
+                    value = draft,
+                    placeholder = placeholder,
+                    disabled = disabled,
+                    class = "message-input",
+                    on:key_down = on_key
+                )
+                CheerMenu(state = state.clone(), view = view.clone(), room = room, write = write_cheer)
+            }
             row(class = "composer-row") {
                 ChatPoints(state = state, view = view, room = room)
                 spacer()
                 control(
                     class = "chat-send",
-                    class:disabled = disabled,
+                    class:disabled = blocked,
                     tabindex = Focus::Sequential,
                     on:click = move |_| send_chat(false)
-                ) {"Chat"}
+                ) {{move || if tray.tray.with(Option::is_some) { trays.action() } else { "Chat".to_owned() }}}
             }
         }
     }

@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 32; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 33; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -743,7 +743,6 @@ pub enum RewardId {
 }
 
 /// The rewards every channel has, of which a streamer sets only the price.
-/// Those paid with Bits are not among them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AutomaticReward {
     HighlightMessage,
@@ -752,6 +751,43 @@ pub enum AutomaticReward {
     RandomEmote,
     ChooseEmote,
     ModifyEmote,
+    /// A message whose last emote is drawn large. Paid with Bits.
+    GiantEmote,
+    /// A message drawn with a [`MessageEffect`]. Paid with Bits.
+    MessageEffect,
+}
+
+/// What a reward is paid with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Currency {
+    Points,
+    Bits,
+}
+
+/// A look a chatter can buy for one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MessageEffect {
+    EmoteParty,
+    RainbowEclipse,
+    CosmicAbyss,
+}
+
+/// What a reward needs from the person who redeems it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RewardInput {
+    Text(String),
+    /// The id of the emote to unlock.
+    Emote(String),
+    GiantEmote {
+        /// The emote's id.
+        emote: String,
+        /// Can be empty.
+        text: String,
+    },
+    Effect {
+        effect: MessageEffect,
+        text: String,
+    },
 }
 
 /// Whether a reward can be redeemed, as far as Twitch's list says. Twitch
@@ -779,11 +815,12 @@ pub struct RewardView {
     /// What the streamer says about it.
     pub prompt: Option<String>,
     pub cost: u64,
+    pub currency: Currency,
     /// `0xRRGGBB`.
     pub color: u32,
     /// Fetched like an emote's picture.
     pub image: Option<u128>,
-    /// Redeeming it takes a message.
+    /// Redeeming it takes a message and nothing else.
     pub needs_text: bool,
     pub state: RewardState,
 }
@@ -811,12 +848,138 @@ pub struct RewardEmoteView {
     pub modified: Vec<(EmoteModifier, String)>,
 }
 
-/// What a channel offers for its points.
+/// What a channel offers for its points, and for Bits.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RewardsView {
     pub rewards: Vec<RewardView>,
     /// Empty unless one of the emote rewards is on.
     pub emotes: Vec<RewardEmoteView>,
+}
+
+/// What Twitch calls one badge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BadgeId {
+    pub set: String,
+    pub version: String,
+}
+
+/// The badges to choose from in one place, and the chosen one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeChoices {
+    pub offered: Vec<ChatBadge>,
+    pub chosen: Option<BadgeId>,
+}
+
+/// How the account looks in one channel's chat, and what it can change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityView {
+    pub login: String,
+    pub display_name: String,
+    pub color: Option<ChatColor>,
+    /// The badges Twitch draws before the name here.
+    pub worn: Vec<ChatBadge>,
+    /// Worn in every channel without a badge of its own.
+    pub global: BadgeChoices,
+    /// This channel's badges. A chosen one replaces the global badge here.
+    pub channel: BadgeChoices,
+}
+
+/// One change to how the account looks. A badge that is `None` is taken off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityChange {
+    Color(ChatColor),
+    GlobalBadge(Option<BadgeId>),
+    ChannelBadge(Option<BadgeId>),
+}
+
+/// The cheermotes to choose from in one channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheersView {
+    /// The channel takes Bits.
+    pub enabled: bool,
+    /// The fewest Bits one message can cheer.
+    pub message_minimum: u32,
+    /// The fewest Bits one cheermote can stand for.
+    pub cheermote_minimum: u32,
+    pub cheermotes: Vec<CheermoteView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheermoteView {
+    /// Written before the amount: `Cheer` in `Cheer100`.
+    pub prefix: String,
+    /// The amount each picture is shown from, lowest first. A picture is
+    /// fetched like an emote's.
+    pub tiers: Vec<(u32, Option<u128>)>,
+}
+
+/// The most Bits one cheermote can stand for.
+pub const MAX_CHEERMOTE: u32 = 100_000;
+
+impl CheersView {
+    /// The Bits of every cheermote in `text`, in order.
+    pub fn amounts<'a>(&'a self, text: &'a str) -> impl Iterator<Item = u32> + 'a {
+        text.split_whitespace().filter_map(|word| {
+            let prefix = word.trim_end_matches(|c: char| c.is_ascii_digit());
+            let bits = word[prefix.len()..].parse().ok().filter(|bits| *bits > 0)?;
+            self.cheermotes
+                .iter()
+                .any(|cheermote| cheermote.prefix.eq_ignore_ascii_case(prefix))
+                .then_some(bits)
+        })
+    }
+
+    /// The Bits that sending `text` costs, or why it cannot be sent.
+    ///
+    /// # Errors
+    /// Says in a few words what is wrong with it.
+    pub fn price(&self, text: &str) -> Result<u32, String> {
+        let mut total = 0_u32;
+        for bits in self.amounts(text) {
+            if bits < self.cheermote_minimum {
+                return Err(format!(
+                    "A cheermote takes at least {} Bits here",
+                    self.cheermote_minimum
+                ));
+            }
+            if bits > MAX_CHEERMOTE {
+                return Err("One cheermote takes at most 100,000 Bits".to_owned());
+            }
+            total = total.saturating_add(bits);
+        }
+        if total == 0 {
+            Err("Choose an amount".to_owned())
+        } else if total < self.message_minimum {
+            Err(format!(
+                "This channel takes cheers from {} Bits",
+                self.message_minimum
+            ))
+        } else {
+            Ok(total)
+        }
+    }
+}
+
+/// One set of Twitch emotes the account can use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteSetView {
+    /// The channel it belongs to. `None` for Twitch's own.
+    pub owner: Option<EmoteOwner>,
+    pub emotes: Vec<OwnEmoteView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteOwner {
+    pub channel: u64,
+    pub display_name: String,
+}
+
+/// An emote the account can use. [`Request::GetEmotePictures`] asks for its
+/// picture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnEmoteView {
+    pub id: String,
+    pub name: String,
 }
 
 /// Lifecycle of a pipeline's scheduler.
@@ -915,6 +1078,7 @@ pub enum LogSource {
     App,
     Auth,
     Channel,
+    Cheers,
     Drops,
     Gql,
     Hermes,
@@ -930,6 +1094,7 @@ impl std::fmt::Display for LogSource {
             Self::App => "app",
             Self::Auth => "auth",
             Self::Channel => "channel",
+            Self::Cheers => "cheers",
             Self::Drops => "drops",
             Self::Gql => "gql",
             Self::Hermes => "hermes",
@@ -1027,8 +1192,20 @@ pub enum ChatKind {
         text: String,
         recipient: Option<String>,
     },
-    /// A message the chatter paid channel points to have stand out.
-    Highlighted,
+    /// A message sent with a channel-points reward. The title and the points
+    /// are missing until they are known.
+    Redeemed {
+        reward: RewardId,
+        title: Option<String>,
+        cost: Option<u64>,
+    },
+    /// A message whose last Twitch emote is drawn large.
+    GiantEmote,
+    Effect {
+        effect: MessageEffect,
+        /// The pictures that fall behind an [`MessageEffect::EmoteParty`].
+        falling: Vec<u128>,
+    },
 }
 
 /// What names one chat message.
@@ -1175,6 +1352,8 @@ pub enum ChatSegment {
         /// Typed before its target.
         before: bool,
     },
+    /// The enlarged emote of a [`ChatKind::GiantEmote`] message.
+    GiantEmote(EmotePicture),
     /// A cheer token in a message that carried bits: its cheermote, then the
     /// amount.
     Cheer { picture: EmotePicture, bits: u32 },
@@ -1704,6 +1883,37 @@ pub enum Update {
         /// The name of the emote it unlocked, when Twitch chose one.
         result: Result<Option<String>, String>,
     },
+    /// How the account looks in a channel somebody asked for with
+    /// [`Request::GetIdentity`], or why it could not be read.
+    Identity {
+        channel: u64,
+        identity: Result<Box<IdentityView>, String>,
+    },
+    /// A [`Request::ChangeIdentity`] is over. The error is for the person to
+    /// read.
+    IdentityChanged {
+        channel: u64,
+        result: Result<(), String>,
+    },
+    /// The cheermotes of a channel somebody asked for with
+    /// [`Request::GetCheers`], or why they could not be read.
+    Cheers {
+        channel: u64,
+        cheers: Result<CheersView, String>,
+    },
+    /// A [`Request::SendCheer`] is over. The error is for the person to read.
+    CheerSent {
+        channel: u64,
+        result: Result<(), String>,
+    },
+    /// The Twitch emotes the account can use in a channel somebody asked for
+    /// with [`Request::GetOwnEmotes`], or why they could not be read.
+    OwnEmotes {
+        channel: u64,
+        sets: Result<Vec<EmoteSetView>, String>,
+    },
+    /// The pictures of these Twitch emotes landed: id and content id.
+    EmotePictures(Vec<(String, u128)>),
 }
 
 /// A UI request. Intents return an ack; the resulting state arrives as an
@@ -1767,8 +1977,40 @@ pub enum Request {
         reward: RewardId,
         /// The price the person agreed to. Another one refuses the request.
         cost: u64,
-        /// The message, or the emote id for a chosen or modified emote.
-        input: Option<String>,
+        input: Option<RewardInput>,
+    },
+    /// Read how the account looks in a channel's chat. It arrives as
+    /// [`Update::Identity`].
+    GetIdentity {
+        channel: u64,
+    },
+    /// Change how the account looks. The outcome is
+    /// [`Update::IdentityChanged`], after a new [`Update::Identity`].
+    ChangeIdentity {
+        channel: u64,
+        change: IdentityChange,
+    },
+    /// Read a channel's cheermotes. They arrive as [`Update::Cheers`].
+    GetCheers {
+        channel: u64,
+    },
+    /// Spend Bits on a message with cheermotes. The outcome is
+    /// [`Update::CheerSent`], also when it is refused here.
+    SendCheer {
+        channel: u64,
+        text: String,
+        /// The price the person agreed to. Another one refuses the request.
+        bits: u32,
+    },
+    /// Read the Twitch emotes the account can use in a channel. They arrive
+    /// as [`Update::OwnEmotes`].
+    GetOwnEmotes {
+        channel: u64,
+    },
+    /// Download the pictures of these Twitch emotes. They arrive as
+    /// [`Update::EmotePictures`].
+    GetEmotePictures {
+        ids: Vec<String>,
     },
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording

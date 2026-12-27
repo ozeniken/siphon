@@ -7,6 +7,7 @@ mod auth;
 mod avatar;
 mod bus;
 mod chat;
+mod cheers;
 mod config;
 mod constants;
 mod disk;
@@ -17,6 +18,7 @@ mod hermes;
 // The client exposes a slightly wider surface than this binary uses.
 #[allow(dead_code)]
 mod http;
+mod identity;
 // Two accessors only its tests read.
 #[allow(dead_code)]
 mod lane;
@@ -24,6 +26,8 @@ mod login;
 mod media;
 mod metrics;
 mod notify;
+mod own_emotes;
+mod persisted;
 mod picture;
 mod pid;
 mod playlist;

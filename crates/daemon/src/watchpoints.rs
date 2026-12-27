@@ -623,6 +623,9 @@ impl App {
             ..Watchpoints::default()
         };
         self.reset_rewards();
+        self.reset_identities();
+        self.reset_cheers();
+        self.own_emotes = crate::own_emotes::OwnEmotes::default();
         if !self.config.watchpoints.attempts.is_empty() {
             self.config.watchpoints.attempts.clear();
             self.queue_save();

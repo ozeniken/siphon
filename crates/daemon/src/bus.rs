@@ -167,6 +167,9 @@ enum Key {
     ChatRoom(u64),
     Bits,
     Rewards(u64),
+    Identity(u64),
+    Cheers(u64),
+    OwnEmotes(u64),
 }
 
 impl Key {
@@ -192,6 +195,9 @@ impl Key {
             Update::ChatRoomState { channel, .. } => Some(Self::ChatRoom(*channel)),
             Update::Bits(_) => Some(Self::Bits),
             Update::Rewards { channel, .. } => Some(Self::Rewards(*channel)),
+            Update::Identity { channel, .. } => Some(Self::Identity(*channel)),
+            Update::Cheers { channel, .. } => Some(Self::Cheers(*channel)),
+            Update::OwnEmotes { channel, .. } => Some(Self::OwnEmotes(*channel)),
             // The event log and stream events are append-only; coalescing would lose
             // entries, and for a stream event the transition *is* the value. Lanes are per
             // connection and written straight to the owning connection's outbound queue,
@@ -202,6 +208,9 @@ impl Key {
             | Update::Lane(_)
             | Update::ChatNotice { .. }
             | Update::RewardRedeemed { .. }
+            | Update::IdentityChanged { .. }
+            | Update::CheerSent { .. }
+            | Update::EmotePictures(_)
             | Update::LaneRemove(_)
             | Update::StreamConfig { .. } => None,
         }

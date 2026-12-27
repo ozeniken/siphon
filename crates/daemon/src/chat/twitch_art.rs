@@ -69,6 +69,19 @@ pub fn cheer<'a>(
     Some((image, bits))
 }
 
+/// The picture of one cheermote tier, from its group's template.
+#[must_use]
+pub fn cheer_picture(template: &str, prefix: &str, tier: u32) -> ImageKey {
+    template
+        .replace("PREFIX", &prefix.to_ascii_lowercase())
+        .replace("BACKGROUND", "dark")
+        .replace("ANIMATION", "animated")
+        .replace("TIER", &tier.to_string())
+        .replace("SCALE", "2")
+        .replace("EXTENSION", "gif")
+        .into()
+}
+
 /// Turns the cheer tokens of a message that carried bits into cheer segments.
 /// A token whose picture has not landed stays text.
 pub fn apply_cheers(
@@ -154,21 +167,12 @@ pub fn parse(data: &Value) -> TwitchArt {
                 continue;
             };
             let prefix = prefix.to_ascii_lowercase();
-            let picture = |tier: u32| {
-                template
-                    .replace("PREFIX", &prefix)
-                    .replace("BACKGROUND", "dark")
-                    .replace("ANIMATION", "animated")
-                    .replace("TIER", &tier.to_string())
-                    .replace("SCALE", "2")
-                    .replace("EXTENSION", "gif")
-            };
             let tiers = node["tiers"]
                 .as_array()
                 .into_iter()
                 .flat_map(|list| list.iter())
                 .filter_map(|tier| u32::try_from(tier["bits"].as_u64()?).ok())
-                .map(|tier| (tier, picture(tier).into()))
+                .map(|tier| (tier, cheer_picture(template, &prefix, tier)))
                 .collect();
             art.cheers.insert(prefix, tiers);
         }

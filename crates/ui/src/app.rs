@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
@@ -40,6 +41,7 @@ use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::RedemptionView;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
@@ -97,9 +99,11 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod cheer;
 mod composer;
 mod drops;
 mod hover;
+mod identity;
 mod player_menu;
 mod preset_menu;
 mod priorities;
@@ -108,6 +112,7 @@ mod rewards;
 mod settings_page;
 mod sync;
 mod tabs;
+mod tray;
 mod watch;
 
 use self::composer::ChatComposerProps;
@@ -120,6 +125,7 @@ use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::rewards::RewardsPanelProps;
 use self::rewards::RewardsUi;
+use self::rewards::effect_class;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::sync::SYNC_COLORS;
@@ -127,6 +133,7 @@ use self::sync::SyncGroup;
 use self::tabs::Tab;
 use self::tabs::TabBarProps;
 use self::tabs::TabPill;
+use self::tray::TrayUi;
 use self::watch::Playback;
 use self::watch::WatchViewProps;
 
@@ -1273,6 +1280,8 @@ struct Wall {
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
+    /// What the composer sends instead of a plain message.
+    tray: TrayUi,
     /// The rewards panel.
     rewards: RewardsUi,
     /// Whether the chat dock is put away outside full screen.
@@ -1310,6 +1319,7 @@ struct Wall {
 
 impl Wall {
     fn new(settings: RwSignal<ClientSettings, LocalStorage>) -> Self {
+        let chat_draft = RwSignal::new_local(String::new());
         Self {
             anchor: RwSignal::new_local(None),
             selected: RwSignal::new_local(Vec::new()),
@@ -1320,7 +1330,8 @@ impl Wall {
             pan: RwSignal::new_local(HashMap::new()),
             active_chat: RwSignal::new_local(None),
             chat_open: RwSignal::new_local(false),
-            chat_draft: RwSignal::new_local(String::new()),
+            chat_draft,
+            tray: TrayUi::new(chat_draft),
             reply_draft: RwSignal::new_local(None),
             rewards: RewardsUi::new(),
             sent_chat: Rc::new(RefCell::new(None)),
@@ -3582,6 +3593,17 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     let mut mix = |bytes: &[u8]| hash = mixed(hash, bytes);
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    // What a reward is called and costs can arrive after the message.
+    if let ChatKind::Redeemed { title, cost, .. } = &msg.kind {
+        mix(title.as_deref().unwrap_or_default().as_bytes());
+        mix(&cost.unwrap_or(0).to_le_bytes());
+    }
+    // And so can a party's emotes.
+    if let ChatKind::Effect { falling, .. } = &msg.kind {
+        for image in falling {
+            mix(&image.to_le_bytes());
+        }
+    }
     for segment in &msg.segments {
         match segment {
             ChatSegment::Text(text) => {
@@ -3596,6 +3618,10 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                 mix(&picture.image.to_le_bytes());
                 mix(picture.code.as_bytes());
                 mix(&[u8::from(*zero_width)]);
+            }
+            ChatSegment::GiantEmote(picture) => {
+                mix(b"g");
+                mix(&picture.image.to_le_bytes());
             }
             ChatSegment::Modifier {
                 code,
@@ -3694,8 +3720,10 @@ fn highlight(
     match msg.kind {
         ChatKind::Announcement { .. } => Some(Highlight::Announcement),
         ChatKind::Gift { .. } | ChatKind::Notice(_) => Some(Highlight::Event),
-        ChatKind::Highlighted => Some(Highlight::Points),
-        ChatKind::Normal | ChatKind::Action => msg.first_msg.then_some(Highlight::First),
+        ChatKind::Redeemed { .. } => Some(Highlight::Points),
+        ChatKind::Normal | ChatKind::Action | ChatKind::GiantEmote | ChatKind::Effect { .. } => {
+            msg.first_msg.then_some(Highlight::First)
+        }
     }
 }
 
@@ -3805,6 +3833,17 @@ impl ActiveRoom {
         Some(row.with(read))
     }
 
+    /// The file of the channel's own points icon.
+    fn points_icon(
+        self,
+        images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    ) -> Signal<Option<String>, LocalStorage> {
+        Signal::derive_local(move || {
+            let id = self.with(|room| room.points_icon)??;
+            images.with(|map| map.get(&id).cloned())
+        })
+    }
+
     /// [`ActiveRoom::with`] for an event handler, which subscribes to nothing.
     fn with_untracked<T>(self, read: impl FnOnce(&ChatRoomView) -> T) -> Option<T> {
         let id = self.active.get_untracked()?;
@@ -3851,6 +3890,7 @@ fn ChatDockBody(
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
     let images = state.emotes.paths;
+    let points_icon = room.points_icon(images);
     // The window's own clock ticks every 30 s, too seldom to count down by.
     let now = RwSignal::new_local(crate::format::now_ms());
     let clock = set_interval(Duration::from_secs(1), move || {
@@ -3868,6 +3908,7 @@ fn ChatDockBody(
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
                 wall.rewards.close();
+                wall.tray.leave();
             }
         }
     });
@@ -3934,7 +3975,8 @@ fn ChatDockBody(
                             view = list_view.clone(),
                             item = item.clone(),
                             images = images,
-                            show_ts = show_ts
+                            show_ts = show_ts,
+                            points_icon = points_icon
                         )
                     }
                 }
@@ -3975,10 +4017,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
             .and_then(|points| points.streak_value)
             .filter(|days| *days > 0)
     });
-    let icon = Signal::derive_local(move || {
-        let id = room.with(|room| room.points_icon)??;
-        images.with(|map| map.get(&id).cloned())
-    });
+    let icon = room.points_icon(images);
     let claimable = Signal::derive_local(move || {
         if !config.with(|config| config.watchpoints_active) {
             return None;
@@ -4694,6 +4733,7 @@ fn ChatThreadPanel(
                 .collect()
         }
     });
+    let points_icon = room.points_icon(images);
     let row_state = state.clone();
     let row_view = view.clone();
 
@@ -4717,11 +4757,33 @@ fn ChatThreadPanel(
                             view = row_view.clone(),
                             item = item.clone(),
                             images = images,
-                            show_ts = show_ts
+                            show_ts = show_ts,
+                            points_icon = points_icon
                         )
                     }
                 }
             }
+        }
+    }
+}
+
+/// What was redeemed, and its price with the icon of the channel's points.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn RedeemedLabel(
+    label: (String, Option<u64>),
+    icon: Signal<Option<String>, LocalStorage>,
+) -> impl IntoView {
+    let (text, cost) = label;
+    view! {
+        text(class = "chat-redeemed") {{text}}
+        if move || cost.is_some() {
+            if move || icon.get().is_some() {
+                image(class = "redeemed-icon", src = move || icon.get())
+            } else {
+                vector(class = "redeemed-icon", prop:svg = ICON_POINTS)
+            }
+            text(class = "redeemed-cost") {{cost.map_or_else(String::new, format_balance)}}
         }
     }
 }
@@ -4806,11 +4868,13 @@ fn ChatItemView(
     item: ChatItem,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
     show_ts: Signal<bool, LocalStorage>,
+    /// The picture of the channel's points, if they have their own.
+    points_icon: Signal<Option<String>, LocalStorage>,
 ) -> impl IntoView {
     view! {
         { match item {
             ChatItem::Message(item) => AnyView::new(view! {
-                ChatMessageRow(state = state, view = view, item = item, images = images, show_ts = show_ts)
+                ChatMessageRow(state = state, view = view, item = item, images = images, show_ts = show_ts, points_icon = points_icon)
             }),
             ChatItem::Moderation(row) => {
                 let text = moderation_text(&row.action);
@@ -4830,8 +4894,8 @@ fn ChatItemView(
                 })
             }
             ChatItem::Redemption(row) => {
-                let redeemed = format!("redeemed {} · {}", row.title, row.cost);
-                let copied = format!("{} {redeemed}", row.user.display_name);
+                let redeemed = format!("redeemed {}", row.title);
+                let copied = format!("{} {redeemed} · {}", row.user.display_name, row.cost);
                 AnyView::new(view! {
                     column(class = "chat-msg hl-points") {
                         row(class = "chat-msg-line") {
@@ -4839,7 +4903,7 @@ fn ChatItemView(
                                 text(class = "chat-time") {{crate::format::clock(row.at_ms)}}
                             }
                             ChatSender(state = state, sender = row.user, images = images)
-                            text(class = "chat-redeemed") {{redeemed}}
+                            RedeemedLabel(label = (redeemed, Some(row.cost)), icon = points_icon)
                         }
                         row(class = "chat-msg-actions") {
                             {copy_action(copied)}
@@ -4851,6 +4915,33 @@ fn ChatItemView(
     }
 }
 
+/// One emote falling over an Emote Party message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallingEmote {
+    index: u32,
+    image: u128,
+    /// Where it falls, in percent of the width.
+    left: u32,
+    delay_ms: u32,
+}
+
+/// How many emotes fall over an Emote Party message.
+const PARTY_EMOTES: u32 = 12;
+
+/// The emotes of a party message spread over its width, in no visible order.
+fn falling_emotes(images: &[u128]) -> Vec<FallingEmote> {
+    (0..PARTY_EMOTES)
+        .zip(images.iter().cycle())
+        .map(|(index, image)| FallingEmote {
+            index,
+            image: *image,
+            left: index * 100 / PARTY_EMOTES,
+            // 7 shares no factor with 12, so neighbours start far apart.
+            delay_ms: (index * 7 % PARTY_EMOTES) * 250,
+        })
+        .collect()
+}
+
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn ChatMessageRow(
@@ -4859,6 +4950,8 @@ fn ChatMessageRow(
     item: ChatRowItem,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
     show_ts: Signal<bool, LocalStorage>,
+    /// The picture of the channel's points, if they have their own.
+    points_icon: Signal<Option<String>, LocalStorage>,
 ) -> impl IntoView {
     let reply_draft = view.wall.reply_draft;
     let open_thread = view.wall.open_thread;
@@ -4895,6 +4988,28 @@ fn ChatMessageRow(
         _ => None,
     };
     let is_gift = gift.is_some();
+    // A message sent with a reward has that on a line above it.
+    let redeemed_with = match &msg.kind {
+        ChatKind::Redeemed { title, cost, .. } => Some((
+            format!("Redeemed {}", title.as_deref().unwrap_or("a reward")),
+            *cost,
+        )),
+        _ => None,
+    };
+    let is_redeemed_with = redeemed_with.is_some();
+    let is_highlighted = matches!(
+        msg.kind,
+        ChatKind::Redeemed {
+            reward: RewardId::Automatic(AutomaticReward::HighlightMessage),
+            ..
+        }
+    );
+    let (effect, falling) = match &msg.kind {
+        ChatKind::Effect { effect, falling } => (effect_class(*effect), falling.clone()),
+        _ => ("", Vec::new()),
+    };
+    let falls = !falling.is_empty();
+    let falling = StoredValue::new_local(falling_emotes(&falling));
     let sender = msg.sender.clone();
     let badges = msg.sender.badges.clone();
     let segments = msg.segments.clone();
@@ -4965,6 +5080,23 @@ fn ChatMessageRow(
                     text(class = "chat-notice-text") {{headline.clone().unwrap_or_default()}}
                 }
             }
+            if move || is_redeemed_with {
+                box(class = "chat-redeemed-line") {
+                    RedeemedLabel(label = redeemed_with.clone().unwrap_or_default(), icon = points_icon)
+                }
+            }
+            box(class = format!("chat-effect {effect}"), class:highlighted = move || is_highlighted) {
+            if move || falls {
+                box(class = "effect-fall") {
+                    for emote in move || falling.get_value(), key = |emote: &FallingEmote| emote.index {
+                        image(
+                            style:left = move || Some(format!("{}%", emote.left)),
+                            style:animation-delay = move || Some(format!("{}ms", emote.delay_ms)),
+                            src = move || images.with(|map| map.get(&emote.image).cloned())
+                        )
+                    }
+                }
+            }
             row(class = "chat-msg-line", class:hidden = move || !has_message) {
                 if move || show_ts.get() {
                     text(class = "chat-time") {{crate::format::clock(sent)}}
@@ -4981,6 +5113,7 @@ fn ChatMessageRow(
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
+            }
             }
             if move || has_text {
                 row(class = "chat-msg-actions") {
@@ -5346,6 +5479,15 @@ fn ChatPieceView(
                     }
                 }
             }
+            Piece::Plain(ChatSegment::GiantEmote(picture)) => {
+                let image = picture.image;
+                let source = move || images.with(|map| map.get(&image).cloned());
+                view! {
+                    box(class = "giant-emote", a11y:label = picture.code) {
+                        image(src = source)
+                    }
+                }
+            }
             Piece::Plain(segment) => view! {
                 box(class = "chat-seg") {
                     text(class = plain_class(&segment)) {{plain_text(&segment)}}
@@ -5422,7 +5564,9 @@ fn plain_text(segment: &ChatSegment) -> String {
         ChatSegment::Text(text) => text.clone(),
         ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
         ChatSegment::Link { address } => address.clone(),
-        ChatSegment::Emote { picture, .. } => picture.code.clone(),
+        ChatSegment::Emote { picture, .. } | ChatSegment::GiantEmote(picture) => {
+            picture.code.clone()
+        }
         ChatSegment::Modifier { code, .. } => code.clone(),
         ChatSegment::Cheer { bits, .. } => bits.to_string(),
     }

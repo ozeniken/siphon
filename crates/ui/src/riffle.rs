@@ -21,17 +21,22 @@ use std::time::Instant;
 
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::CheersView;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
+use siphon_shared::riffle::EmoteSetView;
+use siphon_shared::riffle::IdentityView;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::Pairing;
@@ -1011,6 +1016,21 @@ pub struct UiState {
     pub rewards: RwSignal<Rc<ChannelRewards>, LocalStorage>,
     /// How the last redemption of each reward went.
     pub redemptions: RwSignal<Rc<Redemptions>, LocalStorage>,
+    /// How the account looks in each channel's chat, or why that could not be
+    /// read.
+    pub identities: RwSignal<Rc<PerChannel<Box<IdentityView>>>, LocalStorage>,
+    /// How the last change to that went.
+    pub identity_change: RwSignal<Option<Redemption>, LocalStorage>,
+    /// Each channel's cheermotes, or why they could not be read.
+    pub cheers: RwSignal<Rc<PerChannel<CheersView>>, LocalStorage>,
+    /// How the last cheer in each channel went.
+    pub sent_cheers: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
+    /// The Twitch emotes the account can use in each channel, or why they
+    /// could not be read.
+    pub own_emotes: RwSignal<Rc<PerChannel<Vec<EmoteSetView>>>, LocalStorage>,
+    /// The content id of each Twitch emote's picture, for those asked for with
+    /// [`Self::want_emote_pictures`].
+    pub emote_pictures: RwSignal<Rc<HashMap<String, u128>>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
     /// for it without the frame loop waiting.
     intents: IntentSender,
@@ -1021,12 +1041,36 @@ pub struct UiState {
 }
 
 /// What each channel offers for its points, or why it could not be read.
-type ChannelRewards = HashMap<u64, Result<RewardsView, String>>;
+type ChannelRewards = PerChannel<RewardsView>;
+
+/// What was read for each channel, or why it could not be.
+type PerChannel<T> = HashMap<u64, Result<T, String>>;
 
 /// The last redemption of each channel's rewards.
 type Redemptions = HashMap<(u64, RewardId), Redemption>;
 
-/// How redeeming a reward is going.
+/// Changes a map that a signal holds.
+fn update_map<K: Clone + 'static, V: Clone + 'static>(
+    signal: RwSignal<Rc<HashMap<K, V>>, LocalStorage>,
+    change: impl FnOnce(&mut HashMap<K, V>),
+) {
+    let mut map = signal.get_untracked();
+    change(Rc::make_mut(&mut map));
+    signal.set(map);
+}
+
+/// The connection dropped with these on their way.
+fn lose<'a>(all: impl Iterator<Item = &'a mut Redemption>) {
+    for redemption in all.filter(|redemption| matches!(redemption, Redemption::Waiting)) {
+        *redemption = Redemption::Refused(
+            "The connection dropped, so this may be paid already. Check your balance before you \
+             try again."
+                .to_owned(),
+        );
+    }
+}
+
+/// How redeeming a reward, or something else sent to Twitch, is going.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Redemption {
     Waiting,
@@ -1360,6 +1404,12 @@ impl UiState {
             bits: RwSignal::new_local(state.bits),
             rewards: RwSignal::new_local(Rc::new(HashMap::new())),
             redemptions: RwSignal::new_local(Rc::new(HashMap::new())),
+            identities: RwSignal::new_local(Rc::new(HashMap::new())),
+            identity_change: RwSignal::new_local(None),
+            cheers: RwSignal::new_local(Rc::new(HashMap::new())),
+            sent_cheers: RwSignal::new_local(Rc::new(HashMap::new())),
+            own_emotes: RwSignal::new_local(Rc::new(HashMap::new())),
+            emote_pictures: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
             notice_seq: Rc::new(Cell::new(1)),
@@ -1386,17 +1436,45 @@ impl UiState {
         // The new daemon has read no rewards yet, and says nothing about a
         // redemption the old one had under way.
         self.rewards.set(Rc::new(HashMap::new()));
-        let mut redemptions = (*self.redemptions.get_untracked()).clone();
-        for redemption in redemptions.values_mut() {
-            if matches!(redemption, Redemption::Waiting) {
-                *redemption = Redemption::Refused(
-                    "The connection dropped, so the points may be spent. Check your balance \
-                     before you try again."
-                        .to_owned(),
-                );
-            }
+        update_map(self.redemptions, |all| lose(all.values_mut()));
+        update_map(self.sent_cheers, |all| lose(all.values_mut()));
+        self.identities.set(Rc::new(HashMap::new()));
+        self.identity_change.set(None);
+        self.cheers.set(Rc::new(HashMap::new()));
+        self.own_emotes.set(Rc::new(HashMap::new()));
+        self.emote_pictures.set(Rc::new(HashMap::new()));
+    }
+
+    /// How an earlier redemption of this reward went is no longer of
+    /// interest. One under way still is.
+    pub fn forget_redemption(&self, channel: u64, reward: RewardId) {
+        update_map(self.redemptions, |all| {
+            all.retain(|key, how| *key != (channel, reward) || *how == Redemption::Waiting);
+        });
+    }
+
+    pub fn cheer_sent(&self, channel: u64) {
+        update_map(self.sent_cheers, |all| {
+            all.insert(channel, Redemption::Waiting);
+        });
+    }
+
+    /// As [`Self::forget_redemption`], for a cheer.
+    pub fn forget_cheer(&self, channel: u64) {
+        update_map(self.sent_cheers, |all| {
+            all.retain(|room, how| *room != channel || *how == Redemption::Waiting);
+        });
+    }
+
+    /// Asks for the pictures of these Twitch emotes, but for those already
+    /// here.
+    pub fn want_emote_pictures(&self, ids: impl Iterator<Item = String>) {
+        let ids: Vec<String> = self
+            .emote_pictures
+            .with_untracked(|known| ids.filter(|id| !known.contains_key(id)).collect());
+        if !ids.is_empty() {
+            self.intents.send(Request::GetEmotePictures { ids });
         }
-        self.redemptions.set(Rc::new(redemptions));
     }
 
     pub fn redemption_sent(&self, channel: u64, reward: RewardId) {
@@ -1404,9 +1482,9 @@ impl UiState {
     }
 
     fn set_redemption(&self, channel: u64, reward: RewardId, redemption: Redemption) {
-        let mut redemptions = (*self.redemptions.get_untracked()).clone();
-        redemptions.insert((channel, reward), redemption);
-        self.redemptions.set(Rc::new(redemptions));
+        update_map(self.redemptions, |all| {
+            all.insert((channel, reward), redemption);
+        });
     }
 
     /// Everything, from a snapshot: a new connection, or a resync of this one.
@@ -1450,8 +1528,7 @@ impl UiState {
                 self.ensure_pictures(row);
             }
             if let Some(pinned) = &room.pinned {
-                self.ensure_emotes_in(&pinned.message.segments);
-                self.ensure_badges(&pinned.message.sender);
+                self.ensure_message_pictures(&pinned.message);
             }
         }
         sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
@@ -1544,11 +1621,23 @@ impl UiState {
         }
     }
 
+    /// Makes sure every picture a message draws is cached or asked for.
+    fn ensure_message_pictures(&self, message: &ChatMessageView) {
+        self.ensure_emotes_in(&message.segments);
+        self.ensure_badges(&message.sender);
+        if let ChatKind::Effect { falling, .. } = &message.kind {
+            for image in falling {
+                self.ensure_emote(*image);
+            }
+        }
+    }
+
     /// Makes sure every emote image in these segments is cached or asked
     /// for.
     fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
         for segment in segments {
             if let ChatSegment::Emote { picture, .. }
+            | ChatSegment::GiantEmote(picture)
             | ChatSegment::Cheer { picture, .. }
             | ChatSegment::Modifier {
                 picture: Some(picture),
@@ -1612,10 +1701,7 @@ impl UiState {
     /// Makes sure the pictures one chat row draws are cached or asked for.
     fn ensure_pictures(&self, row: &ChatRow) {
         match row {
-            ChatRow::Message(message) => {
-                self.ensure_emotes_in(&message.segments);
-                self.ensure_badges(&message.sender);
-            }
+            ChatRow::Message(message) => self.ensure_message_pictures(message),
             ChatRow::Redemption(redemption) => self.ensure_badges(&redemption.user),
             ChatRow::Moderation(_) => {}
         }
@@ -1857,8 +1943,7 @@ impl UiState {
             Update::ChatRow(row) => self.apply_chat_row(*row),
             Update::ChatPin { channel, pinned } => {
                 if let Some(pinned) = &pinned {
-                    self.ensure_emotes_in(&pinned.message.segments);
-                    self.ensure_badges(&pinned.message.sender);
+                    self.ensure_message_pictures(&pinned.message);
                 }
                 self.upsert_chat_room(channel, |room| room.pinned = pinned);
             }
@@ -1925,6 +2010,55 @@ impl UiState {
             } => {
                 let redemption = result.map_or_else(Redemption::Refused, Redemption::Done);
                 self.set_redemption(channel, reward, redemption);
+            }
+            Update::Identity { channel, identity } => {
+                if let Ok(view) = &identity {
+                    let offered = view.global.offered.iter().chain(&view.channel.offered);
+                    for image in view
+                        .worn
+                        .iter()
+                        .chain(offered)
+                        .filter_map(|badge| badge.image)
+                    {
+                        self.ensure_emote(image);
+                    }
+                }
+                update_map(self.identities, |all| {
+                    all.insert(channel, identity);
+                });
+            }
+            Update::IdentityChanged { result, .. } => {
+                self.identity_change
+                    .set(result.err().map(Redemption::Refused));
+            }
+            Update::Cheers { channel, cheers } => {
+                if let Ok(view) = &cheers {
+                    let tiers = view
+                        .cheermotes
+                        .iter()
+                        .flat_map(|cheermote| &cheermote.tiers);
+                    for image in tiers.filter_map(|(_, image)| *image) {
+                        self.ensure_emote(image);
+                    }
+                }
+                update_map(self.cheers, |all| {
+                    all.insert(channel, cheers);
+                });
+            }
+            Update::CheerSent { channel, result } => {
+                let cheer = result.map_or_else(Redemption::Refused, |()| Redemption::Done(None));
+                update_map(self.sent_cheers, |all| {
+                    all.insert(channel, cheer);
+                });
+            }
+            Update::OwnEmotes { channel, sets } => update_map(self.own_emotes, |all| {
+                all.insert(channel, sets);
+            }),
+            Update::EmotePictures(landed) => {
+                for (_, image) in &landed {
+                    self.ensure_emote(*image);
+                }
+                update_map(self.emote_pictures, |all| all.extend(landed));
             }
         }
     }
@@ -2318,7 +2452,7 @@ mod tests {
                 badges: Vec::new(),
             },
             sent_at_ms: 0,
-            kind: siphon_shared::riffle::ChatKind::Normal,
+            kind: ChatKind::Normal,
             text: text.to_owned(),
             segments: Vec::new(),
             reply: None,

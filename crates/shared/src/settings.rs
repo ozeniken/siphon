@@ -39,8 +39,8 @@ pub enum HdrMode {
     /// handed to the compositor's SDR-in-HDR mapping.
     #[default]
     Auto,
-    /// Ask for PQ/Rec.2020 regardless; a display that refuses is an error
-    /// rather than a silent fallback.
+    /// Use PQ/Rec.2020 regardless. Windows maps it to SDR on a display that is
+    /// not in HDR. Only on Windows, like the other two.
     On,
 }
 
@@ -438,6 +438,9 @@ pub struct ClientSettings {
     pub tile_preset: PresetRef,
     pub notifications: Notifications,
     pub chat: ChatClientPrefs,
+    /// The cheermote the cheer menu offers, by its prefix. `None` is Twitch's
+    /// own.
+    pub cheermote: Option<String>,
     /// Per-channel preferences, by channel id. Sparse: an entry exists only
     /// where this client deviates from [`ChannelPrefs::default`].
     pub channels: BTreeMap<u64, ChannelPrefs>,
@@ -578,6 +581,7 @@ impl Default for ClientSettings {
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
             chat: ChatClientPrefs::default(),
+            cheermote: None,
             channels: BTreeMap::new(),
             active_connection: *local.id(),
             connections: vec![local],
