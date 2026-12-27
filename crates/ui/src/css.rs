@@ -168,7 +168,7 @@ pub const SHEET: &str = css!(
 .status-dot.connected {
     background-color: oklch(0.689 0.187 148.9);
     box-shadow: 0 0 0 3px oklch(0.689 0.187 148.9 / 0.16);
-    animation: livePulse 2.2s ease-in-out infinite;
+    animation: livePulse 2.2s steps(4, end) infinite;
 }
 .status-sep {
     width: 1px;
@@ -699,25 +699,25 @@ pub const SHEET: &str = css!(
 }
 .status-ball.is-live {
     background-color: var(--red);
-    animation: livePulse 1.8s ease-in-out infinite;
+    animation: livePulse 1.8s steps(4, end) infinite;
 }
 .status-ball.is-recording {
     /* The streamer's chat color, as set on the row; purple is only the
        fallback for a row that never got one. */
     background-color: var(--channel-color, oklch(0.62 0.19 300));
-    animation: livePulse 1.8s ease-in-out infinite;
+    animation: livePulse 1.8s steps(4, end) infinite;
 }
 .status-ball.is-error {
     background-color: var(--amber);
 }
+/* In steps, and of opacity alone: anything smoother makes ZGUI redraw the whole
+   window at every refresh of the display, for as long as a dot is on screen. */
 @keyframes livePulse {
     0%, 100% {
         opacity: 1;
-        transform: scale(1);
     }
     50% {
         opacity: 0.55;
-        transform: scale(0.72);
     }
 }
 .ch-name {
