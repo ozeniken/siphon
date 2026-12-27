@@ -166,7 +166,9 @@ in `app.rs`.
   the pointer is there: name and remove on top; seek bar, mute, volume, Solo,
   time behind live, `Skip to live`, `Catch up`, chat and full screen at the
   bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
-  the volume slider, then the time.
+  the volume slider, then Solo and the word LIVE. The time behind live is always
+  there; it is measured against an edge that moves on between Twitch's segment
+  lists, so it does not swing.
 - The seek bar runs from the start of the broadcast to the live edge. A drag
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s

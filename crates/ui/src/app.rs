@@ -173,6 +173,9 @@ struct Tile {
     pending_seek: Option<PendingSeek>,
     /// Whether the last seek went to a place behind the live edge.
     sought_back: bool,
+    edge: LiveEdge,
+    /// How far behind live its controls say it is, and since when.
+    lag: Option<(std::time::Instant, u64)>,
     last_heartbeat: std::time::Instant,
     last_sent_ms: Option<i64>,
     /// Catch-up servo state (see [`CatchUp`]).
@@ -189,6 +192,8 @@ impl Tile {
             wanted_seek: None,
             pending_seek: None,
             sought_back: false,
+            edge: LiveEdge::default(),
+            lag: None,
             last_heartbeat: now,
             last_sent_ms: None,
             catch_up: CatchUp::default(),
@@ -203,6 +208,34 @@ impl Tile {
             .or_else(|| self.player.last_put_pts())
     }
 }
+
+/// The live edge as it moves between the updates that report it. It comes a
+/// segment at a time, and a delay measured against that would swing by seconds.
+#[derive(Default)]
+struct LiveEdge {
+    seen: Option<(std::time::Instant, u64)>,
+}
+
+impl LiveEdge {
+    /// The edge now, in broadcast milliseconds, when `reported` is the newest.
+    fn at(&mut self, now: std::time::Instant, reported: u64) -> u64 {
+        /// Further ahead of the reports than this, the stream has stalled.
+        const STALLED_MS: u64 = 10_000;
+        if let Some((since, edge)) = self.seen {
+            // A little slow, so that one early report does not count forever.
+            let elapsed = now.duration_since(since).mul_f64(0.998).as_millis();
+            let expected = edge.saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX));
+            if expected > reported && expected - reported < STALLED_MS {
+                return expected;
+            }
+        }
+        self.seen = Some((now, reported));
+        reported
+    }
+}
+
+/// How often the controls' delay behind live changes.
+const LAG_REFRESH: Duration = Duration::from_millis(500);
 
 /// How long a stream may take to get its lane row.
 const OPEN_GRACE: Duration = Duration::from_secs(15);
@@ -884,28 +917,39 @@ impl WatchContext {
     /// Publishes what each tile's controls show, when it changed.
     fn report(&self, current: &mut WatchState) {
         let mut playback = HashMap::new();
-        for (key, tile) in &current.tiles {
+        let now = std::time::Instant::now();
+        for (key, tile) in &mut current.tiles {
             let id = key.channel;
             let playing = tile.player.stats().video_frames > 0;
             if playing {
                 current.failures.remove(&id);
             }
             let edge = self.live_edge(id, tile);
-            let position = match tile
+            let seeking = tile
                 .wanted_seek
                 .map(|wanted| wanted.target)
-                .or(tile.pending_seek)
-            {
+                .or(tile.pending_seek);
+            let position = match seeking {
                 Some(PendingSeek::Precise(target)) => Some(target),
                 Some(PendingSeek::LiveEdge) => edge,
                 None => tile.position_ms(),
             };
+            let live = edge.map(|edge| tile.edge.at(now, edge));
+            let settled = tile
+                .lag
+                .is_some_and(|(since, _)| now.duration_since(since) < LAG_REFRESH);
+            if seeking.is_some() || !settled {
+                tile.lag = live
+                    .zip(position)
+                    .map(|(live, position)| (now, live.saturating_sub(position)));
+            }
             playback.insert(
                 id,
                 Playback::new(
                     playing,
                     position,
                     edge,
+                    tile.lag.map(|(_, lag)| lag),
                     tile.catch_up.current_speed,
                     tile.player.error(),
                 )
@@ -5970,6 +6014,17 @@ mod tests {
             sender_css_color(None, "moonpetal"),
             sender_css_color(None, "moonpetal")
         );
+    }
+
+    #[test]
+    fn the_live_edge_moves_between_its_reports() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut edge = LiveEdge::default();
+        assert_eq!(edge.at(at(0), 100_000), 100_000);
+        assert_eq!(edge.at(at(1_000), 100_000), 100_998, "no report yet");
+        assert_eq!(edge.at(at(2_000), 102_000), 102_000);
+        assert_eq!(edge.at(at(14_000), 102_000), 102_000, "a stalled stream");
     }
 
     #[test]
