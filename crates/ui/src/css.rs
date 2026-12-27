@@ -2402,16 +2402,210 @@ pub const SHEET: &str = css!(
     width: 18px;
     height: 18px;
 }
-.pb-dot {
-    width: 10px;
-    height: 10px;
-    border-radius: 50%;
-    border: 2px solid var(--ink-3);
+.pb-points,
+.pb-bits-icon {
+    width: 18px;
+    height: 18px;
+    color: oklch(0.78 0.13 300);
 }
 .pb-balance {
     color: var(--ink);
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
+}
+.pb-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 28px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background-color: transparent;
+}
+.pb-open:hover,
+.pb-open.open {
+    background-color: var(--raised);
+}
+.pb-bits {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+}
+.rewards {
+    flex: 0 1 auto;
+    min-height: 120px;
+    max-height: 60%;
+    display: flex;
+    flex-direction: column;
+    border-top: 1px solid var(--line);
+    background-color: var(--panel);
+}
+.rewards-head {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 8px 6px 12px;
+}
+.rewards-title {
+    font-size: 14px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.rewards-back .icon {
+    transform: rotate(90deg);
+}
+.rewards-scroll {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: 340px;
+}
+.rewards-scroll .zui-scroll-area__viewport,
+.reward-emotes .zui-scroll-area__viewport {
+    overflow-x: hidden;
+    overflow-y: auto;
+}
+.rewards-empty {
+    padding: 6px 12px 12px;
+    font-size: 13px;
+    color: var(--ink-3);
+}
+.rewards-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px 8px;
+    padding: 4px 12px 12px;
+}
+.reward {
+    width: 31%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 6px 4px;
+    border: 0;
+    border-radius: 8px;
+    background-color: transparent;
+    color: var(--ink);
+    text-align: center;
+}
+.reward:hover {
+    background-color: var(--raised);
+}
+.reward.blocked .reward-art,
+.reward.blocked .reward-name {
+    opacity: 0.5;
+}
+.reward-art {
+    flex: none;
+    width: 52px;
+    height: 52px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.reward-art image {
+    width: 30px;
+    height: 30px;
+}
+.reward-cost {
+    font-size: 12.5px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.reward-name {
+    display: block;
+    width: 100%;
+    max-height: 48px;
+    overflow: hidden;
+    font-size: 12px;
+    line-height: 16px;
+    color: var(--ink-2);
+}
+.reward-why {
+    font-size: 11.5px;
+    color: var(--warn-fg);
+}
+.reward-detail {
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 4px 12px 12px;
+}
+.reward-top {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+}
+.reward-about {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.reward-heading {
+    font-size: 14px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.reward-prompt {
+    font-size: 13px;
+    line-height: 18px;
+    color: var(--ink-2);
+}
+.reward-emotes {
+    max-height: 170px;
+    min-height: 40px;
+}
+.reward-emote-grid,
+.reward-modifiers {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.reward-emote {
+    min-width: 40px;
+    height: 40px;
+    padding: 0 5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background-color: var(--dark-3);
+}
+.reward-emote image {
+    width: 28px;
+    height: 28px;
+}
+.reward-emote:hover {
+    background-color: var(--raised);
+}
+.reward-emote.picked,
+.reward-modifiers .picked {
+    border: 1px solid oklch(0.70 0.17 295);
+    color: var(--ink);
+}
+.reward-emote-name {
+    font-size: 11.5px;
+    color: var(--ink-2);
+}
+.reward-refused {
+    font-size: 13px;
+    color: var(--error-fg);
+}
+.reward-done {
+    font-size: 13px;
+    color: var(--ok-fg);
+}
+.reward-redeem {
+    justify-content: center;
+    height: 34px;
 }
 .pb-streak {
     color: var(--ink-2);

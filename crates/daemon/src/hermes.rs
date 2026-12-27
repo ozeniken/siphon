@@ -294,13 +294,15 @@ pub enum Topic {
     ViewerMilestones(u64),
     /// The signed-in account's Drops (`user-drop-events`).
     UserDrops(u64),
+    /// The signed-in account's Bits balance (`user-bits-updates-v1`).
+    UserBits(u64),
     /// A channel's pinned-chat updates (`pinned-chat-updates-v1`).
     PinnedChatUpdates(u64),
     /// A channel's prediction events (`predictions-channel-v1`).
     PredictionsChannel(u64),
     /// A channel's poll events (`polls`).
     Polls(u64),
-    /// A channel's reward redemptions (`community-points-channel-v1`).
+    /// A channel's rewards and their redemptions (`community-points-channel-v1`).
     PointsChannel(u64),
     /// The signed-in account's own prediction bets (`predictions-user-v1`).
     PredictionsUser(u64),
@@ -322,6 +324,7 @@ impl Topic {
             Self::CommunityPointsUser(_)
                 | Self::ViewerMilestones(_)
                 | Self::UserDrops(_)
+                | Self::UserBits(_)
                 | Self::PredictionsUser(_)
         )
     }
@@ -335,6 +338,7 @@ impl core::fmt::Display for Topic {
             Self::CommunityPointsUser(id) => write!(f, "community-points-user-v1.{id}"),
             Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
             Self::UserDrops(id) => write!(f, "user-drop-events.{id}"),
+            Self::UserBits(id) => write!(f, "user-bits-updates-v1.{id}"),
             Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
             Self::PredictionsChannel(id) => write!(f, "predictions-channel-v1.{id}"),
             Self::Polls(id) => write!(f, "polls.{id}"),
@@ -1677,6 +1681,9 @@ impl App {
             Topic::UserDrops(_) => {
                 self.on_drop_event(&pubsub);
             }
+            Topic::UserBits(_) => {
+                self.on_bits_push(&pubsub);
+            }
             Topic::PinnedChatUpdates(id) => {
                 self.on_pinned_chat(id, &pubsub);
             }
@@ -1688,6 +1695,7 @@ impl App {
             }
             Topic::PointsChannel(id) => {
                 self.on_redemption(id, &pubsub);
+                self.on_reward_push(id, &pubsub);
             }
             Topic::PredictionsUser(_) => {
                 self.on_prediction_user(&pubsub);

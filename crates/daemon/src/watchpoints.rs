@@ -57,9 +57,8 @@ const CONFIRM_AFTER_MS: i64 = 10 * 60 * 1_000;
 /// whose channel stays offline settles neither way, and is persisted.
 const CONFIRM_UNTIL_MS: i64 = 40 * 60 * 1_000;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// `ChannelPointsContext` persisted hash (measured working; the catalog
-/// in twitch-gql-queries carries a newer one).
-const CONTEXT_HASH: &str = "374314de591e69925fce3ddc2bcf085796f56ebb8cad67a0daa3165c03adc345";
+/// `ChannelPointsContext` persisted hash, as Twitch's page sent it on 2026-12-27.
+const CONTEXT_HASH: &str = "33884dcfeab64eb44c2d61255145643cf69ea993e0c6c2ecb0fa46238586a111";
 /// `ClaimCommunityPoints` persisted hash from the queries catalog.
 const CLAIM_HASH: &str = "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0";
 
@@ -141,6 +140,12 @@ impl Watchpoints {
     #[must_use]
     pub const fn next_cycle(&self) -> Instant {
         self.next_cycle
+    }
+
+    /// Which sign-in a job starting now belongs to.
+    #[must_use]
+    pub const fn epoch(&self) -> Generation {
+        self.epoch
     }
 }
 
@@ -468,6 +473,15 @@ async fn send_minute_watched(
     )
 }
 
+/// The query for one channel's points: balance, bonus chest and rewards.
+pub fn points_context_query(login: &str) -> Value {
+    json!({
+        "operationName": "ChannelPointsContext",
+        "variables": { "channelLogin": login, "includeGoalTypes": ["CREATOR", "BOOST"] },
+        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
+    })
+}
+
 /// Reads one channel's points context: balance plus any bonus claim
 /// waiting on it. The query takes a login only: `None` when `channel` is not
 /// the one that has it.
@@ -479,11 +493,7 @@ async fn fetch_points_context(
     channel: u64,
     login: &str,
 ) -> Result<Option<PointsContext>, String> {
-    let body = json!({
-        "operationName": "ChannelPointsContext",
-        "variables": { "channelLogin": login },
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
-    });
+    let body = points_context_query(login);
     let (status, value) =
         post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
     let data = answer_data("the points context", status, &value)?;
@@ -611,6 +621,7 @@ impl App {
             epoch,
             ..Watchpoints::default()
         };
+        self.reset_rewards();
         if !self.config.watchpoints.attempts.is_empty() {
             self.config.watchpoints.attempts.clear();
             self.queue_save();
@@ -1267,7 +1278,7 @@ impl App {
         self.sync_points_detail(channel_id);
     }
 
-    fn set_balance(&mut self, channel_id: u64, balance: u64) {
+    pub(crate) fn set_balance(&mut self, channel_id: u64, balance: u64) {
         if self.watchpoints.balances.insert(channel_id, balance) != Some(balance) {
             self.sync_points_detail(channel_id);
         }
@@ -1322,9 +1333,11 @@ impl App {
             crate::hermes::Topic::CommunityPointsUser(user_id),
             crate::hermes::Topic::ViewerMilestones(user_id),
             crate::hermes::Topic::UserDrops(user_id),
+            crate::hermes::Topic::UserBits(user_id),
         ] {
             self.ensure_topic(topic);
         }
+        self.spawn_bits_read();
     }
 
     /// Sends the registered OAuth subscriptions that have not been sent
@@ -1350,6 +1363,7 @@ impl App {
                 crate::hermes::Topic::CommunityPointsUser(_)
                     | crate::hermes::Topic::ViewerMilestones(_)
                     | crate::hermes::Topic::UserDrops(_)
+                    | crate::hermes::Topic::UserBits(_)
             )
         });
     }

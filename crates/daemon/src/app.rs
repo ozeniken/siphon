@@ -31,6 +31,7 @@ use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::Snapshot;
@@ -233,6 +234,17 @@ pub enum JobDone {
     DropPictureCached(String, Option<u128>),
     /// A claim of one drop finished.
     DropClaimed(Generation, u128, Result<(), String>),
+    /// The account's Bits were read.
+    BitsRead(Generation, Result<Option<u64>, String>),
+    /// One channel's rewards were read.
+    RewardsRead(Generation, u64, Result<crate::rewards::RewardsRead, String>),
+    /// Twitch answered to a redemption, or did not.
+    RewardRedeemed(
+        Generation,
+        u64,
+        RewardId,
+        Result<crate::rewards::Redeemed, String>,
+    ),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -386,6 +398,9 @@ pub struct App {
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
     /// The account's Drops; the handlers live in `drops.rs`.
     pub(crate) drops: crate::drops::Drops,
+    /// Channel point rewards and the Bits balance; the handlers live in
+    /// `rewards.rs`.
+    pub(crate) rewards: crate::rewards::Rewards,
 
     /// The update subsystem's state (offer, job in flight, next check);
     /// its handlers live in `update.rs`.
@@ -521,6 +536,7 @@ impl App {
             chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
             watchpoints: crate::watchpoints::Watchpoints::default(),
             drops: crate::drops::Drops::default(),
+            rewards: crate::rewards::Rewards::default(),
             updates: update::Updates::default(),
             last_published: crate::metrics::LastPublished::default(),
             save: Save::Idle,
@@ -1259,6 +1275,13 @@ impl App {
                 self.on_drop_picture_cached(url, picture);
             }
             JobDone::DropClaimed(epoch, id, result) => self.on_drop_claimed(epoch, id, result),
+            JobDone::BitsRead(epoch, result) => self.on_bits_read(epoch, result),
+            JobDone::RewardsRead(epoch, channel, result) => {
+                self.on_rewards_read(epoch, channel, result);
+            }
+            JobDone::RewardRedeemed(epoch, channel, reward, result) => {
+                self.on_reward_redeemed(epoch, channel, reward, result);
+            }
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
@@ -1434,6 +1457,19 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::ClaimDrop { id } => self.claim_drop(id).map(|()| Response::Ack),
+            Request::GetRewards { channel } => {
+                self.read_rewards(channel);
+                Ok(Response::Ack)
+            }
+            Request::RedeemReward {
+                channel,
+                reward,
+                cost,
+                input,
+            } => {
+                self.redeem_reward(channel, reward, cost, input.as_deref());
+                Ok(Response::Ack)
+            }
             Request::ClearError => {
                 self.clear_error();
                 Ok(Response::Ack)
@@ -2023,6 +2059,7 @@ impl App {
             auth: self.login_state.view.clone(),
             chat_rooms: self.chat_snapshot_rooms(),
             drops: self.drops.view(),
+            bits: self.rewards.bits,
         }
     }
 

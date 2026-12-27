@@ -784,6 +784,101 @@ function creditSendEvents(variables: any): void {
   }
 }
 
+const MOCK_BITS = 1250;
+
+/** What a channel offers for its points, in the shape of Twitch's answer: a
+ * reward of every kind, and one in every state that stops a redemption. */
+function mockRewards(channelId: string) {
+  const image = (name: string) => ({
+    url: `https://static-cdn.jtvnw.net/${name}-1.png`,
+    url2x: `https://static-cdn.jtvnw.net/${name}-2.png`,
+    url4x: `https://static-cdn.jtvnw.net/${name}-4.png`,
+  });
+  const automatic = (type: string, defaultCost: number, defaultBackgroundColor: string, picture: string) => ({
+    id: `${channelId}:${type}`,
+    type,
+    cost: null,
+    defaultCost,
+    backgroundColor: null,
+    defaultBackgroundColor,
+    image: null,
+    defaultImage: image(`automatic-reward-images/${picture}`),
+    isEnabled: true,
+    isHiddenForSubs: false,
+    isInStock: true,
+    cooldownExpiresAt: null,
+    pricingType: "POINTS",
+  });
+  const custom = (index: number, title: string, cost: number, extra: object = {}) => ({
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    title,
+    cost,
+    prompt: null,
+    backgroundColor: ["#00C7AC", "#FA1ED2", "#1E69FF", "#BD0078", "#FF6905"][index % 5],
+    image: null,
+    defaultImage: image("custom-reward-images/default"),
+    isEnabled: true,
+    isPaused: false,
+    isInStock: true,
+    isSubOnly: false,
+    isUserInputRequired: false,
+    cooldownExpiresAt: null,
+    pricingType: "POINTS",
+    ...extra,
+  });
+  const emote = (id: string, token: string) => ({
+    id,
+    isUnlockable: true,
+    emote: { id, token },
+    modifications: ["BW", "HF", "SG", "SQ", "TK"].map((modifier) => ({
+      id: `${id}_${modifier}`,
+      emote: { id: `${id}_${modifier}`, token: `${token}_${modifier}` },
+      modifier: { id: `MOD_${modifier}` },
+    })),
+  });
+  return {
+    isEnabled: true,
+    automaticRewards: [
+      automatic("SEND_HIGHLIGHTED_MESSAGE", 20, "#FF6905", "highlight"),
+      automatic("SINGLE_MESSAGE_BYPASS_SUB_MODE", 30, "#9146FF", "comments"),
+      automatic("RANDOM_SUB_EMOTE_UNLOCK", 40, "#8205B4", "random-emote"),
+      automatic("CHOSEN_SUB_EMOTE_UNLOCK", 60, "#00C8AF", "choose-emote"),
+      automatic("CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK", 70, "#00FA05", "modify-emote"),
+      { ...automatic("SEND_GIGANTIFIED_EMOTE", 0, "#69B6FF", "emote_add"), pricingType: "BITS" },
+    ],
+    customRewards: [
+      custom(1, "Hydrate!", 25, { prompt: "Makes me take a sip of water." }),
+      custom(2, "Text to speech", 50, {
+        prompt: "Read out on stream. Keep it friendly.",
+        isUserInputRequired: true,
+      }),
+      custom(3, "Pick the next game", 100_000),
+      custom(4, "Emote-only chat", 80, { isPaused: true }),
+      custom(5, "Sub choice", 90, { isSubOnly: true }),
+      custom(6, "Jumpscare", 95, {
+        cooldownExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      }),
+    ],
+    emoteVariants: [emote("25", "Kappa"), emote("88", "PogChamp"), emote("354", "4Head")],
+  };
+}
+
+/** Takes the price off the mock balance, or answers why not. */
+function mockRedeem(input: any, tooExpensive: string): { code: string } | null {
+  console.log(`points: redeem ${JSON.stringify(input)}`);
+  const cost = Number(input?.cost);
+  if (!(cost <= mockBalance)) {
+    return { code: tooExpensive };
+  }
+  mockBalance -= cost;
+  return null;
+}
+
+function mockSpend(input: any) {
+  const error = mockRedeem(input, "INSUFFICIENT_POINTS");
+  return { balance: mockBalance, error };
+}
+
 function gqlResponse(operation: string | undefined, variables: any, origin: string) {
   switch (operation) {
     case "UserByLogin": {
@@ -827,17 +922,56 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
       if (!channel) return { data: { community: null } };
       const availableClaim =
         !mockClaimed && totalMinuteWatched() >= 3 ? { id: "mock-claim-1" } : null;
+      const login = String(variables?.channelLogin ?? "").toLowerCase();
+      const channel = MOCK_USERS.find((c) => c.login === login) ?? MOCK_PRIMARY;
       return {
         data: {
           community: {
             id: channel.id,
             channel: {
-              self: { communityPoints: { balance: mockBalance, availableClaim } },
+              self: {
+                communityPoints: { balance: mockBalance, availableClaim, userRedemptions: [] },
+              },
+              communityPointsSettings: mockRewards(channel.id),
             },
           },
         },
       };
     }
+    case "CommunityPointsRewardRedemptionContext":
+      return {
+        data: {
+          community: { self: { subscriptionBenefit: null, isModerator: false } },
+          currentUser: { id: "424242", bitsBalance: MOCK_BITS },
+        },
+      };
+    case "RewardCenter_BitsBalance":
+      return { data: { currentUser: { id: "424242", bitsBalance: MOCK_BITS } } };
+    case "RedeemCustomReward":
+      return {
+        data: {
+          redeemCommunityPointsCustomReward: {
+            error: mockRedeem(variables?.input, "NOT_ENOUGH_POINTS"),
+          },
+        },
+      };
+    case "SendHighlightedChatMessage":
+      return { data: { sendHighlightedChatMessage: mockSpend(variables?.input) } };
+    case "SendSubsOnlyMessage":
+      return { data: { sendChatMessageThroughSubscriberMode: mockSpend(variables?.input) } };
+    case "UnlockRandomSubscriberEmote":
+      return {
+        data: {
+          unlockRandomSubscriberEmote: {
+            ...mockSpend(variables?.input),
+            emote: { id: "25", token: "Kappa" },
+          },
+        },
+      };
+    case "UnlockChosenSubscriberEmote":
+      return { data: { unlockChosenSubscriberEmote: mockSpend(variables?.input) } };
+    case "UnlockModifiedEmote":
+      return { data: { unlockChosenModifiedSubscriberEmote: mockSpend(variables?.input) } };
     case "ClaimCommunityPoints": {
       if (mockClaimed) {
         return {

@@ -90,6 +90,7 @@ mod player_menu;
 mod preset_menu;
 mod priorities;
 mod recording;
+mod rewards;
 mod settings_page;
 mod sync;
 mod watch;
@@ -102,6 +103,8 @@ use self::hover::HoverCardProps;
 use self::hover::Named;
 use self::recording::Coverage;
 use self::recording::SavedPiece;
+use self::rewards::RewardsPanelProps;
+use self::rewards::RewardsUi;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::sync::SYNC_COLORS;
@@ -1175,6 +1178,8 @@ struct Wall {
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
+    /// The rewards panel.
+    rewards: RewardsUi,
     /// Whether the chat dock is put away outside full screen.
     chat_closed: RwSignal<bool, LocalStorage>,
     /// Whether the chat list is scrolled away from its newest message.
@@ -1220,6 +1225,7 @@ impl Wall {
             chat_open: RwSignal::new_local(false),
             chat_draft: RwSignal::new_local(String::new()),
             reply_draft: RwSignal::new_local(None),
+            rewards: RewardsUi::new(),
             sent_chat: Rc::new(RefCell::new(None)),
             sent_history: Rc::new(RefCell::new(SentHistory::default())),
             dock_room: Rc::new(Cell::new(None)),
@@ -3670,6 +3676,7 @@ fn ChatDockBody(
                 wall.reply_draft.set(None);
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
+                wall.rewards.close();
             }
         }
     });
@@ -3699,6 +3706,9 @@ fn ChatDockBody(
     let hover = Hover::new();
     provide_local_context(hover);
     let dock = NodeRef::new();
+    let rewards_state = state.clone();
+    let rewards_view = view.clone();
+    let rewards_open = wall.rewards.open;
     let chat_scrolled = wall.chat_scrolled;
     let chat_jump = wall.chat_jump;
     let folded = wall.folded_cards;
@@ -3777,13 +3787,17 @@ fn ChatDockBody(
                 on:click = move |_| chat_jump.update(|jumps| *jumps = jumps.wrapping_add(1))
             ) {"Chat paused. Go to newest"}
             }
+            if move || rewards_open.get() {
+                RewardsPanel(state = rewards_state.clone(), view = rewards_view.clone(), room = room)
+            }
             ChatComposer(state = composer_state, view = composer_view, room = room, active = active)
             HoverCard(state = state, hover = hover, dock = dock)
         }
     }
 }
 
-/// The channel points of the room in the dock, and the bonus chest while one is
+/// The channel points of the room in the dock, which open its rewards, the
+/// account's Bits, and the bonus chest while one is
 /// open.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
@@ -3820,17 +3834,47 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
         })
     });
     let intents = Rc::clone(&view.intents);
+    let rewards = view.wall.rewards;
+    let bits = state.bits;
 
     view! {
         row(class = "points-bar") {
+            if move || bits.get().is_some() {
+                row(
+                    class = "pb-bits",
+                    a11y:label = move || format!("{} Bits", format_balance(bits.get().unwrap_or_default()))
+                ) {
+                    vector(class = "pb-bits-icon", prop:svg = ICON_BITS)
+                    text(class = "pb-balance") {{move || format_balance(bits.get().unwrap_or_default())}}
+                }
+            }
             if move || balance.get().is_some() {
-                image(
-                    class = "pb-icon",
-                    class:hidden = move || icon.get().is_none(),
-                    src = move || icon.get()
-                )
-                box(class = "pb-dot", class:hidden = move || icon.get().is_some()) {}
-                text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+                control(
+                    class = "pb-open",
+                    class:open = move || rewards.open.get(),
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || format!(
+                        "{} channel points, show rewards",
+                        balance.get().map_or_else(String::new, format_balance)
+                    ),
+                    on:click = move |_| if rewards.open.get_untracked() {
+                        rewards.close();
+                    } else {
+                        rewards.open.set(true);
+                    }
+                ) {
+                    image(
+                        class = "pb-icon",
+                        class:hidden = move || icon.get().is_none(),
+                        src = move || icon.get()
+                    )
+                    vector(
+                        class = "pb-points",
+                        class:hidden = move || icon.get().is_some(),
+                        prop:svg = ICON_POINTS
+                    )
+                    text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+                }
             }
             if move || streak.get().is_some() {
                 text(class = "pb-streak") {{move || format!("🔥 {}", streak.get().unwrap_or_default())}}
@@ -5384,6 +5428,8 @@ const ICON_FS_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBo
 const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4V4h11v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
+const ICON_POINTS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7a5 5 0 0 1 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 

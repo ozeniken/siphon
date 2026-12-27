@@ -15,7 +15,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 27; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 30; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -728,6 +728,92 @@ pub struct PointsChannelView {
     pub balance: Option<u64>,
 }
 
+/// What Twitch calls one channel-points reward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(variant_size_differences, reason = "a UUID is 16 bytes")]
+pub enum RewardId {
+    /// One the streamer made: Twitch's UUID.
+    Custom(u128),
+    Automatic(AutomaticReward),
+}
+
+/// The rewards every channel has, of which a streamer sets only the price.
+/// Those paid with Bits are not among them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutomaticReward {
+    HighlightMessage,
+    /// One message in a chat that only subscribers can write in.
+    SubModeMessage,
+    RandomEmote,
+    ChooseEmote,
+    ModifyEmote,
+}
+
+/// Whether a reward can be redeemed, as far as Twitch's list says. Twitch
+/// decides when one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RewardState {
+    Available,
+    /// The streamer is not taking redemptions right now.
+    Paused,
+    /// Redeemed as often as one stream allows.
+    SoldOut,
+    /// Redeemed as often as this account may in one stream.
+    LimitReached,
+    /// Nobody can redeem it until then: milliseconds since the unix epoch.
+    Cooldown {
+        until_ms: i64,
+    },
+    SubscribersOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardView {
+    pub id: RewardId,
+    pub title: String,
+    /// What the streamer says about it.
+    pub prompt: Option<String>,
+    pub cost: u64,
+    /// `0xRRGGBB`.
+    pub color: u32,
+    /// Fetched like an emote's picture.
+    pub image: Option<u128>,
+    /// Redeeming it takes a message.
+    pub needs_text: bool,
+    pub state: RewardState,
+}
+
+/// A look a [`AutomaticReward::ModifyEmote`] can give an emote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteModifier {
+    Greyscale,
+    Flipped,
+    Sunglasses,
+    Squished,
+    Thinking,
+}
+
+/// One of the channel's emotes, as the emote rewards offer it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardEmoteView {
+    pub id: String,
+    pub name: String,
+    /// Fetched like any emote's picture.
+    pub image: Option<u128>,
+    /// [`AutomaticReward::ChooseEmote`] can unlock it as it is.
+    pub unlockable: bool,
+    /// The emote ids of its modified versions.
+    pub modified: Vec<(EmoteModifier, String)>,
+}
+
+/// What a channel offers for its points.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardsView {
+    pub rewards: Vec<RewardView>,
+    /// Empty unless one of the emote rewards is on.
+    pub emotes: Vec<RewardEmoteView>,
+}
+
 /// Lifecycle of a pipeline's scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PipelineState {
@@ -1165,6 +1251,8 @@ pub struct Snapshot {
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
     pub chat_rooms: Vec<ChatRoomView>,
+    /// The account's Bits, once read.
+    pub bits: Option<u64>,
     /// The account's unclaimed drops, or `None` before they were first read.
     pub drops: Option<Vec<DropView>>,
 }
@@ -1297,6 +1385,22 @@ pub enum Update {
         channel: u64,
         message: String,
     },
+    /// The account's Bits (`None` = signed out).
+    Bits(Option<u64>),
+    /// The rewards of a channel somebody asked for with
+    /// [`Request::GetRewards`], or why they could not be read.
+    Rewards {
+        channel: u64,
+        rewards: Result<RewardsView, String>,
+    },
+    /// A [`Request::RedeemReward`] is over. The error is for the person to
+    /// read.
+    RewardRedeemed {
+        channel: u64,
+        reward: RewardId,
+        /// The name of the emote it unlocked, when Twitch chose one.
+        result: Result<Option<String>, String>,
+    },
 }
 
 /// A UI request. Intents return an ack; the resulting state arrives as an
@@ -1344,6 +1448,21 @@ pub enum Request {
     /// Claim one finished drop. The outcome arrives as [`Update::Drops`].
     ClaimDrop {
         id: u128,
+    },
+    /// Read a channel's rewards. They arrive as [`Update::Rewards`], again
+    /// whenever the streamer changes one.
+    GetRewards {
+        channel: u64,
+    },
+    /// Spend channel points on a reward. The outcome is
+    /// [`Update::RewardRedeemed`], also when it is refused here.
+    RedeemReward {
+        channel: u64,
+        reward: RewardId,
+        /// The price the person agreed to. Another one refuses the request.
+        cost: u64,
+        /// The message, or the emote id for a chosen or modified emote.
+        input: Option<String>,
     },
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording

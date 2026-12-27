@@ -28,6 +28,7 @@ mod picture;
 mod pid;
 mod playlist;
 mod registry;
+mod rewards;
 mod riffle;
 mod scheduler;
 mod sha1;

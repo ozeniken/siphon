@@ -1,7 +1,8 @@
 # Channel points, watch streaks, and Drops
 
 Status: points, watch streaks and bonus chests are implemented in
-`crates/daemon/src/watchpoints.rs`; Drops progress and claiming in
+`crates/daemon/src/watchpoints.rs`, redeeming rewards and the Bits balance in
+`crates/daemon/src/rewards.rs`, and Drops progress and claiming in
 `crates/daemon/src/drops.rs`. Farming Drops on channels nobody watches is design
 only. The rules and constants are ported from measured behaviour.
 
@@ -215,6 +216,37 @@ hash already exists in-tree:
   and `ClaimDropRewards` for claiming. Campaign discovery (`Inventory`)
   hashes live in the sibling `../twitch-gql-queries` catalog; verify each
   live before use rather than trusting the catalog blindly.
+
+## Rewards and Bits (`rewards.rs`)
+
+The balance at the bottom left of chat opens the channel's rewards. The list is
+read when the panel opens (`Request::GetRewards`) and kept current by the
+`custom-reward-*` and `automatic-reward-updated` messages on
+`community-points-channel-v1`. The Bits balance is read once after login and
+then follows `user-bits-updates-v1.<account>`. Bits are only shown: buying them
+stays on Twitch's website, and rewards priced in Bits are left out of the list.
+
+Every operation is Twitch's own persisted query, sent under the TV credential.
+Twitch's site only ships the query documents, so a hash is computed the way the
+site does it: SHA-256 of graphql-js `print()` over the operation **with its
+fragments** and with `__typename` added to every selection set. A hash with a
+fragment left out answers `PersistedQueryNotFound`.
+
+- `ChannelPointsContext`: rewards, unlockable emotes, balance. Lives in
+  `watchpoints.rs`.
+- `CommunityPointsRewardRedemptionContext`: whether the account is subscribed,
+  and its Bits.
+- `RewardCenter_BitsBalance`: Bits alone.
+- `RedeemCustomReward`, `SendHighlightedChatMessage`, `SendSubsOnlyMessage`,
+  `UnlockRandomSubscriberEmote`, `UnlockChosenSubscriberEmote`,
+  `UnlockModifiedEmote`: the redemptions. They spend points, so they are never
+  sent again after an unclear answer (`Replay::Never`).
+
+Checked live on 2026-12-27, signed out: Twitch knows every one of these hashes
+under the TV client ID. Not checked: a real redemption, and a real
+`user-bits-updates-v1` message.
+
+Known gap: the emote pickers also list emotes the account already has.
 
 ## The watchpoints module (new `crates/daemon/src/watchpoints.rs`)
 
