@@ -34,6 +34,8 @@ use crate::renderer::ui_texture;
 #[cfg(windows)]
 mod composition;
 #[cfg(windows)]
+mod corners;
+#[cfg(windows)]
 mod display;
 #[cfg(windows)]
 mod windows;

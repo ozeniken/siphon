@@ -97,6 +97,15 @@ A chain presents in HDR when the setting is not `Off` and that monitor is in HDR
 chain makes new buffers (`B8G8R8A8` sRGB, or `R10G10B10A2` PQ/BT.2020) and the
 Vulkan chain hints libplacebo to pick a new surface format.
 
+## Corners and border
+
+`chain/corners.rs` asks DWM for round corners (`DWMWA_WINDOW_CORNER_PREFERENCE`),
+which bring the 1 pixel border and the shadow with them. DWM does the clipping, so
+frames stay full rectangles. It squares a maximized or snapped window by itself,
+but not a full screen one, so the request is dropped while the window has no
+caption style. The app asks for the dark theme, which makes the border the dark
+one on a light desktop too.
+
 ## To check on a PC
 
 - Drag every border and corner, slowly and fast.
