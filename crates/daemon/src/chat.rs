@@ -27,8 +27,11 @@ use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::HypeTrainView;
+use siphon_shared::riffle::IdentityView;
+use siphon_shared::riffle::MessageEffect;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
@@ -88,6 +91,8 @@ pub struct ChatState {
     /// Whether the global badges and cheermotes are loaded or loading.
     art_requested: bool,
     cosmetics: cosmetics::Cosmetics,
+    /// The pictures behind an Emote Party message.
+    party: [ImageKey; 5],
     /// The IRC socket.
     pub socket: Link<Irc>,
     /// Desired rooms only, by channel id.
@@ -155,6 +160,7 @@ impl ChatState {
         Self {
             art_requested: false,
             cosmetics: cosmetics::Cosmetics::default(),
+            party: party_pictures(),
             socket: Link::new(Duration::from_secs(15)),
             rooms: HashMap::new(),
             conn_rooms: HashMap::new(),
@@ -358,6 +364,7 @@ impl ChatMsg {
         &'a self,
         room: &'a emote::RoomEmotes,
         global: &'a emote::GlobalEmotes,
+        party: &'a [ImageKey],
     ) -> impl Iterator<Item = &'a ImageKey> {
         let badges = self.sender.badges.iter().filter_map(|badge| {
             twitch_art::badge(&room.twitch, &global.twitch, &badge.set, &badge.version)
@@ -372,7 +379,23 @@ impl ChatMsg {
             .filter_map(|token| {
                 twitch_art::cheer(&room.twitch, &global.twitch, token).map(|(image, _)| image)
             });
-        badges.chain(cheers)
+        let falling = match &self.kind {
+            ChatKind::Effect {
+                effect: MessageEffect::EmoteParty,
+                ..
+            } => party,
+            _ => &[],
+        };
+        badges.chain(cheers).chain(falling)
+    }
+
+    /// The big picture of the emote the chatter paid to enlarge, and its code.
+    fn giant(&self) -> Option<(ImageKey, &str)> {
+        let (start, end, id) = self
+            .twitch
+            .last()
+            .filter(|_| self.kind == ChatKind::GiantEmote)?;
+        Some((ImageKey::giant(id), self.text.get(*start..*end)?))
     }
 
     /// A message with nothing but what every kind of row has.
@@ -511,12 +534,28 @@ impl App {
             segments =
                 twitch_art::apply_cheers(segments, &room.emotes.twitch, &global.twitch, images);
         }
+        if let Some((key, code)) = msg.giant() {
+            enlarge(&mut segments, code, images.get(&key));
+        }
+        let mut kind = msg.kind.clone();
+        if let ChatKind::Effect {
+            effect: MessageEffect::EmoteParty,
+            falling,
+        } = &mut kind
+        {
+            *falling = self
+                .chat
+                .party
+                .iter()
+                .filter_map(|key| Some(images.get(key)?.id))
+                .collect();
+        }
         let mut view = ChatMessageView {
             channel,
             id: msg.id.clone(),
             sender,
             sent_at_ms: msg.sent_at_ms,
-            kind: msg.kind.clone(),
+            kind,
             text: msg.text.clone(),
             segments,
             reply: msg.reply.clone(),
@@ -548,7 +587,10 @@ impl App {
         msg.twitch
             .iter()
             .any(|(_, _, id)| found(&ImageKey::TwitchEmote(id.clone())))
-            || msg.art(&room.emotes, &self.chat.globals).any(&mut found)
+            || msg.giant().is_some_and(|(key, _)| found(&key))
+            || msg
+                .art(&room.emotes, &self.chat.globals, &self.chat.party)
+                .any(&mut found)
             || (self.config.chat_third_party_emotes && {
                 let personal = self.chat.personal.for_owner(msg.sender.id);
                 msg.text.split_whitespace().any(|token| {
@@ -1100,11 +1142,16 @@ impl App {
         cached: Option<emote::CachedImage>,
     ) {
         self.chat.images_pending.remove(key);
-        let Some(image) = cached else {
-            return;
-        };
-        self.chat.images.insert(key.clone(), image);
+        if let Some(image) = cached {
+            self.chat.images.insert(key.clone(), image);
+        }
         self.on_reward_picture(key);
+        self.on_identity_picture(key);
+        self.on_cheer_picture(key);
+        self.on_own_emote_picture(key);
+        if cached.is_none() {
+            return;
+        }
         for (&channel, room) in &self.chat.rooms {
             if room.emotes.twitch.points_icon.as_ref() == Some(key) {
                 self.publish_room_state(channel);
@@ -2464,7 +2511,7 @@ impl App {
         {
             (raw_text, ChatKind::Highlighted)
         } else {
-            (raw_text, ChatKind::Normal)
+            (raw_text, bought_kind(line))
         };
         let text = text.trim_end_matches(REPEAT_MARK).to_owned();
         let twitch = line
@@ -2673,6 +2720,22 @@ impl App {
         self.mark_joined(channel);
     }
 
+    /// Twitch says how our own messages look in a room, after one of them or
+    /// after a change to them. Other rooms only learn a new color.
+    pub(crate) fn set_own_look(&mut self, channel: u64, identity: &IdentityView) {
+        for (&id, room) in &mut self.chat.rooms {
+            if id == channel {
+                room.own_look = Some(OwnLook {
+                    display_name: Some(identity.display_name.clone()),
+                    color: identity.color,
+                    badges: identity.worn.clone(),
+                });
+            } else if let Some(look) = &mut room.own_look {
+                look.color = identity.color;
+            }
+        }
+    }
+
     fn on_notice(&self, line: &irc::IrcLine<'_>) {
         let msg_id = line.tag("msg-id").unwrap_or_default();
         let text = line
@@ -2687,6 +2750,52 @@ impl App {
             });
         }
     }
+}
+
+/// Makes the last emote called `code` a large one, with the big picture once
+/// that is here.
+fn enlarge(segments: &mut [ChatSegment], code: &str, big: Option<&emote::CachedImage>) {
+    for segment in segments.iter_mut().rev() {
+        if let ChatSegment::Emote { picture, .. } = segment
+            && picture.code == code
+        {
+            let picture = big.map_or_else(|| picture.clone(), |big| big.picture(code));
+            *segment = ChatSegment::GiantEmote(picture);
+            return;
+        }
+    }
+}
+
+/// The kind of an ordinary message, or of one the chatter bought with Bits.
+fn bought_kind(line: &irc::IrcLine<'_>) -> ChatKind {
+    match line.tag("msg-id") {
+        Some("gigantified-emote-message") => ChatKind::GiantEmote,
+        Some("animated-message") => line
+            .tag("animation-id")
+            .and_then(crate::rewards::message_effect)
+            .map_or(ChatKind::Normal, |effect| ChatKind::Effect {
+                effect,
+                falling: Vec::new(),
+            }),
+        _ => ChatKind::Normal,
+    }
+}
+
+/// What falls behind an Emote Party message: Twitch's own choice.
+fn party_pictures() -> [ImageKey; 5] {
+    let emote = |id| ImageKey::TwitchEmote(TwitchEmoteId::Number(id));
+    let gem = |bits| {
+        ImageKey::from(format!(
+            "https://d3aqoihi2n8ty8.cloudfront.net/actions/cheer/dark/static/{bits}/2.png"
+        ))
+    };
+    [
+        emote(81_273),
+        emote(62_835),
+        emote(58_127),
+        gem(5_000),
+        gem(10_000),
+    ]
 }
 
 /// Quotes one GraphQL string literal (mutations here use inline literals,
@@ -3588,6 +3697,61 @@ mod tests {
             ChatKind::Normal,
             text.to_owned(),
         )
+    }
+
+    #[test]
+    fn a_message_bought_with_bits_says_what_was_bought() {
+        let kind = |tags: &str| {
+            let line = format!("@{tags} :a!a@a.tmi.twitch.tv PRIVMSG #b :hi");
+            bought_kind(&irc::parse_line(&line).expect("the line parses"))
+        };
+        assert_eq!(
+            kind("msg-id=gigantified-emote-message"),
+            ChatKind::GiantEmote
+        );
+        assert!(matches!(
+            kind("animation-id=rainbow-eclipse;msg-id=animated-message"),
+            ChatKind::Effect {
+                effect: MessageEffect::RainbowEclipse,
+                ..
+            }
+        ));
+        // An effect Twitch adds later reads as an ordinary message.
+        assert_eq!(
+            kind("animation-id=new;msg-id=animated-message"),
+            ChatKind::Normal
+        );
+        assert_eq!(kind("id=1"), ChatKind::Normal);
+    }
+
+    #[test]
+    fn the_last_emote_of_that_name_is_the_large_one() {
+        let small = emote::CachedImage {
+            id: 1,
+            width: 56,
+            height: 56,
+        };
+        let big = emote::CachedImage {
+            id: 2,
+            width: 112,
+            height: 112,
+        };
+        let emote = |code: &str| ChatSegment::Emote {
+            picture: small.picture(code),
+            zero_width: false,
+        };
+        let mut segments = [emote("Kappa"), emote("Kappa"), emote("Other")];
+        enlarge(&mut segments, "Kappa", Some(&big));
+        assert_eq!(
+            segments,
+            [
+                emote("Kappa"),
+                ChatSegment::GiantEmote(big.picture("Kappa")),
+                emote("Other"),
+            ]
+        );
+        enlarge(&mut segments, "Other", None);
+        assert_eq!(segments[2], ChatSegment::GiantEmote(small.picture("Other")));
     }
 
     #[test]

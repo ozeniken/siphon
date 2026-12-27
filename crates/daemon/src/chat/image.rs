@@ -63,6 +63,11 @@ impl ImageKey {
             .and_then(uuid)
             .map_or_else(|| Self::from(url), Self::TwitchBadge)
     }
+
+    /// The largest picture of a Twitch emote.
+    pub fn giant(id: &TwitchEmoteId) -> Self {
+        format!("https://static-cdn.jtvnw.net/emoticons/v2/{id}/default/light/3.0").into()
+    }
 }
 
 impl From<&str> for ImageKey {

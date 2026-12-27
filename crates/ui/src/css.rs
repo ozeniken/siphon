@@ -2428,6 +2428,386 @@ pub const SHEET: &str = css!(
     padding: 8px 11px;
     font-size: 13.5px;
 }
+/* The message box: identity on the left, the text, Bits on the right. */
+.message-box {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    height: 38px;
+    padding: 0 4px;
+    background-color: var(--dark-3);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+}
+.message-box:focus-within {
+    border: 1px solid oklch(0.70 0.17 295);
+}
+.app .message-input {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 34px;
+    background-color: transparent;
+    border: 0;
+    box-shadow: none;
+    outline: none;
+    color: var(--ink);
+    padding: 7px 5px;
+    font-size: 13.5px;
+}
+.app .box-btn {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    min-width: 0;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 5px;
+    color: var(--ink-2);
+}
+.app .box-btn:hover {
+    background-color: var(--raised);
+    color: var(--ink);
+}
+.box-btn .icon {
+    width: 18px;
+    height: 18px;
+}
+.box-badge {
+    width: 18px;
+    height: 18px;
+}
+/* What the message box sends instead of a plain message. */
+.tray {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 6px 10px 0;
+    padding: 8px;
+    border-radius: 8px;
+    background-color: var(--raised);
+}
+.tray .reward-art {
+    width: 34px;
+    height: 34px;
+    border-radius: 6px;
+}
+.tray .reward-art image {
+    width: 22px;
+    height: 22px;
+}
+.tray-giant {
+    flex: none;
+    width: 34px;
+    height: 34px;
+    object-fit: contain;
+}
+.tray-bits {
+    flex: none;
+    width: 22px;
+    height: 22px;
+    margin: 6px;
+    color: oklch(0.75 0.15 295);
+}
+.tray-about {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    font-size: 12.5px;
+    line-height: 17px;
+}
+.tray-line {
+    display: flex;
+    gap: 8px;
+}
+.tray-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.tray-cost {
+    flex: none;
+    font-size: 13px;
+    color: var(--ink-2);
+}
+.tray-note,
+.tray-problem {
+    color: var(--ink-2);
+}
+.tray-problem.refused {
+    color: var(--error-fg);
+}
+/* The menus that open over the message box. */
+.chat-menu.chat-menu {
+    width: 316px;
+    padding: 12px;
+    border-radius: 10px;
+}
+.identity,
+.cheer-menu {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    font-size: 13px;
+}
+.identity.waiting .badge-grid,
+.identity.waiting .identity-colors {
+    opacity: 0.5;
+}
+.chat-menu-top {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.chat-menu-title {
+    font-size: 14px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.chat-menu-head {
+    margin-top: 4px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.chat-menu-label,
+.chat-menu-note {
+    color: var(--ink-2);
+    line-height: 18px;
+}
+.identity-preview {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 9px 10px;
+    border-radius: 6px;
+    background-color: var(--dark-3);
+    font-size: 14px;
+}
+.identity-worn {
+    width: 18px;
+    height: 18px;
+}
+.identity-own {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+.badge-grid,
+.identity-colors {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+.badge-grid {
+    max-height: 114px;
+    overflow-y: auto;
+}
+.badge-choice {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 2px solid transparent;
+    border-radius: 6px;
+    background-color: var(--dark-3);
+    color: var(--ink-3);
+}
+.badge-choice image {
+    width: 20px;
+    height: 20px;
+}
+.badge-choice:hover {
+    background-color: var(--raised);
+}
+.badge-choice.picked {
+    border: 2px solid oklch(0.70 0.17 295);
+}
+.swatch {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 14px;
+}
+.swatch:hover {
+    border: 2px solid var(--ink-3);
+}
+.swatch.picked {
+    border: 2px solid var(--ink);
+}
+.cheer-amounts {
+    display: flex;
+    gap: 5px;
+}
+.cheer-amount {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    padding: 7px 0;
+    border: 0;
+    border-radius: 6px;
+    background-color: var(--dark-3);
+    font-size: 12.5px;
+}
+.cheer-amount image {
+    width: 34px;
+    height: 34px;
+}
+.cheer-amount:hover,
+.cheer-theme:hover,
+.cheer-theme-row:hover {
+    background-color: var(--raised);
+}
+.cheer-other {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+.app .cheer-input {
+    flex: 1 1 0;
+    min-width: 0;
+    height: 32px;
+    font-size: 13px;
+}
+.cheer-theme-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border: 0;
+    border-radius: 6px;
+}
+.cheer-theme-row image {
+    width: 24px;
+    height: 24px;
+}
+.cheer-themes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-height: 300px;
+    overflow-y: auto;
+}
+.cheer-theme {
+    width: 68px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 6px 2px;
+    border: 2px solid transparent;
+    border-radius: 6px;
+}
+.cheer-theme.picked {
+    border: 2px solid oklch(0.70 0.17 295);
+}
+.cheer-theme image {
+    width: 34px;
+    height: 34px;
+}
+.cheer-theme-name {
+    max-width: 60px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    color: var(--ink-2);
+}
+.effect-choices {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.effect-choice {
+    border: 0;
+    border-radius: 8px;
+    text-align: left;
+}
+/* Messages sent with an effect, as Twitch draws them. */
+.chat-effect {
+    position: relative;
+}
+.effect-party,
+.effect-rainbow,
+.effect-cosmic {
+    border-radius: 8px;
+}
+.chat-effect.effect-party,
+.chat-effect.effect-rainbow,
+.chat-effect.effect-cosmic {
+    margin: 4px 0;
+}
+.effect-party .chat-msg-line,
+.effect-rainbow .chat-msg-line,
+.effect-cosmic .chat-msg-line,
+.effect-text {
+    display: block;
+    padding: 8px 10px;
+    border-radius: 6px;
+    background-color: #18181b;
+}
+.effect-party {
+    padding: 30px 10px 5px;
+    background-image: linear-gradient(90deg, #3866dd, #ff4c5b);
+}
+.effect-rainbow {
+    padding: 3px;
+    background-image: linear-gradient(90deg, #b23ff8, #38a7ca, #3cc890, #b23ff8);
+    background-size: 200% 100%;
+    animation: effect-rainbow 4s linear infinite;
+}
+.effect-cosmic {
+    padding: 18px 10px;
+    background-color: #1b0b3d;
+    background-image: radial-gradient(circle at 20% 30%, #7a2fd0, transparent 55%), radial-gradient(circle at 80% 70%, #b03fb8, transparent 50%), radial-gradient(circle at 55% 10%, #2f56c8, transparent 45%);
+}
+@keyframes effect-rainbow {
+    from { background-position: 0% 0; }
+    to { background-position: 200% 0; }
+}
+.effect-fall {
+    position: absolute;
+    top: 0;
+    left: 6px;
+    right: 6px;
+    height: 30px;
+    overflow: hidden;
+}
+.effect-fall image {
+    position: absolute;
+    top: 0;
+    width: 20px;
+    height: 20px;
+    object-fit: contain;
+    animation: effect-fall 3s linear infinite both;
+}
+@keyframes effect-fall {
+    from { transform: translateY(-22px); }
+    to { transform: translateY(32px); }
+}
+.giant-emote {
+    display: block;
+    padding: 4px 0;
+}
+.giant-emote image {
+    width: 112px;
+    height: 112px;
+    object-fit: contain;
+}
 .composer-row {
     display: flex;
     align-items: center;

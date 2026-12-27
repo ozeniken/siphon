@@ -2,13 +2,19 @@
 //! under it.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use siphon_shared::riffle::AutomaticReward;
+use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::EmoteModifier;
+use siphon_shared::riffle::EmoteSetView;
+use siphon_shared::riffle::MessageEffect;
+use siphon_shared::riffle::OwnEmoteView;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::RewardEmoteView;
 use siphon_shared::riffle::RewardId;
+use siphon_shared::riffle::RewardInput;
 use siphon_shared::riffle::RewardState;
 use siphon_shared::riffle::RewardView;
 use zgui::prelude::*;
@@ -17,6 +23,7 @@ use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
+use zgui::reactive::UnsyncCallback;
 use zgui_ui::prelude::*;
 
 use super::ActiveRoom;
@@ -25,10 +32,20 @@ use super::ICON_CLOSE;
 use super::ViewState;
 use super::find_channel;
 use super::format_balance;
-use super::on_enter;
+use super::tray::Tray;
 use crate::format::format_duration_ms;
 use crate::riffle::Redemption;
 use crate::riffle::UiState;
+
+/// The most emotes offered at once to gigantify. The rest are found by name.
+const EMOTES_SHOWN: usize = 120;
+
+/// What the account has to spend, as far as is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Purse {
+    pub points: Option<u64>,
+    pub bits: Option<u64>,
+}
 
 /// What the rewards panel shows. It belongs to the room in the dock.
 #[derive(Clone, Copy)]
@@ -36,7 +53,6 @@ pub(super) struct RewardsUi {
     pub open: RwSignal<bool, LocalStorage>,
     /// The reward being looked at, before anything is spent on it.
     chosen: RwSignal<Option<RewardId>, LocalStorage>,
-    text: RwSignal<String, LocalStorage>,
     /// The id of the emote to unlock.
     emote: RwSignal<Option<String>, LocalStorage>,
     modifier: RwSignal<Option<EmoteModifier>, LocalStorage>,
@@ -47,7 +63,6 @@ impl RewardsUi {
         Self {
             open: RwSignal::new_local(false),
             chosen: RwSignal::new_local(None),
-            text: RwSignal::new_local(String::new()),
             emote: RwSignal::new_local(None),
             modifier: RwSignal::new_local(None),
         }
@@ -60,7 +75,6 @@ impl RewardsUi {
 
     fn choose(self, reward: Option<RewardId>) {
         self.chosen.set(reward);
-        self.text.set(String::new());
         self.emote.set(None);
         self.modifier.set(None);
     }
@@ -68,9 +82,9 @@ impl RewardsUi {
 
 /// Why a reward can't be redeemed right now, in a few words. `None` when
 /// Twitch should be asked.
-fn blocked(
+pub(super) fn blocked(
     reward: &RewardView,
-    balance: Option<u64>,
+    purse: Purse,
     subs_only: bool,
     now_ms: i64,
 ) -> Option<String> {
@@ -91,21 +105,70 @@ fn blocked(
                 .then(|| "Chat is open".to_owned())
         })
         .or_else(|| {
+            let (balance, unit) = match reward.currency {
+                Currency::Points => (purse.points, ""),
+                Currency::Bits => (purse.bits, "Bits "),
+            };
             let missing = reward.cost.checked_sub(balance?).filter(|left| *left > 0)?;
-            Some(format!("{} short", format_balance(missing)))
+            Some(format!("{} {unit}short", format_balance(missing)))
         })
 }
 
-/// What redeeming a reward sends along, or what is still missing for it.
+/// A price as it is written on a reward. Points go without their unit.
+pub(super) fn price(cost: u64, currency: Currency) -> String {
+    match currency {
+        Currency::Points => format_balance(cost),
+        Currency::Bits => format!("{} Bits", format_balance(cost)),
+    }
+}
+
+pub(super) const fn effect_name(effect: MessageEffect) -> &'static str {
+    match effect {
+        MessageEffect::EmoteParty => "Emote Party",
+        MessageEffect::RainbowEclipse => "Rainbow Eclipse",
+        MessageEffect::CosmicAbyss => "Cosmic Abyss",
+    }
+}
+
+/// The class that draws a message with this effect.
+pub(super) const fn effect_class(effect: MessageEffect) -> &'static str {
+    match effect {
+        MessageEffect::EmoteParty => "effect-party",
+        MessageEffect::RainbowEclipse => "effect-rainbow",
+        MessageEffect::CosmicAbyss => "effect-cosmic",
+    }
+}
+
+/// The emotes whose name holds `search`, those of `channel` first, each once.
+fn found_emotes(sets: &[EmoteSetView], channel: u64, search: &str) -> Vec<OwnEmoteView> {
+    let search = search.trim().to_lowercase();
+    let own = |set: &&EmoteSetView| {
+        set.owner
+            .as_ref()
+            .is_some_and(|owner| owner.channel == channel)
+    };
+    let mut seen = HashSet::new();
+    sets.iter()
+        .filter(own)
+        .chain(sets.iter().filter(|set| !own(set)))
+        .flat_map(|set| &set.emotes)
+        .filter(|emote| search.is_empty() || emote.name.to_lowercase().contains(&search))
+        .filter(|emote| seen.insert(&emote.id))
+        .take(EMOTES_SHOWN)
+        .cloned()
+        .collect()
+}
+
+/// What redeeming a reward sends along, or what is still missing for it. The
+/// rewards that take a message are sent from the message box instead.
 fn reward_input(
     reward: &RewardView,
-    text: &str,
     emote: Option<&RewardEmoteView>,
     modifier: Option<EmoteModifier>,
-) -> Result<Option<String>, &'static str> {
+) -> Result<Option<RewardInput>, &'static str> {
     match reward.id {
         RewardId::Automatic(AutomaticReward::ChooseEmote) => emote
-            .map(|emote| Some(emote.id.clone()))
+            .map(|emote| Some(RewardInput::Emote(emote.id.clone())))
             .ok_or("Choose an emote"),
         RewardId::Automatic(AutomaticReward::ModifyEmote) => {
             let emote = emote.ok_or("Choose an emote")?;
@@ -113,18 +176,10 @@ fn reward_input(
                 .modified
                 .iter()
                 .find(|(own, _)| Some(*own) == modifier)
-                .map(|(_, id)| Some(id.clone()))
+                .map(|(_, id)| Some(RewardInput::Emote(id.clone())))
                 .ok_or("Choose how to change it")
         }
-        _ if !reward.needs_text => Ok(None),
-        _ => {
-            let text = text.trim();
-            if text.is_empty() {
-                Err("Write a message")
-            } else {
-                Ok(Some(text.to_owned()))
-            }
-        }
+        _ => Ok(None),
     }
 }
 
@@ -140,7 +195,7 @@ const fn modifier_name(modifier: EmoteModifier) -> &'static str {
 
 /// A reward's picture on its color.
 #[component]
-fn RewardArt(
+pub(super) fn RewardArt(
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
     color: Signal<u32, LocalStorage>,
     image: Signal<Option<u128>, LocalStorage>,
@@ -181,10 +236,14 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
     });
     let _read = StoredValue::new_local(read);
 
-    let balance = Signal::derive_local(move || {
-        find_channel(channels, active.get()?)
+    let bits = state.bits;
+    let purse = Signal::derive_local(move || Purse {
+        points: active
+            .get()
+            .and_then(|channel| find_channel(channels, channel))
             .and_then(|row| row.with(|channel| channel.points))
-            .and_then(|points| points.balance)
+            .and_then(|points| points.balance),
+        bits: bits.get(),
     });
     let subs_only = Signal::derive_local(move || {
         room.with(|room| room.room_state.subs_only)
@@ -209,7 +268,26 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
         })
     };
     let chosen = Signal::derive_local(move || find(ui.chosen.get()?));
+    let tray = view.wall.tray;
     let tile_state = StoredValue::new_local(state.clone());
+    // One that takes only a message goes straight to the message box.
+    let look = UnsyncCallback::new(move |reward: RewardView| {
+        let why = blocked(
+            &reward,
+            purse.get_untracked(),
+            subs_only.get_untracked(),
+            now.get_untracked(),
+        );
+        if let Some(channel) = active.get_untracked()
+            && reward.needs_text
+            && why.is_none()
+        {
+            tile_state.with_value(|state| tray.open(state, channel, Tray::Reward(reward.id)));
+            ui.close();
+        } else {
+            ui.choose(Some(reward.id));
+        }
+    });
     let detail_state = StoredValue::new_local(state);
     let detail_view = StoredValue::new_local(view);
 
@@ -246,7 +324,7 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
                         text(class = "rewards-empty") {"Loading rewards…"}
                     }
                     if move || ids.get().is_some_and(|ids| ids.is_empty()) {
-                        text(class = "rewards-empty") {"This channel has no rewards for its points."}
+                        text(class = "rewards-empty") {"This channel has no rewards."}
                     }
                     row(class = "rewards-grid") {
                         for id in move || ids.get().unwrap_or_default(), key = |id: &RewardId| *id {
@@ -254,9 +332,9 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
                                 state = tile_state.get_value(),
                                 reward = Signal::derive_local(move || find(id)),
                                 blocked = Signal::derive_local(move || {
-                                    blocked(&find(id)?, balance.get(), subs_only.get(), now.get())
+                                    blocked(&find(id)?, purse.get(), subs_only.get(), now.get())
                                 }),
-                                ui = ui
+                                look = look
                             )
                         }
                     }
@@ -268,7 +346,7 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
                     room = room,
                     reward = chosen,
                     blocked = Signal::derive_local(move || {
-                        blocked(&chosen.get()?, balance.get(), subs_only.get(), now.get())
+                        blocked(&chosen.get()?, purse.get(), subs_only.get(), now.get())
                     })
                 )
             }
@@ -282,7 +360,7 @@ fn RewardTile(
     state: UiState,
     reward: Signal<Option<RewardView>, LocalStorage>,
     blocked: Signal<Option<String>, LocalStorage>,
-    ui: RewardsUi,
+    look: UnsyncCallback<RewardView>,
 ) -> impl IntoView {
     let images = state.emotes.paths;
     let title =
@@ -290,7 +368,12 @@ fn RewardTile(
     let cost = Signal::derive_local(move || {
         reward
             .get()
-            .map_or_else(String::new, |reward| format_balance(reward.cost))
+            .map_or_else(String::new, |reward| price(reward.cost, reward.currency))
+    });
+    // Points are the panel's own unit; Bits say so.
+    let unit = Signal::derive_local(move || match reward.get().map(|reward| reward.currency) {
+        Some(Currency::Points) => " points",
+        _ => "",
     });
     view! {
         control(
@@ -298,12 +381,15 @@ fn RewardTile(
             class:blocked = move || blocked.get().is_some(),
             tabindex = Focus::Sequential,
             a11y:label = move || format!(
-                "{}, {} points{}",
+                "{}, {}{}{}",
                 title.get(),
                 cost.get(),
+                unit.get(),
                 blocked.get().map_or_else(String::new, |why| format!(", {why}"))
             ),
-            on:click = move |_| ui.choose(reward.get_untracked().map(|reward| reward.id))
+            on:click = move |_| if let Some(reward) = reward.get_untracked() {
+                look.run(reward);
+            }
         ) {
             RewardArt(
                 images = images,
@@ -374,14 +460,9 @@ fn RewardDetail(
         emotes.get().into_iter().find(|emote| emote.id == id)
     });
     let input = Signal::derive_local(move || {
-        reward.get().map(|reward| {
-            reward_input(
-                &reward,
-                &ui.text.get(),
-                emote.get().as_ref(),
-                ui.modifier.get(),
-            )
-        })
+        reward
+            .get()
+            .map(|reward| reward_input(&reward, emote.get().as_ref(), ui.modifier.get()))
     });
     let waiting = Signal::derive_local(move || matches!(progress.get(), Some(Redemption::Waiting)));
     let ready = Signal::derive_local(move || {
@@ -397,7 +478,7 @@ fn RewardDetail(
         match input.get() {
             Some(Err(missing)) => missing.to_owned(),
             _ => reward.get().map_or_else(String::new, |reward| {
-                format!("Redeem for {}", format_balance(reward.cost))
+                format!("Redeem for {}", price(reward.cost, reward.currency))
             }),
         }
     });
@@ -421,13 +502,19 @@ fn RewardDetail(
                 input,
             }) {
                 state.redemption_sent(channel, reward.id);
-                ui.text.set(String::new());
             }
         })
     };
-    let on_key = Rc::clone(&redeem);
     let images = state.emotes.paths;
     let emote_state = StoredValue::new_local(state);
+    let emote_view = StoredValue::new_local(view);
+    // These go on in the message box.
+    let picked_here = Signal::derive_local(move || {
+        !matches!(
+            kind.get(),
+            Some(AutomaticReward::GiantEmote | AutomaticReward::MessageEffect)
+        )
+    });
 
     view! {
         column(class = "reward-detail") {
@@ -444,16 +531,11 @@ fn RewardDetail(
                     }
                 }
             }
-            if move || reward.get().is_some_and(|reward| reward.needs_text) {
-                Input(
-                    value = ui.text,
-                    placeholder = "Your message",
-                    class = "chat-input",
-                    on:key_down = {
-                        let redeem = Rc::clone(&on_key);
-                        move |ev| on_enter(ev, || redeem())
-                    }
-                )
+            if move || kind.get() == Some(AutomaticReward::GiantEmote) {
+                GiantEmotes(state = emote_state.get_value(), view = emote_view.get_value(), room = room, blocked = blocked)
+            }
+            if move || kind.get() == Some(AutomaticReward::MessageEffect) {
+                MessageEffects(state = emote_state.get_value(), view = emote_view.get_value(), room = room, blocked = blocked)
             }
             if move || picks_emote.get() && emotes.get().is_empty() {
                 text(class = "rewards-empty") {"This channel has no emote left to unlock."}
@@ -493,12 +575,21 @@ fn RewardDetail(
                     _ => "Redeemed.".to_owned(),
                 }}}
             }
-            control(
-                class = "chat-send reward-redeem",
-                class:disabled = move || !ready.get(),
-                tabindex = Focus::Sequential,
-                on:click = move |_| redeem()
-            ) {{move || action.get()}}
+            if move || picked_here.get() {
+                control(
+                    class = "chat-send reward-redeem",
+                    class:disabled = move || !ready.get(),
+                    tabindex = Focus::Sequential,
+                    on:click = {
+                        let redeem = Rc::clone(&redeem);
+                        move |_| redeem()
+                    }
+                ) {{move || action.get()}}
+            } else {
+            if move || blocked.get().is_some() {
+                text(class = "reward-why") {{move || blocked.get().unwrap_or_default()}}
+            }
+            }
         }
     }
 }
@@ -545,8 +636,157 @@ fn RewardEmote(
     }
 }
 
+/// The account's emotes, to choose the one that goes out large.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn GiantEmotes(
+    state: UiState,
+    view: ViewState,
+    room: ActiveRoom,
+    blocked: Signal<Option<String>, LocalStorage>,
+) -> impl IntoView {
+    let active = room.active;
+    let own = state.own_emotes;
+    let images = state.emotes.paths;
+    let pictures = state.emote_pictures;
+    let ui = view.wall.rewards;
+    let tray = view.wall.tray;
+    let search = RwSignal::new_local(String::new());
+    if let Some(channel) = active.get_untracked() {
+        view.intents.send(Request::GetOwnEmotes { channel });
+    }
+    let shown = Signal::derive_local(move || {
+        let channel = active.get()?;
+        own.with(|own| {
+            let sets = own.get(&channel)?.as_ref().ok()?;
+            Some(found_emotes(sets, channel, &search.get()))
+        })
+    });
+    let note = Signal::derive_local(move || {
+        let failure = own.with(|own| own.get(&active.get()?)?.as_ref().err().cloned());
+        failure.or_else(|| {
+            let empty = match shown.get().map(|emotes| emotes.is_empty()) {
+                None => "Loading your emotes…",
+                Some(true) => "No emote by that name.",
+                Some(false) => return None,
+            };
+            Some(empty.to_owned())
+        })
+    });
+    let ask = RenderEffect::new({
+        let state = state.clone();
+        move |_previous: Option<()>| {
+            if let Some(emotes) = shown.get() {
+                state.want_emote_pictures(emotes.into_iter().map(|emote| emote.id));
+            }
+        }
+    });
+    let _ask = StoredValue::new_local(ask);
+    let state = StoredValue::new_local(state);
+    let choose = UnsyncCallback::new(move |emote: OwnEmoteView| {
+        let Some(channel) = active.get_untracked() else {
+            return;
+        };
+        if blocked.get_untracked().is_some() {
+            return;
+        }
+        let picked = Tray::GiantEmote {
+            id: emote.id,
+            name: emote.name,
+        };
+        state.with_value(|state| tray.open(state, channel, picked));
+        ui.close();
+    });
+    view! {
+        Input(value = search, placeholder = "Search your emotes", class = "chat-input")
+        if move || note.get().is_some() {
+            text(class = "rewards-empty") {{move || note.get().unwrap_or_default()}}
+        }
+        ScrollArea(class = "reward-emotes") {
+            row(class = "reward-emote-grid") {
+                for emote in move || shown.get().unwrap_or_default(), key = |emote: &OwnEmoteView| emote.id.clone() {
+                    OwnEmote(emote = emote, images = images, pictures = pictures, choose = choose)
+                }
+            }
+        }
+    }
+}
+
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn OwnEmote(
+    emote: OwnEmoteView,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    pictures: RwSignal<Rc<HashMap<String, u128>>, LocalStorage>,
+    choose: UnsyncCallback<OwnEmoteView>,
+) -> impl IntoView {
+    let id = emote.id.clone();
+    let name = emote.name.clone();
+    let path = Signal::derive_local(move || {
+        let image = pictures.with(|pictures| pictures.get(&id).copied())?;
+        images.with(|map| map.get(&image).cloned())
+    });
+    view! {
+        control(
+            class = "reward-emote",
+            tabindex = Focus::Sequential,
+            a11y:label = name.clone(),
+            on:click = move |_| choose.run(emote.clone())
+        ) {
+            if move || path.get().is_some() {
+                image(src = move || path.get())
+            } else {
+                text(class = "reward-emote-name") {{name.clone()}}
+            }
+        }
+    }
+}
+
+/// The looks a message can be sent with.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn MessageEffects(
+    state: UiState,
+    view: ViewState,
+    room: ActiveRoom,
+    blocked: Signal<Option<String>, LocalStorage>,
+) -> impl IntoView {
+    let active = room.active;
+    let ui = view.wall.rewards;
+    let tray = view.wall.tray;
+    let state = StoredValue::new_local(state);
+    let choose = UnsyncCallback::new(move |effect: MessageEffect| {
+        if let Some(channel) = active.get_untracked()
+            && blocked.get_untracked().is_none()
+        {
+            state.with_value(|state| tray.open(state, channel, Tray::Effect(effect)));
+            ui.close();
+        }
+    });
+    view! {
+        column(class = "effect-choices") {
+            for effect in move || [
+                MessageEffect::EmoteParty,
+                MessageEffect::RainbowEclipse,
+                MessageEffect::CosmicAbyss,
+            ], key = |effect: &MessageEffect| *effect {
+                control(
+                    class = format!("effect-choice {}", effect_class(effect)),
+                    tabindex = Focus::Sequential,
+                    a11y:label = effect_name(effect),
+                    on:click = move |_| choose.run(effect)
+                ) {
+                    text(class = "effect-text") {{effect_name(effect)}}
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use siphon_shared::riffle::EmoteOwner;
+
     use super::*;
 
     fn reward(id: RewardId, state: RewardState) -> RewardView {
@@ -555,6 +795,7 @@ mod tests {
             title: "Hydrate".to_owned(),
             prompt: None,
             cost: 500,
+            currency: Currency::Points,
             color: 0,
             image: None,
             needs_text: false,
@@ -565,7 +806,13 @@ mod tests {
     #[test]
     fn a_reward_says_why_it_cannot_be_redeemed() {
         let custom = |state| reward(RewardId::Custom(1), state);
-        let why = |reward: &RewardView, balance| blocked(reward, balance, false, 10_000);
+        let why = |reward: &RewardView, points| {
+            let purse = Purse {
+                points,
+                bits: Some(3),
+            };
+            blocked(reward, purse, false, 10_000)
+        };
         assert_eq!(why(&custom(RewardState::Available), Some(500)), None);
         assert_eq!(
             why(&custom(RewardState::Available), Some(499)).as_deref(),
@@ -577,6 +824,9 @@ mod tests {
             why(&custom(RewardState::Paused), Some(500)).as_deref(),
             Some("Paused")
         );
+        let mut bits = custom(RewardState::Available);
+        bits.currency = Currency::Bits;
+        assert_eq!(why(&bits, Some(500)).as_deref(), Some("497 Bits short"));
         let cooldown = |until_ms| custom(RewardState::Cooldown { until_ms });
         assert!(why(&cooldown(20_000), Some(500)).is_some());
         assert_eq!(why(&cooldown(10_000), Some(500)), None);
@@ -588,20 +838,14 @@ mod tests {
             RewardId::Automatic(AutomaticReward::SubModeMessage),
             RewardState::Available,
         );
-        assert!(blocked(&reward, Some(500), false, 0).is_some());
-        assert_eq!(blocked(&reward, Some(500), true, 0), None);
+        assert!(blocked(&reward, Purse::default(), false, 0).is_some());
+        assert_eq!(blocked(&reward, Purse::default(), true, 0), None);
     }
 
     #[test]
     fn redeeming_waits_for_what_the_reward_needs() {
-        let mut custom = reward(RewardId::Custom(1), RewardState::Available);
-        assert_eq!(reward_input(&custom, "ignored", None, None), Ok(None));
-        custom.needs_text = true;
-        assert!(reward_input(&custom, "  ", None, None).is_err());
-        assert_eq!(
-            reward_input(&custom, " hi ", None, None),
-            Ok(Some("hi".to_owned()))
-        );
+        let custom = reward(RewardId::Custom(1), RewardState::Available);
+        assert_eq!(reward_input(&custom, None, None), Ok(None));
 
         let emote = RewardEmoteView {
             id: "e1".to_owned(),
@@ -614,19 +858,47 @@ mod tests {
             RewardId::Automatic(AutomaticReward::ChooseEmote),
             RewardState::Available,
         );
-        assert!(reward_input(&choose, "", None, None).is_err());
+        assert!(reward_input(&choose, None, None).is_err());
         assert_eq!(
-            reward_input(&choose, "", Some(&emote), None),
-            Ok(Some("e1".to_owned()))
+            reward_input(&choose, Some(&emote), None),
+            Ok(Some(RewardInput::Emote("e1".to_owned())))
         );
         let modify = reward(
             RewardId::Automatic(AutomaticReward::ModifyEmote),
             RewardState::Available,
         );
-        assert!(reward_input(&modify, "", Some(&emote), None).is_err());
+        assert!(reward_input(&modify, Some(&emote), None).is_err());
         assert_eq!(
-            reward_input(&modify, "", Some(&emote), Some(EmoteModifier::Flipped)),
-            Ok(Some("e1_HF".to_owned()))
+            reward_input(&modify, Some(&emote), Some(EmoteModifier::Flipped)),
+            Ok(Some(RewardInput::Emote("e1_HF".to_owned())))
         );
+    }
+    #[test]
+    fn the_channels_own_emotes_come_first_and_each_once() {
+        let set = |channel: Option<u64>, emotes: &[(&str, &str)]| EmoteSetView {
+            owner: channel.map(|channel| EmoteOwner {
+                channel,
+                display_name: channel.to_string(),
+            }),
+            emotes: emotes
+                .iter()
+                .map(|(id, name)| OwnEmoteView {
+                    id: (*id).to_owned(),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+        };
+        let sets = [
+            set(None, &[("25", "Kappa"), ("1", "forsenE")]),
+            set(Some(7), &[("9", "xqcL"), ("9", "xqcL")]),
+        ];
+        let names = |search| {
+            found_emotes(&sets, 7, search)
+                .into_iter()
+                .map(|emote| emote.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(""), ["xqcL", "Kappa", "forsenE"]);
+        assert_eq!(names(" KAP "), ["Kappa"]);
     }
 }

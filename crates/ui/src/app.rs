@@ -85,9 +85,11 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod cheer;
 mod composer;
 mod drops;
 mod hover;
+mod identity;
 mod player_menu;
 mod preset_menu;
 mod priorities;
@@ -96,6 +98,7 @@ mod rewards;
 mod settings_page;
 mod sync;
 mod tabs;
+mod tray;
 mod watch;
 
 use self::composer::ChatComposerProps;
@@ -108,6 +111,7 @@ use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::rewards::RewardsPanelProps;
 use self::rewards::RewardsUi;
+use self::rewards::effect_class;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::sync::SYNC_COLORS;
@@ -115,6 +119,7 @@ use self::sync::SyncGroup;
 use self::tabs::Tab;
 use self::tabs::TabBarProps;
 use self::tabs::TabPill;
+use self::tray::TrayUi;
 use self::watch::Playback;
 use self::watch::WatchViewProps;
 
@@ -1186,6 +1191,8 @@ struct Wall {
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
+    /// What the composer sends instead of a plain message.
+    tray: TrayUi,
     /// The rewards panel.
     rewards: RewardsUi,
     /// Whether the chat dock is put away outside full screen.
@@ -1219,6 +1226,7 @@ struct Wall {
 
 impl Wall {
     fn new() -> Self {
+        let chat_draft = RwSignal::new_local(String::new());
         Self {
             anchor: RwSignal::new_local(None),
             selected: RwSignal::new_local(Vec::new()),
@@ -1229,7 +1237,8 @@ impl Wall {
             pan: RwSignal::new_local(HashMap::new()),
             active_chat: RwSignal::new_local(None),
             chat_open: RwSignal::new_local(false),
-            chat_draft: RwSignal::new_local(String::new()),
+            chat_draft,
+            tray: TrayUi::new(chat_draft),
             reply_draft: RwSignal::new_local(None),
             rewards: RewardsUi::new(),
             sent_chat: Rc::new(RefCell::new(None)),
@@ -3436,6 +3445,12 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     };
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    // A party's emotes arrive after the message.
+    if let ChatKind::Effect { falling, .. } = &msg.kind {
+        for image in falling {
+            mix(&image.to_le_bytes());
+        }
+    }
     for badge in &msg.sender.badges {
         mix(&badge.image.unwrap_or(0).to_le_bytes());
         mix(badge.title.as_deref().unwrap_or_default().as_bytes());
@@ -3459,6 +3474,10 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
                 mix(&picture.image.to_le_bytes());
                 mix(picture.code.as_bytes());
                 mix(&[u8::from(*zero_width)]);
+            }
+            ChatSegment::GiantEmote(picture) => {
+                mix(b"g");
+                mix(&picture.image.to_le_bytes());
             }
             ChatSegment::Modifier {
                 code,
@@ -3686,6 +3705,7 @@ fn ChatDockBody(
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
                 wall.rewards.close();
+                wall.tray.leave();
             }
         }
     });
@@ -4534,6 +4554,33 @@ fn ChatThreadPanel(
     }
 }
 
+/// One emote falling over an Emote Party message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FallingEmote {
+    index: u32,
+    image: u128,
+    /// Where it falls, in percent of the width.
+    left: u32,
+    delay_ms: u32,
+}
+
+/// How many emotes fall over an Emote Party message.
+const PARTY_EMOTES: u32 = 12;
+
+/// The emotes of a party message spread over its width, in no visible order.
+fn falling_emotes(images: &[u128]) -> Vec<FallingEmote> {
+    (0..PARTY_EMOTES)
+        .zip(images.iter().cycle())
+        .map(|(index, image)| FallingEmote {
+            index,
+            image: *image,
+            left: index * 100 / PARTY_EMOTES,
+            // 7 shares no factor with 12, so neighbours start far apart.
+            delay_ms: (index * 7 % PARTY_EMOTES) * 250,
+        })
+        .collect()
+}
+
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn ChatMessageRow(
@@ -4573,6 +4620,12 @@ fn ChatMessageRow(
         _ => None,
     };
     let is_redemption = redeemed.is_some();
+    let (effect, falling) = match &msg.kind {
+        ChatKind::Effect { effect, falling } => (effect_class(*effect), falling.clone()),
+        _ => ("", Vec::new()),
+    };
+    let falls = !falling.is_empty();
+    let falling = StoredValue::new_local(falling_emotes(&falling));
     let sender_name = msg.sender.display_name.clone();
     let sender_color = Some(sender_css_color(msg.sender.color, &msg.sender.login));
     let badges = msg.sender.badges.clone();
@@ -4673,6 +4726,18 @@ fn ChatMessageRow(
                     text(class = "chat-notice-text") {{headline.clone().unwrap_or_default()}}
                 }
             }
+            box(class = format!("chat-effect {effect}")) {
+            if move || falls {
+                box(class = "effect-fall") {
+                    for emote in move || falling.get_value(), key = |emote: &FallingEmote| emote.index {
+                        image(
+                            style:left = move || Some(format!("{}%", emote.left)),
+                            style:animation-delay = move || Some(format!("{}ms", emote.delay_ms)),
+                            src = move || images.with(|map| map.get(&emote.image).cloned())
+                        )
+                    }
+                }
+            }
             row(class = "chat-msg-line", class:hidden = move || !has_message) {
                 if move || show_ts.get() {
                     text(class = "chat-time") {{crate::format::clock(sent)}}
@@ -4702,6 +4767,7 @@ fn ChatMessageRow(
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
+            }
             }
             if move || has_text {
                 row(class = "chat-msg-actions") {
@@ -5031,6 +5097,15 @@ fn ChatPieceView(
                     }
                 }
             }
+            Piece::Plain(ChatSegment::GiantEmote(picture)) => {
+                let image = picture.image;
+                let source = move || images.with(|map| map.get(&image).cloned());
+                view! {
+                    box(class = "giant-emote", a11y:label = picture.code) {
+                        image(src = source)
+                    }
+                }
+            }
             Piece::Plain(segment) => view! {
                 box(class = "chat-seg") {
                     text(class = plain_class(&segment)) {{plain_text(&segment)}}
@@ -5107,7 +5182,9 @@ fn plain_text(segment: &ChatSegment) -> String {
         ChatSegment::Text(text) => text.clone(),
         ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
         ChatSegment::Link { address } => address.clone(),
-        ChatSegment::Emote { picture, .. } => picture.code.clone(),
+        ChatSegment::Emote { picture, .. } | ChatSegment::GiantEmote(picture) => {
+            picture.code.clone()
+        }
         ChatSegment::Modifier { code, .. } => code.clone(),
         ChatSegment::Cheer { bits, .. } => bits.to_string(),
     }
