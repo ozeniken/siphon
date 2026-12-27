@@ -314,18 +314,27 @@ fn automatic_reward(kind: &str) -> Option<(AutomaticReward, &'static str)> {
 }
 
 fn reward_state(raw: &Value, subscribed: bool, redeemed: u64, now_ms: i64) -> RewardState {
-    let per_viewer = &raw["maxPerUserPerStreamSetting"];
+    let enabled = |setting: &str| raw[setting]["isEnabled"].as_bool() == Some(true);
+    let limit = |setting: &str, field: &str| {
+        enabled(setting)
+            .then(|| num_field(&raw[setting], &[field]))
+            .flatten()
+    };
+    let sold = num_field(raw, &["redemptionsRedeemedCurrentStream"]).unwrap_or_default();
+    // Twitch's page ignores the time while the cooldown setting is off.
     let cooldown = str_field(raw, &["cooldownExpiresAt"])
         .and_then(crate::time::parse_iso_ms)
-        .filter(|until_ms| *until_ms > now_ms);
+        .filter(|until_ms| enabled("globalCooldownSetting") && *until_ms > now_ms);
     if raw["isSubOnly"].as_bool() == Some(true) && !subscribed {
         RewardState::SubscribersOnly
     } else if raw["isPaused"].as_bool() == Some(true) {
         RewardState::Paused
-    } else if per_viewer["isEnabled"].as_bool() == Some(true)
-        && num_field(per_viewer, &["maxPerUserPerStream"]).is_some_and(|limit| redeemed >= limit)
+    } else if limit("maxPerUserPerStreamSetting", "maxPerUserPerStream")
+        .is_some_and(|limit| redeemed >= limit)
     {
         RewardState::LimitReached
+    } else if limit("maxPerStreamSetting", "maxPerStream").is_some_and(|limit| sold >= limit) {
+        RewardState::SoldOut
     } else if let Some(until_ms) = cooldown {
         RewardState::Cooldown { until_ms }
     } else if raw["isInStock"].as_bool() == Some(false) {
@@ -950,12 +959,33 @@ mod tests {
 
     #[test]
     fn a_cooldown_counts_only_while_it_lasts() {
-        let raw = value(r#"{"cooldownExpiresAt": "1970-01-01T00:00:05Z", "isInStock": false}"#);
+        let raw = value(
+            r#"{"cooldownExpiresAt": "1970-01-01T00:00:05Z", "isInStock": false,
+                "globalCooldownSetting": {"isEnabled": true}}"#,
+        );
         assert_eq!(
             reward_state(&raw, false, 0, 4_000),
             RewardState::Cooldown { until_ms: 5_000 }
         );
         assert_eq!(reward_state(&raw, false, 0, 6_000), RewardState::SoldOut);
+
+        let off = value(
+            r#"{"cooldownExpiresAt": "1970-01-01T00:00:05Z", "isInStock": true,
+                "globalCooldownSetting": {"isEnabled": false}}"#,
+        );
+        assert_eq!(reward_state(&off, false, 0, 4_000), RewardState::Available);
+    }
+
+    #[test]
+    fn a_reward_sells_out_at_its_limit_for_the_stream() {
+        let at = |sold: u64| {
+            value(&format!(
+                r#"{{"isInStock": true, "redemptionsRedeemedCurrentStream": {sold},
+                    "maxPerStreamSetting": {{"isEnabled": true, "maxPerStream": 3}}}}"#
+            ))
+        };
+        assert_eq!(reward_state(&at(2), false, 0, 0), RewardState::Available);
+        assert_eq!(reward_state(&at(3), false, 0, 0), RewardState::SoldOut);
     }
 
     #[test]

@@ -856,6 +856,7 @@ function mockRewards(channelId: string) {
       custom(4, "Emote-only chat", 80, { isPaused: true }),
       custom(5, "Sub choice", 90, { isSubOnly: true }),
       custom(6, "Jumpscare", 95, {
+        globalCooldownSetting: { isEnabled: true, globalCooldownSeconds: 300 },
         cooldownExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
       }),
     ],
