@@ -677,12 +677,17 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   reply), Pin/Unpin (when allowed). Thread view is an overlay panel in the
   dock listing root + replies (ring-filtered by thread root id), live
   appending while open, composer replies into the thread.
-- **Pin card**: fixed block under the points bar: "Pinned by X", sender +
-  text (segments, clamped), expiry countdown, hide button (client-local,
+- **Bar above the chat** (`highlights.rs`, `ChatHighlights`): the pin,
+  prediction, poll, raid, hype train and shared chat share one bar and show one
+  at a time. A chevron on each side goes through them, and a third hides all
+  but the bar's one line. What has just started comes to the front, except
+  while a bet is being typed.
+- **Pin card**: "Pinned by X", sender +
+  text (segments, clamped), expiry countdown, dismiss button (client-local,
   keyed by pin message id; a new pin un-hides), and for moderators the
   Unpin / Unpin-after menu. The pinned message also stays in the scrollback
   where it was sent.
-- **Prediction/poll card**: block under the pin card: title, countdown to
+- **Prediction/poll card**: title, countdown to
   lock, outcome rows (name, % bar from points, users/points counts, your
   pick marked), top predictors after lock, winner highlight + points won
   when resolved. Resolved/cancelled cards stay until dismissed or the next

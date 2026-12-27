@@ -2493,37 +2493,81 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     background-color: var(--raised);
 }
-.chat-pin-card,
-.chat-card {
+.chat-highlights {
     margin: 8px 12px 0;
-    padding: 8px 10px;
     background-color: var(--raised);
     border: 1px solid var(--line);
     border-radius: 6px;
     display: flex;
     flex-direction: column;
-    gap: 3px;
     flex: none;
 }
+.highlight-bar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 32px;
+    padding: 0 4px;
+}
+.highlight-title {
+    flex: 1;
+    min-width: 0;
+    padding-left: 4px;
+    font-size: 12.5px;
+    font-variation-settings: "wght" 800, "wdth" 92;
+    font-weight: 800;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.highlight-status {
+    flex: none;
+    font-size: 11px;
+    color: var(--ink-3);
+    white-space: nowrap;
+}
+.highlight-btn {
+    width: 22px;
+    height: 24px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 5px;
+    color: var(--ink-2);
+}
+.highlight-btn:hover {
+    color: var(--ink);
+    background-color: var(--dark-3);
+}
+.chat-highlights.hidden,
+.highlight-btn.hidden {
+    display: none;
+}
+.highlight-btn .icon {
+    width: 14px;
+    height: 14px;
+}
+.highlight-body {
+    padding: 2px 10px 9px;
+}
+.highlight-note {
+    font-size: 12px;
+    color: var(--ink-2);
+}
+.chat-pin-card,
+.chat-poll,
+.chat-prediction {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
 .pin-head,
-.card-head,
 .outcome-head,
 .thread-head {
     display: flex;
     align-items: center;
     gap: 6px;
-}
-.pin-label {
-    font-size: 10px;
-    font-variation-settings: "wght" 800, "wdth" 92;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    text-transform: uppercase;
-    color: var(--ink-3);
-}
-.pin-by {
-    font-size: 11px;
-    color: var(--ink-2);
 }
 .card-btn {
     font-size: 11px;
@@ -2549,21 +2593,10 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
-.pin-expiry {
-    font-size: 10.5px;
-    color: var(--ink-3);
-}
-.chat-card {
-    gap: 5px;
-}
 .card-title {
     font-size: 12.5px;
     font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
-}
-.card-status {
-    font-size: 11px;
-    color: var(--ink-3);
 }
 .chat-outcome {
     display: flex;

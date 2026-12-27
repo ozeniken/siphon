@@ -26,7 +26,6 @@ use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::PlaybackPosition;
-use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
@@ -80,6 +79,10 @@ use crate::format::format_bytes;
 use crate::format::format_count;
 use crate::format::format_duration_ms;
 use crate::format::format_uptime;
+use crate::highlights::Card;
+use crate::highlights::countdown;
+use crate::highlights::current;
+use crate::highlights::neighbour;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
 use crate::riffle::UiEvent;
@@ -1051,6 +1054,8 @@ struct Wall {
     open_thread: RwSignal<Option<String>, LocalStorage>,
     /// Pin message id hidden for yourself (client-local; a new pin shows).
     hidden_pin: RwSignal<Option<String>, LocalStorage>,
+    /// The bar above the chat shows only its one line.
+    highlights_hidden: RwSignal<bool, LocalStorage>,
     /// Unread counts per non-active chat channel.
     unread: RwSignal<Rc<HashMap<u64, u32>>, LocalStorage>,
     /// The newest message seen per channel (id and time), for the unread effect.
@@ -1094,6 +1099,7 @@ impl Wall {
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
+            highlights_hidden: RwSignal::new_local(false),
             unread: RwSignal::new_local(Rc::new(HashMap::new())),
             seen_messages: Rc::new(RefCell::new(HashMap::new())),
             bet_outcome: RwSignal::new_local(None),
@@ -5262,21 +5268,8 @@ fn ChatDockBody(
         }
     });
     let reply_draft_sig = wall.reply_draft;
-    let poll_sig = Signal::derive_local(move || room.with(|room| room.poll.clone()).flatten());
-    let poll_choice_ids = Signal::derive_local({
-        move || {
-            poll_sig.get().map_or_else(Vec::new, |poll| {
-                poll.choices
-                    .iter()
-                    .map(|choice| choice.id.clone())
-                    .collect()
-            })
-        }
-    });
-    let pin_state = state.clone();
-    let pin_view = view.clone();
-    let pred_state = state.clone();
-    let pred_view = view.clone();
+    let card_state = state.clone();
+    let card_view = view.clone();
     let thread_state = state.clone();
     let thread_view = view.clone();
     let list_state = state.clone();
@@ -5284,21 +5277,7 @@ fn ChatDockBody(
 
     view! {
         column(class = "chat-body") {
-            ChatPinCard(state = pin_state, view = pin_view, room = room, account_id = account_id)
-            ChatPredictionCard(state = pred_state, view = pred_view, room = room, now = now)
-            ChatEventCards(room = room, now = now)
-            if move || poll_sig.get().is_some() {
-                column(class = "chat-card chat-poll") {
-                    row(class = "card-head") {
-                        text(class = "card-title") {{move || poll_sig.get().map_or_else(String::new, |poll| poll.title)}}
-                        spacer()
-                        text(class = "card-status") {{move || poll_sig.get().map_or_else(String::new, |poll| poll.status)}}
-                    }
-                    for choice_id in move || poll_choice_ids.get(), key = |id: &String| id.clone() {
-                        ChatPollRow(poll = poll_sig, choice_id = choice_id.clone())
-                    }
-                }
-            }
+            ChatHighlights(state = card_state, view = card_view, room = room, account_id = account_id, now = now)
             if move || wall.open_thread.get().is_some() {
                 ChatThreadPanel(
                     state = thread_state.clone(),
@@ -5442,12 +5421,13 @@ fn ChatPinCardBody(
     let images = state.emotes.paths;
     view! {
         column(class = "chat-pin-card") {
-            row(class = "pin-head") {
-                text(class = "pin-label") {"Pinned"}
-                text(class = "pin-by") {{move || pinned.get().map_or_else(String::new, |pinned| {
-                    format!("by {}", pinned.pinned_by_display_name)
+            row(class = "pin-body") {
+                text(class = "pin-sender") {{move || pinned.get().map_or_else(String::new, |pinned| {
+                    pinned.message.sender.display_name.clone()
                 })}}
-                spacer()
+                ChatSegments(segments = segments, images = images)
+            }
+            row(class = "pin-head") {
                 if move || can_pin.get() {
                     control(
                         class = "card-btn",
@@ -5482,20 +5462,9 @@ fn ChatPinCardBody(
                 control(
                     class = "card-btn",
                     tabindex = Focus::Sequential,
-                    a11y:label = "Hide pinned message",
+                    a11y:label = "Dismiss pinned message",
                     on:click = move |_| hidden_pin.set(pinned.get_untracked().map(|pinned| pinned.message.id))
-                ) {"Hide"}
-            }
-            row(class = "pin-body") {
-                text(class = "pin-sender") {{move || pinned.get().map_or_else(String::new, |pinned| {
-                    pinned.message.sender.display_name.clone()
-                })}}
-                ChatSegments(segments = segments, images = images)
-            }
-            if move || pinned.get().is_some_and(|pinned| pinned.ends_at_ms.is_some()) {
-                text(class = "pin-expiry") {{move || pinned.get().and_then(|pinned| pinned.ends_at_ms).map_or_else(String::new, |ends| {
-                    format!("until {}", crate::format::clock(ends))
-                })}}
+                ) {"Dismiss"}
             }
         }
     }
@@ -5503,12 +5472,7 @@ fn ChatPinCardBody(
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatPredictionCard(
-    state: UiState,
-    view: ViewState,
-    room: ActiveRoom,
-    now: RwSignal<i64, LocalStorage>,
-) -> impl IntoView {
+fn ChatPredictionCard(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
     let prediction =
         Signal::derive_local(move || room.with(|room| room.prediction.clone()).flatten());
     let signed_in = Signal::derive_local({
@@ -5524,7 +5488,6 @@ fn ChatPredictionCard(
                 state = body_state.clone(),
                 view = body_view.clone(),
                 room = room,
-                now = now,
                 signed_in = signed_in
             )
         }
@@ -5537,7 +5500,6 @@ fn ChatPredictionCardBody(
     state: UiState,
     view: ViewState,
     room: ActiveRoom,
-    now: RwSignal<i64, LocalStorage>,
     signed_in: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
@@ -5560,29 +5522,7 @@ fn ChatPredictionCardBody(
     let bet_view = view.clone();
 
     view! {
-        column(class = "chat-card chat-prediction") {
-            row(class = "card-head") {
-                text(class = "card-title") {{move || prediction.get().map_or_else(String::new, |prediction| prediction.title)}}
-                spacer()
-                text(class = "card-status") {{move || prediction.get().map_or_else(String::new, |prediction| {
-                    use siphon_shared::riffle::PredictionStatus;
-                    match prediction.status {
-                        PredictionStatus::Active => prediction.locks_at_ms.map_or_else(|| "Live".to_owned(), |locks| {
-                            let remaining = locks - now.get();
-                            if remaining > 0 {
-                                format!("locks in {}", format_duration_ms(u64::try_from(remaining).unwrap_or(0)))
-                            } else {
-                                "locking…".to_owned()
-                            }
-                        }),
-                        PredictionStatus::Locked => "Locked".to_owned(),
-                        PredictionStatus::ResolvePending => "Resolving…".to_owned(),
-                        PredictionStatus::Resolved => "Resolved".to_owned(),
-                        PredictionStatus::CancelPending => "Cancelling…".to_owned(),
-                        PredictionStatus::Canceled => "Cancelled".to_owned(),
-                    }
-                })}}
-            }
+        column(class = "chat-prediction") {
             if move || !signed_in.get()
                 && prediction.get().is_some_and(|prediction| {
                     prediction.status == siphon_shared::riffle::PredictionStatus::Active
@@ -5799,104 +5739,157 @@ fn ChatOutcomeRow(
     }
 }
 
-/// How long a raid that has left stays up.
-const RAID_SHOWN_MS: i64 = 60_000;
+/// The bar above the chat: one card at a time of what the room has, a chevron
+/// on each side to go through them, and the card's own content underneath
+/// unless that is hidden.
+#[component]
+fn ChatHighlights(
+    state: UiState,
+    view: ViewState,
+    room: ActiveRoom,
+    account_id: Signal<Option<u64>, LocalStorage>,
+    now: RwSignal<i64, LocalStorage>,
+) -> impl IntoView {
+    let wall = view.wall.clone();
+    let hidden = wall.highlights_hidden;
+    let hidden_pin = wall.hidden_pin;
+    let bet_outcome = wall.bet_outcome;
+    let chosen = RwSignal::new_local(None::<Card>);
+    let cards = Signal::derive_local(move || {
+        room.with(|room| hidden_pin.with(|pin| Card::of_room(room, pin.as_deref(), || now.get())))
+            .unwrap_or_default()
+    });
+    let card = Signal::derive_local(move || cards.with(|cards| current(cards, chosen.get())));
+    let open = Signal::derive_local(move || card.get().filter(|_| !hidden.get()));
+    // What has just started comes to the front, but not over a bet being
+    // placed.
+    let arrivals = RenderEffect::new(move |previous: Option<(Option<u64>, Vec<Card>)>| {
+        let channel = room.active.get();
+        let cards = cards.get();
+        match previous {
+            Some((before, had)) if before == channel => {
+                if bet_outcome.with_untracked(Option::is_none)
+                    && let Some(new) = cards.iter().find(|card| !had.contains(card))
+                {
+                    chosen.set(Some(*new));
+                }
+            }
+            _ => chosen.set(None),
+        }
+        (channel, cards)
+    });
+    let _arrivals = StoredValue::new_local(arrivals);
+    let go = move |forward: bool| {
+        let next = cards.with_untracked(|cards| {
+            neighbour(cards, current(cards, chosen.get_untracked())?, forward)
+        });
+        chosen.set(next);
+    };
 
-/// Whether a raid is about to leave or has just left. A streamer who closes the
-/// page leaves a raid that neither goes nor is called off.
-const fn raid_is_shown(raid: &RaidView, now_ms: i64) -> bool {
-    now_ms - raid.goes_at_ms < RAID_SHOWN_MS
-}
-
-/// The time from `now_ms` to `at_ms`, rounded up so that it reaches zero when
-/// the time does.
-fn countdown(at_ms: i64, now_ms: i64) -> String {
-    let left = u64::try_from(at_ms - now_ms).unwrap_or(0);
-    format_duration_ms(left.div_ceil(1000) * 1000)
-}
-
-/// "A", "A and B", "A, B and C".
-fn name_list(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [only] => only.clone(),
-        [first @ .., last] => format!("{} and {last}", first.join(", ")),
+    view! {
+        column(class = "chat-highlights", class:hidden = move || card.get().is_none()) {
+            row(class = "highlight-bar") {
+                control(
+                    class = "highlight-btn",
+                    class:hidden = move || cards.with(|cards| cards.len() < 2),
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Previous card",
+                    on:click = move |_| go(false)
+                ) {
+                    vector(class = "icon", prop:svg = ICON_CHEVRON_LEFT)
+                }
+                text(class = "highlight-title") {{move || card.get().and_then(|card| {
+                    room.with(|room| card.title(room))
+                }).unwrap_or_default()}}
+                text(class = "highlight-status") {{move || card.get().and_then(|card| {
+                    room.with(|room| card.status(room, || now.get()))
+                }).unwrap_or_default()}}
+                control(
+                    class = "highlight-btn",
+                    class:hidden = move || cards.with(|cards| cards.len() < 2),
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Next card",
+                    on:click = move |_| go(true)
+                ) {
+                    vector(class = "icon", prop:svg = ICON_CHEVRON_RIGHT)
+                }
+                control(
+                    class = "highlight-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || if hidden.get() { "Show the card" } else { "Hide the card" },
+                    on:click = move |_| hidden.update(|hidden| *hidden = !*hidden)
+                ) {
+                    if move || hidden.get() {
+                        vector(class = "icon", prop:svg = ICON_CHEVRON_DOWN)
+                    } else {
+                        vector(class = "icon", prop:svg = ICON_CHEVRON_UP)
+                    }
+                }
+            }
+            if move || open.get().is_some() {
+                ChatCardBody(state = state.clone(), view = view.clone(), room = room, account_id = account_id, open = open)
+            }
+        }
     }
 }
 
-/// The room's raid, hype train and shared chat, each while there is one.
+/// What the card in the bar shows under its title.
 #[component]
-fn ChatEventCards(room: ActiveRoom, now: RwSignal<i64, LocalStorage>) -> impl IntoView {
-    let shared = Signal::derive_local(move || {
-        room.with(|room| room.shared_with.clone())
-            .unwrap_or_default()
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn ChatCardBody(
+    state: UiState,
+    view: ViewState,
+    room: ActiveRoom,
+    account_id: Signal<Option<u64>, LocalStorage>,
+    open: Signal<Option<Card>, LocalStorage>,
+) -> impl IntoView {
+    let pin_state = state.clone();
+    let pin_view = view.clone();
+    let poll = Signal::derive_local(move || room.with(|room| room.poll.clone()).flatten());
+    let choice_ids = Signal::derive_local(move || {
+        poll.get().map_or_else(Vec::new, |poll| {
+            poll.choices
+                .iter()
+                .map(|choice| choice.id.clone())
+                .collect()
+        })
     });
-    let raid = Signal::derive_local(move || {
-        room.with(|room| room.raid.clone())
-            .flatten()
-            .filter(|raid| raid_is_shown(raid, now.get()))
-    });
-    let train = Signal::derive_local(move || {
-        room.with(|room| room.train.clone())
-            .flatten()
-            .filter(|train| train.expires_at_ms > now.get())
+    let note = Signal::derive_local(move || {
+        let card = open.get()?;
+        room.with(|room| card.note(room)).flatten()
     });
 
     view! {
-           if move || !shared.get().is_empty() {
-               row(class = "chat-card") {
-                   text(class = "card-status") {{move || format!("Shared chat with {}", name_list(&shared.get()))}}
-               }
-           }
-           if move || raid.get().is_some() {
-               row(class = "chat-card") {
-                   row(class = "card-head") {
-                       text(class = "card-title") {{move || raid.get().map_or_else(String::new, |raid| {
-                           let verb = if raid.gone { "Raided" } else { "Raiding" };
-                           format!("{verb} {}", raid.target_display_name)
-                       })}}
-                       spacer()
-                       text(class = "card-status") {{move || raid.get().map_or_else(String::new, |raid| {
-                           let viewers = match raid.viewers {
-    1 => "1 viewer".to_owned(),
-    viewers => format!("{} viewers", format_count(viewers)),
-    };
-                           if raid.gone {
-                               viewers
-                           } else {
-                               format!("{viewers}, {}", countdown(raid.goes_at_ms, now.get()))
-                           }
-                       })}}
-                   }
-               }
-           }
-           if move || train.get().is_some() {
-               column(class = "chat-card") {
-                   row(class = "card-head") {
-                       text(class = "card-title") {{move || train.get().map_or_else(String::new, |train| {
-                           let name = if train.golden_kappa { "Golden Kappa Train" } else { "Hype Train" };
-                           format!("{name}, level {}", train.level)
-                       })}}
-                       spacer()
-                       text(class = "card-status") {{move || train.get().map_or_else(String::new, |train| {
-                           format!(
-                               "{}%, {}",
-                               percent(train.progress, train.goal),
-                               countdown(train.expires_at_ms, now.get())
-                           )
-                       })}}
-                   }
-                   box(class = "outcome-track") {
-                       box(
-                           class = "outcome-fill",
-                           style:width = move || train.get().map(|train| {
-                               format!("{}%", percent(train.progress, train.goal).min(100))
-                           })
-                       ) {}
-                   }
-               }
-           }
-       }
+        column(class = "highlight-body") {
+            if move || note.get().is_some() {
+                text(class = "highlight-note") {{move || note.get().unwrap_or_default()}}
+            }
+            if move || open.get() == Some(Card::Pin) {
+                ChatPinCard(state = pin_state.clone(), view = pin_view.clone(), room = room, account_id = account_id)
+            }
+            if move || open.get() == Some(Card::Prediction) {
+                ChatPredictionCard(state = state.clone(), view = view.clone(), room = room)
+            }
+            if move || open.get() == Some(Card::Poll) {
+                column(class = "chat-poll") {
+                    for choice_id in move || choice_ids.get(), key = |id: &String| id.clone() {
+                        ChatPollRow(poll = poll, choice_id = choice_id.clone())
+                    }
+                }
+            }
+            if move || open.get() == Some(Card::HypeTrain) {
+                box(class = "outcome-track") {
+                    box(
+                        class = "outcome-fill",
+                        style:width = move || room.with(|room| {
+                            let train = room.train.as_ref()?;
+                            Some(format!("{}%", percent(train.progress, train.goal).min(100)))
+                        }).flatten()
+                    ) {}
+                }
+            }
+        }
+    }
 }
 
 #[component]
@@ -6996,6 +6989,10 @@ const ICON_MINIMIZE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 const ICON_MAXIMIZE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="0.5" y="0.5" width="9" height="9" rx="0.75" stroke="currentColor" stroke-width="1" fill="none"/></svg>"#;
 const ICON_RESTORE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect x="2.7" y="0.7" width="6.6" height="6.6" stroke="currentColor" stroke-width="1" fill="none"/><rect x="0.7" y="2.7" width="6.6" height="6.6" stroke="currentColor" stroke-width="1" fill="#090e14"/></svg>"##;
 const ICON_CLOSE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><path d="M1 1L9 9M9 1L1 9" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" fill="none"/></svg>"#;
+const ICON_CHEVRON_LEFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M15 5L8 12L15 19" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_CHEVRON_RIGHT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 5L16 12L9 19" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_CHEVRON_UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 15L12 8L19 15" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_CHEVRON_DOWN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 9L12 16L19 9" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_PIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.5" fill="none"/></svg>"#;
 const ICON_PIN_FILLED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.5" fill="currentColor"/></svg>"#;
 const ICON_PIN_SMALL: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9.5 2.5h5V9l4.5 6H5L9.5 9zM11 15h2v6.5h-2z" stroke="currentColor" stroke-width="1.7" fill="none"/></svg>"#;
@@ -7008,39 +7005,6 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_raid_leaves_the_chat_a_minute_after_it_went() {
-        let raid = |gone| RaidView {
-            target: 8,
-            target_login: "other".to_owned(),
-            target_display_name: "Other".to_owned(),
-            viewers: 3,
-            goes_at_ms: 90_000,
-            gone,
-        };
-        assert!(raid_is_shown(&raid(false), 0));
-        assert!(raid_is_shown(&raid(true), 100_000));
-        assert!(!raid_is_shown(&raid(true), 150_000));
-        // Never sent off and never called off.
-        assert!(!raid_is_shown(&raid(false), 150_000));
-    }
-
-    #[test]
-    fn a_countdown_reaches_zero_when_the_time_is_up() {
-        assert_eq!(countdown(61_000, 0), "01:01");
-        assert_eq!(countdown(1, 0), "00:01");
-        assert_eq!(countdown(0, 0), "00:00");
-        assert_eq!(countdown(0, 5000), "00:00");
-    }
-
-    #[test]
-    fn shared_chat_names_read_as_a_sentence() {
-        let names = ["A", "B", "C"].map(str::to_owned);
-        assert_eq!(name_list(&names[..1]), "A");
-        assert_eq!(name_list(&names[..2]), "A and B");
-        assert_eq!(name_list(&names), "A, B and C");
-    }
-
     #[test]
     fn the_catch_up_floor_rises_when_audio_runs_dry_and_settles_back() {
         let start = std::time::Instant::now();
