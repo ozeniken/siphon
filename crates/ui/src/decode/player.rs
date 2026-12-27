@@ -390,6 +390,41 @@ mod tests {
         let now = clock.now_ms(&ring).expect("anchored");
         assert!((3_600_000..3_601_000).contains(&now), "got {now}");
     }
+
+    fn packet() -> FeedMsg {
+        FeedMsg::Packet(Packet {
+            lane: 1,
+            class: Class::Audio,
+            pts: 0,
+            dts: 0,
+            keyframe: true,
+            bytes: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_forwarder_ends_with_either_side() {
+        // `Player::close` closes the feed while the forwarder waits on it.
+        let (tx, feed) = kanal::bounded(4);
+        let (inbox, messages) = kanal::bounded(4);
+        let forwarder = std::thread::spawn({
+            let feed = feed.clone();
+            move || forward_feed(&feed, &inbox)
+        });
+        tx.send(packet()).expect("the feed is open");
+        assert!(matches!(messages.recv(), Ok(InMsg::Feed(_))));
+        feed.close().expect("the feed is open");
+        assert!(matches!(messages.recv(), Ok(InMsg::FeedClosed)));
+        forwarder.join().expect("the forwarder ends");
+
+        // A decode thread that is gone closes the feed for its sender.
+        let (tx, feed) = kanal::bounded(4);
+        let (inbox, messages) = kanal::bounded(4);
+        drop(messages);
+        tx.send(packet()).expect("the feed is open");
+        forward_feed(&feed, &inbox);
+        assert!(tx.send(packet()).is_err());
+    }
 }
 
 // ------------------------------------------------------- decode thread
@@ -496,9 +531,11 @@ type Faults = Mutex<[Option<String>; 3]>;
 pub struct Player {
     cmd: Option<kanal::Sender<PlayerCmd>>,
     thread: Option<JoinHandle<()>>,
+    /// Closed to end `feed_thread`, which waits on it without a timeout.
+    feed: kanal::Receiver<FeedMsg>,
     /// The feed-forwarder thread (see `start`), joined in `close`.
     feed_thread: Option<JoinHandle<()>>,
-    /// Tells both threads to end.
+    /// Tells the decode thread to end.
     stop: Arc<AtomicBool>,
     slot: Arc<VideoSlot>,
     clock: Arc<Clock>,
@@ -563,24 +600,9 @@ impl Player {
         let (inbox_tx, inbox_rx) = kanal::bounded(256);
         let stop = Arc::new(AtomicBool::new(false));
         let feed_thread = {
-            let stop = Arc::clone(&stop);
+            let feed = feed.clone();
             let inbox = inbox_tx.clone();
-            spawn("siphon-feed-fwd", move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let message = match feed.recv_timeout(Duration::from_millis(50)) {
-                        Ok(message) => InMsg::Feed(message),
-                        Err(kanal::ReceiveErrorTimeout::Timeout) => continue,
-                        Err(
-                            kanal::ReceiveErrorTimeout::Closed
-                            | kanal::ReceiveErrorTimeout::SendClosed,
-                        ) => InMsg::FeedClosed,
-                    };
-                    let last = matches!(message, InMsg::FeedClosed);
-                    if inbox.send(message).is_err() || last {
-                        break;
-                    }
-                }
-            })?
+            spawn("siphon-feed-fwd", move || forward_feed(&feed, &inbox))?
         };
         spawn("siphon-cmd-fwd", move || {
             while let Ok(cmd) = cmd_rx.recv() {
@@ -624,6 +646,7 @@ impl Player {
         Ok(Self {
             cmd: Some(cmd_tx),
             thread: Some(thread),
+            feed,
             feed_thread: Some(feed_thread),
             stop,
             slot,
@@ -710,6 +733,8 @@ impl Player {
         self.stop.store(true, Ordering::Relaxed);
         // Without either sender, a decode thread waiting on its inbox wakes.
         self.cmd = None;
+        // Fails only when it is closed already.
+        let _ = self.feed.close();
         for thread in [self.thread.take(), self.feed_thread.take()]
             .into_iter()
             .flatten()
@@ -792,6 +817,21 @@ fn set_fault(faults: &Faults, fault: Fault, message: Option<String>) {
     faults
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)[fault as usize] = message;
+}
+
+/// Moves the feed onto the decode thread's inbox until either end closes.
+fn forward_feed(feed: &kanal::Receiver<FeedMsg>, inbox: &kanal::Sender<InMsg>) {
+    // `recv` parks the thread. A timed wait would not: kanal's yields in a loop
+    // until the deadline, which is a whole core per stream.
+    while let Ok(message) = feed.recv() {
+        if inbox.send(InMsg::Feed(message)).is_err() {
+            // `Player` still holds a receiver, so nothing else tells the sender
+            // that the decode thread is gone.
+            let _ = feed.close();
+            return;
+        }
+    }
+    let _ = inbox.send(InMsg::FeedClosed);
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> eros::Result<JoinHandle<()>> {
