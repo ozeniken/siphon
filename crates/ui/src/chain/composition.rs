@@ -1,14 +1,14 @@
 //! The Windows chain: a composition swapchain, resizing in step with the window.
 //!
-//! libplacebo draws into shared D3D12 textures. At rest they are the buffers
-//! of a presentation manager (the composition swapchain API), which can reach
-//! independent flip. Once a border drag has resized the window, composition
-//! textures are shown instead, each put on screen by a DirectComposition commit
-//! tagged with DWM's resize object. DWM applies that commit in the same frame
-//! as the window's new size, so neither is ever seen without the other.
+//! libplacebo draws into shared D3D12 textures, the buffers of a presentation
+//! manager (the composition swapchain API). At rest its frames can reach
+//! independent flip. In a border drag each frame of a new size is tied to a
+//! DirectComposition commit, and that commit to DWM's resize object. DWM applies
+//! it in the same frame as the window's new size, so neither is ever seen
+//! without the other.
 //!
-//! Joining a D3D12 queue to either, and the resize object itself, go through
-//! interfaces Microsoft does not document. They were worked out on Windows 11
+//! Presenting from a D3D12 queue, tying a present to a commit, and the resize
+//! object itself go through interfaces Microsoft does not document. They were worked out on Windows 11
 //! 24H2, so [`Composition::new`] refuses every build outside [`BUILDS`] and the
 //! window falls back to the Vulkan chain (`wsi.rs`). `notes/windows-present.md`
 //! has the measurements behind the choices here.
@@ -34,6 +34,7 @@ use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::LPARAM;
 use windows::Win32::Foundation::LRESULT;
+use windows::Win32::Foundation::NTSTATUS;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::Foundation::WPARAM;
@@ -47,9 +48,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_QUEUE_DESC;
 use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
 use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_SHARED;
 use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_ALLOW_DISPLAY;
-use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_FLAG_NONE;
 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS;
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator;
 use windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue;
 use windows::Win32::Graphics::Direct3D12::ID3D12Device;
@@ -60,9 +59,7 @@ use windows::Win32::Graphics::DirectComposition::DCompositionCreateDevice3;
 use windows::Win32::Graphics::DirectComposition::DCompositionCreateSurfaceHandle;
 use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
 use windows::Win32::Graphics::DirectComposition::IDCompositionDesktopDevice;
-use windows::Win32::Graphics::DirectComposition::IDCompositionDevice4;
 use windows::Win32::Graphics::DirectComposition::IDCompositionTarget;
-use windows::Win32::Graphics::DirectComposition::IDCompositionTexture;
 use windows::Win32::Graphics::DirectComposition::IDCompositionVisual2;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_IGNORE;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_ALPHA_MODE_PREMULTIPLIED;
@@ -88,6 +85,8 @@ use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE;
+use windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED;
@@ -95,12 +94,15 @@ use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
 use windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
+use windows::Win32::UI::WindowsAndMessaging::WM_SIZING;
 use windows::Win32::UI::WindowsAndMessaging::WS_CHILD;
+use windows::Win32::UI::WindowsAndMessaging::WS_EX_NOREDIRECTIONBITMAP;
 use windows::core::GUID;
 use windows::core::HRESULT;
 use windows::core::IUnknown;
 use windows::core::Interface;
 use windows::core::PCSTR;
+use windows::core::s;
 use windows::core::w;
 use zgui::geom::Device;
 use zgui::geom::Size;
@@ -119,10 +121,8 @@ use crate::placebo::Placebo;
 /// enablement package.
 const BUILDS: [RangeInclusive<u32>; 2] = [26100..=26100, 26200..=26200];
 
-/// Buffers at rest: on screen, queued and being drawn.
-const REST_BUFFERS: usize = 3;
-/// And in a drag, where the compositor was counted holding two replaced ones.
-const DRAG_BUFFERS: usize = 4;
+/// On screen, queued and being drawn.
+const BUFFERS: usize = 3;
 /// Past this width DWM falls behind a resize, for reasons unknown, so a drag's
 /// buffers only get wider when the window itself is.
 const CLEAN_WIDTH: u32 = 4096;
@@ -141,13 +141,19 @@ const RESIZE_WAIT: Duration = Duration::from_millis(100);
 
 /// The composition device's `SetSynchronization(HANDLE)`, slot 3.
 const DEVICE_SYNC: GUID = GUID::from_u128(0xfb4ad130_2175_48d8_9cb5_ba840543452a);
-/// Its `PresentCompositionTextures(queues, count)`, slot 40.
-const DEVICE_PRESENT: GUID = GUID::from_u128(0x07b0bfd7_bba5_4f37_8965_b9333275ca51);
-/// The presentation manager's `ExecuteCommandListsAndPresent`, slot 6.
+/// Another face of it, [`CHANNEL_FACE`] bytes into the object.
+const DEVICE_FACE: GUID = GUID::from_u128(0x07b0bfd7_bba5_4f37_8965_b9333275ca51);
+const CHANNEL_FACE: usize = 16;
+/// Where the device keeps its kernel channel, and that its handle.
+const CHANNEL: usize = 200;
+const CHANNEL_HANDLE: usize = 8;
+/// The presentation manager's `SetSyncId`, slot 3, and
+/// `ExecuteCommandListsAndPresent`, slot 6.
 const MANAGER_PRESENT: GUID = GUID::from_u128(0xd6ae97ae_0d90_401a_af03_2ee8c6f858ee);
 
 type SetSynchronization = unsafe extern "system" fn(*mut c_void, HANDLE) -> HRESULT;
-type PresentTextures = unsafe extern "system" fn(*mut c_void, *const *mut c_void, u32) -> HRESULT;
+type SetSyncId = unsafe extern "system" fn(*mut c_void, u64);
+type Synchronize = unsafe extern "system" fn(u32, *mut u64) -> NTSTATUS;
 type ExecuteAndPresent =
     unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const *mut c_void) -> HRESULT;
 
@@ -227,6 +233,45 @@ impl Layout {
     }
 }
 
+/// The composition device's kernel channel, which names its next commit.
+struct Channel {
+    handle: u32,
+    synchronize: Synchronize,
+}
+
+impl Channel {
+    fn open(device: &IDCompositionDesktopDevice) -> eros::Result<Self> {
+        let face = query(device, DEVICE_FACE).context("the composition channel")?;
+        // SAFETY: the layout of the device on `BUILDS`, which was checked, and
+        // the export's signature. The object outlives the reads.
+        unsafe {
+            let object = face.as_raw().cast::<u8>().sub(CHANNEL_FACE);
+            let channel = object.add(CHANNEL).cast::<*const u8>().read();
+            eros::ensure!(!channel.is_null(), "the composition device has no channel");
+            let handle = channel.add(CHANNEL_HANDLE).cast::<u32>().read();
+            let win32u = GetModuleHandleW(w!("win32u.dll")).context("find win32u")?;
+            let synchronize = GetProcAddress(win32u, s!("NtDCompositionSynchronize"))
+                .context("win32u cannot name a commit")?;
+            Ok(Self {
+                handle,
+                synchronize: std::mem::transmute::<unsafe extern "system" fn() -> isize, Synchronize>(
+                    synchronize,
+                ),
+            })
+        }
+    }
+
+    /// An id for the next commit, and only that one. A present that carries it
+    /// reaches the screen with the commit, and the commit waits for it. There
+    /// has to be a commit before the next id is asked for.
+    fn next_commit(&self) -> windows::core::Result<u64> {
+        let mut id = 0;
+        // SAFETY: the device's own channel and a live out-pointer.
+        unsafe { (self.synchronize)(self.handle, &mut id) }.ok()?;
+        Ok(id)
+    }
+}
+
 /// The subclass slot this chain owns on the window.
 const SUBCLASS_ID: usize = 0x5152;
 
@@ -240,6 +285,8 @@ struct Drag {
     surface: Arc<dyn Surface>,
     /// Between `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE`.
     active: Cell<bool>,
+    /// From the first border move of a drag to its end.
+    sizing: Cell<bool>,
     /// The size the window waits for a frame of.
     awaited: Cell<Option<(u32, u32)>>,
     /// The size of the last step.
@@ -252,6 +299,9 @@ struct Drag {
     held: Cell<bool>,
     /// Posted by a step to itself, to let go of it once `WM_SIZE` has returned.
     release: u32,
+    /// Whether the window has a redirection bitmap, which steps have to be let
+    /// go of that late for.
+    bitmap: bool,
 }
 
 impl Drag {
@@ -280,6 +330,7 @@ impl Drag {
             child,
             surface: Arc::clone(surface),
             active: Cell::new(false),
+            sizing: Cell::new(false),
             awaited: Cell::new(None),
             size: Cell::new((0, 0)),
             object: Cell::new(HANDLE::default()),
@@ -287,6 +338,10 @@ impl Drag {
             held: Cell::new(false),
             // SAFETY: a plain registration of a constant name.
             release: unsafe { RegisterWindowMessageW(w!("SiphonLayoutCompleted")) },
+            // SAFETY: a plain query of our own window.
+            bitmap: unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32
+                & WS_EX_NOREDIRECTIONBITMAP.0
+                == 0,
         });
         // SAFETY: the pointer stays valid until `remove`, which takes the
         // subclass off before the chain lets go of its reference.
@@ -355,15 +410,7 @@ impl Drag {
         let result = unsafe { DefSubclassProc(hwnd, WM_SIZE, wparam, lparam) };
         let started = Instant::now();
         loop {
-            // SAFETY: our window; paints it before returning.
-            let _ = unsafe {
-                RedrawWindow(
-                    Some(hwnd),
-                    None,
-                    None,
-                    RDW_INTERNALPAINT | RDW_UPDATENOW | RDW_NOCHILDREN,
-                )
-            };
+            paint(hwnd);
             if self.drawn.get() || started.elapsed() >= RESIZE_WAIT {
                 break;
             }
@@ -374,18 +421,31 @@ impl Drag {
         self.awaited.set(None);
         self.close_object();
         self.held.set(true);
-        // Not from in here: this window has a redirection bitmap, and for such a
-        // window a step completed inside `WM_SIZE` leaves its timeout running.
-        // That then fires in the first long pause and ends synchronization for
-        // the rest of the drag.
+        // In a window with a redirection bitmap, a step completed inside
+        // `WM_SIZE` leaves its timeout running. That then fires in the first
+        // long pause and ends synchronization for the rest of the drag.
         // SAFETY: a message of our own to our own window.
-        let posted = self.release != 0
+        let posted = self.bitmap
+            && self.release != 0
             && unsafe { PostMessageW(Some(hwnd), self.release, WPARAM(0), LPARAM(0)) }.is_ok();
         if !posted {
             self.complete(hwnd);
         }
         result
     }
+}
+
+/// Paints the window before returning.
+fn paint(hwnd: HWND) {
+    // SAFETY: our window, on its own thread.
+    let _ = unsafe {
+        RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INTERNALPAINT | RDW_UPDATENOW | RDW_NOCHILDREN,
+        )
+    };
 }
 
 unsafe extern "system" fn drag_proc(
@@ -415,12 +475,20 @@ unsafe extern "system" fn drag_proc(
         WM_EXITSIZEMOVE => {
             drag.complete(hwnd);
             drag.active.set(false);
+            drag.sizing.set(false);
             // The frame that goes back to buffers of the window's size.
             drag.surface.request_redraw();
+        }
+        // The window has not changed size yet, so nothing is held up while the
+        // first frame moves to a drag's buffers and off its display plane.
+        WM_SIZING if drag.active.get() && !drag.sizing.replace(true) => {
+            drag.surface.request_redraw();
+            paint(hwnd);
         }
         WM_SIZE if drag.active.get() && wparam.0 != SIZE_MINIMIZED as usize => {
             let packed = lparam.0 as u32;
             let size = (packed & 0xffff, packed >> 16);
+            drag.sizing.set(true);
             // A repeated size gets no new frame from the toolkit to wait for.
             if drag.size.replace(size) != size {
                 return drag.resized(hwnd, wparam, lparam);
@@ -470,29 +538,14 @@ struct Target {
 }
 
 /// A buffer of the presentation manager.
-struct RestBuffer {
+struct Buffer {
     target: Target,
-    buffer: IPresentationBuffer,
+    presented: IPresentationBuffer,
     /// Signalled while the compositor does not hold the buffer.
     available: HANDLE,
     allocator: ID3D12CommandAllocator,
     /// Empty: presenting appends its own work to a list of ours.
     list: ID3D12GraphicsCommandList,
-}
-
-/// A composition texture, for a drag.
-struct DragBuffer {
-    target: Target,
-    texture: IDCompositionTexture,
-    /// Reached when no later compositor frame will show it. The GPU can still
-    /// be reading it then.
-    free: Option<(ID3D12Fence, u64)>,
-}
-
-#[derive(Clone, Copy)]
-enum Slot {
-    Rest(usize),
-    Drag(usize),
 }
 
 struct State {
@@ -508,25 +561,22 @@ struct State {
     idle: ID3D12Fence,
     idle_value: u64,
 
-    composition: IDCompositionDevice4,
+    composition: IDCompositionDesktopDevice,
+    channel: Channel,
     sync: IUnknown,
-    present: IUnknown,
     visual: IDCompositionVisual2,
     _target: IDCompositionTarget,
     manager: IPresentationManager,
     manager_present: IUnknown,
     surface: IPresentationSurface,
     _surface_handle: Shared,
-    /// The manager's surface, as the visual's content.
-    content: IUnknown,
 
-    rest: Vec<RestBuffer>,
-    rest_shape: Option<Shape>,
-    drag: Vec<DragBuffer>,
-    drag_shape: Option<Shape>,
-    /// The composition texture on screen, when that is what is shown.
-    shown: Option<usize>,
-    acquired: Option<Slot>,
+    buffers: Vec<Buffer>,
+    /// What `buffers` were made for.
+    shape: Option<Shape>,
+    /// Whether that was a drag, with room to grow in.
+    roomy: bool,
+    acquired: Option<usize>,
     stuck: u32,
 }
 
@@ -549,12 +599,10 @@ impl State {
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .context("create the idle fence")?;
 
-            let desktop: IDCompositionDesktopDevice =
+            let composition: IDCompositionDesktopDevice =
                 DCompositionCreateDevice3(None::<&IUnknown>).context("open DirectComposition")?;
-            let composition: IDCompositionDevice4 =
-                desktop.cast().context("composition textures")?;
-            let sync = query(&desktop, DEVICE_SYNC).context("resize synchronization")?;
-            let present = query(&desktop, DEVICE_PRESENT).context("D3D12 composition textures")?;
+            let sync = query(&composition, DEVICE_SYNC).context("resize synchronization")?;
+            let channel = Channel::open(&composition)?;
 
             let factory: IPresentationFactory =
                 CreatePresentationFactory(&device).context("open the composition swapchain")?;
@@ -567,10 +615,10 @@ impl State {
                 .context("create the presentation manager")?;
             let manager_present = query(&manager, MANAGER_PRESENT).context("D3D12 presents")?;
 
-            let target = desktop
+            let target = composition
                 .CreateTargetForHwnd(hwnd, false)
                 .context("create the composition target")?;
-            let visual = desktop.CreateVisual().context("create the visual")?;
+            let visual = composition.CreateVisual().context("create the visual")?;
             target.SetRoot(&visual).context("set the visual")?;
             // Read and write access.
             let handle =
@@ -579,10 +627,12 @@ impl State {
             let surface = manager
                 .CreatePresentationSurface(handle)
                 .context("create the presentation surface")?;
-            let content = desktop
+            let content = composition
                 .CreateSurfaceFromHandle(handle)
                 .context("show the presentation surface")?;
             visual.SetContent(&content).context("set the content")?;
+            // To find out here, not in a drag, if commits cannot be named.
+            channel.next_commit().context("name a commit")?;
             composition.Commit().context("commit the visual")?;
 
             // Last, so that nothing above can leak it.
@@ -598,44 +648,35 @@ impl State {
                 idle,
                 idle_value: 0,
                 composition,
+                channel,
                 sync,
-                present,
                 visual,
                 _target: target,
                 manager,
                 manager_present,
                 surface,
                 _surface_handle: surface_handle,
-                content,
-                rest: Vec::new(),
-                rest_shape: None,
-                drag: Vec::new(),
-                drag_shape: None,
-                shown: None,
+                buffers: Vec::new(),
+                shape: None,
+                roomy: false,
                 acquired: None,
                 stuck: 0,
             })
         }
     }
 
-    fn target(&self, shape: Shape, for_drag: bool) -> eros::Result<Target> {
+    fn target(&self, shape: Shape) -> eros::Result<Target> {
         let (format, vk_format) = shape.format();
-        // `ALLOW_DISPLAY` is what lets a buffer reach a display plane.
-        let (heap, access) = if for_drag {
-            (
-                D3D12_HEAP_FLAG_NONE,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
-                    | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
-            )
-        } else {
-            (
-                D3D12_HEAP_FLAG_ALLOW_DISPLAY,
-                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-            )
-        };
         let size = (shape.width, shape.height);
-        let resource = interop::shared_texture(&self.device, format, size, heap, access)
-            .context("create a window buffer")?;
+        // `ALLOW_DISPLAY` is what lets a buffer reach a display plane.
+        let resource = interop::shared_texture(
+            &self.device,
+            format,
+            size,
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        )
+        .context("create a window buffer")?;
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::TRANSFER_SRC
             | vk::ImageUsageFlags::TRANSFER_DST;
@@ -685,15 +726,15 @@ impl State {
         true
     }
 
-    /// Lets go of the manager's buffers. The system keeps one that is still on
-    /// screen until something replaces it.
-    fn drop_rest(&mut self) {
-        self.rest_shape = None;
-        if self.rest.is_empty() {
+    /// Lets go of the buffers. The system keeps one that is still on screen until
+    /// something replaces it.
+    fn drop_buffers(&mut self) {
+        self.shape = None;
+        if self.buffers.is_empty() {
             return;
         }
         let idle = self.drain();
-        for entry in std::mem::take(&mut self.rest) {
+        for entry in std::mem::take(&mut self.buffers) {
             if !idle {
                 std::mem::forget(entry);
                 continue;
@@ -704,33 +745,38 @@ impl State {
         }
     }
 
-    fn drop_drag(&mut self) {
-        self.drag_shape = None;
-        self.shown = None;
-        if self.drag.is_empty() {
-            return;
-        }
-        let idle = self.drain();
-        for entry in std::mem::take(&mut self.drag) {
-            if !idle {
-                std::mem::forget(entry);
-                continue;
+    /// Makes buffers for `need`: exactly its size, or while `sizing` the
+    /// monitor's, so that a drag need not make new ones at every step. The
+    /// window clips what it does not cover.
+    fn ensure(&mut self, need: Shape, sizing: bool) -> eros::Result<()> {
+        let shape = if sizing {
+            let have = self
+                .shape
+                .filter(|have| self.roomy && have.hdr == need.hdr)
+                .map(|have| (have.width, have.height));
+            let (width, height) = have.unwrap_or_else(|| {
+                let (width, height) = monitor_size(self.hwnd);
+                (width.min(CLEAN_WIDTH), height)
+            });
+            Shape {
+                width: grown(width, need.width),
+                height: grown(height, need.height),
+                hdr: need.hdr,
             }
-            self.free_target(entry.target);
-        }
-    }
-
-    fn ensure_rest(&mut self, shape: Shape) -> eros::Result<()> {
-        if self.rest_shape == Some(shape) {
+        } else {
+            need
+        };
+        self.roomy = sizing;
+        if self.shape == Some(shape) {
             return Ok(());
         }
-        self.drop_rest();
-        for _ in 0..REST_BUFFERS {
-            let target = self.target(shape, false)?;
+        self.drop_buffers();
+        for _ in 0..BUFFERS {
+            let target = self.target(shape)?;
             match self.register(&target) {
-                Ok((buffer, available, allocator, list)) => self.rest.push(RestBuffer {
+                Ok((presented, available, allocator, list)) => self.buffers.push(Buffer {
                     target,
-                    buffer,
+                    presented,
                     available,
                     allocator,
                     list,
@@ -756,7 +802,7 @@ impl State {
                 .SetColorSpace(shape.color_space())
                 .context("set the surface color space")?;
         }
-        self.rest_shape = Some(shape);
+        self.shape = Some(shape);
         Ok(())
     }
 
@@ -784,57 +830,11 @@ impl State {
         }
     }
 
-    fn ensure_drag(&mut self, need: Shape) -> eros::Result<()> {
-        let have = self.drag_shape.filter(|have| have.hdr == need.hdr);
-        let (width, height) = have.map_or_else(
-            || {
-                let (width, height) = monitor_size(self.hwnd);
-                (width.min(CLEAN_WIDTH), height)
-            },
-            |have| (have.width, have.height),
-        );
-        let shape = Shape {
-            width: grown(width, need.width),
-            height: grown(height, need.height),
-            hdr: need.hdr,
-        };
-        if self.drag_shape == Some(shape) {
-            return Ok(());
-        }
-        self.drop_drag();
-        for _ in 0..DRAG_BUFFERS {
-            let target = self.target(shape, true)?;
-            // SAFETY: live device and resource.
-            let texture = unsafe {
-                self.composition
-                    .CreateCompositionTexture(&target.resource)
-                    .and_then(|texture| {
-                        texture.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE)?;
-                        texture.SetColorSpace(shape.color_space())?;
-                        Ok(texture)
-                    })
-            };
-            match texture {
-                Ok(texture) => self.drag.push(DragBuffer {
-                    target,
-                    texture,
-                    free: None,
-                }),
-                Err(error) => {
-                    self.free_target(target);
-                    eros::bail!("create a composition texture: {error}");
-                }
-            }
-        }
-        self.drag_shape = Some(shape);
-        Ok(())
-    }
-
-    /// A manager buffer the compositor is done with, if one turns up in time.
-    fn free_rest(&self) -> Option<usize> {
-        // Both sides are `REST_BUFFERS` long.
-        let mut events = [HANDLE::default(); REST_BUFFERS];
-        for (event, entry) in events.iter_mut().zip(&self.rest) {
+    /// A buffer the compositor is done with, if one turns up in time.
+    fn free(&self) -> Option<usize> {
+        // Both sides are `BUFFERS` long.
+        let mut events = [HANDLE::default(); BUFFERS];
+        for (event, entry) in events.iter_mut().zip(&self.buffers) {
             *event = entry.available;
         }
         // SAFETY: the events live as long as their buffers.
@@ -843,96 +843,86 @@ impl State {
         (index < events.len()).then_some(index)
     }
 
-    /// The composition texture replaced longest ago, once the compositor has
-    /// taken the last commit.
-    ///
-    /// A texture's fence passes when DWM starts the frame that no longer shows
-    /// it, while the GPU may still be reading it for the frame before. So the
-    /// wait is for the texture replaced last, not for the one handed out: no two
-    /// commits then share a DWM frame, and the oldest texture is at least one
-    /// whole frame past its own fence.
-    fn free_drag(&self) -> Option<usize> {
-        let Some(shown) = self.shown else {
-            return Some(0);
-        };
-        let count = self.drag.len();
-        if let Some((fence, value)) = &self.drag[(shown + count - 1) % count].free
-            && interop::wait_fence(fence, *value, BUFFER_WAIT_MS).is_err()
-        {
-            return None;
-        }
-        Some((shown + 1) % count)
-    }
-
     /// The next buffer to draw `shape` into, which [`Self::show`] must follow,
     /// or `None` when the compositor has not given one back.
     fn acquire(
         &mut self,
         shape: Shape,
         dragging: bool,
-        resizing: bool,
+        sizing: bool,
     ) -> eros::Result<Option<pl::pl_tex>> {
-        // A drag stays on composition textures once it has resized.
-        let slot = if dragging && (resizing || self.shown.is_some()) {
-            self.ensure_drag(shape)?;
-            self.free_drag().map(Slot::Drag)
-        } else {
-            self.ensure_rest(shape)?;
-            self.free_rest().map(Slot::Rest)
-        };
-        let Some(slot) = slot else {
+        self.ensure(shape, sizing)?;
+        let Some(index) = self.free() else {
             // Outside a drag the display may just be asleep.
             self.stuck += u32::from(dragging);
             eros::ensure!(self.stuck < STUCK, "the compositor stopped taking frames");
             return Ok(None);
         };
         self.stuck = 0;
-        let texture = self.texture(slot);
-        self.acquired = Some(slot);
+        let texture = self.buffers[index].target.texture;
+        self.acquired = Some(index);
         // The whole buffer is drawn, so what it held does not matter.
         self.placebo
             .release(texture, pl::VkImageLayout::VK_IMAGE_LAYOUT_UNDEFINED);
         Ok(Some(texture))
     }
 
-    fn texture(&self, slot: Slot) -> pl::pl_tex {
-        match slot {
-            Slot::Rest(index) => self.rest[index].target.texture,
-            Slot::Drag(index) => self.drag[index].target.texture,
-        }
-    }
-
     /// Shows the frame drawn into the acquired buffer.
     fn show(&mut self, drag: &Drag, size: (u32, u32)) -> eros::Result<()> {
-        let slot = self.acquired.take().context("no frame was acquired")?;
+        let index = self.acquired.take().context("no frame was acquired")?;
         self.value += 1;
         eros::ensure!(
-            self.placebo
-                .hold_external(self.texture(slot), self.semaphore, self.value),
+            self.placebo.hold_external(
+                self.buffers[index].target.texture,
+                self.semaphore,
+                self.value
+            ),
             "libplacebo did not hand the frame over"
         );
         // SAFETY: a live queue and fence.
         unsafe { self.queue.Wait(&self.rendered, self.value) }.context("wait for the frame")?;
-        match slot {
-            Slot::Rest(index) => {
-                self.present_rest(index, drag.active.get())?;
-                if self.shown.is_some() {
-                    self.show_surface()?;
-                    self.drop_drag();
-                }
-            }
-            Slot::Drag(index) => {
-                self.commit_drag(index, drag, drag.awaited.get() == Some(size))?;
-                self.drop_rest();
-            }
+        // The frame the window is waiting for, or any other.
+        let answers = drag.awaited.get() == Some(size);
+        let object = drag.object.get();
+        if answers && !object.is_invalid() {
+            self.present_with(index, object)?;
+            drag.close_object();
+        } else {
+            self.present(index, drag.active.get(), 0)?;
+        }
+        if answers {
+            drag.drawn.set(true);
         }
         Ok(())
     }
 
-    fn present_rest(&self, index: usize, dragging: bool) -> eros::Result<()> {
-        let entry = &self.rest[index];
+    /// Presents a buffer so that it appears in the same DWM frame as the resize
+    /// step `object` belongs to.
+    fn present_with(&self, index: usize, object: HANDLE) -> eros::Result<()> {
+        // The window waits for this frame anyway, and DWM then never has to
+        // hold its own work back for a slow one.
+        interop::wait_fence(&self.rendered, self.value, GPU_WAIT_MS)
+            .context("wait for the drawing")?;
+        self.set_synchronization(object)
+            .context("join the resize")?;
+        let show = || -> eros::Result<()> {
+            let id = self.channel.next_commit().context("name the commit")?;
+            self.present(index, true, id)?;
+            // SAFETY: a live device.
+            unsafe { self.composition.Commit() }.context("commit the frame")?;
+            Ok(())
+        };
+        let shown = show();
+        let _ = self.set_synchronization(HANDLE::default());
+        shown
+    }
+
+    /// `commit` is the id of the commit this present belongs to, or zero.
+    fn present(&self, index: usize, dragging: bool, commit: u64) -> eros::Result<()> {
+        let entry = &self.buffers[index];
         // Alpha keeps the surface off a display plane, though the frames are
-        // opaque: a present can get stuck when a drag starts on one.
+        // opaque. A present can get stuck when a drag starts on one, and one that
+        // carries a commit's id is never let go of there.
         let alpha = if dragging {
             DXGI_ALPHA_MODE_PREMULTIPLIED
         } else {
@@ -948,18 +938,17 @@ impl State {
                 .context("reset the command list")?;
             self.surface.SetAlphaMode(alpha).context("set the alpha")?;
             self.surface
-                .SetBuffer(&entry.buffer)
+                .SetBuffer(&entry.presented)
                 .context("set the buffer")?;
+            let manager = self.manager_present.as_raw();
+            let set_id: SetSyncId = method(&self.manager_present, 3);
             let present: ExecuteAndPresent = method(&self.manager_present, 6);
             let lists = [entry.list.as_raw()];
-            present(
-                self.manager_present.as_raw(),
-                self.queue.as_raw(),
-                1,
-                lists.as_ptr(),
-            )
-            .ok()
-            .context("present")?;
+            set_id(manager, commit);
+            let presented = present(manager, self.queue.as_raw(), 1, lists.as_ptr());
+            // It stays set, and is no good for the next present.
+            set_id(manager, 0);
+            presented.ok().context("present")?;
         }
         Ok(())
     }
@@ -971,70 +960,6 @@ impl State {
             set(self.sync.as_raw(), object).ok()
         }
     }
-
-    /// `answers` is whether this is the frame the window is waiting for.
-    fn commit_drag(&mut self, index: usize, drag: &Drag, answers: bool) -> eros::Result<()> {
-        // A commit does not wait for the drawing, so wait for it here.
-        interop::wait_fence(&self.rendered, self.value, GPU_WAIT_MS)
-            .context("wait for the drawing")?;
-        // The object stays `drag`'s, which closes it once the step is over.
-        let object = if answers {
-            drag.object.get()
-        } else {
-            HANDLE::default()
-        };
-        if !object.is_invalid() {
-            self.set_synchronization(object)
-                .context("join the resize")?;
-        }
-        // SAFETY: live objects; slot 40 is `PresentCompositionTextures`.
-        let committed = unsafe {
-            self.visual
-                .SetContent(&self.drag[index].texture)
-                .and_then(|()| {
-                    let present: PresentTextures = method(&self.present, 40);
-                    let queues = [self.queue.as_raw()];
-                    present(self.present.as_raw(), queues.as_ptr(), 1).ok()
-                })
-                .and_then(|()| self.composition.Commit())
-        };
-        if !object.is_invalid() {
-            let _ = self.set_synchronization(HANDLE::default());
-            drag.close_object();
-        }
-        committed.context("commit the frame")?;
-        if let Some(old) = self.shown.replace(index).filter(|old| *old != index) {
-            let mut value = 0;
-            // SAFETY: a live texture and out-pointer.
-            let fence = unsafe {
-                self.drag[old]
-                    .texture
-                    .GetAvailableFence::<ID3D12Fence>(&mut value)
-            }
-            .context("follow the replaced frame")?;
-            self.drag[old].free = Some((fence, value));
-        }
-        if answers {
-            drag.drawn.set(true);
-        }
-        Ok(())
-    }
-
-    /// Back to the manager's surface, which has just been presented to. The
-    /// commit can overtake that present, so let the compositor take it first.
-    fn show_surface(&mut self) -> eros::Result<()> {
-        // SAFETY: live objects.
-        unsafe {
-            DCompositionWaitForCompositorClock(None, BUFFER_WAIT_MS);
-            DCompositionWaitForCompositorClock(None, BUFFER_WAIT_MS);
-            self.visual
-                .SetContent(&self.content)
-                .context("show the surface")?;
-            self.composition.Commit().context("commit the surface")?;
-        }
-        self.shown = None;
-        Ok(())
-    }
 }
 
 impl Drop for State {
@@ -1045,8 +970,7 @@ impl Drop for State {
             let _ = self.visual.SetContent(None::<&IUnknown>);
             let _ = self.composition.Commit();
         }
-        self.drop_rest();
-        self.drop_drag();
+        self.drop_buffers();
         if self.drain() {
             // SAFETY: the GPU is idle, so nothing waits on the semaphore.
             unsafe {
@@ -1123,9 +1047,8 @@ impl Composition {
         let mut state = State::new(placebo, hwnd)?;
         let hdr = wants_hdr(display);
         // Made now, so that a driver that refuses them is found out here.
-        state.ensure_rest(Shape { width, height, hdr })?;
+        state.ensure(Shape { width, height, hdr }, false)?;
         let drag = Drag::install(hwnd, surface)?;
-        super::display::watch(hwnd.0 as usize, Arc::clone(surface));
         info!(target: "ui", "presenting through the composition swapchain");
         Ok(Self {
             state: RefCell::new(state),
@@ -1158,6 +1081,10 @@ impl Composition {
     /// Follows the HDR setting and the display the window is on. The next frame
     /// finds its buffers are the wrong kind and replaces them.
     pub fn apply_display(&mut self) {
+        // New buffers would hold up a resize, so that waits for its end.
+        if self.drag.sizing.get() {
+            return;
+        }
         let want = wants_hdr(&self.display);
         if want != self.hdr {
             self.hdr = want;
@@ -1187,11 +1114,10 @@ impl Composition {
             // DWM takes no commit of ours while it holds a step back.
             self.drag.complete(self.hwnd);
         }
-        let acquired = self.state.borrow_mut().acquire(
-            shape,
-            self.drag.active.get(),
-            self.drag.awaited.get().is_some(),
-        );
+        let acquired =
+            self.state
+                .borrow_mut()
+                .acquire(shape, self.drag.active.get(), self.drag.sizing.get());
         let texture = match acquired {
             Ok(Some(texture)) => texture,
             Ok(None) => {
@@ -1273,7 +1199,6 @@ impl Composition {
 
 impl Drop for Composition {
     fn drop(&mut self) {
-        super::display::unwatch(self.hwnd.0 as usize);
         self.drag.remove(self.hwnd);
     }
 }

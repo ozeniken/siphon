@@ -38,8 +38,8 @@ pub enum HdrMode {
     /// handed to the compositor's SDR-in-HDR mapping.
     #[default]
     Auto,
-    /// Ask for PQ/Rec.2020 regardless; a display that refuses is an error
-    /// rather than a silent fallback.
+    /// Use PQ/Rec.2020 regardless. Windows maps it to SDR on a display that is
+    /// not in HDR. Only on Windows, like the other two.
     On,
 }
 
