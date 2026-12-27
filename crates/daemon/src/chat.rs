@@ -3465,17 +3465,19 @@ mod tests {
             let mut app = crate::app::tests::app();
             app.config.chat_third_party_emotes = false;
             app.config.channels.push(siphon_shared::riffle::Channel {
-                rules: siphon_shared::riffle::ChannelRules::default(),
                 login: "nas".to_owned(),
                 id: 1,
-                display_name: None,
-                record: false,
-                presence: siphon_shared::riffle::Presence::Found,
+                ..Default::default()
             });
             app.chat.rooms.insert(1, Room::new(ChatRoomStatus::Joining));
             app.login_state.access = Some("token".to_owned());
             app.login_state.scopes = vec!["chat:edit".to_owned()];
             app.chat.account_login = Some("me".to_owned());
+            let generation = app.chat.socket.begin(Instant::now()).expect("due");
+            let (socket, _server) = crate::http::ws::test_loopback().await;
+            app.complete_chat_connect(generation, Some(Box::new(socket)));
+            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
+            app.chat_sync_joins(Instant::now()).await;
             app.handle_chat_text(
                 "@badges=subscriber/6;color=#008000;display-name=Me;mod=0 \
                  :tmi.twitch.tv USERSTATE #nas",
