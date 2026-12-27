@@ -173,7 +173,10 @@ in `app.rs`.
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
   that several can be compared. The controls stay on screen while it is open. It
-  holds the sync group (from two streams on), volume up to 150% and balance.
+  holds the quality, the sync group (from two streams on), volume up to 150% and
+  balance. Quality lists what Twitch offers for this broadcast and lasts until the
+  window closes. A change keeps the place in the broadcast and shows the starting
+  picture for a moment.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
   beside its name, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).

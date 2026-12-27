@@ -786,7 +786,14 @@ machine is served too. The workspace version (`0.5.0`) is shared by `daemon`,
 `libplacebo-sys` and the
 `video` prototype keep their own `0.1.0`. `PipelineView` carries key, title, variant,
 state (starting/live/failed), recording, live edge, last error and the attached
-recorder's `disk` counters.
+recorder's `disk` counters. It also carries `qualities`: the pictures a viewer can pick
+between, best first, of the orientation that plays by default.
+
+A viewer's quality is part of the `StreamKey` it opens, and `None` is the best
+one. Two keys that come to the same variant share a pipeline; any other quality
+gets its own, so what is watched never changes what is recorded. A recording
+that joins a viewer's pipeline keeps the quality it was asked for
+(`Consumers::recorded_as`), which its vertical copy is found by.
 
 Pins are the one ordering fact the daemon never sees: `ui.json`'s `channels`
 map holds a `pinned` flag per channel id (`siphon_shared::settings`), and a
