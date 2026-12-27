@@ -897,6 +897,11 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
         |settings| settings.notifications.title_changes,
         |settings, on| settings.notifications.title_changes = on,
     );
+    let mentions = settings_switch(
+        settings,
+        |settings| settings.notifications.mentions,
+        |settings, on| settings.notifications.mentions = on,
+    );
     let silent = settings_switch(
         settings,
         |settings| !settings.notifications.sound,
@@ -938,6 +943,12 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
             name = "Title and game changes",
             sub = "Off stops them for every channel.",
             checked = title_changes,
+            last = false
+        )
+        SettingSwitch(
+            name = "Mentions in chat",
+            sub = "When someone names you, answers you, or writes in a thread you follow. Shows a toast only while you are in another window.",
+            checked = mentions,
             last = false
         )
         SettingSwitch(
@@ -1180,6 +1191,21 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
         |settings| settings.chat.seven_tv_paints,
         |settings, on| settings.chat.seven_tv_paints = on,
     );
+    let collapse_timeouts = settings_switch(
+        settings,
+        |settings| settings.chat.collapse_timeouts,
+        |settings, on| settings.chat.collapse_timeouts = on,
+    );
+    let hide_repeats = settings_switch(
+        settings,
+        |settings| settings.chat.hide_repeats,
+        |settings, on| settings.chat.hide_repeats = on,
+    );
+    let emote_changes = settings_switch(
+        settings,
+        |settings| settings.chat.emote_changes,
+        |settings, on| settings.chat.emote_changes = on,
+    );
     view! {
         Subhead(name = "Emotes", place = Place::Daemon)
         SettingSwitch(
@@ -1205,6 +1231,25 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
             name = "Timestamps",
             sub = "",
             checked = chat_timestamps,
+            last = true
+        )
+        Subhead(name = "Messages", place = Place::ThisPc)
+        SettingSwitch(
+            name = "Fold repeated timeouts",
+            sub = "One line for a person timed out again and again.",
+            checked = collapse_timeouts,
+            last = false
+        )
+        SettingSwitch(
+            name = "Hide near-repeats",
+            sub = "When one person sends almost the same message within seconds.",
+            checked = hide_repeats,
+            last = false
+        )
+        SettingSwitch(
+            name = "Say when emotes change",
+            sub = "A line in chat when the channel adds or removes a 7TV or BTTV emote.",
+            checked = emote_changes,
             last = true
         )
     }

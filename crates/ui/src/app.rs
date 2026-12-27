@@ -51,8 +51,10 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
+use siphon_shared::settings::ChatClientPrefs;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
+use zgui::reactive::Memo;
 use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
@@ -86,8 +88,10 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod chat_rows;
 mod composer;
 mod drops;
+mod emotes;
 mod hover;
 mod player_menu;
 mod preset_menu;
@@ -99,6 +103,8 @@ mod sync;
 mod tabs;
 mod watch;
 
+use self::chat_rows::Shown;
+use self::chat_rows::shown;
 use self::composer::ChatComposerProps;
 use self::composer::SentHistory;
 use self::drops::DropsPanelProps;
@@ -1182,6 +1188,8 @@ const CHAT_ANSWER: Duration = Duration::from_secs(5);
 struct ChatRowItem {
     key: (String, u64, bool, bool, &'static str, bool),
     msg: ChatMessageView,
+    /// How many timeouts the row stands for.
+    times: u32,
     has_thread: bool,
     can_pin: bool,
     is_pinned: bool,
@@ -1211,6 +1219,8 @@ struct Wall {
     sent_chat: Rc<RefCell<Option<SentChat>>>,
     /// The messages Up and Down bring back.
     sent_history: Rc<RefCell<SentHistory>>,
+    /// Whether the emote picker is open.
+    emote_picker: RwSignal<bool, LocalStorage>,
     /// The room the dock last showed: what the three fields around this one
     /// name belongs to it.
     dock_room: Rc<Cell<Option<u64>>>,
@@ -1279,6 +1289,7 @@ impl Wall {
             rewards: RewardsUi::new(),
             sent_chat: Rc::new(RefCell::new(None)),
             sent_history: Rc::new(RefCell::new(SentHistory::default())),
+            emote_picker: RwSignal::new_local(false),
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
@@ -3590,6 +3601,44 @@ fn badge_name(badge: &ChatBadge) -> String {
         .unwrap_or_else(|| badge.set.replace(['-', '_'], " "))
 }
 
+/// Takes a message's last emote out of it.
+fn take_last_emote(segments: &mut Vec<ChatSegment>) -> Option<EmotePicture> {
+    let at = segments
+        .iter()
+        .rposition(|segment| matches!(segment, ChatSegment::Emote { .. }))?;
+    match segments.remove(at) {
+        ChatSegment::Emote { picture, .. } => Some(picture),
+        _ => None,
+    }
+}
+
+/// An emote the chatter paid to have drawn large, under the message.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn GiantEmote(
+    picture: EmotePicture,
+    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+) -> impl IntoView {
+    const HEIGHT: f32 = 112.0;
+    let image = picture.image;
+    let shape = f32::from(picture.width.max(1)) / f32::from(picture.height.max(1));
+    let (enter, leave) = Hover::over(Named {
+        image: Some(image),
+        name: picture.code,
+        size: (picture.width, picture.height),
+    });
+    view! {
+        image(
+            class = "chat-giant",
+            style:width = move || Some(format!("{}px", HEIGHT * shape)),
+            style:height = move || Some(format!("{HEIGHT}px")),
+            src = move || images.with(|paths| paths.get(&image).cloned()),
+            on:pointer_enter = enter,
+            on:pointer_leave = leave
+        )
+    }
+}
+
 /// Truncates to `n` chars with an ellipsis.
 fn truncate(text: &str, n: usize) -> String {
     if text.chars().count() <= n {
@@ -3602,20 +3651,8 @@ fn truncate(text: &str, n: usize) -> String {
 }
 
 /// The class that marks a row out, or none.
-fn highlight_class(msg: &ChatMessageView, account_login: Option<&str>) -> &'static str {
-    let mentioned = account_login.is_some_and(|login| {
-        !login.is_empty()
-            && !msg.sender.login.eq_ignore_ascii_case(login)
-            && (msg
-                .text
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|word| word.eq_ignore_ascii_case(login))
-                || msg
-                    .reply
-                    .as_ref()
-                    .is_some_and(|reply| reply.sender_login.eq_ignore_ascii_case(login)))
-    });
-    if mentioned {
+const fn highlight_class(msg: &ChatMessageView) -> &'static str {
+    if msg.mention {
         return "hl-mention";
     }
     match msg.kind {
@@ -3632,7 +3669,7 @@ fn highlight_class(msg: &ChatMessageView, account_login: Option<&str>) -> &'stat
 /// computed once per rebuild of the list.
 fn chat_row_items(
     room: &ChatRoomView,
-    account_login: Option<&str>,
+    prefs: ChatClientPrefs,
     account_id: Option<u64>,
 ) -> Vec<ChatRowItem> {
     let can_pin_room = room.own_mod || account_id == Some(room.channel);
@@ -3645,14 +3682,15 @@ fn chat_row_items(
             std::iter::once(reply.parent_id.as_str()).chain(reply.thread_root_id.as_deref())
         })
         .collect();
-    room.recent
-        .iter()
-        .map(|msg| {
+    shown(&room.recent, prefs, account_id)
+        .into_iter()
+        .map(|Shown { at, times }| {
+            let msg = &room.recent[at];
             let local = msg.id.starts_with("local:");
             let can_pin = can_pin_room && !local && !msg.deleted;
             let is_pinned = pinned_id.as_deref() == Some(msg.id.as_str());
             let has_thread = msg.reply.is_some() || answered.contains(msg.id.as_str());
-            let highlight = highlight_class(msg, account_login);
+            let highlight = highlight_class(msg);
             ChatRowItem {
                 key: (
                     msg.id.clone(),
@@ -3663,6 +3701,7 @@ fn chat_row_items(
                     is_pinned,
                 ),
                 msg: msg.clone(),
+                times,
                 has_thread,
                 can_pin,
                 is_pinned,
@@ -3731,9 +3770,9 @@ fn ChatDockBody(
         let auth = state.auth;
         move || auth.with(|auth| auth.account.as_ref().map(|account| account.user_id))
     });
-    let account_login = Signal::derive_local({
-        let auth = state.auth;
-        move || auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+    let prefs = Memo::new({
+        let settings = state.settings;
+        move |_| settings.with(|settings| settings.chat)
     });
     let show_ts = Signal::derive_local({
         let settings = state.settings;
@@ -3757,6 +3796,7 @@ fn ChatDockBody(
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
                 wall.rewards.close();
+                wall.emote_picker.set(false);
             }
         }
     });
@@ -3788,7 +3828,7 @@ fn ChatDockBody(
                     view = thread_view.clone(),
                     room = room,
                     account_id = account_id,
-                    account_login = account_login,
+                    prefs = prefs,
                     show_ts = show_ts
                 )
             }
@@ -3798,9 +3838,6 @@ fn ChatDockBody(
                     { follow_newest(room, chat_scrolled, chat_jump) }
                     if move || status.get().is_none() {
                         text(class = "chat-empty") {"Joining chat…"}
-                    }
-                    if move || status.get() == Some(ChatRoomStatus::SignedOut) {
-                        text(class = "chat-empty") {"Sign in to read and send chat."}
                     }
                     if move || matches!(status.get(), Some(ChatRoomStatus::Failed(_))) {
                         text(class = "chat-empty") {{move || match status.get() {
@@ -3814,9 +3851,8 @@ fn ChatDockBody(
                         text(class = "chat-empty") {"No messages yet. Say hello."}
                     }
                     for item in move || {
-                        let login = account_login.get();
                         let id = account_id.get();
-                        room.with(|room| chat_row_items(room, login.as_deref(), id)).unwrap_or_default()
+                        room.with(|room| chat_row_items(room, prefs.get(), id)).unwrap_or_default()
                     }, key = |item: &ChatRowItem| item.key.clone() {
                         ChatMessageRow(
                             state = list_state.clone(),
@@ -3883,6 +3919,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
     });
     let intents = Rc::clone(&view.intents);
     let rewards = view.wall.rewards;
+    let emote_picker = view.wall.emote_picker;
     let bits = state.bits;
     let drops = state.drops;
     let ready = Signal::derive_local(move || {
@@ -3914,6 +3951,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
                     on:click = move |_| if rewards.open.get_untracked() {
                         rewards.close();
                     } else {
+                        emote_picker.set(false);
                         rewards.open.set(true);
                     }
                 ) {
@@ -4548,19 +4586,26 @@ fn ChatThreadPanel(
     view: ViewState,
     room: ActiveRoom,
     account_id: Signal<Option<u64>, LocalStorage>,
-    account_login: Signal<Option<String>, LocalStorage>,
+    prefs: Memo<ChatClientPrefs>,
     show_ts: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let open_thread = view.wall.open_thread;
+    let intents = Rc::clone(&view.intents);
+    let followed = Signal::derive_local(move || {
+        open_thread.with(|root| {
+            root.as_ref()
+                .and_then(|root| room.with(|room| room.followed.contains(root)))
+                .unwrap_or_default()
+        })
+    });
     let images = state.emotes.paths;
     let items = Signal::derive_local({
         move || {
             let Some(thread_root_id) = open_thread.get() else {
                 return Vec::new();
             };
-            let login = account_login.get();
             let id = account_id.get();
-            room.with(|room| chat_row_items(room, login.as_deref(), id))
+            room.with(|room| chat_row_items(room, prefs.get(), id))
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|item| {
@@ -4581,6 +4626,26 @@ fn ChatThreadPanel(
             row(class = "thread-head") {
                 text(class = "card-title") {"Thread"}
                 spacer()
+                control(
+                    class = "card-btn thread-follow",
+                    class:on = move || followed.get(),
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Notify me of new replies",
+                    on:click = move |_| {
+                        if let (Some(channel), Some(root)) =
+                            (room.active.get_untracked(), open_thread.get_untracked())
+                        {
+                            intents.send(Request::ChatFollowThread {
+                                channel,
+                                root,
+                                follow: !followed.get_untracked(),
+                            });
+                        }
+                    }
+                ) {
+                    vector(class = "icon", prop:svg = ICON_FOLLOW)
+                    text {{move || if followed.get() { "Following" } else { "Follow" }}}
+                }
                 control(
                     class = "card-btn",
                     tabindex = Focus::Sequential,
@@ -4623,6 +4688,9 @@ fn ChatMessageRow(
     // The line above the message: what happened, in Twitch's words.
     let (headline, accent) = match &msg.kind {
         ChatKind::Announcement { color } => (Some("Announcement".to_owned()), Some(color.clone())),
+        ChatKind::Notice(text) if item.times > 1 => {
+            (Some(format!("{text} ({} times)", item.times)), None)
+        }
         ChatKind::Notice(text) | ChatKind::Gift { text, .. } => (Some(text.clone()), None),
         _ => (None, None),
     };
@@ -4630,7 +4698,8 @@ fn ChatMessageRow(
     let has_message = headline.is_none() || !msg.text.is_empty();
     // A message that can only be read: there is no longer one to answer or pin,
     // or Twitch has not named it yet.
-    let fixed = deleted || is_local || !has_message;
+    let nameless = msg.sender.id == 0;
+    let fixed = deleted || is_local || !has_message || nameless;
     let has_text = has_message || headline.is_some();
     let copied = if has_message {
         msg.text.clone()
@@ -4650,13 +4719,21 @@ fn ChatMessageRow(
     // A redemption reads as a sentence after the name, and takes no reply.
     let redeemed = match &msg.kind {
         ChatKind::Redemption { reward, cost } => Some(format!("redeemed {reward} · {cost}")),
+        ChatKind::EmoteChange { provider, added } => Some(format!(
+            "{} emote {}",
+            provider.name(),
+            if *added { "added:" } else { "removed:" }
+        )),
         _ => None,
     };
     let is_redemption = redeemed.is_some();
     let sender_name = msg.sender.display_name.clone();
     let sender_color = Some(sender_css_color(msg.sender.color, &msg.sender.login));
     let badges = msg.sender.badges.clone();
-    let segments = msg.segments.clone();
+    let mut segments = msg.segments.clone();
+    let giant = (msg.kind == ChatKind::GiantEmote)
+        .then(|| take_last_emote(&mut segments))
+        .flatten();
     let segments_sig = Signal::derive_local(move || segments.clone());
     let bits = msg.bits;
     let sent = msg.sent_at_ms;
@@ -4768,6 +4845,7 @@ fn ChatMessageRow(
                 }
                 text(
                     class = "chat-sender",
+                    class:hidden = move || nameless,
                     class:painted = painted,
                     attr:text-fill-src = picture,
                     style:color = move || sender_color.clone(),
@@ -4785,6 +4863,9 @@ fn ChatMessageRow(
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
+            }
+            for picture in move || giant.clone(), key = |picture: &EmotePicture| picture.image {
+                GiantEmote(picture = picture, images = images)
             }
             if move || has_text {
                 row(class = "chat-msg-actions") {
@@ -5661,6 +5742,8 @@ const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
 const ICON_GIFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_POINTS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7a5 5 0 0 1 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
+const ICON_EMOTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 14a4.500 4.500 0 0 0 8 0M9 9.500v.01M15 9.500v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
+const ICON_FOLLOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
@@ -5805,6 +5888,7 @@ mod tests {
             first_msg: false,
             deleted: false,
             source: None,
+            mention: false,
         }
     }
 

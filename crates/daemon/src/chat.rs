@@ -28,6 +28,7 @@ use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::HypeTrainView;
@@ -391,6 +392,12 @@ impl ChatMsg {
         badges.chain(cheers)
     }
 
+    /// The emote the chatter paid to have drawn large: the last one.
+    fn giant(&self) -> Option<ImageKey> {
+        let (_, _, id) = self.twitch.last()?;
+        (self.kind == ChatKind::GiantEmote).then(|| ImageKey::GiantTwitchEmote(id.clone()))
+    }
+
     /// A message with nothing but what every kind of row has.
     const fn plain(
         id: String,
@@ -528,6 +535,15 @@ impl App {
             segments =
                 twitch_art::apply_cheers(segments, &room.emotes.twitch, &global.twitch, images);
         }
+        // Until the large picture lands, the usual one is drawn large.
+        if let Some(giant) = msg.giant().and_then(|giant| images.get(&giant))
+            && let Some(picture) = segments.iter_mut().rev().find_map(|segment| match segment {
+                ChatSegment::Emote { picture, .. } => Some(picture),
+                _ => None,
+            })
+        {
+            *picture = giant.picture(&picture.code);
+        }
         let mut view = ChatMessageView {
             channel,
             id: msg.id.clone(),
@@ -584,6 +600,7 @@ impl App {
         msg.twitch
             .iter()
             .any(|(_, _, id)| found(&ImageKey::TwitchEmote(id.clone())))
+            || msg.giant().is_some_and(|giant| found(&giant))
             || msg.art(&room.emotes, &self.chat.globals).any(&mut found)
             || (self.config.chat_third_party_emotes && {
                 let personal = self.chat.personal.for_owner(msg.sender.id);
@@ -1340,7 +1357,7 @@ impl App {
     pub(super) fn add_line(
         &mut self,
         channel: u64,
-        id: String,
+        id: &str,
         sent_at_ms: i64,
         kind: ChatKind,
         text: String,
@@ -1353,10 +1370,10 @@ impl App {
             color: None,
             badges: Vec::new(),
         };
-        let msg = ChatMsg::plain(id.clone(), nobody, sent_at_ms, kind, text);
+        let msg = ChatMsg::plain(id.to_owned(), nobody, sent_at_ms, kind, text);
         self.kick_message_images(channel, &msg);
         self.insert_chat_msg(channel, msg);
-        self.publish_chat_message(channel, &id);
+        self.publish_chat_message(channel, id);
     }
 
     /// Inserts one message into a room ring (evicting past the cap).
@@ -1381,7 +1398,7 @@ impl App {
     pub(crate) fn handle_chat_follow_thread(
         &mut self,
         channel: u64,
-        root: String,
+        thread: String,
         follow: bool,
     ) -> Result<Response, RpcError> {
         let room = self
@@ -1390,9 +1407,9 @@ impl App {
             .get_mut(&channel)
             .ok_or(RpcError::NotFound)?;
         if follow {
-            room.followed.insert(root);
+            room.followed.insert(thread);
         } else {
-            room.followed.remove(&root);
+            room.followed.remove(&thread);
         }
         self.publish_room_state(channel);
         Ok(Response::Ack)
@@ -2715,7 +2732,7 @@ impl App {
             .unwrap_or_else(crate::time::now_ms);
         self.add_line(
             channel,
-            format!("clear:{sent_at_ms}:{}", target.unwrap_or(0)),
+            &format!("clear:{sent_at_ms}:{}", target.unwrap_or(0)),
             sent_at_ms,
             ChatKind::Notice(clear_sentence(name.as_deref(), seconds)),
             String::new(),
@@ -2787,7 +2804,7 @@ impl App {
             let id = format!("held:{sent_at_ms}");
             self.add_line(
                 channel,
-                id,
+                &id,
                 sent_at_ms,
                 ChatKind::Notice(text),
                 String::new(),

@@ -53,7 +53,7 @@ pub struct ProviderSets {
 }
 
 impl ProviderSets {
-    pub fn of(&self, provider: Provider) -> &EmoteMap {
+    pub const fn of(&self, provider: Provider) -> &EmoteMap {
         &self.sets[provider as usize]
     }
 

@@ -137,7 +137,7 @@ impl App {
             }
             self.add_line(
                 channel,
-                format!("emotes:{now}:{provider:?}:{added}"),
+                &format!("emotes:{now}:{provider:?}:{added}"),
                 now,
                 ChatKind::EmoteChange { provider, added },
                 named(codes),
@@ -148,11 +148,11 @@ impl App {
 
 /// The first few codes, and how many more there are.
 fn named(codes: &[String]) -> String {
-    let mut text = codes[..codes.len().min(NAMED)].join(" ");
-    if let Some(more) = codes.len().checked_sub(NAMED).filter(|more| *more > 0) {
-        text.push_str(&format!(" and {more} more"));
+    let text = codes[..codes.len().min(NAMED)].join(" ");
+    match codes.len().checked_sub(NAMED) {
+        None | Some(0) => text,
+        Some(more) => format!("{text} and {more} more"),
     }
-    text
 }
 
 #[cfg(test)]

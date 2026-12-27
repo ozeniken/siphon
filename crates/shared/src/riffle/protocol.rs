@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 32; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 33; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1957,6 +1957,7 @@ mod tests {
             source: Some(SharedSource {
                 channel_login: "other".to_owned(),
             }),
+            mention: true,
         };
         let bytes = postcard::to_allocvec(&message).expect("encode");
         let back: ChatMessageView = postcard::from_bytes(&bytes).expect("decode");
@@ -1976,6 +1977,7 @@ mod tests {
             own_vip: false,
             own_ban: Some(OwnBan::Timeout { until_ms: 5 }),
             shared_with: vec!["Other".to_owned()],
+            followed: vec!["root".to_owned()],
             points_icon: None,
             pinned: Some(PinnedChatView {
                 pin_id: "pin".to_owned(),

@@ -217,6 +217,8 @@ pub struct Notifications {
     pub sound: bool,
     /// Notify when a followed channel changes its title or game.
     pub title_changes: bool,
+    /// Notify when somebody in chat names the account or answers it.
+    pub mentions: bool,
     /// A title containing one of these is not notified.
     pub filtered_words: Vec<String>,
     /// How long after a stream ends its title/game notices stay muted: the
@@ -229,6 +231,7 @@ impl Default for Notifications {
         Self {
             sound: true,
             title_changes: true,
+            mentions: true,
             filtered_words: vec!["offline".to_owned()],
             mute_after_stream_down_secs: 600,
         }
@@ -373,11 +376,18 @@ impl Default for Connection {
 /// resolves, like third-party emotes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ChatClientPrefs {
     /// Show a timestamp on each chat message.
     pub show_timestamps: bool,
     pub seven_tv_badges: bool,
     pub seven_tv_paints: bool,
+    /// Show repeated timeouts of one person as one line.
+    pub collapse_timeouts: bool,
+    /// Leave out a message that says nearly what its sender just said.
+    pub hide_repeats: bool,
+    /// Say which emotes a channel adds and removes.
+    pub emote_changes: bool,
 }
 
 impl Default for ChatClientPrefs {
@@ -386,6 +396,9 @@ impl Default for ChatClientPrefs {
             show_timestamps: true,
             seven_tv_badges: true,
             seven_tv_paints: true,
+            collapse_timeouts: true,
+            hide_repeats: true,
+            emote_changes: true,
         }
     }
 }
