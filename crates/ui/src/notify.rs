@@ -179,7 +179,7 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                         show(
                             &summary,
                             &body,
-                            settings.notifications.sound,
+                            settings.notifications.sound && settings.channel(event.view.id).sound,
                             image.as_deref(),
                             Some(&event.view.login),
                         );

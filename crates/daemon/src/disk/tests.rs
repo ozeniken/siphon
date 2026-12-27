@@ -537,6 +537,7 @@ impl Session {
             DiskOptions {
                 output: dir.to_owned(),
                 broadcast_id: 7,
+                about: None,
                 variant: "v".into(),
                 keep_runs: self.keep_runs,
                 notifier: None,

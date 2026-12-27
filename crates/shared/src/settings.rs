@@ -184,11 +184,14 @@ impl Default for Notifications {
 /// thing on every connection. Only a deviation from the defaults is written.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ChannelPrefs {
     /// Notify when this channel goes live.
     pub notify_live: bool,
     /// Notify when its title or game changes.
     pub notify_titles: bool,
+    /// Play a sound with this channel's toasts, unless all are silent.
+    pub sound: bool,
     /// Keep it above the sort, whatever the sort says.
     pub pinned: bool,
 }
@@ -198,6 +201,7 @@ impl Default for ChannelPrefs {
         Self {
             notify_live: true,
             notify_titles: true,
+            sound: true,
             pinned: false,
         }
     }

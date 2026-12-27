@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::ChatKind;
@@ -17,6 +18,7 @@ use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::EmotePicture;
 use siphon_shared::riffle::LogEntry;
@@ -1570,7 +1572,7 @@ struct ViewState {
     /// Channels an Undo is adding back that had recording on. The switch
     /// lives in the daemon and goes with the channel, so it is sent again
     /// once the row returns.
-    restore_record: RwSignal<Vec<u64>, LocalStorage>,
+    restore: RwSignal<Vec<Restore>, LocalStorage>,
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
     wall: Wall,
@@ -1910,26 +1912,32 @@ fn App(
     let pair_key = RwSignal::new_local(String::new());
     let pair_code = RwSignal::new_local(String::new());
     let record_dir_edit = RwSignal::new_local(false);
-    let restore_record = RwSignal::new_local(Vec::<u64>::new());
+    let restore = RwSignal::new_local(Vec::<Restore>::new());
     let restore_effect = RenderEffect::new({
         let intents = Rc::clone(&intents);
         let channels = state.channels;
         move |_previous: Option<()>| {
             let channels = channels.get();
-            let mut waiting = restore_record.get_untracked();
-            waiting.retain(|&id| {
+            let mut waiting = restore.get_untracked();
+            waiting.retain(|removed| {
+                let id = removed.id;
                 let back = channels
                     .iter()
                     .any(|row| row.with_untracked(|c| c.id == id));
                 if back {
+                    // First where and how to record, then to record.
+                    intents.send(Request::SetChannelRules {
+                        channel: id,
+                        rules: removed.rules.clone(),
+                    });
                     intents.send(Request::SetRecord {
                         channel: id,
-                        record: true,
+                        record: removed.record,
                     });
                 }
                 !back
             });
-            restore_record.set(waiting);
+            restore.set(waiting);
         }
     });
     let _restore_effect = StoredValue::new_local(restore_effect);
@@ -2021,7 +2029,7 @@ fn App(
         pair_key,
         pair_code,
         record_dir_edit,
-        restore_record,
+        restore,
         record_dir_draft,
         start_watch,
         wall: wall.clone(),
@@ -2893,7 +2901,8 @@ fn ChannelRow(
     });
     let remove_select = UnsyncCallback::new({
         let view = view.clone();
-        move |()| remove_channel(&view, &channel.get_untracked(), toasts)
+        let config = state.config;
+        move |()| remove_channel(&view, config, &channel.get_untracked(), toasts)
     });
     let open_settings = UnsyncCallback::new({
         let mode = view.mode;
@@ -3064,24 +3073,39 @@ fn ChannelRow(
     }
 }
 
+/// What the daemon forgets with a removed channel.
+#[derive(Clone)]
+struct Restore {
+    id: u64,
+    record: bool,
+    rules: ChannelRules,
+}
+
 /// Removes a channel and offers the undo that makes it safe.
-fn remove_channel(view: &ViewState, channel: &ChannelView, toasts: Option<ToastQueue>) {
+fn remove_channel(
+    view: &ViewState,
+    config: RwSignal<Config, LocalStorage>,
+    channel: &ChannelView,
+    toasts: Option<ToastQueue>,
+) {
     let id = channel.id;
+    let removed = Restore {
+        id,
+        record: channel.record,
+        rules: config.with_untracked(|config| settings_page::channel_rules(config, id)),
+    };
     view.intents.send(Request::RemoveChannel(id));
     let Some(toasts) = toasts else {
         return;
     };
     let intents = Rc::clone(&view.intents);
-    let restore_record = view.restore_record;
+    let restore = view.restore;
     let login = channel.login.clone();
-    let record = channel.record;
     toasts.push(
         Toast::new(format!("Removed {}", channel_display_name(channel)))
             .duration(Duration::from_secs(8))
             .action("Undo", move || {
-                if record {
-                    restore_record.update(|waiting| waiting.push(id));
-                }
+                restore.update(|waiting| waiting.push(removed.clone()));
                 intents.send(Request::AddLogin {
                     login: login.clone(),
                 });

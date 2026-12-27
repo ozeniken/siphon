@@ -47,16 +47,18 @@ xxhash-rust = { version = "0.8.18", features = ["xxh3"] }
 rcgen = { workspace = true }
 
 # `fcntl(F_SETPIPE_SZ)` sizes the copy pipe; the crate is already in the tree
-# through compio, so this only unlocks the feature.
+# through compio, so this only unlocks the feature. `statvfs` reads the free
+# space a recording has left.
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", features = ["pipe"] }
+rustix = { version = "1", features = ["fs", "pipe"] }
 
 # `winreg` reads the install marker for the updater; `windows-sys` is DPAPI for
-# the token. The toasts and the AUMID live in the UI now.
+# the token and the free space of a disk. The toasts and the AUMID live in the UI now.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
   "Win32_Foundation",
   "Win32_Security_Cryptography",
+  "Win32_Storage_FileSystem",
 ] }
 winreg = { workspace = true }
 

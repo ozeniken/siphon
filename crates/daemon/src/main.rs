@@ -31,6 +31,7 @@ mod riffle;
 mod scheduler;
 mod sha1;
 mod spool;
+mod storage;
 #[cfg(test)]
 mod testing;
 mod time;
@@ -319,6 +320,7 @@ async fn record(cfg: &Config, args: &Record) -> Result<(), Box<dyn std::error::E
         disk::DiskOptions {
             output: output.clone(),
             broadcast_id: if debug { 0 } else { broadcast_id.get() },
+            about: None,
             variant: variant.id.clone(),
             keep_runs: args.keep_runs,
             notifier,
@@ -615,6 +617,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
                     .clone()
                     .or_else(|| config.record_dir.as_deref().map(std::path::PathBuf::from)),
                 dual_format: config.record_dual_format,
+                quality: config.recording.quality,
             },
             notify: notifier,
             keep_runs: args.keep_runs,

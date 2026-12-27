@@ -1122,6 +1122,7 @@ mod tests {
                 recording: crate::registry::Recording {
                     output,
                     dual_format: false,
+                    quality: siphon_shared::settings::PreferredQuality::Source,
                 },
                 notify: None,
                 keep_runs: false,

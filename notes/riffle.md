@@ -797,7 +797,9 @@ and the snapshot still carries the whole history.
 Requests:
 
 - intents: `AddLogin { login }`, `RemoveChannel`, `SetRecordDir(Option<String>)`,
-  `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`, `ClearError`,
+  `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`,
+  `SetRecordingRules(RecordingRules)`, `SetChannelRules { channel, rules }`,
+  `SetPriorities(Priorities)`, `ClearError`,
   `ApplyUpdate`, `PipelineStop { key, force }`,
   `RecordOnce { login, quality }`. The
   notification switches and the word filter are not here: they are client
@@ -849,8 +851,8 @@ listeners are tasks around it.
 
 ### Config
 
-- The daemon owns `Config` (the follow list and its `record` switch, the
-  recording defaults, the cached `account` and the `network` section) and its
+- The daemon owns `Config` (the follow list with each channel's `record`
+  switch and `rules`, the recording defaults, the `priorities` lists, the cached `account` and the `network` section) and its
   migrations. Everything a notification is made of moved out of it.
 - Two files, one owner each: `config.json` in `%APPDATA%\com.iken.siphon`
   (`$XDG_CONFIG_HOME` on Unix) is the daemon's, `ui.json` in the same directory

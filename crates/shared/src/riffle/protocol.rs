@@ -11,9 +11,11 @@ use std::num::NonZeroU64;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::settings::PreferredQuality;
+
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 25; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 26; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -216,9 +218,9 @@ pub struct LaneView {
 /// One followed channel.
 ///
 /// `record` is the per-channel monitor: true starts a recording pipeline on
-/// `stream-up`. It is the only switch left here, because it is the only one
-/// that makes the daemon *do* something; the notification switches belong to
-/// the client and live in its own settings file (`siphon_shared::settings`).
+/// `stream-up`. Only what makes the daemon *do* something is here; the
+/// notification switches belong to the client and live in its own settings file
+/// (`siphon_shared::settings`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Channel {
@@ -227,6 +229,120 @@ pub struct Channel {
     pub display_name: Option<String>,
     pub record: bool,
     pub presence: Presence,
+    pub rules: ChannelRules,
+}
+
+/// How the daemon treats one channel where that differs from the others. `None`
+/// follows the setting for all channels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChannelRules {
+    /// The quality "record when live" records.
+    pub quality: Option<PreferredQuality>,
+    /// Also record the other orientation of a dual-format broadcast.
+    pub vertical_copy: Option<bool>,
+    pub keep: Option<Keep>,
+    /// Where this channel's recordings go instead of [`Config::record_dir`].
+    pub folder: Option<String>,
+    pub claim_chests: bool,
+}
+
+impl Default for ChannelRules {
+    fn default() -> Self {
+        Self {
+            quality: None,
+            vertical_copy: None,
+            keep: None,
+            folder: None,
+            claim_chests: true,
+        }
+    }
+}
+
+/// How long a finished recording stays on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Keep {
+    #[default]
+    Forever,
+    Week,
+    TwoWeeks,
+    Month,
+    ThreeMonths,
+}
+
+impl Keep {
+    pub const ALL: [Self; 5] = [
+        Self::Forever,
+        Self::Week,
+        Self::TwoWeeks,
+        Self::Month,
+        Self::ThreeMonths,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Forever => "Forever",
+            Self::Week => "7 days",
+            Self::TwoWeeks => "14 days",
+            Self::Month => "30 days",
+            Self::ThreeMonths => "90 days",
+        }
+    }
+
+    /// `None` keeps it for good.
+    #[must_use]
+    pub const fn days(self) -> Option<u64> {
+        match self {
+            Self::Forever => None,
+            Self::Week => Some(7),
+            Self::TwoWeeks => Some(14),
+            Self::Month => Some(30),
+            Self::ThreeMonths => Some(90),
+        }
+    }
+}
+
+/// How channels are recorded unless their [`ChannelRules`] say otherwise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecordingRules {
+    /// The quality "record when live" records. "Record once" names its own.
+    pub quality: PreferredQuality,
+    pub keep: Keep,
+    /// Recording stops while its disk has less than this free; `0` never does.
+    pub min_free_gb: u32,
+}
+
+/// Which channels earn first, as channel ids. A followed channel that a list
+/// lacks comes after the ones it has, in the order the channels were added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Priorities {
+    pub streaks: Vec<u64>,
+    pub points: Vec<u64>,
+    /// Channels being watched earn points before the others.
+    pub watched_first: bool,
+}
+
+impl Default for Priorities {
+    fn default() -> Self {
+        Self {
+            streaks: Vec::new(),
+            points: Vec::new(),
+            watched_first: true,
+        }
+    }
+}
+
+/// `order`, with the followed channels it lacks at its end and without those no
+/// longer followed.
+#[must_use]
+pub fn ranked(order: &[u64], followed: &[u64]) -> Vec<u64> {
+    let known = order.iter().filter(|id| followed.contains(id));
+    let new = followed.iter().filter(|id| !order.contains(id));
+    known.chain(new).copied().collect()
 }
 
 /// Whether Twitch still knows a followed channel. Siphon never removes one by
@@ -435,9 +551,11 @@ pub struct Config {
     pub record_dir: Option<String>,
     /// Record both orientations of a dual-format broadcast. A single-format
     /// broadcast is always recorded, whichever orientation it carries, so this
-    /// only ever adds a second recording. It is a global preference, not a
-    /// per-channel one: it never changes *what* is recorded as the primary.
+    /// only ever adds a second recording: it never changes *what* is recorded
+    /// as the primary.
     pub record_dual_format: bool,
+    pub recording: RecordingRules,
+    pub priorities: Priorities,
     /// Resolve third-party (7TV/BTTV/FFZ) emote codes into images in chat.
     /// The daemon resolves segments for every client, so this is daemon
     /// config rather than a client preference. Off still renders Twitch
@@ -477,6 +595,8 @@ impl Default for Config {
             channels: Vec::new(),
             record_dir: None,
             record_dual_format: false,
+            recording: RecordingRules::default(),
+            priorities: Priorities::default(),
             chat_third_party_emotes: true,
             account: None,
             network: Network::default(),
@@ -1142,6 +1262,12 @@ pub enum Request {
         channel: u64,
         record: bool,
     },
+    SetRecordingRules(RecordingRules),
+    SetChannelRules {
+        channel: u64,
+        rules: ChannelRules,
+    },
+    SetPriorities(Priorities),
     ClearError,
     /// Start a TV device-flow login. Progress arrives as `Update::Auth`;
     /// starting one while another runs is a no-op in the daemon.

@@ -3261,6 +3261,7 @@ mod tests {
             app.config.chat_third_party_emotes = false;
             for (id, login) in [(1, "nas"), (2, "sunny")] {
                 app.config.channels.push(siphon_shared::riffle::Channel {
+                    rules: siphon_shared::riffle::ChannelRules::default(),
                     login: login.to_owned(),
                     id,
                     display_name: None,
