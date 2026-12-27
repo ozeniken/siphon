@@ -19,7 +19,6 @@ use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::EmotePicture;
-use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
@@ -5146,7 +5145,12 @@ fn ChatDockBody(
         let auth = state.auth;
         move || auth.with(|auth| auth.account.is_some() && !auth.chat_edit)
     });
-    let now = view.now;
+    // The window's own clock ticks every 30 s, too seldom to count down by.
+    let now = RwSignal::new_local(crate::format::now_ms());
+    let clock = set_interval(Duration::from_secs(1), move || {
+        now.set(crate::format::now_ms());
+    });
+    let _clock = StoredValue::new_local(clock);
     let own_ban = Signal::derive_local(move || {
         room.with(|room| room.own_ban)
             .flatten()
@@ -5281,7 +5285,7 @@ fn ChatDockBody(
     view! {
         column(class = "chat-body") {
             ChatPinCard(state = pin_state, view = pin_view, room = room, account_id = account_id)
-            ChatPredictionCard(state = pred_state, view = pred_view, room = room)
+            ChatPredictionCard(state = pred_state, view = pred_view, room = room, now = now)
             ChatEventCards(room = room, now = now)
             if move || poll_sig.get().is_some() {
                 column(class = "chat-card chat-poll") {
@@ -5499,7 +5503,12 @@ fn ChatPinCardBody(
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatPredictionCard(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
+fn ChatPredictionCard(
+    state: UiState,
+    view: ViewState,
+    room: ActiveRoom,
+    now: RwSignal<i64, LocalStorage>,
+) -> impl IntoView {
     let prediction =
         Signal::derive_local(move || room.with(|room| room.prediction.clone()).flatten());
     let signed_in = Signal::derive_local({
@@ -5515,6 +5524,7 @@ fn ChatPredictionCard(state: UiState, view: ViewState, room: ActiveRoom) -> impl
                 state = body_state.clone(),
                 view = body_view.clone(),
                 room = room,
+                now = now,
                 signed_in = signed_in
             )
         }
@@ -5527,11 +5537,11 @@ fn ChatPredictionCardBody(
     state: UiState,
     view: ViewState,
     room: ActiveRoom,
+    now: RwSignal<i64, LocalStorage>,
     signed_in: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
     let bet_outcome_sig = wall.bet_outcome;
-    let now = view.now;
     let prediction =
         Signal::derive_local(move || room.with(|room| room.prediction.clone()).flatten());
     let outcome_ids = Signal::derive_local({
@@ -5792,15 +5802,10 @@ fn ChatOutcomeRow(
 /// How long a raid that has left stays up.
 const RAID_SHOWN_MS: i64 = 60_000;
 
-/// The raid to show: one that is about to leave or has just left. A streamer
-/// who closes the page leaves a raid that neither goes nor is called off.
-fn shown_raid(raid: Option<RaidView>, now_ms: i64) -> Option<RaidView> {
-    raid.filter(|raid| now_ms - raid.goes_at_ms < RAID_SHOWN_MS)
-}
-
-/// The hype train to show, which is gone once its time is up.
-fn shown_train(train: Option<HypeTrainView>, now_ms: i64) -> Option<HypeTrainView> {
-    train.filter(|train| train.expires_at_ms > now_ms)
+/// Whether a raid is about to leave or has just left. A streamer who closes the
+/// page leaves a raid that neither goes nor is called off.
+const fn raid_is_shown(raid: &RaidView, now_ms: i64) -> bool {
+    now_ms - raid.goes_at_ms < RAID_SHOWN_MS
 }
 
 /// The time from `now_ms` to `at_ms`, rounded up so that it reaches zero when
@@ -5827,10 +5832,14 @@ fn ChatEventCards(room: ActiveRoom, now: RwSignal<i64, LocalStorage>) -> impl In
             .unwrap_or_default()
     });
     let raid = Signal::derive_local(move || {
-        shown_raid(room.with(|room| room.raid.clone()).flatten(), now.get())
+        room.with(|room| room.raid.clone())
+            .flatten()
+            .filter(|raid| raid_is_shown(raid, now.get()))
     });
     let train = Signal::derive_local(move || {
-        shown_train(room.with(|room| room.train.clone()).flatten(), now.get())
+        room.with(|room| room.train.clone())
+            .flatten()
+            .filter(|train| train.expires_at_ms > now.get())
     });
 
     view! {
@@ -7000,31 +7009,20 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn raids_and_hype_trains_leave_the_chat_in_time() {
-        let raid = |goes_at_ms, gone| {
-            Some(RaidView {
-                target: 8,
-                target_login: "other".to_owned(),
-                target_display_name: "Other".to_owned(),
-                viewers: 3,
-                goes_at_ms,
-                gone,
-            })
+    fn a_raid_leaves_the_chat_a_minute_after_it_went() {
+        let raid = |gone| RaidView {
+            target: 8,
+            target_login: "other".to_owned(),
+            target_display_name: "Other".to_owned(),
+            viewers: 3,
+            goes_at_ms: 90_000,
+            gone,
         };
-        assert!(shown_raid(raid(90_000, false), 0).is_some());
-        assert!(shown_raid(raid(90_000, true), 100_000).is_some());
-        assert!(shown_raid(raid(90_000, true), 150_000).is_none());
-        assert!(shown_raid(raid(90_000, false), 150_000).is_none());
-
-        let train = Some(HypeTrainView {
-            level: 1,
-            progress: 1,
-            goal: 2,
-            expires_at_ms: 1000,
-            golden_kappa: false,
-        });
-        assert!(shown_train(train.clone(), 999).is_some());
-        assert!(shown_train(train, 1000).is_none());
+        assert!(raid_is_shown(&raid(false), 0));
+        assert!(raid_is_shown(&raid(true), 100_000));
+        assert!(!raid_is_shown(&raid(true), 150_000));
+        // Never sent off and never called off.
+        assert!(!raid_is_shown(&raid(false), 150_000));
     }
 
     #[test]
