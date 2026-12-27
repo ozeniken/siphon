@@ -582,8 +582,12 @@ impl WatchContext {
         let members = self.wall.members(&self.state.channels.get_untracked());
         self.publish_rects(&members);
         self.state.presets.refresh();
-        // The anchor when there is one, else the only stream there is.
-        self.state.presets.set_main(members.first().copied());
+        // The anchor when it is on the wall, else the first stream there is.
+        let anchor = self.wall.anchor.get_untracked();
+        let main = anchor.filter(|id| members.contains(id));
+        self.state
+            .presets
+            .set_main(main.or_else(|| members.first().copied()));
 
         // Take the state out for the tick, so no borrow of the cell is held
         // across the work below.
