@@ -59,6 +59,14 @@ stdenvNoCC.mkDerivation {
     stage=$dist/${base}
     mkdir -p "$stage" "$dist"
 
+    # A build with the `debug-id` feature is a development build: installed, it
+    # would come up without the user's settings, login and channels.
+    for exe in siphon.exe siphon-daemon.exe; do
+      if grep -aqF com.iken.siphon.debug "${windows}/bin/$exe"; then
+        echo "$exe was built with the debug app id; it must not be packaged" >&2
+        exit 1
+      fi
+    done
     cp ${windows}/bin/siphon.exe ${windows}/bin/siphon-daemon.exe "$stage/"
     # FFmpeg, unmodified and dynamically linked, with its license: LGPL-3.0 is a
     # set of permissions on top of GPL-3.0, so both texts travel. The source
