@@ -39,6 +39,9 @@ plain tool labels, no explanatory narration.
   handle with eight resize grips, custom minimize/maximize/close buttons, and
   the close button replicates the Windows tray-hide veto rather than calling
   `window.close()` there. ZGUI does not expose Snap Layouts.
+  On Windows a close request hides a visible window, and quits a window that is
+  already in the tray, because then only another program can be asking. A close
+  or end-of-session message to the tray's own hidden window quits as well.
 
 ## Typography
 

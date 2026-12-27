@@ -74,6 +74,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_APP;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER;
 use windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
@@ -104,6 +105,9 @@ const TRAY_ICON: i32 = 32;
 const TRAY_ID: u32 = 1;
 /// Callback message the shell posts to the tray window on tray input.
 const WM_TRAY: u32 = WM_APP + 1;
+/// Posted by dropping [`Tray`]: takes the icon and the window down. `WM_CLOSE`
+/// is not used for it, because other programs send that one too.
+const WM_TEARDOWN: u32 = WM_APP + 2;
 /// Keyboard activation of the icon; `windows-sys` omits this `shellapi.h`
 /// `NIN_*` value (`WM_USER + 1`), so it is spelled out here.
 const NIN_KEYSELECT: u32 = 1025;
@@ -161,9 +165,9 @@ impl Drop for Tray {
     fn drop(&mut self) {
         // SAFETY: the posted message carries no pointers; the tray
         // thread owns the window and tears it (and the icon) down on
-        // `WM_CLOSE`, in its own procedure. A window already gone
+        // `WM_TEARDOWN`, in its own procedure. A window already gone
         // makes the post simply fail.
-        unsafe { PostMessageW(self.hwnd, WM_CLOSE, 0, 0) };
+        unsafe { PostMessageW(self.hwnd, WM_TEARDOWN, 0, 0) };
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -601,7 +605,15 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_CLOSE {
+    if msg == WM_CLOSE || (msg == WM_ENDSESSION && wparam != 0) {
+        // Nobody can close this window by hand, so another program (taskkill,
+        // an installer through the Restart Manager) or the end of the session
+        // is asking the whole app to exit. Destroying only this window would
+        // take the icon away and leave a hidden Siphon nothing can reach.
+        dispatch(TrayAction::Quit);
+        return 0;
+    }
+    if msg == WM_TEARDOWN {
         // The `Tray` value went away: the window comes down on the thread
         // that owns it, icon first. Destroying it sends `WM_DESTROY`.
         remove_icon(hwnd);
