@@ -118,8 +118,9 @@ BTTV: attempts with exponential backoff, which starts over once a connection
 stayed up 30 s, and a check for peers that went away. After 60 s without a
 byte the peer is asked for an answer (an IRC `PING` on Twitch, a WebSocket ping
 on BTTV; 7TV has its own heartbeat) and has 30 s to give one. `T` is the
-protocol's own state, for IRC `welcomed` (001 seen) and the rooms joined, by
-the login the `JOIN` named. With no room open all three sockets close. The app
+protocol's own state, for IRC `welcomed` (001 seen) and the last `JOIN` sent per
+room. A connect attempt that has not come back after 20 s is given up and the next
+one follows: one that hung used to keep chat off until a restart. With no room open all three sockets close. The app
 loop arms one more read future beside the Hermes ones (`Event::Chat`),
 biased after Hermes; handlers run in the loop turn, so sends are awaited
 there like Hermes subscribes. `WsStream::send` cancels the armed read by
@@ -214,7 +215,10 @@ Commands handled:
   compare message strings, only `msg-id`s.
 - `RECONNECT` → reconnect (rejoin desired rooms on the new socket).
 - `001`/`366`/`USERSTATE`+`ROOMSTATE` after a `JOIN` mark the room
-  `Joined`; the ordering is not guaranteed, so any of them counts.
+  `Joined`; the ordering is not guaranteed, so any of them counts, and so does
+  a message. A room still `Joining` 10 s after its `JOIN` is parted and joined
+  again on the same socket, and each further try waits twice as long, up to
+  5 min; the other rooms are left alone.
 
 `PRIVMSG` tags read: `id`, `user-id`, `display-name`, `color`, `badges`,
 `badge-info`, `emotes` (ranges), `bits`, `first-msg`, `returning-chatter`,

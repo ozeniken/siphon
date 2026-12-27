@@ -2407,7 +2407,7 @@ fn quic_without_datagrams() -> RpcError {
 }
 
 #[cfg(all(test, not(miri)))]
-mod tests {
+pub mod tests {
 
     use super::*;
     use crate::arena::ArenaSet;
@@ -2415,7 +2415,7 @@ mod tests {
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Recording;
 
-    fn app() -> App {
+    pub fn app() -> App {
         let (downloaders, _downloaders_rx) = kanal::bounded(1);
         let (_accept, accept_rx) = kanal::unbounded();
         let (jobs_tx, jobs_rx) = kanal::unbounded();

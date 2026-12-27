@@ -23,6 +23,13 @@ pub const CHAT_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 
 /// How long a chat socket may take to say `001` after connecting.
 pub const CHAT_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one chat socket's connect may take, from the lookup to the last
+/// greeting line. A healthy one takes well under a second.
+pub const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a room's first `JOIN` may go unanswered before it is sent again.
+/// Every further one waits twice as long, up to [`CHAT_JOIN_TIMEOUT_MAX`].
+pub const CHAT_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CHAT_JOIN_TIMEOUT_MAX: Duration = Duration::from_mins(5);
 /// Messages kept per chat room ring.
 pub const CHAT_RING_CAP: usize = 200;
 /// Ring messages a snapshot carries per room.
