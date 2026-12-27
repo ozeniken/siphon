@@ -1,6 +1,7 @@
 //! Twitch's own chat pictures: badges and cheermotes, global and per channel,
 //! from the web client's GQL.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -10,43 +11,44 @@ use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 
 use crate::chat::emote::CachedImage;
+use crate::chat::image::ImageKey;
 use crate::http::Client;
 
 const GLOBAL_QUERY: &str = "query SiphonChatArt { badges { setID version imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }";
 
-/// One cheer prefix: where its pictures are and the amounts they change at.
-#[derive(Debug, Clone)]
-struct Cheer {
-    template: String,
-    tiers: Vec<u32>,
-}
+/// One cheer prefix's pictures, by the amount each is shown from.
+type Cheer = BTreeMap<u32, ImageKey>;
 
 /// The pictures one scope (global, or one channel) defines.
 #[derive(Debug, Default, Clone)]
 pub struct TwitchArt {
-    /// `set/version` to image URL.
-    badges: HashMap<String, String>,
+    /// By set, then version.
+    badges: HashMap<String, HashMap<String, ImageKey>>,
     /// Lower-case prefix to its cheermote.
     cheers: HashMap<String, Cheer>,
     /// The channel's own points icon, when it has set one.
-    pub points_icon: Option<String>,
+    pub points_icon: Option<ImageKey>,
 }
 
-/// The URL of a badge, the channel's own over the global one.
+/// The picture of a badge, the channel's own over the global one.
 #[must_use]
-pub fn badge_url<'a>(
+pub fn badge<'a>(
     room: &'a TwitchArt,
     global: &'a TwitchArt,
     set: &str,
     version: &str,
-) -> Option<&'a String> {
-    let key = format!("{set}/{version}");
-    room.badges.get(&key).or_else(|| global.badges.get(&key))
+) -> Option<&'a ImageKey> {
+    let of = |art: &'a TwitchArt| art.badges.get(set)?.get(version);
+    of(room).or_else(|| of(global))
 }
 
 /// The picture and amount of a cheer token such as `cheer100`.
 #[must_use]
-pub fn cheer(room: &TwitchArt, global: &TwitchArt, token: &str) -> Option<(String, u32)> {
+pub fn cheer<'a>(
+    room: &'a TwitchArt,
+    global: &'a TwitchArt,
+    token: &str,
+) -> Option<(&'a ImageKey, u32)> {
     let prefix = token.trim_end_matches(|c: char| c.is_ascii_digit());
     let amount = &token[prefix.len()..];
     let bits: u32 = amount.parse().ok().filter(|bits| *bits > 0)?;
@@ -55,21 +57,8 @@ pub fn cheer(room: &TwitchArt, global: &TwitchArt, token: &str) -> Option<(Strin
         .cheers
         .get(&prefix)
         .or_else(|| global.cheers.get(&prefix))?;
-    let tier = cheer
-        .tiers
-        .iter()
-        .copied()
-        .filter(|tier| *tier <= bits)
-        .max()?;
-    let url = cheer
-        .template
-        .replace("PREFIX", &prefix)
-        .replace("BACKGROUND", "dark")
-        .replace("ANIMATION", "animated")
-        .replace("TIER", &tier.to_string())
-        .replace("SCALE", "2")
-        .replace("EXTENSION", "gif");
-    Some((url, bits))
+    let (_, image) = cheer.range(..=bits).next_back()?;
+    Some((image, bits))
 }
 
 /// Turns the cheer tokens of a message that carried bits into cheer segments.
@@ -78,7 +67,7 @@ pub fn apply_cheers(
     segments: Vec<ChatSegment>,
     room: &TwitchArt,
     global: &TwitchArt,
-    images: &HashMap<String, CachedImage>,
+    images: &HashMap<ImageKey, CachedImage>,
 ) -> Vec<ChatSegment> {
     let mut out = Vec::with_capacity(segments.len());
     for segment in segments {
@@ -88,10 +77,10 @@ pub fn apply_cheers(
         };
         let mut plain = 0;
         for token in text.split_whitespace() {
-            let Some((url, bits)) = cheer(room, global, token) else {
+            let Some((key, bits)) = cheer(room, global, token) else {
                 continue;
             };
-            let Some(image) = images.get(&url) else {
+            let Some(image) = images.get(key) else {
                 continue;
             };
             // `split_whitespace` yields subslices of `text`.
@@ -121,7 +110,7 @@ pub fn parse(data: &Value) -> TwitchArt {
     let user = &data["user"];
     art.points_icon = user["channel"]["communityPointsSettings"]["image"]["url"]
         .as_str()
-        .map(str::to_owned);
+        .map(ImageKey::from);
     let badges = data["badges"]
         .as_array()
         .or_else(|| user["broadcastBadges"].as_array());
@@ -132,7 +121,9 @@ pub fn parse(data: &Value) -> TwitchArt {
             badge["imageURL"].as_str(),
         ) {
             art.badges
-                .insert(format!("{set}/{version}"), url.to_owned());
+                .entry(set.to_owned())
+                .or_default()
+                .insert(version.to_owned(), ImageKey::badge(url));
         }
     }
     let groups = data["cheerConfig"]["groups"]
@@ -148,19 +139,24 @@ pub fn parse(data: &Value) -> TwitchArt {
             let Some(prefix) = node["prefix"].as_str() else {
                 continue;
             };
+            let prefix = prefix.to_ascii_lowercase();
+            let picture = |tier: u32| {
+                template
+                    .replace("PREFIX", &prefix)
+                    .replace("BACKGROUND", "dark")
+                    .replace("ANIMATION", "animated")
+                    .replace("TIER", &tier.to_string())
+                    .replace("SCALE", "2")
+                    .replace("EXTENSION", "gif")
+            };
             let tiers = node["tiers"]
                 .as_array()
                 .into_iter()
                 .flat_map(|list| list.iter())
                 .filter_map(|tier| u32::try_from(tier["bits"].as_u64()?).ok())
+                .map(|tier| (tier, picture(tier).into()))
                 .collect();
-            art.cheers.insert(
-                prefix.to_ascii_lowercase(),
-                Cheer {
-                    template: template.to_owned(),
-                    tiers,
-                },
-            );
+            art.cheers.insert(prefix, tiers);
         }
     }
     art
@@ -199,7 +195,7 @@ mod tests {
         let none = TwitchArt::default();
         assert_eq!(
             cheer(&none, &art(), "Cheer150"),
-            Some(("c/cheer/100.gif".to_owned(), 150))
+            Some((&"c/cheer/100.gif".into(), 150))
         );
         assert_eq!(cheer(&none, &art(), "cheer"), None);
         assert_eq!(cheer(&none, &art(), "100"), None);
@@ -207,16 +203,13 @@ mod tests {
         for token in ["\u{2764}", "\u{2764}5", "caf\u{e9}100"] {
             assert_eq!(cheer(&none, &art(), token), None, "{token}");
         }
-        assert_eq!(
-            badge_url(&none, &art(), "vip", "1").map(String::as_str),
-            Some("u/vip")
-        );
+        assert_eq!(badge(&none, &art(), "vip", "1"), Some(&"u/vip".into()));
     }
 
     #[test]
     fn cheer_tokens_split_the_text_around_them() {
         let images = HashMap::from([(
-            "c/cheer/1.gif".to_owned(),
+            "c/cheer/1.gif".into(),
             CachedImage {
                 id: 7,
                 width: 56,

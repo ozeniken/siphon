@@ -369,11 +369,9 @@ impl UiRenderer {
         // Snapshot the slot map and visible channels first: the guards
         // borrow `self` immutably, and the per-key work below needs
         // `&mut self`.
-        let mut snapshot: [(StreamKey, Arc<VideoSlot>); 12] =
-            std::array::from_fn(|_| (StreamKey::new(0, None), Arc::new(VideoSlot::new())));
+        let mut snapshot: [Option<(StreamKey, Arc<VideoSlot>)>; 12] = [const { None }; 12];
         let mut visible: [u64; 12] = [0; 12];
         let stale: Vec<StreamKey>;
-        let mut taken = 0;
         {
             let slots = self
                 .video
@@ -383,11 +381,8 @@ impl UiRenderer {
                 .video_rect
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (key, slot) in slots.iter() {
-                if taken < snapshot.len() {
-                    snapshot[taken] = (key.clone(), Arc::clone(slot));
-                    taken += 1;
-                }
+            for (entry, (key, slot)) in snapshot.iter_mut().zip(slots.iter()) {
+                *entry = Some((key.clone(), Arc::clone(slot)));
             }
             for (i, id) in rects.keys().take(visible.len()).enumerate() {
                 visible[i] = *id;
@@ -406,7 +401,7 @@ impl UiRenderer {
             self.retire_key(&key);
             self.mapped_slots.remove(&key);
         }
-        for (key, slot) in &snapshot[..taken] {
+        for (key, slot) in snapshot.iter().flatten() {
             // Tiles without a rect are not on screen: leave their frames
             // queued (the slot bound recycles surfaces by eviction).
             if !visible.contains(&key.channel) {
