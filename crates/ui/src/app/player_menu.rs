@@ -37,6 +37,9 @@ pub(super) fn PlayerMenu(
     view: ViewState,
     /// Whether it is the only stream on the wall.
     alone: Signal<bool, LocalStorage>,
+    /// Whether the picture is too small for every button, so that the menu has
+    /// what is left out.
+    tiny: Signal<bool, LocalStorage>,
     open: RwSignal<bool, LocalStorage>,
 ) -> impl IntoView {
     let state = StoredValue::new_local(state);
@@ -47,7 +50,7 @@ pub(super) fn PlayerMenu(
                 vector(class = "icon", prop:svg = ICON_GEAR)
             }
             PopoverContent(class = "player-menu", placement = Placement::new(Side::Top, Align::End)) {
-                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone)
+                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone, tiny = tiny)
             }
         }
     }
@@ -62,6 +65,7 @@ fn MenuPages(
     state: UiState,
     view: ViewState,
     alone: Signal<bool, LocalStorage>,
+    tiny: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
     let channels = state.channels;
@@ -81,6 +85,9 @@ fn MenuPages(
     let set_balance = Binding::controlled(balance, move |value: f64| {
         wall.with_value(|wall| wall.set_pan(id, value as f32));
     });
+
+    let catch_up_sig = view.wall.catch_up;
+    let catching_up = Signal::derive_local(move || catch_up_sig.with(|on| on.contains(&id)));
 
     let color = Signal::derive_local(move || groups.with(|groups| sync_color_of(groups, id)));
     let status = Signal::derive_local(move || {
@@ -137,6 +144,18 @@ fn MenuPages(
                         value = sync_value,
                         open = UnsyncCallback::new(move |()| page.set(Page::Sync))
                     )
+                }
+                if move || tiny.get() {
+                    control(
+                        class = "menu-row",
+                        tabindex = Focus::Sequential,
+                        on:click = move |_| wall.with_value(|wall| wall.toggle_catch_up(id))
+                    ) {
+                        text(class = "menu-label") {"Catch up"}
+                        box(class = "menu-value") {
+                            text {{move || if catching_up.get() { "On" } else { "Off" }}}
+                        }
+                    }
                 }
                 row(class = "menu-slider") {
                     text(class = "menu-label") {"Volume"}
