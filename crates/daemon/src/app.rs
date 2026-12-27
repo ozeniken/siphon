@@ -245,6 +245,12 @@ pub enum JobDone {
     /// Work the registry queued for the loop: it owns no reactor handle, so an
     /// activation or a recorder that ended comes back here to be performed.
     Registry(Job),
+    /// The answer to a request that needed the network and nothing of the app.
+    Answer {
+        conn: usize,
+        request: u64,
+        result: Result<Response, RpcError>,
+    },
     /// What a lane request of one connection waited for.
     Lane {
         conn: usize,
@@ -1194,6 +1200,19 @@ impl App {
                 key,
                 found,
             } => self.complete_lane_work(conns, Asker { conn, request }, &key, found),
+            JobDone::Answer {
+                conn,
+                request,
+                result,
+            } => {
+                let answer = ServerMessage::Response {
+                    id: request,
+                    result,
+                };
+                if conns.get_mut(&conn).is_some_and(|conn| !conn.push(&answer)) {
+                    self.close_conn(conns, conn);
+                }
+            }
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(login, *result).await;
             }
@@ -1343,7 +1362,7 @@ impl App {
     }
 
     /// Answers one request. `None` when the answer follows later, from
-    /// [`Self::complete_lane_work`].
+    /// [`Self::complete_lane_work`] or a [`JobDone::Answer`].
     async fn handle_request(
         &mut self,
         request: Request,
@@ -1435,6 +1454,7 @@ impl App {
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetAvatar { id } => get_avatar(id).await,
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
+            Request::GetPreview { channel } => return self.get_preview(asker, channel),
             Request::ChatSetRooms(channels) => {
                 self.handle_chat_set_rooms(asker.conn, &channels).await;
                 Ok(Response::Ack)
@@ -1503,6 +1523,30 @@ impl App {
             LaneRequest::Update(playback) => self.stream_update(conn, &key, playback).map(Some),
             LaneRequest::Seek(target) => self.stream_seek(conn, asker, key, target),
         }
+    }
+
+    /// Fetches the preview of a live channel in its own task. It goes by the name
+    /// Twitch last gave for the channel's id, so a rename is followed.
+    fn get_preview(&self, asker: Asker, channel: u64) -> Result<Option<Response>, RpcError> {
+        let login = self
+            .channels_state
+            .by_id
+            .get(&channel)
+            .filter(|channel| channel.live)
+            .map(|channel| channel.login.clone())
+            .ok_or(RpcError::NotFound)?;
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            JobDone::Answer {
+                conn: asker.conn,
+                request: asker.request,
+                result: crate::preview::fetch(&client, &login)
+                    .await
+                    .map(Response::Preview)
+                    .ok_or(RpcError::NotFound),
+            }
+        });
+        Ok(None)
     }
 
     /// Runs the network half of a lane request in its own task. The loop writes

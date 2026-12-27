@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::task::Poll;
 use std::time::Duration;
+use std::time::Instant;
 
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
@@ -49,6 +50,7 @@ use siphon_shared::wake::CellWake;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::*;
+use zgui::runtime::image::ImageBytes;
 
 use crate::avatar::PictureKind;
 use crate::media::FeedMsg;
@@ -77,6 +79,11 @@ pub enum UiEvent {
     EmoteImage {
         id: u128,
         path: Option<String>,
+    },
+    /// The preview of a live channel, or `None` when there is none to show.
+    Preview {
+        channel: u64,
+        picture: Option<Vec<u8>>,
     },
     /// The daemon's answer to a `StreamSeek`: where it will actually start,
     /// which is not the target the client asked for.
@@ -505,6 +512,12 @@ impl Worker {
                     path: None,
                 });
             }
+            Request::GetPreview { channel } => {
+                let _ = self.events.try_send(UiEvent::Preview {
+                    channel: *channel,
+                    picture: None,
+                });
+            }
             // The window sends these on its own, and again once it is connected.
             Request::ChatSetRooms { .. }
             | Request::StreamOpen { .. }
@@ -667,6 +680,19 @@ impl Worker {
                         compio::runtime::spawn(async move {
                             let path = crate::avatar::fetch(&client, PictureKind::Emote, id).await;
                             send_event(&events, UiEvent::EmoteImage { id, path }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(Request::GetPreview { channel }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let picture =
+                                match client.request(Request::GetPreview { channel }).await {
+                                    Ok(Response::Preview(picture)) => Some(picture),
+                                    _ => None,
+                                };
+                            send_event(&events, UiEvent::Preview { channel, picture }).await;
                         })
                         .detach();
                     }
@@ -970,6 +996,7 @@ pub struct UiState {
     /// Where each emote's bytes live in this client's cache, keyed by the
     /// content id a segment carries. Mirrors `avatars`.
     pub emotes: Pictures,
+    pub previews: Previews,
     /// The latest refused-send notice per channel, for the composer line.
     pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
@@ -1038,6 +1065,80 @@ impl Pictures {
 
     fn forget_requests(&self) {
         self.requests.borrow_mut().clear();
+    }
+}
+
+/// How long a stream's preview is shown before it is fetched again. Twitch
+/// takes a new one about this often.
+const PREVIEW_AGE: Duration = Duration::from_mins(5);
+
+/// How long to wait for a preview that was not there. A stream has none in its
+/// first minutes.
+const PREVIEW_RETRY: Duration = Duration::from_mins(1);
+
+/// What the live channels show right now, by channel id. Only a list on screen
+/// asks for these.
+#[derive(Clone)]
+pub struct Previews {
+    images: RwSignal<Rc<HashMap<u64, ImageBytes>>, LocalStorage>,
+    /// When each channel is asked about next.
+    due: Rc<RefCell<HashMap<u64, Instant>>>,
+}
+
+impl Previews {
+    fn new() -> Self {
+        Self {
+            images: RwSignal::new_local(Rc::new(HashMap::new())),
+            due: Rc::default(),
+        }
+    }
+
+    /// Asks for the previews of `channels` that are missing or old.
+    pub fn refresh(&self, channels: &[u64], intents: &IntentSender) {
+        let now = Instant::now();
+        let mut due = self.due.borrow_mut();
+        for &channel in channels {
+            let at = due.get(&channel).copied();
+            if at.is_some_and(|at| at > now) {
+                continue;
+            }
+            // Nobody looked for a while: that picture may be of an earlier stream.
+            if at.is_some_and(|at| now.duration_since(at) > PREVIEW_AGE) {
+                self.replace(channel, None);
+            }
+            if intents.send(Request::GetPreview { channel }) {
+                due.insert(channel, now + PREVIEW_AGE);
+            }
+        }
+    }
+
+    /// The source for the image element that shows a channel's preview.
+    pub fn source(&self, channel: u64) -> Option<String> {
+        self.images
+            .with(|images| images.get(&channel).map(ImageBytes::url))
+    }
+
+    fn answer(&self, channel: u64, picture: Option<Vec<u8>>) {
+        if let Some(picture) = picture {
+            self.replace(channel, Some(ImageBytes::new(picture)));
+        } else {
+            self.due
+                .borrow_mut()
+                .insert(channel, Instant::now() + PREVIEW_RETRY);
+        }
+    }
+
+    fn replace(&self, channel: u64, image: Option<ImageBytes>) {
+        let mut images = (*self.images.get_untracked()).clone();
+        match image {
+            Some(image) => images.insert(channel, image),
+            None => images.remove(&channel),
+        };
+        self.images.set(Rc::new(images));
+    }
+
+    fn forget_requests(&self) {
+        self.due.borrow_mut().clear();
     }
 }
 
@@ -1226,6 +1327,7 @@ impl UiState {
             app_id: Some(crate::service::APP_ID),
             chat_rooms: RwSignal::new_local(Rc::new(Vec::new())),
             emotes: Pictures::new(PictureKind::Emote, IntentSender::fetch_emote),
+            previews: Previews::new(),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
@@ -1249,6 +1351,7 @@ impl UiState {
         // Whatever the old connection never answered is still unanswered.
         self.avatars.forget_requests();
         self.emotes.forget_requests();
+        self.previews.forget_requests();
     }
 
     /// Everything, from a snapshot: a new connection, or a resync of this one.
@@ -1670,6 +1773,7 @@ impl UiState {
             UiEvent::Update(update) => self.apply(*update),
             UiEvent::Avatar { id, path } => self.avatars.answer(id, path),
             UiEvent::EmoteImage { id, path } => self.emotes.answer(id, path),
+            UiEvent::Preview { channel, picture } => self.previews.answer(channel, picture),
             UiEvent::Started { key, started } => {
                 self.started.borrow_mut().insert(key, started);
             }
@@ -1914,6 +2018,32 @@ mod tests {
             let rows = state.lanes.get_untracked();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_untracked().key.channel, 2);
+        });
+    }
+
+    /// A preview is asked for once while it is fresh, and one that was not there
+    /// leaves the last picture up.
+    #[test]
+    fn a_preview_is_asked_for_once_until_it_is_old() {
+        mounted(|| {
+            let (intents, intent_rx, _wake) = intent_channel();
+            let previews = Previews::new();
+            let asked = || intent_rx.try_recv().unwrap().is_some();
+            previews.refresh(&[7], &intents);
+            assert!(asked());
+            previews.answer(7, Some(vec![1]));
+            let shown = previews.source(7);
+            assert!(shown.is_some());
+            previews.refresh(&[7], &intents);
+            assert!(!asked());
+
+            previews.due.borrow_mut().insert(7, Instant::now());
+            previews.refresh(&[7], &intents);
+            assert!(asked());
+            previews.answer(7, None);
+            assert_eq!(previews.source(7), shown);
+            previews.refresh(&[7], &intents);
+            assert!(!asked());
         });
     }
 

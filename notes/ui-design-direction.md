@@ -151,7 +151,8 @@ in `app.rs`.
 
 - Two columns: the wall with the stream bar under it, and a 340px chat dock (in
   flow, never an overlay). With nothing being watched, the page is a picker: a
-  card for each live channel, and no dock.
+  card for each live channel with Twitch's preview of it, refreshed every five
+  minutes, and no dock.
 - The interface is drawn over the video. The renderer draws every tile's frame,
   then blends the interface on top, so `.app.over-video` and everything between
   it and a playing tile paint no background. `:root` paints none either. A new
@@ -166,7 +167,8 @@ in `app.rs`.
   the pointer is there: name and remove on top; seek bar, mute, volume, Solo,
   time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
   at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
-  the volume slider, then Solo and the word LIVE. The time behind live is always
+  the volume slider, then Solo, the word LIVE and `Catch up`, which the settings
+  menu has then. The time behind live is always
   there; it is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
 - The settings menu (`app/player_menu.rs`) opens from the gear and works like
