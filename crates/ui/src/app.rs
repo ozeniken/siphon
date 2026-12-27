@@ -85,11 +85,14 @@ use crate::tray::TrayAction;
 mod priorities;
 mod recording;
 mod settings_page;
+mod watch;
 
 use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
+use self::watch::Playback;
+use self::watch::WatchViewProps;
 
 /// Which workspace the window shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,20 +114,13 @@ enum RailTab {
 /// player is a thread and an audio stream, not protocol state. Every
 /// wall player is rendered; audibility follows the per-stream Mute/Solo
 /// mixer toggles (mute zeroes output but keeps the transport running).
-/// The bookkeeping fields describe the focused anchor.
 struct WatchState {
     tiles: HashMap<StreamKey, Tile>,
     /// When a stream that just failed may be opened again.
     retry_at: HashMap<StreamKey, std::time::Instant>,
     anchor: Option<StreamKey>,
-    /// Why the anchor last failed, shown until its next frame.
-    failure: Option<String>,
-    /// A seek sent, awaiting its `StreamStarted`.
-    pending_seek: Option<PendingSeek>,
-    last_heartbeat: std::time::Instant,
-    last_sent_ms: Option<i64>,
-    /// Catch-up servo state (see [`CatchUp`]).
-    catch_up: CatchUp,
+    /// Why a stream last failed, shown on its tile until its next frame.
+    failures: HashMap<u64, String>,
 }
 
 impl WatchState {
@@ -133,51 +129,22 @@ impl WatchState {
             tiles: HashMap::new(),
             retry_at: HashMap::new(),
             anchor: None,
-            failure: None,
-            pending_seek: None,
-            last_heartbeat: std::time::Instant::now(),
-            last_sent_ms: None,
-            catch_up: CatchUp::default(),
+            failures: HashMap::new(),
         }
-    }
-
-    /// Moves the focus to another tile, or none. The tile that loses it goes
-    /// back to normal speed: catch-up only ever steers the anchor.
-    fn set_anchor(&mut self, anchor: Option<StreamKey>, wall: &Wall) {
-        if self.anchor == anchor {
-            return;
-        }
-        if let Some(tile) = self.anchor.as_ref().and_then(|key| self.tiles.get(key)) {
-            tile.player.set_speed(1.0);
-        }
-        self.anchor = anchor;
-        self.failure = None;
-        self.pending_seek = None;
-        self.last_heartbeat = std::time::Instant::now();
-        self.last_sent_ms = None;
-        self.catch_up = CatchUp::default();
-        wall.catch_up_speed.set(1.0);
     }
 
     /// Notes why a stream could not go on, and holds it back for a moment.
-    fn fail(&mut self, key: &StreamKey, failure: String, wall: &Wall) {
+    fn fail(&mut self, key: &StreamKey, failure: String) {
         tracing::warn!(target: "media", channel = key.channel, "{failure}");
         self.retry_at
             .insert(key.clone(), std::time::Instant::now() + REOPEN_DELAY);
-        if self.anchor.as_ref() == Some(key) {
-            self.failure = Some(failure);
-            self.pending_seek = None;
-            self.last_sent_ms = None;
-            self.catch_up = CatchUp::default();
-            wall.catch_up_speed.set(1.0);
-        }
+        self.failures.insert(key.channel, failure);
     }
 
-    fn anchor_player(&self) -> Option<&crate::decode::Player> {
-        self.anchor
-            .as_ref()
-            .and_then(|key| self.tiles.get(key))
-            .map(|tile| &tile.player)
+    fn tile_mut(&mut self, channel: u64) -> Option<(&StreamKey, &mut Tile)> {
+        self.tiles
+            .iter_mut()
+            .find(|(key, _)| key.channel == channel)
     }
 }
 
@@ -190,6 +157,41 @@ struct Tile {
     /// Whether the lane row has been seen: only its later disappearance
     /// means the lane is gone (before that, absence is just slow attach).
     saw_lane: bool,
+    /// Where the user wants to be, not sent yet: more key presses may follow.
+    wanted_seek: Option<WantedSeek>,
+    /// A seek sent, awaiting its `StreamStarted`.
+    pending_seek: Option<PendingSeek>,
+    /// Whether the last seek went to a place behind the live edge.
+    sought_back: bool,
+    last_heartbeat: std::time::Instant,
+    last_sent_ms: Option<i64>,
+    /// Catch-up servo state (see [`CatchUp`]).
+    catch_up: CatchUp,
+}
+
+impl Tile {
+    fn new(player: crate::decode::Player) -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            player,
+            opened_at: now,
+            saw_lane: false,
+            wanted_seek: None,
+            pending_seek: None,
+            sought_back: false,
+            last_heartbeat: now,
+            last_sent_ms: None,
+            catch_up: CatchUp::default(),
+        }
+    }
+
+    /// Where it is playing, in broadcast milliseconds.
+    fn position_ms(&self) -> Option<u64> {
+        self.player
+            .position()
+            .and_then(|ms| u64::try_from(ms).ok())
+            .or_else(|| self.player.last_put_pts())
+    }
 }
 
 /// How long a stream may take to get its lane row.
@@ -228,7 +230,6 @@ struct WatchContext {
     video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
     mode: RwSignal<Mode, LocalStorage>,
     watching: RwSignal<Option<StreamKey>, LocalStorage>,
-    status: RwSignal<String, LocalStorage>,
     wall: Wall,
     device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
 }
@@ -412,8 +413,22 @@ impl CatchUp {
 /// (measured ~350 fps: four 1080p60 streams fit, six are borderline).
 const MAX_DECODERS: usize = 4;
 
-/// A seek in flight, awaiting the daemon's `StreamStarted` reply.
+/// A seek the user asked for, sent once no further key press moved it.
 #[derive(Clone, Copy)]
+struct WantedSeek {
+    target: PendingSeek,
+    due: std::time::Instant,
+}
+
+/// How long a seek waits for the next key press. Each one sent makes the daemon
+/// download a piece of the archive.
+const SEEK_SETTLE: Duration = Duration::from_millis(250);
+
+/// A seek this close to the live edge goes to it.
+const LIVE_SNAP_MS: u64 = 4_000;
+
+/// A seek in flight, awaiting the daemon's `StreamStarted` reply.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PendingSeek {
     /// Discard frames before this precise target (broadcast ms).
     Precise(u64),
@@ -456,15 +471,11 @@ impl WatchContext {
             key: key.clone(),
             playback: playback_at(PlaybackPosition::Live),
         });
-        Ok(Tile {
-            player,
-            opened_at: std::time::Instant::now(),
-            saw_lane: false,
-        })
+        Ok(Tile::new(player))
     }
 
     /// Stops decoding one stream (its audio stops with it), closes its lane
-    /// and unplugs the renderer slot, so the tile's hole goes dark.
+    /// and unplugs the renderer slot, so the tile goes dark.
     fn close_tile(&self, key: StreamKey, mut tile: Tile) {
         tile.player.close();
         self.state.unregister_feed(&key);
@@ -485,16 +496,15 @@ impl WatchContext {
         tracing::info!(target: "media", channel = key.channel, "watch start requested");
         let mut guard = self.watch.borrow_mut();
         let current = guard.get_or_insert_with(WatchState::new);
-        current.set_anchor(Some(key.clone()), &self.wall);
+        current.anchor = Some(key.clone());
         if !current.tiles.contains_key(&key) {
             let audible = audible_ids(&self.wall, &self.wall.members(&channels)).contains(&id);
             match self.open_tile(&key, audible) {
                 Ok(tile) => {
                     current.tiles.insert(key.clone(), tile);
-                    self.status.set("starting…".to_owned());
                 }
                 Err(failure) => {
-                    current.fail(&key, failure, &self.wall);
+                    current.fail(&key, failure);
                     return;
                 }
             }
@@ -513,69 +523,110 @@ impl WatchContext {
             }
         }
         self.watching.set(None);
-        self.status.set(String::new());
+        self.wall.playback.set(Rc::new(HashMap::new()));
     }
 
-    /// Seeks the anchor to the live edge.
-    fn seek_live(&self) {
-        let mut guard = self.watch.borrow_mut();
-        if let Some(current) = guard.as_mut() {
-            self.send_seek(current, PendingSeek::LiveEdge);
+    /// Takes a stream off the wall. Watching stops with the last one.
+    fn remove(&self, id: u64) {
+        let channels = self.state.channels.get_untracked();
+        self.wall.remove(&channels, id);
+        if self.wall.members(&channels).is_empty() {
+            self.stop();
         }
     }
 
-    /// Seeks the anchor by `delta` milliseconds.
-    fn seek_by(&self, delta: i64) {
-        let mut guard = self.watch.borrow_mut();
-        let Some(current) = guard.as_mut() else {
-            return;
-        };
-        let played = current.anchor_player().and_then(|player| {
-            player
-                .position()
-                .or_else(|| player.last_put_pts().and_then(|ms| i64::try_from(ms).ok()))
-        });
-        let position = played.or_else(|| {
-            self.state.lanes.get_untracked().iter().find_map(|lane| {
-                lane.with_untracked(|lane| {
-                    (Some(&lane.key) == current.anchor.as_ref())
-                        .then(|| i64::try_from(lane.position_ms).ok())
-                        .flatten()
-                })
-            })
-        });
-        // Nothing has played yet, so there is nothing to seek from.
-        let Some(position) = position else {
-            return;
-        };
-        let target = u64::try_from(position + delta).unwrap_or(0);
-        self.send_seek(current, PendingSeek::Precise(target));
+    /// Seeks one stream to the live edge.
+    fn seek_live(&self, id: u64) {
+        self.want_seek(id, |_, _| Some(PendingSeek::LiveEdge));
     }
 
-    fn send_seek(&self, current: &mut WatchState, seek: PendingSeek) {
-        let Some(key) = current.anchor.clone() else {
+    /// Seeks one stream by `delta` milliseconds from where it is, or from where
+    /// it was already asked to go.
+    fn seek_by(&self, id: u64, delta: i64) {
+        self.want_seek(id, |position, edge| {
+            Some(seek_target(position?.saturating_add_signed(delta), edge))
+        });
+    }
+
+    /// Seeks one stream to a position in its broadcast.
+    fn seek_to(&self, id: u64, target_ms: u64) {
+        self.want_seek(id, |_, edge| Some(seek_target(target_ms, edge)));
+    }
+
+    /// Notes where a stream should go: `target` gets where it is heading and
+    /// its live edge. Nothing to seek from yet means no seek.
+    fn want_seek(
+        &self,
+        id: u64,
+        target: impl FnOnce(Option<u64>, Option<u64>) -> Option<PendingSeek>,
+    ) {
+        let mut guard = self.watch.borrow_mut();
+        let Some((_, tile)) = guard.as_mut().and_then(|current| current.tile_mut(id)) else {
             return;
         };
+        let edge = self.live_edge(id, tile);
+        let heading = tile
+            .wanted_seek
+            .map(|wanted| wanted.target)
+            .or(tile.pending_seek);
+        let position = match heading {
+            Some(PendingSeek::Precise(target)) => Some(target),
+            Some(PendingSeek::LiveEdge) => edge,
+            None => tile.position_ms(),
+        };
+        if let Some(target) = target(position, edge) {
+            tile.wanted_seek = Some(WantedSeek {
+                target,
+                due: std::time::Instant::now() + SEEK_SETTLE,
+            });
+        }
+    }
+
+    /// The newest broadcast position there is to play. Media received can be
+    /// ahead of what the playlist lists.
+    fn live_edge(&self, id: u64, tile: &Tile) -> Option<u64> {
+        let listed = self
+            .state
+            .pipelines
+            .get_untracked()
+            .iter()
+            .find_map(|pipeline| {
+                pipeline.with_untracked(|pipeline| {
+                    (pipeline.key.channel == id)
+                        .then_some(pipeline.live_edge_ms)
+                        .flatten()
+                })
+            });
+        listed.max(tile.player.newest_pts())
+    }
+
+    fn send_seek(&self, key: &StreamKey, tile: &mut Tile) {
+        let due = |wanted: &mut WantedSeek| wanted.due <= std::time::Instant::now();
+        let Some(WantedSeek { target: seek, .. }) = tile.wanted_seek.take_if(due) else {
+            return;
+        };
+        tile.sought_back = seek != PendingSeek::LiveEdge;
         let (discard, target) = match seek {
             PendingSeek::Precise(pts_ms) => (Some(pts_ms), PlaybackPosition::Absolute { pts_ms }),
             PendingSeek::LiveEdge => (None, PlaybackPosition::Live),
         };
         // The last seek's answer must not be taken for this one's.
-        self.state.started.set(None);
-        current.pending_seek = Some(seek);
-        if let Some(player) = current.anchor_player() {
-            player.seek_sent(discard);
-        }
+        self.state.started.borrow_mut().remove(key);
+        tile.pending_seek = Some(seek);
+        tile.player.seek_sent(discard);
         // Its delay against the rest of a sync group was measured where it was.
         self.wall.invalidate_member(key.channel);
-        self.intents.send(Request::StreamSeek { key, target });
+        self.intents.send(Request::StreamSeek {
+            key: key.clone(),
+            target,
+        });
     }
 
     /// One watch tick (every 250 ms idle, every 16 ms while a lane is
     /// watched, the cadence that paces presented frames, see `arm_watch`):
     /// publishes the tile rects for the renderer, opens and closes tiles to
     /// match the wall, applies a seek's `StreamStarted`, steers catch-up,
-    /// sends the playback heartbeat and refreshes the status line.
+    /// sends the playback heartbeat and refreshes what each tile's controls show.
     fn tick(&self) {
         let members = self.wall.members(&self.state.channels.get_untracked());
         self.publish_rects(&members);
@@ -586,14 +637,20 @@ impl WatchContext {
             return;
         };
         self.reconcile(&mut current, &members);
-        if let Some(anchor) = current.anchor.clone()
-            && current.tiles.contains_key(&anchor)
-        {
-            self.apply_seek(&mut current, &anchor);
-            self.steer_catch_up(&mut current, &anchor);
-            self.heartbeat(&mut current, &anchor);
+        let mut waiting = false;
+        for (key, tile) in &mut current.tiles {
+            self.send_seek(key, tile);
+            self.apply_seek(key, tile);
+            self.steer_catch_up(key, tile);
+            self.heartbeat(key, tile);
+            waiting |= tile.player.slot().is_waiting();
         }
         self.report(&mut current);
+        // Only a draw takes a frame from its slot, and only a change on screen
+        // makes ZGUI draw.
+        if waiting && self.mode.get_untracked() == Mode::Watch {
+            self.wall.frame_pulse.update(|pulse| *pulse = !*pulse);
+        }
         *self.watch.borrow_mut() = Some(current);
     }
 
@@ -622,16 +679,16 @@ impl WatchContext {
         *lock(&self.video_rect) = rects;
     }
 
-    /// Matches the players to the wall: every live member (anchor first,
-    /// capped at [`MAX_DECODERS`]) gets one, and one whose channel left the
+    /// Matches the players to the wall: every live member (the anchor and the
+    /// first others, capped at [`MAX_DECODERS`]) gets one, and one whose channel left the
     /// wall or whose lane ended is closed. An ended lane is opened again after
     /// [`REOPEN_DELAY`] for as long as its channel stays on the wall.
     fn reconcile(&self, current: &mut WatchState, members: &[u64]) {
         let now = std::time::Instant::now();
-        let desired: Vec<StreamKey> = members
-            .iter()
-            .take(MAX_DECODERS)
-            .map(|id| StreamKey::new(*id, None))
+        let anchor = focused(members, self.wall.anchor.get_untracked());
+        let desired: Vec<StreamKey> = decoded(members, anchor)
+            .into_iter()
+            .map(|id| StreamKey::new(id, None))
             .collect();
         let audible = audible_ids(&self.wall, members);
         let lanes = self.state.lanes.get_untracked();
@@ -651,26 +708,13 @@ impl WatchContext {
                 let failure = tile.player.error().or_else(|| ended.map(str::to_owned));
                 self.close_tile(key.clone(), tile);
                 if let Some(failure) = failure {
-                    current.fail(&key, failure, &self.wall);
-                } else if current.anchor.as_ref() == Some(&key) {
-                    // The channel went offline before its lane did. Another
-                    // anchor, if there is one, clears this.
-                    current.failure = Some("the stream ended".to_owned());
+                    current.fail(&key, failure);
                 }
             }
         }
         current.retry_at.retain(|_, at| *at > now);
-
-        // A stream that ended keeps its last word on screen while no other
-        // takes its place.
-        if let Some(first) = desired.first()
-            && current
-                .anchor
-                .as_ref()
-                .is_none_or(|anchor| !desired.contains(anchor))
-        {
-            current.set_anchor(Some(first.clone()), &self.wall);
-        }
+        current.failures.retain(|id, _| members.contains(id));
+        current.anchor = anchor.map(|id| StreamKey::new(id, None));
 
         for key in &desired {
             let audible = audible.contains(&key.channel);
@@ -679,7 +723,7 @@ impl WatchContext {
                     Ok(tile) => {
                         current.tiles.insert(key.clone(), tile);
                     }
-                    Err(failure) => current.fail(key, failure, &self.wall),
+                    Err(failure) => current.fail(key, failure),
                 }
             }
             if let Some(tile) = current.tiles.get(key) {
@@ -698,18 +742,15 @@ impl WatchContext {
         }
     }
 
-    /// Applies a seek's answer to the anchor's player (the discard target is
-    /// the user's, the anchor is the daemon's start).
-    fn apply_seek(&self, current: &mut WatchState, anchor: &StreamKey) {
-        let Some(pending) = current.pending_seek else {
+    /// Applies a seek's answer to the player (the discard target is the user's,
+    /// the anchor is the daemon's start).
+    fn apply_seek(&self, key: &StreamKey, tile: &mut Tile) {
+        let Some(pending) = tile.pending_seek else {
             return;
         };
-        let Some((key, started)) = self.state.started.get_untracked() else {
+        let Some(started) = self.state.started.borrow_mut().remove(key) else {
             return;
         };
-        if key != *anchor {
-            return;
-        }
         let target = match pending {
             // A start past the target answers an earlier seek, unless the
             // daemon says it had to clamp.
@@ -719,20 +760,20 @@ impl WatchContext {
             PendingSeek::Precise(target) => target,
             PendingSeek::LiveEdge => started.start_pts_ms,
         };
-        current.pending_seek = None;
-        if let Some(player) = current.anchor_player() {
-            player.seek(target, started.start_pts_ms);
-        }
+        tile.pending_seek = None;
+        tile.player.seek(target, started.start_pts_ms);
     }
 
-    /// Tracks the daemon's live edge and the anchor's playhead, and steers its
+    /// Tracks the daemon's live edge and one stream's playhead, and steers its
     /// tempo with the MPV prototype's controller.
-    fn steer_catch_up(&self, current: &mut WatchState, anchor: &StreamKey) {
-        let Some(player) = current.tiles.get(anchor).map(|tile| &tile.player) else {
-            return;
-        };
-        let speed = if self.wall.catch_up.get_untracked() {
-            current.catch_up.enable();
+    fn steer_catch_up(&self, key: &StreamKey, tile: &mut Tile) {
+        let enabled = self
+            .wall
+            .catch_up
+            .with_untracked(|on| on.contains(&key.channel));
+        let player = &tile.player;
+        let speed = if enabled {
+            tile.catch_up.enable();
             // The pipeline's reported edge as it is: extrapolating it at 1x
             // between playlist updates overstates the available media and runs
             // the ring dry.
@@ -743,7 +784,7 @@ impl WatchContext {
                 .iter()
                 .find_map(|pipeline| {
                     pipeline.with_untracked(|pipeline| {
-                        (pipeline.key.channel == anchor.channel)
+                        (pipeline.key.channel == key.channel)
                             .then_some(pipeline.live_edge_ms)
                             .flatten()
                     })
@@ -753,7 +794,7 @@ impl WatchContext {
             };
             let newest_ms = player.newest_pts().unwrap_or(0);
             let remaining = (edge_ms.max(newest_ms) as f64 - position_ms as f64) / 1000.0;
-            let speed = current.catch_up.update(
+            let speed = tile.catch_up.update(
                 std::time::Instant::now(),
                 remaining,
                 newest_ms > edge_ms,
@@ -762,7 +803,7 @@ impl WatchContext {
             if let Some(speed) = speed {
                 tracing::debug!(
                     target: "media",
-                    channel = anchor.channel,
+                    channel = key.channel,
                     speed,
                     remaining,
                     "catch-up speed"
@@ -770,132 +811,140 @@ impl WatchContext {
             }
             speed
         } else {
-            current.catch_up.disable().then_some(1.0)
+            tile.catch_up.disable().then_some(1.0)
         };
         if let Some(speed) = speed {
             player.set_speed(speed);
-            self.wall.catch_up_speed.set(speed);
             if (speed - 1.0).abs() > f32::EPSILON {
                 // It drifts away from the delay its sync group measured.
-                self.wall.invalidate_member(anchor.channel);
+                self.wall.invalidate_member(key.channel);
             }
         }
     }
 
-    /// Reports every player's position: the daemon's flow control reads it.
+    /// Reports a player's position: the daemon's flow control reads it, and
+    /// without it paces against an estimate that races ahead of what is played.
     /// Every five seconds, or on a jump (a seek landed, a stall recovered).
-    fn heartbeat(&self, current: &mut WatchState, anchor: &StreamKey) {
-        let position = current
-            .anchor_player()
-            .and_then(crate::decode::Player::position);
+    fn heartbeat(&self, key: &StreamKey, tile: &mut Tile) {
+        let position = tile.player.position();
         let now = std::time::Instant::now();
-        let elapsed = now.duration_since(current.last_heartbeat);
+        let elapsed = now.duration_since(tile.last_heartbeat);
         if elapsed < Duration::from_secs(5)
             && !jumped(
-                current.last_sent_ms,
+                tile.last_sent_ms,
                 position,
                 elapsed,
-                current.catch_up.current_speed,
+                tile.catch_up.current_speed,
             )
         {
             return;
         }
-        let reported = position
-            .and_then(|ms| u64::try_from(ms).ok())
-            .or_else(|| {
-                // Live anchor: report the consumed position (origin-corrected
-                // to broadcast ms in `Player::last_put_pts`) instead of the
-                // daemon's edge-minus-buffer estimate, which races ahead of
-                // actual consumption and cycles the producer through
-                // pause/supersede bursts.
-                current
-                    .anchor_player()
-                    .and_then(crate::decode::Player::last_put_pts)
-            })
-            .map_or(PlaybackPosition::Live, |pts_ms| {
-                PlaybackPosition::Absolute { pts_ms }
-            });
+        let reported = tile.position_ms().map_or(PlaybackPosition::Live, |pts_ms| {
+            PlaybackPosition::Absolute { pts_ms }
+        });
         self.intents.send(Request::StreamUpdate {
-            key: anchor.clone(),
+            key: key.clone(),
             playback: playback_at(reported),
         });
-        // Non-anchor players report their consumed position too: a
-        // muted lane that never reports leaves the daemon pacing its
-        // producer (and supersede-dropping) against a wall-clock
-        // estimate that races ahead of actual consumption — measured
-        // as ~1-2 s put/frame gaps at segment cadence on muted
-        // tiles while the anchor stayed smooth.
-        for (key, tile) in &current.tiles {
-            if key != anchor
-                && let Some(pts_ms) = tile.player.last_put_pts()
-            {
-                self.intents.send(Request::StreamUpdate {
-                    key: key.clone(),
-                    playback: playback_at(PlaybackPosition::Absolute { pts_ms }),
-                });
-            }
-        }
-        // Every player's counters at the heartbeat cadence, beside the
-        // daemon's own stream-update lines: puts vs presented (slot
-        // overwrites), ring-overflow samples, underruns, and what the
-        // feed into the decoders dropped on the way.
+        // The player's counters at the heartbeat cadence, beside the daemon's
+        // own stream-update lines: puts vs presented (slot overwrites),
+        // ring-overflow samples, underruns, and what the feed into the
+        // decoders dropped on the way.
         let media = self.state.media.get_untracked();
-        let mut tiles: Vec<_> = current.tiles.iter().collect();
-        tiles.sort_by_key(|(key, _)| key.channel);
-        for (key, tile) in tiles {
-            let stats = tile.player.stats();
-            tracing::debug!(
-                target: "media",
-                channel = key.channel,
-                frames = stats.video_frames,
-                presented = stats.video_presented,
-                late = stats.video_dropped_late,
-                seek_dropped = stats.video_dropped_seek,
-                audio_pkts = stats.audio_packets,
-                samples_dropped = stats.audio_samples_dropped,
-                underruns = stats.underruns,
-                resyncs = stats.resyncs,
-                feed_dropped_video = media.map_or(0, |view| view.dropped_feed_video),
-                feed_dropped_audio = media.map_or(0, |view| view.dropped_feed_audio),
-                "player stats"
-            );
-        }
-        current.last_heartbeat = now;
-        current.last_sent_ms = position;
+        let stats = tile.player.stats();
+        tracing::debug!(
+            target: "media",
+            channel = key.channel,
+            frames = stats.video_frames,
+            presented = stats.video_presented,
+            late = stats.video_dropped_late,
+            seek_dropped = stats.video_dropped_seek,
+            audio_pkts = stats.audio_packets,
+            samples_dropped = stats.audio_samples_dropped,
+            underruns = stats.underruns,
+            resyncs = stats.resyncs,
+            feed_dropped_video = media.map_or(0, |view| view.dropped_feed_video),
+            feed_dropped_audio = media.map_or(0, |view| view.dropped_feed_audio),
+            "player stats"
+        );
+        tile.last_heartbeat = now;
+        tile.last_sent_ms = position;
     }
 
-    /// The status line: the anchor's failure until its next frame, else its
-    /// counters.
+    /// Publishes what each tile's controls show, when it changed.
     fn report(&self, current: &mut WatchState) {
-        let playing = current
-            .anchor_player()
-            .map(|player| (player.error(), player.stats()));
-        let text = match playing {
-            Some((Some(error), _)) => error,
-            Some((None, stats)) if stats.video_frames > 0 || current.failure.is_none() => {
-                current.failure = None;
-                let catch_note = if self.wall.catch_up.get_untracked() {
-                    format!(
-                        " · catch-up {:.2}×",
-                        self.wall.catch_up_speed.get_untracked()
-                    )
-                } else {
-                    String::new()
-                };
-                format!(
-                    "playing — {} frames, {} late, {} seek-dropped, {} audio pkts, {} samples dropped, {} underruns{catch_note}",
-                    stats.video_frames,
-                    stats.video_dropped_late,
-                    stats.video_dropped_seek,
-                    stats.audio_packets,
-                    stats.audio_samples_dropped,
-                    stats.underruns,
-                )
+        let mut playback = HashMap::new();
+        for (key, tile) in &current.tiles {
+            let id = key.channel;
+            let playing = tile.player.stats().video_frames > 0;
+            if playing {
+                current.failures.remove(&id);
             }
-            _ => current.failure.clone().unwrap_or_default(),
-        };
-        self.status.set(text);
+            let edge = self.live_edge(id, tile);
+            let position = match tile
+                .wanted_seek
+                .map(|wanted| wanted.target)
+                .or(tile.pending_seek)
+            {
+                Some(PendingSeek::Precise(target)) => Some(target),
+                Some(PendingSeek::LiveEdge) => edge,
+                None => tile.position_ms(),
+            };
+            playback.insert(
+                id,
+                Playback::new(
+                    playing,
+                    position,
+                    edge,
+                    tile.catch_up.current_speed,
+                    tile.player.error(),
+                )
+                .sought_back(tile.wanted_seek.map_or(tile.sought_back, |wanted| {
+                    wanted.target != PendingSeek::LiveEdge
+                })),
+            );
+        }
+        for (id, failure) in &current.failures {
+            playback
+                .entry(*id)
+                .or_insert_with(Playback::default)
+                .failure = Some(failure.clone());
+        }
+        if self
+            .wall
+            .playback
+            .with_untracked(|shown| **shown != playback)
+        {
+            self.wall.playback.set(Rc::new(playback));
+        }
     }
+}
+
+/// Where a seek to `target_ms` goes.
+fn seek_target(target_ms: u64, edge_ms: Option<u64>) -> PendingSeek {
+    if edge_ms.is_some_and(|edge| target_ms.saturating_add(LIVE_SNAP_MS) >= edge) {
+        PendingSeek::LiveEdge
+    } else {
+        PendingSeek::Precise(target_ms)
+    }
+}
+
+/// The stream the keys, the chat and the bar under the video are about: the
+/// anchor, or the first on the wall while that one is offline.
+fn focused(members: &[u64], anchor: Option<u64>) -> Option<u64> {
+    anchor
+        .filter(|id| members.contains(id))
+        .or_else(|| members.first().copied())
+}
+
+/// The members that get a decoder: the focused one, then the first others.
+fn decoded(members: &[u64], focused: Option<u64>) -> Vec<u64> {
+    let others = members.iter().copied().filter(|id| Some(*id) != focused);
+    focused
+        .into_iter()
+        .chain(others)
+        .take(MAX_DECODERS)
+        .collect()
 }
 
 /// Whether the playhead moved more than two seconds away from where playing on
@@ -910,11 +959,11 @@ fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f3
 
 /// Runs the watch tick, then arms the next one.
 ///
-/// While a lane is watched the tick is the frame pacer: it sets the status
-/// counters every pass, which is the damage that makes the (otherwise
-/// damage-driven) UI draw, and only a draw maps the slot's newest frame. At the
-/// idle 250 ms cadence a 60 fps stream presents at ~4 fps no matter how fast
-/// the decoder puts.
+/// While a lane is watched the tick is the frame pacer: it flips
+/// `Wall::frame_pulse` while a slot has a frame, which is the damage that makes
+/// the (otherwise damage-driven) UI draw, and only a draw maps the slot's newest
+/// frame. At the idle 250 ms cadence a 60 fps stream presents at ~4 fps no
+/// matter how fast the decoder puts.
 ///
 /// The timer only borrows the slot its handle is in. ZGUI drops a closing
 /// window's timers while it holds their list, so a timer that owned a handle
@@ -975,7 +1024,7 @@ const GROUP_COLORS: [&str; 5] = [
 /// The largest number of streams the wall holds.
 const WALL_CAP: usize = 9;
 
-/// The gap between tiles, and the 1px underline each tile carries.
+/// The gap between tiles.
 const TILE_GAP: f32 = 2.0;
 
 /// A compact layout result for the wall.
@@ -1062,16 +1111,33 @@ struct Wall {
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
-    strip_peek: RwSignal<bool, LocalStorage>,
+    /// Whether the chat dock is put away outside full screen.
+    chat_closed: RwSignal<bool, LocalStorage>,
+    /// Whether the chat list is scrolled away from its newest message.
+    chat_scrolled: RwSignal<bool, LocalStorage>,
+    /// Counts the asks to go back to the newest message.
+    chat_jump: RwSignal<u32, LocalStorage>,
+    /// The chat cards folded to their title.
+    folded_cards: RwSignal<HashSet<&'static str>, LocalStorage>,
+    /// Set once the pointer rested for a moment: the controls on the videos
+    /// hide.
     controls_idle: RwSignal<bool, LocalStorage>,
+    /// Whether a key was used last: the focused stream shows its controls then,
+    /// wherever the pointer is.
+    keys_used: RwSignal<bool, LocalStorage>,
     last_action: RwSignal<String, LocalStorage>,
     group_seq: RwSignal<u64, LocalStorage>,
     /// Per-tile surface nodes, by channel id (created at tile mount).
     tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
-    /// Catch-up mode toggle (the Watch controls button) and the speed
-    /// the servo has requested, for its label/status.
-    catch_up: RwSignal<bool, LocalStorage>,
-    catch_up_speed: RwSignal<f32, LocalStorage>,
+    /// The streams kept at the live edge by playing them faster.
+    catch_up: RwSignal<HashSet<u64>, LocalStorage>,
+    /// What each stream's controls show, by channel id (see
+    /// [`WatchContext::report`]).
+    playback: RwSignal<Rc<HashMap<u64, Playback>>, LocalStorage>,
+    /// Flips for every frame there is to draw (see [`arm_watch`]).
+    frame_pulse: RwSignal<bool, LocalStorage>,
+    /// Whether leaving full screen should maximize the window again.
+    restore_maximized: Rc<Cell<bool>>,
     /// Per-stream audio output taps, for sync-group listening and delays.
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
     listen_seq: Rc<Cell<u64>>,
@@ -1101,15 +1167,19 @@ impl Wall {
             seen_messages: Rc::new(RefCell::new(HashMap::new())),
             bet_outcome: RwSignal::new_local(None),
             bet_amount: RwSignal::new_local(String::new()),
-            strip_peek: RwSignal::new_local(false),
+            chat_closed: RwSignal::new_local(false),
+            chat_scrolled: RwSignal::new_local(false),
+            chat_jump: RwSignal::new_local(0),
+            folded_cards: RwSignal::new_local(HashSet::new()),
             controls_idle: RwSignal::new_local(false),
-            last_action: RwSignal::new_local(
-                "Select streams, then press Sync as group.".to_owned(),
-            ),
+            keys_used: RwSignal::new_local(false),
+            last_action: RwSignal::new_local("Select streams to sync their audio.".to_owned()),
             group_seq: RwSignal::new_local(0),
             tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
-            catch_up: RwSignal::new_local(false),
-            catch_up_speed: RwSignal::new_local(1.0),
+            catch_up: RwSignal::new_local(HashSet::new()),
+            playback: RwSignal::new_local(Rc::new(HashMap::new())),
+            frame_pulse: RwSignal::new_local(false),
+            restore_maximized: Rc::new(Cell::new(false)),
             taps: Rc::new(RefCell::new(HashMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
         }
@@ -1155,31 +1225,23 @@ impl Wall {
         if members.contains(&id) || members.len() >= WALL_CAP {
             return;
         }
-        if let Some(first) = members.first() {
-            // Building on the stand-in anchor chooses it.
-            if self.anchor.get_untracked().is_none() {
-                self.anchor.set(Some(*first));
-            }
-            self.selected.update(|selected| {
-                if !selected.contains(&id) {
-                    selected.push(id);
-                }
-            });
-        } else {
+        if members.is_empty() {
             self.anchor.set(Some(id));
         }
-        self.last_action
-            .set(format!("{} added to wall.", display_name_for(channels, id)));
+        let mut order = members;
+        order.push(id);
+        self.selected.set(order);
     }
 
     fn remove(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
         let members = self.members(channels);
-        if members.len() <= 1 || !members.contains(&id) {
+        if !members.contains(&id) {
             return;
         }
         let rest: Vec<u64> = members.into_iter().filter(|member| *member != id).collect();
-        self.anchor.set(Some(rest[0]));
-        self.selected.set(rest[1..].to_vec());
+        let anchor = focused(&rest, self.anchor.get_untracked());
+        self.anchor.set(anchor);
+        self.selected.set(rest);
         self.group_sel
             .update(|selected| selected.retain(|m| *m != id));
         self.muted.update(|map| {
@@ -1194,35 +1256,26 @@ impl Wall {
         self.pan.update(|map| {
             map.remove(&id);
         });
+        self.catch_up.update(|on| {
+            on.remove(&id);
+        });
         self.remove_from_groups(id, None);
         if self.active_chat.get_untracked() == Some(id) {
-            self.active_chat.set(Some(rest[0]));
+            self.active_chat.set(anchor);
         }
-        self.last_action.set(format!(
-            "{} removed from wall.",
-            display_name_for(channels, id)
-        ));
     }
 
+    /// Focuses a stream, adding it to the wall first if it is not there. It
+    /// keeps its place among the others.
     fn promote(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
-        let members = self.members(channels);
-        // Also when it leads the wall already: it may only do so because
-        // nothing was chosen, and then the next channel to go live could take
-        // its place.
+        let mut order = self.members(channels);
+        if !order.contains(&id) {
+            order.insert(0, id);
+            order.truncate(WALL_CAP);
+        }
+        self.selected.set(order);
         self.anchor.set(Some(id));
         self.active_chat.set(Some(id));
-        if members.first() == Some(&id) {
-            return;
-        }
-        self.selected.update(|selected| {
-            selected.retain(|member| *member != id);
-            if let Some(old) = members.first().copied()
-                && old != id
-                && !selected.contains(&old)
-            {
-                selected.insert(0, old);
-            }
-        });
     }
 
     fn toggle_select(&self, id: u64) {
@@ -1250,6 +1303,27 @@ impl Wall {
     fn toggle_mute(&self, id: u64) {
         self.muted
             .update(|map| *map.entry(id).or_insert(false) ^= true);
+    }
+
+    fn is_muted(&self, id: u64) -> bool {
+        self.muted
+            .with_untracked(|map| map.get(&id).copied().unwrap_or(false))
+    }
+
+    /// Sets a stream's volume by hand, which also unmutes it.
+    fn set_volume(&self, id: u64, gain: f32) {
+        if self.is_muted(id) {
+            self.toggle_mute(id);
+        }
+        self.set_gain(id, gain);
+    }
+
+    fn toggle_catch_up(&self, id: u64) {
+        self.catch_up.update(|on| {
+            if !on.remove(&id) {
+                on.insert(id);
+            }
+        });
     }
 
     fn toggle_solo(&self, id: u64) {
@@ -1500,14 +1574,14 @@ struct ViewState {
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
     wall: Wall,
-    /// The anchor lane (focused tile for seek/status/chat/catch-up), if
-    /// any (by channel id; quality is the daemon-resolved one the
-    /// player opened with).
-    watching: RwSignal<Option<StreamKey>, LocalStorage>,
-    watch_status: RwSignal<String, LocalStorage>,
-    stop_player: UnsyncCallback<()>,
-    seek_live: UnsyncCallback<()>,
-    seek_rel: UnsyncCallback<i64>,
+    /// Takes a stream off the wall.
+    remove_stream: UnsyncCallback<u64>,
+    /// Seeks a stream to the live edge.
+    seek_live: UnsyncCallback<u64>,
+    /// Seeks a stream by milliseconds.
+    seek_by: UnsyncCallback<(u64, i64)>,
+    /// Seeks a stream to a broadcast position in milliseconds.
+    seek_to: UnsyncCallback<(u64, u64)>,
 }
 
 /// Writes the wall time of every frame that took more than a few milliseconds
@@ -1866,7 +1940,6 @@ fn App(
     // The signals and callbacks live here with the wall; `WatchContext` does
     // the work, on the tick armed below.
     let watching = RwSignal::new_local(None::<StreamKey>);
-    let watch_status = RwSignal::new_local(String::new());
     let narrow = Signal::derive_local({
         let window = window.clone();
         move || window.size().get().width.0 < 1020.0
@@ -1882,7 +1955,6 @@ fn App(
             let now_immersive = immersive.get();
             if previous == Some(true) && !now_immersive {
                 wall.chat_open.set(false);
-                wall.strip_peek.set(false);
                 wall.controls_idle.set(false);
             }
             now_immersive
@@ -1906,7 +1978,6 @@ fn App(
         video_rect,
         mode,
         watching,
-        status: watch_status,
         wall: wall.clone(),
         device: watch_device,
     });
@@ -1914,17 +1985,21 @@ fn App(
         let watch = Rc::clone(&watch);
         move |id: u64| watch.start(id)
     });
-    let stop_player = UnsyncCallback::new({
+    let remove_stream = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
-        move |()| watch.stop()
+        move |id: u64| watch.remove(id)
     });
     let seek_live = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
-        move |()| watch.seek_live()
+        move |id: u64| watch.seek_live(id)
     });
-    let seek_rel = UnsyncCallback::new({
+    let seek_by = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
-        move |delta: i64| watch.seek_by(delta)
+        move |(id, delta): (u64, i64)| watch.seek_by(id, delta)
+    });
+    let seek_to = UnsyncCallback::new({
+        let watch = Rc::clone(&watch);
+        move |(id, target): (u64, u64)| watch.seek_to(id, target)
     });
     let watch_timer = Rc::new(RefCell::new(None));
     arm_watch(watch, &watch_timer, Duration::from_millis(250));
@@ -1950,17 +2025,27 @@ fn App(
         record_dir_draft,
         start_watch,
         wall: wall.clone(),
-        watching,
-        watch_status,
-        stop_player,
+        remove_stream,
         seek_live,
-        seek_rel,
+        seek_by,
+        seek_to,
     };
 
     let maximized = window.maximized();
     let fullscreen = window.fullscreen();
-    let escape_window = window.clone();
-    let wall_escape = view_state.wall.clone();
+    let key_window = window.clone();
+    let key_state = state.clone();
+    let key_view = view_state.clone();
+    // Whether any video shows: the page behind it paints nothing then, so the
+    // picture under the interface comes through.
+    let over_video = Signal::derive_local({
+        let playback = view_state.wall.playback;
+        let mode = view_state.mode;
+        move || {
+            mode.get() == Mode::Watch
+                && playback.with(|playback| playback.values().any(|stream| stream.playing))
+        }
+    });
     let dismiss = Rc::clone(&intents);
     let update = Rc::clone(&intents);
     let home_state = state.clone();
@@ -1978,19 +2063,22 @@ fn App(
             class = "app",
             class:immersive = move || immersive.get(),
             class:chat-open = move || view_state.wall.chat_open.get(),
+            class:chat-closed = move || view_state.wall.chat_closed.get(),
             class:controls-idle = move || view_state.wall.controls_idle.get(),
-            class:strip-peek = move || view_state.wall.strip_peek.get(),
+            class:over-video = move || over_video.get(),
             node_ref = app_ref,
             on:key_down = move |ev: &mut EventCx<'_, events::KeyDown>| {
                 if matches!(ev.key, Key::Named(NamedKey::Escape))
-                    && escape_window.fullscreen().get_untracked().is_some()
+                    && key_window.fullscreen().get_untracked().is_some()
                 {
-                    if wall_escape.chat_open.get_untracked() {
-                        wall_escape.chat_open.set(false);
+                    if key_view.wall.chat_open.get_untracked() {
+                        key_view.wall.chat_open.set(false);
                     } else {
-                        escape_window.set_fullscreen(None);
+                        watch::toggle_fullscreen(&key_window, &key_view.wall);
                     }
                     ev.prevent_default();
+                } else if key_view.mode.get_untracked() == Mode::Watch {
+                    watch::player_key(ev, &key_window, &key_state, &key_view);
                 }
             }
         ) {
@@ -2389,31 +2477,57 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
+/// What the chat list last looked like to `follow_newest`.
+struct Followed {
+    channel: Option<u64>,
+    jumps: u32,
+    end: f32,
+    offset: f32,
+    following: bool,
+}
+
 /// Keeps its scroll area at the newest line, until the reader scrolls up; back
 /// at the bottom, or in another room, it follows again.
-fn follow_newest(room: ActiveRoom) -> impl IntoView {
+fn follow_newest(
+    room: ActiveRoom,
+    scrolled: RwSignal<bool, LocalStorage>,
+    jump: RwSignal<u32, LocalStorage>,
+) -> impl IntoView {
     /// How far off the end still counts as at it, in device pixels.
     const SLACK: f32 = 40.0;
     let context = ScrollAreaContext::current();
-    let effect = RenderEffect::new(move |previous: Option<(Option<u64>, f32, bool)>| {
+    let effect = RenderEffect::new(move |previous: Option<Followed>| {
         let channel = room.with(|room| room.channel);
+        let jumps = jump.get();
         let Some(context) = context else {
-            return (channel, 0.0, true);
+            return Followed {
+                channel,
+                jumps,
+                end: 0.0,
+                offset: 0.0,
+                following: true,
+            };
         };
         let position = context.position();
         let end = (position.content_size.height.0 - position.scrollport.height.0).max(0.0);
         let offset = position.offset.y.0;
-        let (last_channel, last_end, followed) = previous.unwrap_or((None, 0.0, true));
-        // A scroll leaves the end where it was; new lines move it.
-        let moved = (end - last_end).abs() > 0.5;
-        let following = if channel != last_channel {
-            true
-        } else if moved {
-            followed
-        } else {
-            offset >= end - SLACK
-        };
-        if following && (moved || channel != last_channel) && offset < end {
+        let last = previous.unwrap_or(Followed {
+            channel: None,
+            jumps,
+            end: 0.0,
+            offset: 0.0,
+            following: true,
+        });
+        let asked = channel != last.channel || jumps != last.jumps;
+        // New lines move the end, and only the reader moves the list up. A
+        // list that merely has not reached its new end yet still follows.
+        let moved = (end - last.end).abs() > 0.5;
+        let following =
+            asked || offset >= end - SLACK || (last.following && (moved || offset >= last.offset));
+        if scrolled.get_untracked() == following {
+            scrolled.set(!following);
+        }
+        if following && (moved || asked) && offset < end {
             context.viewport().scroll_to(
                 ScrollTarget::Offset(zgui::geom::Point::new(
                     position.offset.x,
@@ -2422,7 +2536,13 @@ fn follow_newest(room: ActiveRoom) -> impl IntoView {
                 ScrollBehavior::Instant,
             );
         }
-        (channel, end, following)
+        Followed {
+            channel,
+            jumps,
+            end,
+            offset,
+            following,
+        }
     });
     let _effect = StoredValue::new_local(effect);
     view! {
@@ -3355,659 +3475,6 @@ fn NotificationRow(note: crate::riffle::Notice, now: RwSignal<i64, LocalStorage>
     clippy::redundant_clone,
     clippy::too_many_lines
 )]
-fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
-    let window = use_window();
-    let wall = view.wall.clone();
-    let channels = state.channels;
-    let timers = Timers::current();
-    let anchor_sig = wall.anchor;
-    let selected_sig = wall.selected;
-    let groups_sig = wall.groups;
-    let group_sel_sig = wall.group_sel;
-    let editing_sig = wall.editing;
-    let active_chat_sig = wall.active_chat;
-    let last_action_sig = wall.last_action;
-
-    let members = Signal::derive_local({
-        move || {
-            let list = channels.get();
-            let anchor = anchor_sig.get();
-            let selected = selected_sig.get();
-            compute_wall_members(&list, anchor, &selected)
-        }
-    });
-    let active_chat = Signal::derive_local(move || {
-        let members = members.get();
-        active_chat_sig
-            .get()
-            .filter(|id| members.contains(id))
-            .or_else(|| members.first().copied())
-    });
-    let active_points = Signal::derive_local(move || {
-        let id = active_chat.get()?;
-        channels
-            .get()
-            .iter()
-            .find(|row| row.with(|channel| channel.id) == id)
-            .and_then(|row| row.with(|channel| channel.points))
-    });
-    let active_streak =
-        Signal::derive_local(move || active_points.get().and_then(|points| points.streak_value));
-    let balance =
-        Signal::derive_local(move || active_points.get().and_then(|points| points.balance));
-    let balance_label = Signal::derive_local(move || balance.get().map(format_balance));
-    let images = state.emotes.paths;
-    let room = ActiveRoom {
-        rooms: state.chat_rooms,
-        active: active_chat,
-    };
-    let points_icon = Signal::derive_local(move || {
-        let id = room.with(|room| room.points_icon)??;
-        images.with(|map| map.get(&id).cloned())
-    });
-    let claimable = Signal::derive_local(move || {
-        if !state.config.with(|config| config.watchpoints_active) {
-            return None;
-        }
-        channels.get().iter().find_map(|row| {
-            let (id, claim) = row.with(|channel| {
-                (
-                    channel.id,
-                    channel.points.is_some_and(|points| points.claim_available),
-                )
-            });
-            claim.then_some(id)
-        })
-    });
-    let claim_points: Rc<dyn Fn()> = {
-        let intents = Rc::clone(&view.intents);
-        Rc::new(move || {
-            if let Some(channel) = claimable.get_untracked() {
-                intents.send(Request::ClaimPoints { channel });
-            }
-        })
-    };
-    let candidates = Signal::derive_local({
-        move || {
-            let members = members.get();
-            channels
-                .get()
-                .iter()
-                .filter_map(|row| {
-                    let (id, live) = row.with(|channel| (channel.id, channel.live));
-                    (live && !members.contains(&id)).then_some(id)
-                })
-                .collect::<Vec<u64>>()
-        }
-    });
-    let full = Signal::derive_local(move || members.get().len() >= WALL_CAP);
-
-    let wall_ref = NodeRef::new();
-    let wall_size = wall_ref.observe_border_size();
-    let window_size = {
-        let window = window.clone();
-        Signal::derive_local(move || window.size().get())
-    };
-    let layout = Signal::derive_local(move || {
-        let count = members.get().len().clamp(1, WALL_CAP);
-        let (cols, rows) = grid_dims(count);
-        let measured = wall_size.get().map(|size| {
-            let scale = wall_ref.scale();
-            let scale = if scale > 0.0 { scale } else { 1.0 };
-            (size.width.0 / scale, size.height.0 / scale)
-        });
-        // A freshly remounted Watch view has not received its border size
-        // yet (and may not until the next resize); fall back to the window
-        // size minus the fixed top bar, controls, strip and chat dock
-        // instead of collapsing every tile to the 80 px minimum.
-        let (wrap_w, wrap_h) = match measured {
-            Some((width, height)) if width > 1.0 && height > 1.0 => (width, height),
-            _ => {
-                let size = window_size.get();
-                (
-                    (size.width.0 - 346.0).max(0.0),
-                    (size.height.0 - 300.0).max(0.0),
-                )
-            }
-        };
-        let area_w = (wrap_w - 16.0).max(0.0);
-        let area_h = (wrap_h - 11.0).max(0.0);
-        let tile_w_by_w = (cols as f32 - 1.0).mul_add(-TILE_GAP, area_w) / cols as f32;
-        let tile_h_by_h = (rows as f32 - 1.0).mul_add(-TILE_GAP, area_h) / rows as f32 - 1.0;
-        let tile_w = tile_w_by_w.min(tile_h_by_h * 16.0 / 9.0).floor().max(80.0);
-        let tile_h = (tile_w * 9.0 / 16.0).floor();
-        WallLayout {
-            tile_w,
-            tile_h,
-            cols,
-        }
-    });
-
-    let idle_slot: Rc<RefCell<Option<zgui::view::TimeoutHandle>>> = Rc::new(RefCell::new(None));
-    let arm_idle: Rc<dyn Fn()> = Rc::new({
-        let wall = wall.clone();
-        let slot = Rc::clone(&idle_slot);
-        let timers = timers.clone();
-        move || {
-            *slot.borrow_mut() = None;
-            if let Some(timers) = &timers {
-                let wall = wall.clone();
-                let handle = timers.set_timeout(Duration::from_millis(2500), move || {
-                    wall.controls_idle.set(true);
-                });
-                *slot.borrow_mut() = Some(handle);
-            }
-        }
-    });
-    let poke = {
-        let wall = wall.clone();
-        let arm_idle = Rc::clone(&arm_idle);
-        move |_: &mut EventCx<'_, events::PointerMove>| {
-            if wall.controls_idle.get_untracked() {
-                wall.controls_idle.set(false);
-            }
-            arm_idle();
-        }
-    };
-    let toggle_fs = {
-        let window = window.clone();
-        let wall = wall.clone();
-        let arm_idle = Rc::clone(&arm_idle);
-        move |_: &mut EventCx<'_, events::Click>| {
-            if window.fullscreen().get_untracked().is_some() {
-                window.set_fullscreen(None);
-            } else {
-                wall.chat_open.set(false);
-                wall.strip_peek.set(false);
-                wall.controls_idle.set(false);
-                window.set_fullscreen(Some(FullscreenMode::Borderless));
-                arm_idle();
-            }
-        }
-    };
-    let toggle_chat = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let open = wall.chat_open.get_untracked();
-            wall.chat_open.set(!open);
-        }
-    };
-    let commit = {
-        let wall = wall.clone();
-        let timers = timers.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let list = channels.get_untracked();
-            if let Some(id) = wall.commit_group(&list) {
-                begin_listening(&wall, channels, id, timers.clone());
-            }
-        }
-    };
-    let clear_selection = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.clear_selection()
-    };
-    let strip_peek = wall.strip_peek;
-    let syncing_any =
-        Signal::derive_local(move || groups_sig.get().iter().any(|group| group.syncing.is_some()));
-    let sync_label = Signal::derive_local(move || {
-        if editing_sig.get().is_some() {
-            "Update group"
-        } else {
-            "Sync as group"
-        }
-    });
-    let sync_disabled = Signal::derive_local(move || {
-        group_sel_sig.get().len() < 2
-            || groups_sig.get().iter().any(|group| group.syncing.is_some())
-    });
-    let row_state = state.clone();
-    let row_view = view.clone();
-    let group_state = state.clone();
-    let group_view = view.clone();
-    let chip_state = state.clone();
-    let chip_view = view.clone();
-    let cand_state = state.clone();
-    let cand_view = view.clone();
-    let pill_state = state.clone();
-    let pill_view = view.clone();
-    let dock_state = state.clone();
-    let dock_view = view.clone();
-    let stop_player = view.stop_player;
-    let seek_live = view.seek_live;
-    let seek_rel = view.seek_rel;
-    let watch_status = view.watch_status;
-    let catch_up_state = wall.catch_up;
-    let catch_up_speed_state = wall.catch_up_speed;
-    let toggle_catch_up = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let next = !wall.catch_up.get_untracked();
-            wall.catch_up.set(next);
-            if !next {
-                wall.catch_up_speed.set(1.0);
-            }
-        }
-    };
-
-    // The daemon joins the union of every connection's desired rooms, so
-    // this connection announces its wall members whenever they change.
-    let rooms_effect = RenderEffect::new({
-        let intents = Rc::clone(&view.intents);
-        move |previous: Option<Vec<u64>>| {
-            let members = members.get();
-            if previous.as_ref() != Some(&members) {
-                intents.send(Request::ChatSetRooms(members.clone()));
-            }
-            members
-        }
-    });
-    let _rooms_effect = StoredValue::new_local(rooms_effect);
-    // And again on every snapshot and health change, equal or not: a new
-    // connection starts with no rooms, whichever daemon it reaches.
-    let rejoin_effect = RenderEffect::new({
-        let intents = Rc::clone(&view.intents);
-        let conn = state.conn;
-        move |previous: Option<()>| {
-            conn.track();
-            if previous.is_some() {
-                intents.send(Request::ChatSetRooms(members.get_untracked()));
-            }
-        }
-    });
-    let _rejoin_effect = StoredValue::new_local(rejoin_effect);
-
-    // Unread counts: messages arriving in a non-active channel accumulate, and
-    // switching to a channel clears its count.
-    let unread_effect = RenderEffect::new({
-        let wall = wall.clone();
-        let rooms = state.chat_rooms;
-        move |_previous: Option<()>| {
-            let active = active_chat.get();
-            let mut unread = (*wall.unread.get_untracked()).clone();
-            let mut changed = false;
-            let mut seen = wall.seen_messages.borrow_mut();
-            for row in rooms.get().iter() {
-                row.with(|room| {
-                    let new = unread_since(&room.recent, seen.get(&room.channel));
-                    if active == Some(room.channel) {
-                        changed |= unread.remove(&room.channel).is_some();
-                    } else if new > 0 {
-                        *unread.entry(room.channel).or_insert(0) += new;
-                        changed = true;
-                    }
-                    if let Some(last) = room.recent.last() {
-                        seen.insert(room.channel, (last.id.clone(), last.sent_at_ms));
-                    }
-                });
-            }
-            drop(seen);
-            if changed {
-                wall.unread.set(Rc::new(unread));
-            }
-        }
-    });
-    let _unread_effect = StoredValue::new_local(unread_effect);
-
-    view! {
-        column(
-            class = "watch-wrap",
-            on:pointer_move = poke,
-            on:pointer_leave = move |_| strip_peek.set(false)
-        ) {
-            row(class = "watch-main") {
-                column(class = "video-col") {
-                    box(class = "wall-wrap", node_ref = wall_ref) {
-                        column(class = "wall-grid", a11y:label = "Stream wall") {
-                            if move || members.get().is_empty() {
-                                text(class = "empty-row") {
-                                    {move || if candidates.get().is_empty() {
-                                        "No live channel to watch yet. Add a live channel under Home."
-                                    } else {
-                                        "Nothing on the wall. Add a stream below."
-                                    }}
-                                }
-                            }
-                            // Keyed by the whole row: any change to it remounts its
-                            // tiles, which binds their surface nodes again. A tile
-                            // kept across a rebuild lost its node, and its video.
-                            for row_ids in move || {
-                                let list = members.get();
-                                let cols = layout.get().cols.max(1);
-                                list.chunks(cols).map(<[u64]>::to_vec).collect::<Vec<_>>()
-                            }, key = |row_ids: &Vec<u64>| row_ids.clone() {
-                                WallRow(
-                                    ids = row_ids,
-                                    state = row_state.clone(),
-                                    view = row_view.clone(),
-                                    layout = layout
-                                )
-                            }
-                        }
-                        box(class = "strip-hover-zone", on:pointer_enter = move |_| strip_peek.set(true)) {}
-                        control(
-                            class = "fs-btn",
-                            tabindex = Focus::Sequential,
-                            a11y:label = "Toggle fullscreen",
-                            on:click = toggle_fs
-                        ) {
-                            vector(class = "icon fs-expand", prop:svg = ICON_FS_EXPAND)
-                            vector(class = "icon fs-compress", prop:svg = ICON_FS_COMPRESS)
-                        }
-                        control(
-                            class = "edge-btn edge-right",
-                            tabindex = Focus::Sequential,
-                            a11y:label = "Toggle chat",
-                            on:click = toggle_chat
-                        ) {
-                            vector(class = "icon", prop:svg = ICON_CHAT)
-                        }
-                    }
-
-                    row(class = "watch-controls") {
-                        control(
-                            class = "btn",
-                            tabindex = Focus::Sequential,
-                            a11y:role = Role::Button,
-                            a11y:label = "Stop",
-                            on:click = move |_| stop_player.run(())
-                        ) {"Stop"}
-                        control(
-                            class = "btn",
-                            tabindex = Focus::Sequential,
-                            a11y:role = Role::Button,
-                            a11y:label = "Go live",
-                            on:click = move |_| seek_live.run(())
-                        ) {"Go live"}
-                        control(
-                            class = "btn",
-                            class:on = move || catch_up_state.get(),
-                            tabindex = Focus::Sequential,
-                            a11y:role = Role::Button,
-                            a11y:label = "Catch up to live edge",
-                            on:click = toggle_catch_up
-                        ) {
-                            text {{move || if catch_up_state.get() {
-                                format!("Catch-up {:.2}×", catch_up_speed_state.get())
-                            } else {
-                                "Catch up".to_owned()
-                            }}}
-                        }
-                        control(
-                            class = "btn-ghost-dark",
-                            tabindex = Focus::Sequential,
-                            a11y:role = Role::Button,
-                            a11y:label = "Back 30 seconds",
-                            on:click = move |_| seek_rel.run(-30_000)
-                        ) {"-30s"}
-                        control(
-                            class = "btn-ghost-dark",
-                            tabindex = Focus::Sequential,
-                            a11y:role = Role::Button,
-                            a11y:label = "Forward 30 seconds",
-                            on:click = move |_| seek_rel.run(30_000)
-                        ) {"+30s"}
-                        text(class = "watch-status") {{move || watch_status.get()}}
-                    }
-
-                    column(
-                        class = "functional-strip",
-                        on:pointer_enter = move |_| strip_peek.set(true),
-                        on:pointer_leave = move |_| strip_peek.set(false)
-                    ) {
-                        row(class = "strip-row") {
-                            box(class = "strip-label") {
-                                text(class = "strip-label__text") {"Sync groups"}
-                            }
-                            row(class = "groups-row") {
-                                if move || groups_sig.get().is_empty() {
-                                    text(class = "groups-empty") {
-                                        "No groups yet. Select streams below, then press Sync as group."
-                                    }
-                                }
-                                for group in move || groups_sig.get(), key = |group: &SyncGroup| {
-                                    (group.id, group.synced, group.syncing.is_some(), group.members.clone())
-                                } {
-                                    GroupChip(
-                                        group = group,
-                                        state = group_state.clone(),
-                                        view = group_view.clone()
-                                    )
-                                }
-                            }
-                        }
-                        row(class = "strip-row") {
-                            box(class = "rowb-status") {
-                                text(class = "rowb-status__text") {{move || last_action_sig.get()}}
-                            }
-                            row(class = "wall-chips") {
-                                for id in move || members.get(), key = |id: &u64| *id {
-                                    WallChip(
-                                        id = id,
-                                        state = chip_state.clone(),
-                                        view = chip_view.clone()
-                                    )
-                                }
-                            }
-                            spacer()
-                            control(
-                                class = "btn-sync",
-                                class:disabled = move || sync_disabled.get(),
-                                tabindex = Focus::Sequential,
-                                on:click = commit
-                            ) {
-                                text {{move || sync_label.get()}}
-                            }
-                            control(
-                                class = "btn-ghost-dark",
-                                tabindex = Focus::Sequential,
-                                on:click = clear_selection
-                            ) {"Clear"}
-                        }
-                        if move || syncing_any.get() {
-                            box(class = "sync-progress") {
-                                box(class = "sync-progress__i") {}
-                            }
-                        }
-                        row(class = "candidate-strip") {
-                            text(
-                                class = "cand-label",
-                                class:full = move || full.get()
-                            ) {
-                                {move || if full.get() { "Wall full. 9 streams max." } else { "Add to wall" }}
-                            }
-                            row(class = "cand-scroll") {
-                                for id in move || candidates.get(), key = |id: &u64| *id {
-                                    CandidateCard(
-                                        id = id,
-                                        state = cand_state.clone(),
-                                        view = cand_view.clone()
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-
-                column(class = "chat-dock", a11y:label = "Chat") {
-                    column(class = "chat-head") {
-                        text(class = "chat-title") {"Chat"}
-                        row(class = "chat-pills") {
-                            for item in move || members.get().into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, u64)| *item {
-                                ChatPill(
-                                    id = item.1,
-                                    index = item.0,
-                                    state = pill_state.clone(),
-                                    view = pill_view.clone(),
-                                    active = active_chat
-                                )
-                            }
-                        }
-                    }
-                    row(class = "points-bar") {
-                        if move || balance.get().is_none() {
-                            text(class = "pb-guest") {"Points are not tracked yet."}
-                        }
-                        if move || balance.get().is_some() {
-                            image(
-                                class = "pb-icon",
-                                class:hidden = move || points_icon.get().is_none(),
-                                src = move || points_icon.get()
-                            )
-                            text(class = "pb-balance") {{move || balance_label.get().unwrap_or_default()}}
-                        }
-                        if move || active_streak.get().is_some() {
-                            text(class = "pb-streak") {{move || format!("🔥 {}", active_streak.get().unwrap_or_default())}}
-                        }
-                        if move || balance.get().is_some() {
-                            text(class = "pb-earning") {
-                                {move || if active_points.get().is_some_and(|points| points.credited) { "Earning" } else { "Not earning" }}
-                            }
-                        }
-                        if move || claimable.get().is_some() {
-                            control(
-                                class = "btn",
-                                tabindex = Focus::Sequential,
-                                on:click = {
-                                    let claim_points = Rc::clone(&claim_points);
-                                    move |_| claim_points()
-                                }
-                            ) {"Claim bonus"}
-                        }
-                    }
-                    ChatDockBody(
-                        state = dock_state,
-                        view = dock_view,
-                        active = active_chat
-                    )
-                }
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn WallRow(
-    ids: Vec<u64>,
-    state: UiState,
-    view: ViewState,
-    layout: Signal<WallLayout, LocalStorage>,
-) -> impl IntoView {
-    view! {
-        row(class = "wall-row") {
-            for id in move || ids.clone(), key = |id: &u64| *id {
-                WallTile(
-                    id = id,
-                    state = state.clone(),
-                    view = view.clone(),
-                    layout = layout
-                )
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
-fn WallTile(
-    id: u64,
-    state: UiState,
-    view: ViewState,
-    layout: Signal<WallLayout, LocalStorage>,
-) -> impl IntoView {
-    let channels = state.channels;
-    let wall = view.wall.clone();
-    let display_name = name_signal(channels, id);
-    let initials_sig = Signal::derive_local(move || initials(&display_name.get()));
-    let hue = hue_signal(channels, id);
-    let watching_sig = view.watching;
-    let playing =
-        Signal::derive_local(move || watching_sig.get().is_some_and(|key| key.channel == id));
-    // Every tile binds its own surface handle from the wall registry;
-    // the tick publishes each tile's bounds for the renderer's
-    // per-tile video passes.
-    let surface_ref = wall.surface_for(id);
-    let background = Signal::derive_local(move || {
-        if playing.get() {
-            // The decoded frame composites underneath this box; paint
-            // nothing (see `.wall-video.playing` for the bg color).
-            "none".to_owned()
-        } else {
-            tile_gradient(hue.get())
-        }
-    });
-    let edge_color = Signal::derive_local(move || {
-        find_channel(channels, id).map_or_else(
-            || format!("oklch(0.592 0.156 {:.1})", hue.get()),
-            |row| row.with(|channel| chat_css_color(channel.chat_color)),
-        )
-    });
-    let group_color = group_color_signal(wall.groups, id);
-    let start_watch = view.start_watch;
-    let promote = {
-        move |_: &mut EventCx<'_, events::Click>| {
-            // Promotes this tile to anchor (focused; every wall strip
-            // keeps its own mixer routing and transport).
-            start_watch.run(id);
-        }
-    };
-
-    view! {
-        column(
-            class = "wall-tile",
-            class:playing = move || playing.get(),
-            style:width = move || Some(format!("{:.0}px", layout.get().tile_w)),
-            style:height = move || Some(format!("{:.0}px", layout.get().tile_h + 1.0))
-        ) {
-            control(
-                class = "wall-body",
-                tabindex = Focus::Sequential,
-                a11y:label = move || format!("Make {} the anchor", display_name.get()),
-                on:click = promote
-            ) {
-                box(
-                    class = "wall-video",
-                    class:playing = move || playing.get(),
-                    node_ref = surface_ref,
-                    style:background-image = move || Some(background.get())
-                ) {
-                    if move || !playing.get() {
-                        text(class = "pic-initials") {{move || initials_sig.get()}}
-                    }
-                }
-            }
-            if move || group_color.get().is_some() {
-                row(class = "tile-underline") {
-                    box(
-                        class = "tile-bar",
-                        style:width = move || Some("14px".to_owned()),
-                        style:background-color = move || group_color.get()
-                    ) {}
-                    box(
-                        class = "tile-bar tile-bar--rest",
-                        style:background-color = move || Some(edge_color.get())
-                    ) {}
-                }
-            } else {
-                box(
-                    class = "tile-underline",
-                    style:background-color = move || Some(edge_color.get())
-                ) {}
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
 fn GroupChip(group: SyncGroup, state: UiState, view: ViewState) -> impl IntoView {
     let wall = view.wall.clone();
     let channels = state.channels;
@@ -4132,37 +3599,43 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| wall.toggle_solo(id)
     };
-    let gain = RwSignal::new_local(f64::from(wall.gain_for(id)));
-    let pan = RwSignal::new_local(f64::from(wall.pan_for(id)));
-    let gain_change = {
-        let wall = wall.clone();
-        UnsyncCallback::new(move |value: f64| wall.set_gain(id, value as f32))
-    };
-    let pan_change = {
-        let wall = wall.clone();
-        UnsyncCallback::new(move |value: f64| wall.set_pan(id, value as f32))
-    };
-    let remove = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| {
-            let list = channels.get_untracked();
-            wall.remove(&list, id);
-        }
-    };
+    let gain_sig = wall.gain;
+    let pan_sig = wall.pan;
+    let gain = Binding::controlled(
+        Signal::derive_local(move || {
+            f64::from(gain_sig.with(|gain| gain.get(&id).copied().unwrap_or(1.0)))
+        }),
+        {
+            let wall = wall.clone();
+            move |value: f64| wall.set_gain(id, value as f32)
+        },
+    );
+    let pan = Binding::controlled(
+        Signal::derive_local(move || {
+            f64::from(pan_sig.with(|pan| pan.get(&id).copied().unwrap_or(0.0)))
+        }),
+        {
+            let wall = wall.clone();
+            move |value: f64| wall.set_pan(id, value as f32)
+        },
+    );
 
     view! {
-        column(class = "wall-chip-unit") {
-            row(class = "wall-chip-top") {
+        row(class = "wall-chip-unit") {
             control(
                 class = "wall-chip",
                 class:selected = move || selected.get(),
                 tabindex = Focus::Sequential,
-                a11y:label = move || format!("Select {} for grouping", display_name.get()),
+                a11y:label = move || format!("Select {} for a sync group", display_name.get()),
                 on:click = toggle_select
             ) {
+                box(class = "wall-chip-check") {
+                    text {{move || if selected.get() { "✓" } else { "" }}}
+                }
                 box(class = "wall-swatch", style:background-color = move || Some(swatch.get())) {}
-                text(class = "wall-chip-name") {{move || display_name.get()}}
-                text(class = "wall-chip-check") {{move || if selected.get() { "✓" } else { "" }}}
+                box(class = "wall-chip-name") {
+                    text {{move || display_name.get()}}
+                }
                 if move || group_color.get().is_some() {
                     box(
                         class = "wall-chip-gdot",
@@ -4192,114 +3665,13 @@ fn WallChip(id: u64, state: UiState, view: ViewState) -> impl IntoView {
                     vector(class = "icon", prop:svg = ICON_SPEAKER)
                 }
             }
-            control(
-                class = "wall-chip-remove",
-                tabindex = Focus::Sequential,
-                a11y:label = move || format!("Remove {} from wall", display_name.get()),
-                on:click = remove
-            ) {
-                text {"×"}
+            column(class = "wall-mix") {
+                text(class = "wall-mix-label") {"Volume"}
+                Slider(value = gain, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "wall-fader")
             }
-            }
-            row(class = "wall-mix") {
-                text(class = "wall-mix-label") {"G"}
-                Slider(
-                    value = gain,
-                    min = 0.0,
-                    max = 1.5,
-                    step = 0.05,
-                    label = "Gain",
-                    on_change = gain_change,
-                    class = "wall-fader",
-                    style:width = "68px"
-                )
-                text(class = "wall-mix-label") {"P"}
-                Slider(
-                    value = pan,
-                    min = -1.0,
-                    max = 1.0,
-                    step = 0.05,
-                    label = "Pan",
-                    on_change = pan_change,
-                    class = "wall-fader",
-                    style:width = "68px"
-                )
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(
-    clippy::needless_pass_by_value,
-    clippy::redundant_clone,
-    clippy::too_many_lines
-)]
-fn CandidateCard(id: u64, state: UiState, view: ViewState) -> impl IntoView {
-    let wall = view.wall.clone();
-    let start_watch = view.start_watch;
-    let channels = state.channels;
-    let anchor_sig = wall.anchor;
-    let selected_sig = wall.selected;
-    let full = Signal::derive_local(move || {
-        let list = channels.get();
-        compute_wall_members(&list, anchor_sig.get(), &selected_sig.get()).len() >= WALL_CAP
-    });
-    let display_name = name_signal(channels, id);
-    let initials_sig = Signal::derive_local(move || initials(&display_name.get()));
-    let hue = hue_signal(channels, id);
-    let background = Signal::derive_local(move || tile_gradient(hue.get()));
-    let underline = Signal::derive_local(move || format!("oklch(0.592 0.156 {:.1})", hue.get()));
-    let viewers = Signal::derive_local(move || {
-        find_channel(channels, id).and_then(|row| row.with(|channel| channel.viewers))
-    });
-    let add: Rc<dyn Fn()> = Rc::new(move || {
-        let list = channels.get_untracked();
-        if wall.members(&list).is_empty() {
-            // The first stream on an empty wall becomes the anchor and starts
-            // playing.
-            start_watch.run(id);
-        } else {
-            wall.add(&list, id);
-        }
-    });
-    let add_video = {
-        let add = Rc::clone(&add);
-        move |_: &mut EventCx<'_, events::Click>| add()
-    };
-    let add_button = move |_: &mut EventCx<'_, events::Click>| add();
-
-    view! {
-        column(class = "cand") {
-            control(
-                class = "cand-video",
-                class:disabled = move || full.get(),
-                tabindex = Focus::Sequential,
-                a11y:label = move || format!("Add {} to wall", display_name.get()),
-                style:background-image = move || Some(background.get()),
-                on:click = add_video
-            ) {
-                text(class = "pic-initials") {{move || initials_sig.get()}}
-            }
-            box(
-                class = "cand-underline",
-                style:background-color = move || Some(underline.get())
-            ) {}
-            row(class = "cand-name-line") {
-                text(class = "cand-name") {{move || display_name.get()}}
-                if move || viewers.get().is_some() {
-                    text(class = "cand-meta") {
-                        {move || viewers.get().map_or_else(String::new, |count| format!("· {}", format_count(count)))}
-                    }
-                }
-            }
-            control(
-                class = "cand-add",
-                class:disabled = move || full.get(),
-                tabindex = Focus::Sequential,
-                on:click = add_button
-            ) {
-                text {"+ Add"}
+            column(class = "wall-mix") {
+                text(class = "wall-mix-label") {"Balance"}
+                Slider(value = pan, min = -1.0, max = 1.0, step = 0.05, label = "Balance", class = "wall-fader")
             }
         }
     }
@@ -4313,7 +3685,6 @@ fn CandidateCard(id: u64, state: UiState, view: ViewState) -> impl IntoView {
 )]
 fn ChatPill(
     id: u64,
-    index: usize,
     state: UiState,
     view: ViewState,
     active: Signal<Option<u64>, LocalStorage>,
@@ -4331,7 +3702,6 @@ fn ChatPill(
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| wall.active_chat.set(Some(id))
     };
-    let number = index + 1;
 
     view! {
         control(
@@ -4342,11 +3712,9 @@ fn ChatPill(
             on:click = choose
         ) {
             box(
-                class = "pill-num",
+                class = "pill-dot",
                 style:background-color = move || Some(pill_color.get())
-            ) {
-                text {{number.to_string()}}
-            }
+            ) {}
             text(class = "chat-pill__name") {{move || display_name.get()}}
             if move || unread.get() > 0 {
                 box(class = "unread-dot") {
@@ -4716,6 +4084,11 @@ fn ChatDockBody(
     let thread_view = view.clone();
     let list_state = state.clone();
     let list_view = view.clone();
+    let points_state = state.clone();
+    let points_view = view.clone();
+    let chat_scrolled = wall.chat_scrolled;
+    let chat_jump = wall.chat_jump;
+    let folded = wall.folded_cards;
 
     view! {
         column(class = "chat-body") {
@@ -4724,11 +4097,16 @@ fn ChatDockBody(
             if move || poll_sig.get().is_some() {
                 column(class = "chat-card chat-poll") {
                     row(class = "card-head") {
+                        CardFold(card = "Poll", folded = folded)
                         text(class = "card-title") {{move || poll_sig.get().map_or_else(String::new, |poll| poll.title)}}
                         spacer()
                         text(class = "card-status") {{move || poll_sig.get().map_or_else(String::new, |poll| poll.status)}}
                     }
-                    for choice_id in move || poll_choice_ids.get(), key = |id: &String| id.clone() {
+                    for choice_id in move || if folded.with(|folded| folded.contains("Poll")) {
+                        Vec::new()
+                    } else {
+                        poll_choice_ids.get()
+                    }, key = |id: &String| id.clone() {
                         ChatPollRow(poll = poll_sig, choice_id = choice_id.clone())
                     }
                 }
@@ -4743,11 +4121,12 @@ fn ChatDockBody(
                     show_ts = show_ts
                 )
             }
+            box(class = "chat-scroll") {
             ScrollArea(class = "chat-messages") {
                 column(class = "chat-msg-list") {
-                    { follow_newest(room) }
+                    { follow_newest(room, chat_scrolled, chat_jump) }
                     if move || status.get().is_none() {
-                        text(class = "chat-empty") {"Open a stream on the wall to join its chat."}
+                        text(class = "chat-empty") {"Joining chat…"}
                     }
                     if move || status.get() == Some(ChatRoomStatus::SignedOut) {
                         text(class = "chat-empty") {"Sign in to read and send chat."}
@@ -4778,6 +4157,13 @@ fn ChatDockBody(
                     }
                 }
             }
+            control(
+                class = "chat-newest",
+                class:hidden = move || !chat_scrolled.get(),
+                tabindex = Focus::Sequential,
+                on:click = move |_| chat_jump.update(|jumps| *jumps = jumps.wrapping_add(1))
+            ) {"Chat paused. Go to newest"}
+            }
             if move || reply_draft_sig.get().is_some() {
                 row(class = "chat-reply-strip") {
                     text(class = "chat-reply-label") {{move || reply_draft_sig.get().map_or_else(String::new, |draft| {
@@ -4797,7 +4183,7 @@ fn ChatDockBody(
             if move || notice.get().is_some() {
                 text(class = "composer-notice") {{move || notice.get().unwrap_or_default()}}
             }
-            row(class = "chat-input-row") {
+            column(class = "chat-composer") {
                 Input(
                     value = wall.chat_draft,
                     placeholder = placeholder,
@@ -4808,14 +4194,115 @@ fn ChatDockBody(
                         move |ev| on_enter(ev, || send_chat())
                     }
                 )
-                control(
-                    class = "chat-send",
-                    class:disabled = composer_disabled,
-                    tabindex = Focus::Sequential,
-                    a11y:label = "Send",
-                    on:click = move |_| send_chat()
-                ) {"Send"}
+                row(class = "composer-row") {
+                    ChatPoints(state = points_state, view = points_view, room = room)
+                    spacer()
+                    control(
+                        class = "chat-send",
+                        class:disabled = composer_disabled,
+                        tabindex = Focus::Sequential,
+                        on:click = move |_| send_chat()
+                    ) {"Chat"}
+                }
             }
+        }
+    }
+}
+
+/// The channel points of the room in the dock, and the bonus chest while one is
+/// open.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
+    let channels = state.channels;
+    let config = state.config;
+    let images = state.emotes.paths;
+    let points = Signal::derive_local(move || {
+        let id = room.active.get()?;
+        find_channel(channels, id).and_then(|row| row.with(|channel| channel.points))
+    });
+    let balance = Signal::derive_local(move || points.get().and_then(|points| points.balance));
+    let streak = Signal::derive_local(move || {
+        points
+            .get()
+            .and_then(|points| points.streak_value)
+            .filter(|days| *days > 0)
+    });
+    let icon = Signal::derive_local(move || {
+        let id = room.with(|room| room.points_icon)??;
+        images.with(|map| map.get(&id).cloned())
+    });
+    let claimable = Signal::derive_local(move || {
+        if !config.with(|config| config.watchpoints_active) {
+            return None;
+        }
+        channels.get().iter().find_map(|row| {
+            row.with(|channel| {
+                channel
+                    .points
+                    .is_some_and(|points| points.claim_available)
+                    .then_some(channel.id)
+            })
+        })
+    });
+    let intents = Rc::clone(&view.intents);
+
+    view! {
+        row(class = "points-bar") {
+            if move || balance.get().is_some() {
+                image(
+                    class = "pb-icon",
+                    class:hidden = move || icon.get().is_none(),
+                    src = move || icon.get()
+                )
+                box(class = "pb-dot", class:hidden = move || icon.get().is_some()) {}
+                text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+            }
+            if move || streak.get().is_some() {
+                text(class = "pb-streak") {{move || format!("🔥 {}", streak.get().unwrap_or_default())}}
+            }
+            if move || points.get().is_some_and(|points| points.credited) {
+                text(class = "pb-earning") {"Earning"}
+            }
+            if move || claimable.get().is_some() {
+                control(
+                    class = "pb-claim",
+                    tabindex = Focus::Sequential,
+                    on:click = {
+                        let intents = Rc::clone(&intents);
+                        move |_| {
+                            if let Some(channel) = claimable.get_untracked() {
+                                intents.send(Request::ClaimPoints { channel });
+                            }
+                        }
+                    }
+                ) {"Claim bonus"}
+            }
+        }
+    }
+}
+
+/// Folds a chat card to its title, or opens it again.
+#[component]
+fn CardFold(
+    /// The card, named as a reader hears it.
+    card: &'static str,
+    folded: RwSignal<HashSet<&'static str>, LocalStorage>,
+) -> impl IntoView {
+    let closed = Signal::derive_local(move || folded.with(|folded| folded.contains(card)));
+    view! {
+        control(
+            class = "card-fold",
+            class:closed = move || closed.get(),
+            tabindex = Focus::Sequential,
+            a11y:label = move || format!("{} {card}", if closed.get() { "Open" } else { "Fold" }),
+            on:click = move |_| folded.update(|folded| {
+                if !folded.remove(card) {
+                    folded.insert(card);
+                }
+            })
+        ) {
+            vector(class = "icon", prop:svg = ICON_CHEVRON)
         }
     }
 }
@@ -4983,6 +4470,7 @@ fn ChatPredictionCardBody(
             })
         }
     });
+    let folded = wall.folded_cards;
     let row_view = view.clone();
     let bet_state = state.clone();
     let bet_view = view.clone();
@@ -4990,6 +4478,7 @@ fn ChatPredictionCardBody(
     view! {
         column(class = "chat-card chat-prediction") {
             row(class = "card-head") {
+                CardFold(card = "Prediction", folded = folded)
                 text(class = "card-title") {{move || prediction.get().map_or_else(String::new, |prediction| prediction.title)}}
                 spacer()
                 text(class = "card-status") {{move || prediction.get().map_or_else(String::new, |prediction| {
@@ -5018,7 +4507,11 @@ fn ChatPredictionCardBody(
             {
                 text(class = "bet-balance") {"Sign in to bet"}
             }
-            for outcome_id in move || outcome_ids.get(), key = |id: &String| id.clone() {
+            for outcome_id in move || if folded.with(|folded| folded.contains("Prediction")) {
+                Vec::new()
+            } else {
+                outcome_ids.get()
+            }, key = |id: &String| id.clone() {
                 ChatOutcomeRow(
                     view = row_view.clone(),
                     room = room,
@@ -5366,7 +4859,7 @@ fn ChatMessageRow(
     };
     let is_redemption = redeemed.is_some();
     let sender_name = msg.sender.display_name.clone();
-    let sender_color = msg.sender.color.map(|color| color.to_string());
+    let sender_color = Some(sender_css_color(msg.sender.color, &msg.sender.login));
     let badges = msg.sender.badges.clone();
     let segments = msg.segments.clone();
     let segments_sig = Signal::derive_local(move || segments.clone());
@@ -5406,7 +4899,7 @@ fn ChatMessageRow(
         .map(|source| source.channel_login.clone());
     let reply_text = msg.reply.as_ref().map(|reply| {
         format!(
-            "Reply to {}: {}",
+            "Replying to @{}: {}",
             reply.sender_display_name,
             truncate(&reply.body, 64)
         )
@@ -5444,7 +4937,9 @@ fn ChatMessageRow(
             class:action = move || is_action
         ) {
             if move || reply_cond.is_some() {
-                text(class = "chat-reply-quote") {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
+                box(class = "chat-reply-quote") {
+                    text {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
+                }
             }
             if move || headline_cond {
                 row(class = "chat-notice") {
@@ -5499,7 +4994,9 @@ fn ChatMessageRow(
                                 body: msg.text.clone(),
                             }))
                         }
-                    ) {"Reply"}
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_REPLY)
+                    }
                     control(
                         class = "msg-action",
                         class:hidden = move || !item.has_thread,
@@ -5509,7 +5006,9 @@ fn ChatMessageRow(
                             let thread_root = thread_root.clone();
                             move |_| open_thread.set(Some(thread_root.clone()))
                         }
-                    ) {"Thread"}
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_THREAD)
+                    }
                     control(
                         class = "msg-action",
                         class:hidden = move || !item.is_pinned,
@@ -5522,7 +5021,9 @@ fn ChatMessageRow(
                                 intents.send(Request::ChatUnpin { channel });
                             }
                         }
-                    ) {"Unpin"}
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_PIN_FILLED)
+                    }
                     control(
                         class = "msg-action",
                         class:hidden = move || item.is_pinned || !item.can_pin,
@@ -5539,7 +5040,9 @@ fn ChatMessageRow(
                                 });
                             }
                         }
-                    ) {"Pin"}
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_PIN)
+                    }
                 }
             }
         }
@@ -6002,17 +5505,13 @@ fn compute_wall_members(
     wall_order(&live, anchor, selected)
 }
 
-/// The wall's order for the channels in `live`: the anchor, then the selected
-/// ones. A chosen anchor that went offline is replaced only by another selected
-/// stream; the first live channel stands in while nothing was ever chosen.
+/// The wall's order for the channels in `live`: the chosen ones as they were
+/// arranged, with the anchor in front if it is not among them.
 fn wall_order(live: &[u64], anchor: Option<u64>, selected: &[u64]) -> Vec<u64> {
-    let first = anchor.or_else(|| live.first().copied());
-    let mut out: Vec<u64> = first.into_iter().filter(|id| live.contains(id)).collect();
-    for id in selected {
-        if out.len() >= WALL_CAP {
-            break;
-        }
-        if live.contains(id) && !out.contains(id) {
+    let missing = anchor.filter(|id| !selected.contains(id));
+    let mut out: Vec<u64> = Vec::new();
+    for id in missing.iter().chain(selected) {
+        if out.len() < WALL_CAP && live.contains(id) && !out.contains(id) {
             out.push(*id);
         }
     }
@@ -6162,6 +5661,65 @@ fn chat_css_color(color: ChatColor) -> String {
             hue
         ),
     }
+}
+
+/// The colors Twitch gives chatters who never chose one.
+const DEFAULT_CHAT_COLORS: [u32; 15] = [
+    0x00ff_0000,
+    0x0000_00ff,
+    0x0000_8000,
+    0x00b2_2222,
+    0x00ff_7f50,
+    0x009a_cd32,
+    0x00ff_4500,
+    0x002e_8b57,
+    0x00da_a520,
+    0x00d2_691e,
+    0x005f_9ea0,
+    0x001e_90ff,
+    0x00ff_69b4,
+    0x008a_2be2,
+    0x0000_ff7f,
+];
+
+/// A chatter's name color as CSS, light enough to read on the dark dock. One
+/// who has none gets a color that stays theirs.
+fn sender_css_color(color: Option<ChatColor>, login: &str) -> String {
+    match color {
+        Some(ChatColor::Twitch(rgb)) => readable_on_dark(rgb),
+        Some(color) => chat_css_color(color),
+        None => {
+            let sum = login.bytes().fold(0_usize, |sum, byte| {
+                sum.wrapping_mul(31) + usize::from(byte)
+            });
+            readable_on_dark(DEFAULT_CHAT_COLORS[sum % DEFAULT_CHAT_COLORS.len()])
+        }
+    }
+}
+
+/// Mixes a color with white until its contrast on the dock's background is
+/// 4.5 to 1, what WCAG asks of text this size.
+fn readable_on_dark(rgb: u32) -> String {
+    /// The relative luminance the dock's background (`--panel`) has, about.
+    const DOCK: f32 = 0.009;
+    let mut channels = [16, 8, 0].map(|shift| ((rgb >> shift) & 0xff) as f32);
+    for _ in 0..20 {
+        let [red, green, blue] = channels.map(|value| {
+            let value = value / 255.0;
+            if value <= 0.040_45 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        });
+        let luminance = blue.mul_add(0.0722, red.mul_add(0.2126, green * 0.7152));
+        if (luminance + 0.05) / (DOCK + 0.05) >= 4.5 {
+            break;
+        }
+        channels = channels.map(|value| (255.0 - value).mul_add(0.08, value));
+    }
+    let [red, green, blue] = channels.map(|value| value as u8);
+    format!("rgb({red},{green},{blue})")
 }
 
 fn chat_hue(color: ChatColor) -> f32 {
@@ -6350,6 +5908,9 @@ const ICON_SPEAKER_MUTED: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" view
 const ICON_FS_EXPAND: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M6 1H1v5M10 1h5v5M15 10v5h-5M6 15H1v-5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_FS_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 6h5V1M15 6h-5V1M10 15v-5h5M6 15v-5H1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
 #[cfg(test)]
 mod tests {
@@ -6370,11 +5931,39 @@ mod tests {
     #[test]
     fn a_chosen_anchor_is_never_replaced_by_an_unchosen_channel() {
         let live = [1, 2, 3];
-        assert_eq!(wall_order(&live, None, &[]), [1], "nothing chosen yet");
-        assert_eq!(wall_order(&live, Some(2), &[3, 2]), [2, 3]);
+        assert_eq!(wall_order(&live, None, &[]), [0; 0], "nothing chosen yet");
+        assert_eq!(wall_order(&live, Some(2), &[3, 2]), [3, 2], "it stays put");
+        assert_eq!(wall_order(&live, Some(2), &[3]), [2, 3]);
         assert_eq!(wall_order(&live, Some(9), &[3]), [3], "the anchor ended");
         assert_eq!(wall_order(&live, Some(9), &[]), [0; 0]);
-        assert_eq!(wall_order(&live, None, &[3]), [1, 3]);
+    }
+
+    #[test]
+    fn the_focused_stream_always_gets_a_decoder() {
+        let wall = [1, 2, 3, 4, 5, 6];
+        assert_eq!(decoded(&wall, Some(6)), [6, 1, 2, 3]);
+        assert_eq!(decoded(&wall, Some(2)), [2, 1, 3, 4]);
+        assert_eq!(focused(&wall, Some(9)), Some(1), "the anchor went offline");
+        assert_eq!(focused(&[], Some(9)), None);
+    }
+
+    #[test]
+    fn dark_names_are_lightened_until_they_read() {
+        assert_eq!(readable_on_dark(0x0000_ff7f), "rgb(0,255,127)");
+        assert_ne!(readable_on_dark(0x0000_00ff), "rgb(0,0,255)");
+        assert_ne!(readable_on_dark(0x0000_0000), "rgb(0,0,0)");
+        assert_eq!(
+            sender_css_color(None, "moonpetal"),
+            sender_css_color(None, "moonpetal")
+        );
+    }
+
+    #[test]
+    fn a_seek_near_the_live_edge_goes_live() {
+        assert!(seek_target(98_000, Some(100_000)) == PendingSeek::LiveEdge);
+        assert!(seek_target(150_000, Some(100_000)) == PendingSeek::LiveEdge);
+        assert!(seek_target(60_000, Some(100_000)) == PendingSeek::Precise(60_000));
+        assert!(seek_target(60_000, None) == PendingSeek::Precise(60_000));
     }
 
     #[test]

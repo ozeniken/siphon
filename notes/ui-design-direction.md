@@ -2,9 +2,7 @@
 
 Status: the `16-manage-b2` design is ported to the ZGUI window
 (`crates/ui/src/app.rs`, `crates/ui/src/css.rs`). Home is the notifier desk;
-Watch is the viewing stage. The video decoder/player, Twitch chat and channel
-points are not wired yet, so Watch is a shell over live channels with honest
-empty states for those three. The follow-ups requested after the port
+Watch is the viewing stage. The follow-ups requested after the port
 (TV device-flow login/logout, Preferred quality, 1280x720 default size, real
 points/streaks) are specified in `notes/ui-settings-login-points.md`.
 
@@ -139,52 +137,62 @@ plain tool labels, no explanatory narration.
 
 ## Watch
 
-- Fullscreen-first stage: video column (flex) plus 320px chat dock (in-flow,
-  never an overlay), bottom functional strip, and a 36px fullscreen button at
-  the wall's top right. The wall is flex rows (no CSS grid): 1 stream 1×1,
-  2 streams 2×1, 3–4 2×2, 5–6 2×3, 7–9 3×3; exact 16:9 tiles sized from the
-  wall-wrap border observation, max 9 streams, centered and top-aligned.
-- Each tile is a placeholder video surface (channel-hue radial/linear gradient
-  with initials — the honest stand-in until the decoder exists), 1px
-  channel-hue underline, or a 14px group-color segment plus channel hue when
-  the stream belongs to a sync group. Clicking a tile promotes it to anchor.
-  The first live channel is the anchor only while nothing was ever chosen; a
-  chosen anchor that ends is replaced by the next selected stream.
-- Local wall state (`Wall` in `app.rs`): anchor + selected live channels, sync
-  groups (multiple independent groups, each with a color, members, synced and
-  syncing flags, shift table; `Sync as group` / `Update group` / `Sync` /
-  `Unsync` / delete / load group, 900ms `Listening. Comparing audio.` pass,
-  then `Group synced. X shifted by N seconds.`), selection for grouping,
-  per-stream mute override (non-anchor streams mute by default), last action
-  status, active chat pill.
-- Functional strip rows: Row A sync groups/empty hint; Row B status text, wall
-  chips (swatch, neutral name, selection check, group dot, speaker mute toggle,
-  remove ×), `Sync as group`/`Update group`, Clear, progress bar while
-  listening; then the horizontal candidate strip of live off-wall channels
-  (`Add` video card + `+ Add`), disabled at 9 with `Wall full. 9 streams max.`.
-  The guest-login form from the prototype is omitted: the daemon has no
-  watch-without-following API.
-- Chat dock: header + numbered wall-channel pill switcher (active follows the
-  anchor unless chosen), points bar with the honest "Points are not tracked
-  yet." state, messages area with "Chat is not connected yet.", disabled
-  composer. No mock messages/points ship.
-- Fullscreen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
-  and observes `window.fullscreen()` to drive the `immersive` class:
-  top bar/chat/strip hide; the strip is translated below the bottom edge and
-  peeks up when the pointer enters the 24px hover zone; an edge button appears
-  on wall hover to reopen the chat dock in flow (shrinking the wall); the
-  fullscreen and edge buttons fade after 2.5s without pointer movement.
-  Escape closes the chat first, then exits fullscreen; exiting fullscreen
-  resets chat/peek/idle state. The hover strip auto-hides with no pin control.
+The code is `crates/ui/src/app/watch.rs`; the wall's state and the chat views are
+in `app.rs`.
+
+- Two columns: the wall with the stream bar under it, and a 340px chat dock (in
+  flow, never an overlay). With nothing being watched, the page is a picker: a
+  card for each live channel, and no dock.
+- The interface is drawn over the video. The renderer draws every tile's frame,
+  then blends the interface on top, so `.app.over-video` and everything between
+  it and a playing tile paint no background. `:root` paints none either. A new
+  element over the wall must stay transparent wherever the picture should show.
+  ZGUI draws only on damage, so a one pixel `.frame-pulse` changes color with
+  each video frame.
+- The wall is flex rows (no CSS grid): 1 stream 1×1, 2 streams 2×1, 3–4 2×2,
+  5–6 2×3, 7–9 3×3; exact 16:9 tiles sized from the wall-wrap border
+  observation, max 9 streams, centered. A click on a tile focuses it: the keys,
+  the stream bar and the chat follow it, and tiles keep their places.
+- Everything that belongs to one stream is on that stream's picture, shown while
+  the pointer is there: name and remove on top; seek bar, mute, volume, Solo,
+  time behind live, `Skip to live`, `Catch up`, chat and full screen at the
+  bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
+  the volume slider, then the time.
+- The seek bar runs from the start of the broadcast to the live edge. A drag
+  shows the time it would land on and seeks once, when it is let go. Presses of
+  the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
+  of the edge goes live.
+- Keys, for the focused stream: Left and Right 5 s, J and L 10 s, Up and Down
+  volume, End live, M mute, F full screen, Escape out of it. Text fields keep
+  their keys. Letters with Shift are left free.
+- The stream bar names the focused stream and holds what is about the wall:
+  `Add stream` (the live channels that are not on it) and, from two streams on,
+  `Mix and sync` (volume up to 150%, balance, solo, mute and the sync groups).
+- Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected
+  live channels; sync groups, each with a color, members, synced and syncing
+  flags and a shift table; per-stream mute, solo, gain, pan and catch up; the
+  active chat.
+- Chat reads like Twitch's own: 13px lines, no box around a message, a light
+  background under the pointer with Reply, Thread and Pin floating at the right.
+  Name colors are lightened to 4.5:1 against the dock, and a chatter without one
+  gets one of Twitch's fifteen defaults by name. Pins, polls and predictions are
+  cards above the list, and the last two fold. Points and the bonus chest sit
+  under the composer. Scrolling up pauses the list and offers a way back.
+- Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
+  and observes `window.fullscreen()` to drive the `immersive` class, which leaves
+  the wall alone. The chat button brings the dock back beside it. On Windows,
+  winit keeps an undecorated window that is maximized inside the work area also
+  in full screen, so the taskbar's strip stays uncovered. The window is restored
+  first and maximized again on the way out.
 
 ## ZGUI notes for this window
 
 - `vector` elements with `prop:svg` need explicit width/height (for example
   `.icon { width:14px; height:14px }`); unstyled vectors collapse to nothing.
 - `row`/`column` are flex; `text` defaults inline, so width/ellipsis rules
-  belong on a block/box wrapper (strip label and action status do this).
-- `:has()` is out of reach in this revision; keep the hover-strip behaviour in
-  signals (`strip_peek`). `background-position` animation is unread, so the
+  belong on a block/box wrapper (the stream title does this).
+- `:has()` is out of reach in this revision; keep hover behaviour that crosses
+  elements in signals. `background-position` animation is unread, so the
   recording bar is a solid amber fill rather than a moving stripe.
 - Do not animate `scale()` on glyphs; status pulses are on drawn boxes, and
   title motion is translation-only. The old hover-scroll title marquee is not
@@ -203,9 +211,6 @@ view-structure, Rust state or data-model changes need a compile.
 
 ## Open
 
-- Real video decode/player in Watch tiles (see `video-decode.md`); real audio
-  sync for sync groups; Twitch chat and points/streak data in the chat dock
-  (see `points-and-drops.md` and `ui-settings-login-points.md`); a
-  guest/watch-without-following API; account TV device-flow login/logout and
+- A guest/watch-without-following API; account TV device-flow login/logout and
   Preferred quality (see `ui-settings-login-points.md`); the 1280x720 default
   window size; any texture/pattern pass is still not started.

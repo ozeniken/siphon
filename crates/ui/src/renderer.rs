@@ -189,7 +189,7 @@ impl UiRenderer {
     }
 
     /// The interface overlay, in ZGUI's sRGB space.
-    fn ui_overlay(&self, parts: &[pl::pl_overlay_part]) -> pl::pl_overlay {
+    fn ui_overlay(&self, part: &pl::pl_overlay_part) -> pl::pl_overlay {
         // The nits white (1.0) sits at. An SDR target leaves it unspecified,
         // for libplacebo to infer nominal white: anything declared there makes
         // the interface over-range, and tone mapping shifts its gamma.
@@ -216,8 +216,8 @@ impl UiRenderer {
                     ..Default::default()
                 },
             },
-            parts: parts.as_ptr(),
-            num_parts: parts.len() as std::os::raw::c_int,
+            parts: std::ptr::from_ref(part),
+            num_parts: 1,
         }
     }
 
@@ -515,8 +515,7 @@ impl UiRenderer {
         };
 
         // Per-tile video passes: each mapped frame letterboxed into its
-        // tile's rect. Collected here because both the hole-punch below
-        // and the render passes need the crops.
+        // tile's rect.
         #[cfg(video_backend)]
         let (passes, pass_count) = {
             let rects = self
@@ -548,15 +547,14 @@ impl UiRenderer {
         #[cfg(not(video_backend))]
         let (passes, pass_count): ([(pl::pl_rect2df, pl::pl_frame); 0], usize) = ([], 0);
 
-        // The interface paints opaque backgrounds all the way up to `:root`,
-        // so no CSS transparency on a tile can reveal the video under it. Leave
-        // every letterboxed crop out of the overlay instead.
-        let mut parts = [overlay_part(full); MAX_PARTS];
-        let count = cut_holes(
-            &mut parts,
-            passes[..pass_count].iter().map(|(crop, _)| crop),
-        );
-        let overlay = self.ui_overlay(&parts[..count]);
+        // The interface is transparent wherever nothing is painted, so the video
+        // shows through it and controls can sit on the picture.
+        let part = pl::pl_overlay_part {
+            src: full,
+            dst: full,
+            color: [1.0, 1.0, 1.0, 1.0],
+        };
+        let overlay = self.ui_overlay(&part);
 
         // ZGUI just finished a pass into the interface texture, so it is in
         // `COLOR_ATTACHMENT_OPTIMAL`; hand it to libplacebo and take it back.
@@ -565,7 +563,7 @@ impl UiRenderer {
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         );
         // Video passes first (no overlays), then the interface overlay pass
-        // over the parts that leave them visible. Libplacebo clears
+        // blended over them. Libplacebo clears
         // a cropped target on every call and the null-image overlay
         // pass clears unconditionally, so exactly one pass may clear:
         // the first video pass when there is one, else the overlay
@@ -635,69 +633,6 @@ impl UiRenderer {
 /// Most video passes one frame draws: every tile of a full wall.
 #[cfg(video_backend)]
 const MAX_PASSES: usize = 9;
-
-/// Most parts the interface can be cut into. A hole turns one part into at
-/// most four, and every other part it crosses into fewer: far below this for
-/// the nine disjoint tiles of a wall.
-const MAX_PARTS: usize = 40;
-
-/// One part of the interface, drawn where it was composed.
-const fn overlay_part(area: pl::pl_rect2df) -> pl::pl_overlay_part {
-    pl::pl_overlay_part {
-        src: area,
-        dst: area,
-        color: [1.0, 1.0, 1.0, 1.0],
-    }
-}
-
-/// Splits the full-window part in `parts[0]` around `holes`, and returns how
-/// many parts that takes.
-fn cut_holes<'a>(
-    parts: &mut [pl::pl_overlay_part; MAX_PARTS],
-    holes: impl Iterator<Item = &'a pl::pl_rect2df>,
-) -> usize {
-    let mut count = 1;
-    for hole in holes {
-        let before = *parts;
-        let mut kept = 0;
-        for part in &before[..count] {
-            let area = part.dst;
-            let x0 = area.x0.max(hole.x0);
-            let y0 = area.y0.max(hole.y0);
-            let x1 = area.x1.min(hole.x1);
-            let y1 = area.y1.min(hole.y1);
-            let bands = if x0 >= x1 || y0 >= y1 {
-                [Some(area), None, None, None]
-            } else {
-                // Above, below, left and right of the hole.
-                [
-                    Some(pl::pl_rect2df { y1: y0, ..area }),
-                    Some(pl::pl_rect2df { y0: y1, ..area }),
-                    Some(pl::pl_rect2df {
-                        y0,
-                        x1: x0,
-                        y1,
-                        ..area
-                    }),
-                    Some(pl::pl_rect2df {
-                        x0: x1,
-                        y0,
-                        y1,
-                        ..area
-                    }),
-                ]
-            };
-            for band in bands.into_iter().flatten() {
-                if band.x1 > band.x0 && band.y1 > band.y0 && kept < parts.len() {
-                    parts[kept] = overlay_part(band);
-                    kept += 1;
-                }
-            }
-        }
-        count = kept;
-    }
-    count
-}
 
 /// Letterboxes a `video_width`×`video_height` image into `area`
 /// (physical px), centered, preserving aspect.
@@ -868,29 +803,5 @@ mod tests {
             (rect.x0, rect.y0, rect.x1, rect.y1),
             (5.0, 5.0, 1285.0, 725.0)
         );
-    }
-
-    #[test]
-    fn holes_leave_the_rest_of_the_interface() {
-        let rect = |x0: u8, y0: u8, x1: u8, y1: u8| {
-            let [x0, y0, x1, y1] = [x0, y0, x1, y1].map(f32::from);
-            pl::pl_rect2df { x0, y0, x1, y1 }
-        };
-        // A full wall of nine tiles, each a pixel short of its neighbours.
-        let tiles: Vec<_> = (0..9)
-            .map(|tile| (tile % 3 * 30, tile / 3 * 30))
-            .map(|(x, y)| rect(x + 1, y + 1, x + 29, y + 29))
-            .collect();
-        let mut parts = [overlay_part(rect(0, 0, 100, 90)); MAX_PARTS];
-        let count = cut_holes(&mut parts, tiles.iter());
-        let covers = |area: &pl::pl_rect2df, x: f32, y: f32| {
-            (area.x0..area.x1).contains(&x) && (area.y0..area.y1).contains(&y)
-        };
-        for (x, y) in (0..90u8).flat_map(|y| (0..100u8).map(move |x| (x, y))) {
-            let (x, y) = (f32::from(x) + 0.5, f32::from(y) + 0.5);
-            let drawn = parts[..count].iter().filter(|part| covers(&part.dst, x, y));
-            let hole = tiles.iter().any(|tile| covers(tile, x, y));
-            assert_eq!(drawn.count(), usize::from(!hole), "at {x}, {y}");
-        }
     }
 }

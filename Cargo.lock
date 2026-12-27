@@ -4818,6 +4818,7 @@ dependencies = [
  "zgui-render-vector-vello",
  "zgui-render-wgpu",
  "zgui-ui",
+ "zgui-ui-primitives",
  "zgui-ui-tokens",
 ]
 
