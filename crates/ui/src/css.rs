@@ -1466,22 +1466,6 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
 }
-.setting-row.planned {
-    color: var(--ink-3);
-}
-.setting-row.planned .s-label {
-    color: var(--ink-3);
-}
-.planned__value {
-    font-size: 12.5px;
-    color: var(--ink-3);
-}
-.tag-planned {
-    background-color: transparent;
-    color: var(--ink-3);
-    border: 1px solid var(--line);
-    letter-spacing: 0.02em;
-}
 
 /* Settings: priorities */
 .prio-page {
@@ -3134,6 +3118,38 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
+}
+.chat-gift {
+    display: flex;
+    gap: 7px;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--ink-2);
+}
+.gift-icon {
+    width: 15px;
+    height: 15px;
+    margin-top: 1px;
+    flex: none;
+}
+.gift-text {
+    display: block;
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.gift-name {
+    color: var(--ink);
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+}
+.chat-gift.whole {
+    font-size: 13px;
+    color: var(--ink);
+}
+.chat-gift.whole .gift-icon {
+    width: 24px;
+    height: 24px;
 }
 .chat-sender.painted {
     --zgui-text-fill: background;

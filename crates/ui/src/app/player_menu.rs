@@ -110,14 +110,15 @@ fn MenuPages(
             .unwrap_or_default()
     });
     let picked = view.wall.quality;
-    // The best one plays when nothing was picked.
+    let settings = view.wall.settings;
+    // The default one plays when nothing was picked.
     let playing = Signal::derive_local(move || {
         let offered = qualities.get();
         let picked = picked.with(|picked| picked.get(&id).cloned());
         offered
             .iter()
             .find(|quality| Some(&quality.id) == picked.as_ref())
-            .or_else(|| offered.first())
+            .or_else(|| settings.with(|settings| settings.watch_quality.choose(&offered)))
             .cloned()
     });
     let quality_value = Signal::derive_local(move || {
@@ -136,11 +137,14 @@ fn MenuPages(
     });
     let pick_quality = move |quality: Box<str>| {
         UnsyncCallback::new(move |()| {
-            let best = qualities
-                .get_untracked()
-                .first()
-                .map(|best| best.id.clone());
-            let choice = (best.as_ref() != Some(&quality)).then(|| quality.clone());
+            let offered = qualities.get_untracked();
+            let default = settings.with_untracked(|settings| {
+                settings
+                    .watch_quality
+                    .choose(&offered)
+                    .map(|default| default.id.clone())
+            });
+            let choice = (default.as_ref() != Some(&quality)).then(|| quality.clone());
             wall.with_value(|wall| wall.set_quality(id, choice));
         })
     };

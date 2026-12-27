@@ -3295,7 +3295,21 @@ fn notice_kind(line: &irc::IrcLine<'_>) -> Option<ChatKind> {
         .tag("system-msg")
         .filter(|text| !text.is_empty())
         .unwrap_or(msg_id);
-    Some(ChatKind::Notice(headline.to_owned()))
+    let text = headline.to_owned();
+    Some(match msg_id {
+        "submysterygift" | "anonsubmysterygift" => ChatKind::Gift {
+            text,
+            recipient: None,
+        },
+        "subgift" | "anonsubgift" => ChatKind::Gift {
+            text,
+            recipient: line
+                .tag("msg-param-recipient-display-name")
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned),
+        },
+        _ => ChatKind::Notice(text),
+    })
 }
 
 /// What a timeout (`seconds`), a ban or a cleared chat (no `name`) reads as.
@@ -4081,6 +4095,30 @@ mod tests {
         let view = poll_from_value(&poll).expect("poll");
         assert_eq!(view.choices.len(), 2);
         assert_eq!(view.total_votes, 10);
+    }
+
+    #[test]
+    fn gifted_subs_come_as_a_whole_and_then_by_person() {
+        // Real lines, with the names and ids changed.
+        let kind = |line: &str| notice_kind(&irc::parse_line(line).expect("line"));
+        assert_eq!(
+            kind(
+                "@badges=subscriber/18;color=#05F4FE;display-name=Giver;id=8e4db93b-daed-4950-a3a7-d440991d06fe;login=giver;msg-id=submysterygift;msg-param-community-gift-id=77;msg-param-mass-gift-count=5;msg-param-origin-id=77;msg-param-sender-count=10;msg-param-sub-plan=1000;room-id=7;system-msg=Giver\\sis\\sgifting\\s5\\sTier\\s1\\sSubs\\sto\\sNas's\\scommunity!;user-id=42 :tmi.twitch.tv USERNOTICE #nas"
+            ),
+            Some(ChatKind::Gift {
+                text: "Giver is gifting 5 Tier 1 Subs to Nas's community!".to_owned(),
+                recipient: None,
+            })
+        );
+        assert_eq!(
+            kind(
+                "@badges=subscriber/18;color=#05F4FE;display-name=Giver;id=076de3b7-30a1-4889-86a2-5ebe947065fb;login=giver;msg-id=subgift;msg-param-community-gift-id=77;msg-param-gift-months=1;msg-param-recipient-display-name=Viewer;msg-param-recipient-id=5;msg-param-recipient-user-name=viewer;msg-param-sub-plan=1000;room-id=7;system-msg=Giver\\sgifted\\sa\\sTier\\s1\\ssub\\sto\\sViewer!;user-id=42 :tmi.twitch.tv USERNOTICE #nas"
+            ),
+            Some(ChatKind::Gift {
+                text: "Giver gifted a Tier 1 sub to Viewer!".to_owned(),
+                recipient: Some("Viewer".to_owned()),
+            })
+        );
     }
 
     #[test]

@@ -559,6 +559,10 @@ A shared chat's mirrored notices are dropped, except announcements. One
 highlight per row, in this order: mention, announcement, event, channel
 points, first message.
 
+Gifted subs are `ChatKind::Gift`. A gift to the community arrives as one
+`submysterygift` with the total, then one `subgift` for each person, and each
+gets its own row: the first with a large gift, the others with a small one.
+
 #### What a paint is (investigated 2026-12-15)
 
 A 7TV **Paint** is a *user nametag cosmetic* — it recolors a chatter's
@@ -692,7 +696,7 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
 - **Bar above the chat** (`highlights.rs`, `ChatHighlights`): the pin,
   prediction, poll, raid, hype train and shared chat share one bar and show one
   at a time. A chevron on each side goes through them, and a third hides all
-  but the bar's one line. What has just started comes to the front, except
+  but the bar's one line, which `ui.json` remembers. What has just started comes to the front, except
   while a bet is being typed.
 - **Pin card**: "Pinned by X", sender +
   text (segments, clamped), expiry countdown, dismiss button (client-local,

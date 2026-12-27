@@ -70,6 +70,28 @@ function replay(client: Client, channel: string): void {
   ] as const) {
     sendLine(client, privmsg(channel, "mockfan", "MockFan", text).replace("@", `@${tag};`));
   }
+  // A gift to the community: the whole of it, then each person's.
+  const gift = (kind: string, params: string, text: string) =>
+    `@badges=subscriber/18;color=#05F4FE;display-name=MockGiver;id=${msgId()};login=mockgiver;msg-id=${kind};msg-param-community-gift-id=77;msg-param-sub-plan=1000;${params};system-msg=${text.replaceAll(" ", "\\s")};tmi-sent-ts=${now};user-id=888 :tmi.twitch.tv USERNOTICE #${channel}`;
+  const people = ["ViewerOne", "ViewerTwo", "ViewerThree", "ViewerFour", "ViewerFive"];
+  sendLine(
+    client,
+    gift(
+      "submysterygift",
+      `msg-param-mass-gift-count=${people.length};msg-param-sender-count=10`,
+      `MockGiver is gifting ${people.length} Tier 1 Subs to ${channel}'s community! They've gifted a total of 10 in the channel!`,
+    ),
+  );
+  for (const person of people) {
+    sendLine(
+      client,
+      gift(
+        "subgift",
+        `msg-param-recipient-display-name=${person};msg-param-recipient-user-name=${person.toLowerCase()}`,
+        `MockGiver gifted a Tier 1 sub to ${person}!`,
+      ),
+    );
+  }
   const doomed = msgId();
   sendLine(
     client,

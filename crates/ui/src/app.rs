@@ -53,6 +53,7 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
+use siphon_shared::settings::ClientSettings;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -1225,8 +1226,6 @@ struct Wall {
     open_thread: RwSignal<Option<String>, LocalStorage>,
     /// Pin message id hidden for yourself (client-local; a new pin shows).
     hidden_pin: RwSignal<Option<String>, LocalStorage>,
-    /// The bar above the chat shows only its one line.
-    highlights_hidden: RwSignal<bool, LocalStorage>,
     /// Unread counts per non-active chat channel.
     unread: RwSignal<Rc<HashMap<u64, u32>>, LocalStorage>,
     /// The newest message seen per channel (id and time), for the unread effect.
@@ -1256,7 +1255,7 @@ struct Wall {
     /// The streams kept at the live edge by playing them faster.
     catch_up: RwSignal<HashSet<u64>, LocalStorage>,
     /// The quality picked for each stream, by its id at Twitch. One without an
-    /// entry plays the best there is.
+    /// entry plays in the default watch quality.
     quality: RwSignal<HashMap<u64, Box<str>>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
@@ -1269,10 +1268,11 @@ struct Wall {
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
     listen_seq: Rc<Cell<u64>>,
+    settings: RwSignal<ClientSettings, LocalStorage>,
 }
 
 impl Wall {
-    fn new() -> Self {
+    fn new(settings: RwSignal<ClientSettings, LocalStorage>) -> Self {
         let chat_draft = RwSignal::new_local(String::new());
         Self {
             anchor: RwSignal::new_local(None),
@@ -1293,7 +1293,6 @@ impl Wall {
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
-            highlights_hidden: RwSignal::new_local(false),
             unread: RwSignal::new_local(Rc::new(HashMap::new())),
             seen_messages: Rc::new(RefCell::new(HashMap::new())),
             bet_outcome: RwSignal::new_local(None),
@@ -1311,6 +1310,7 @@ impl Wall {
             restore_maximized: Rc::new(Cell::new(false)),
             taps: Rc::new(RefCell::new(HashMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
+            settings,
         }
     }
 
@@ -1423,15 +1423,20 @@ impl Wall {
         self.set_gain(id, gain);
     }
 
-    /// The stream a channel's tile plays: the channel in the picked quality.
+    /// The stream a channel's tile plays: the channel in the picked quality, or
+    /// in the default one.
     fn stream_key(&self, id: u64) -> StreamKey {
         let quality = self
             .quality
             .with_untracked(|picked| picked.get(&id).cloned());
-        StreamKey::new(id, quality.map(QualityRef::Exact))
+        let default = || {
+            self.settings
+                .with_untracked(|settings| settings.watch_quality.quality_ref())
+        };
+        StreamKey::new(id, quality.map(QualityRef::Exact).or_else(default))
     }
 
-    /// Picks a stream's quality; `None` is the best there is. The tick opens it.
+    /// Picks a stream's quality; `None` is the default. The tick opens it.
     fn set_quality(&self, id: u64, quality: Option<Box<str>>) {
         if self
             .quality
@@ -1914,7 +1919,7 @@ fn App(
     });
     let _restore_effect = StoredValue::new_local(restore_effect);
     let record_dir_draft = RwSignal::new_local(String::new());
-    let wall = Wall::new();
+    let wall = Wall::new(state.settings);
 
     // Watching a lane: the player the Watch wall's anchor tile shows.
     // The signals and callbacks live here with the wall; `WatchContext` does
@@ -3646,6 +3651,7 @@ fn highlight_class(msg: &ChatMessageView, account_login: Option<&str>) -> &'stat
     }
     match msg.kind {
         ChatKind::Announcement { .. } => "hl-announcement",
+        ChatKind::Gift { .. } => "hl-event",
         ChatKind::Notice(_) if msg.sender.id != 0 => "hl-event",
         ChatKind::Redemption { .. } | ChatKind::Redeemed { .. } => "hl-points",
         _ if msg.first_msg => "hl-first",
@@ -3976,7 +3982,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
                         mode.set(Mode::Home);
                     }
                 ) {
-                    vector(class = "pb-points", prop:svg = ICON_DROPS)
+                    vector(class = "pb-points", prop:svg = ICON_GIFT)
                     if move || ready.get() > 0 {
                         text(class = "pb-balance") {{move || ready.get().to_string()}}
                     }
@@ -4392,7 +4398,9 @@ fn ChatHighlights(
     now: RwSignal<i64, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
-    let hidden = wall.highlights_hidden;
+    let settings = wall.settings;
+    let hidden =
+        Signal::derive_local(move || settings.with(|settings| settings.chat.bar_collapsed));
     let hidden_pin = wall.hidden_pin;
     let bet_outcome = wall.bet_outcome;
     let chosen = RwSignal::new_local(None::<Card>);
@@ -4458,7 +4466,9 @@ fn ChatHighlights(
                     class = "highlight-btn",
                     tabindex = Focus::Sequential,
                     a11y:label = move || if hidden.get() { "Show the card" } else { "Hide the card" },
-                    on:click = move |_| hidden.update(|hidden| *hidden = !*hidden)
+                    on:click = move |_| crate::settings::update(settings, |settings| {
+                        settings.chat.bar_collapsed = !settings.chat.bar_collapsed;
+                    })
                 ) {
                     if move || hidden.get() {
                         vector(class = "icon", prop:svg = ICON_CHEVRON_DOWN)
@@ -4711,7 +4721,7 @@ fn ChatMessageRow(
     // The line above the message: what happened, in Twitch's words.
     let (headline, accent) = match &msg.kind {
         ChatKind::Announcement { color } => (Some("Announcement".to_owned()), Some(color.clone())),
-        ChatKind::Notice(text) => (Some(text.clone()), None),
+        ChatKind::Notice(text) | ChatKind::Gift { text, .. } => (Some(text.clone()), None),
         _ => (None, None),
     };
     // A notice with nothing attached is its headline alone.
@@ -4726,6 +4736,15 @@ fn ChatMessageRow(
         headline.clone().unwrap_or_default()
     };
     let is_action = msg.kind == ChatKind::Action;
+    let gift = match &msg.kind {
+        ChatKind::Gift { text, recipient } => Some(GiftText::new(
+            text,
+            &msg.sender.display_name,
+            recipient.as_deref(),
+        )),
+        _ => None,
+    };
+    let is_gift = gift.is_some();
     // A redemption reads as a sentence after the name, and takes no reply.
     let redeemed = match &msg.kind {
         ChatKind::Redemption { reward, cost } => Some((format!("redeemed {reward}"), Some(*cost))),
@@ -4846,7 +4865,10 @@ fn ChatMessageRow(
                     text {{reply_text.as_ref().map_or_else(String::new, Clone::clone)}}
                 }
             }
-            if move || headline_cond {
+            if move || is_gift {
+                ChatGift(gift = gift.clone().unwrap_or_default(), sent = sent, show_ts = show_ts)
+            }
+            if move || headline_cond && !is_gift {
                 row(class = "chat-notice") {
                     if move || show_ts.get() && !has_message {
                         text(class = "chat-time") {{crate::format::clock(sent)}}
@@ -4979,6 +5001,61 @@ fn ChatMessageRow(
                         vector(class = "icon", prop:svg = ICON_PIN)
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Twitch's sentence about a gifted sub, cut around the names in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GiftText {
+    /// Empty when the sentence does not start with it, as for an anonymous
+    /// gift.
+    giver: String,
+    middle: String,
+    recipient: String,
+    end: String,
+    /// The gift as a whole, before the row for each person.
+    whole: bool,
+}
+
+impl GiftText {
+    fn new(text: &str, giver: &str, recipient: Option<&str>) -> Self {
+        let (giver, rest) = text
+            .strip_prefix(giver)
+            .map_or(("", text), |rest| (giver, rest));
+        let (middle, name, end) = recipient
+            .and_then(|name| {
+                let (middle, end) = rest.split_once(&format!(" to {name}"))?;
+                Some((format!("{middle} to "), name, end))
+            })
+            .unwrap_or_else(|| (rest.to_owned(), "", ""));
+        Self {
+            giver: giver.to_owned(),
+            middle,
+            recipient: name.to_owned(),
+            end: end.to_owned(),
+            whole: recipient.is_none(),
+        }
+    }
+}
+
+/// A gifted sub, or the gift to the community that the next rows belong to.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn ChatGift(gift: GiftText, sent: i64, show_ts: Signal<bool, LocalStorage>) -> impl IntoView {
+    let whole = gift.whole;
+    view! {
+        row(class = "chat-gift", class:whole = move || whole) {
+            vector(class = "icon gift-icon", prop:svg = ICON_GIFT)
+            row(class = "gift-text") {
+                if move || show_ts.get() {
+                    text(class = "chat-time") {{crate::format::clock(sent)}}
+                }
+                text(class = "gift-name") {{gift.giver}}
+                text {{gift.middle}}
+                text(class = "gift-name") {{gift.recipient}}
+                text {{gift.end}}
             }
         }
     }
@@ -5731,13 +5808,43 @@ const ICON_CHAT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4V4h11v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
-const ICON_DROPS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_GIFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_POINTS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7a5 5 0 0 1 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gift_is_cut_around_the_names_in_it() {
+        let person = GiftText::new("A gifted a Tier 1 sub to Bee!", "A", Some("Bee"));
+        assert_eq!(
+            (
+                &*person.giver,
+                &*person.middle,
+                &*person.recipient,
+                &*person.end
+            ),
+            ("A", " gifted a Tier 1 sub to ", "Bee", "!")
+        );
+        let whole = GiftText::new("A is gifting 5 Tier 1 Subs!", "A", None);
+        assert_eq!(
+            (&*whole.giver, &*whole.middle),
+            ("A", " is gifting 5 Tier 1 Subs!")
+        );
+        assert!(whole.whole);
+        // Neither name is where it is looked for.
+        let unknown = GiftText::new(
+            "An anonymous user gifted a sub!",
+            "AnAnonymousGifter",
+            Some("B"),
+        );
+        assert_eq!(
+            (&*unknown.giver, &*unknown.middle),
+            ("", "An anonymous user gifted a sub!")
+        );
+    }
+
     #[test]
     fn the_catch_up_floor_rises_when_audio_runs_dry_and_settles_back() {
         let start = std::time::Instant::now();
