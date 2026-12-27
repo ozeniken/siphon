@@ -510,6 +510,14 @@ element reads files and not URLs. There is no size hint yet: the daemon has no
 image encoder, so it serves the picture as Twitch did and the client scales it
 where it draws.
 
+`GetPreview { channel }` returns what a live channel shows right now, the picture
+Twitch lists streams with. It sits at one address per username and Twitch replaces
+it about every five minutes, so nobody caches it on disk: the daemon fetches it
+under the name it last read for that channel id, and the UI holds it in memory. The
+list of live channels asks when it opens and again every five minutes while it is
+on screen. Twitch redirects to a placeholder in a stream's first minutes; the
+daemon answers `NotFound` and the UI asks again a minute later.
+
 ## Zero copy ends at the pipe
 
 The spool is a chain of 192 KiB arena slots with cursor readers. On the same

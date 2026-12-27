@@ -27,6 +27,7 @@ mod notify;
 mod picture;
 mod pid;
 mod playlist;
+mod preview;
 mod registry;
 mod rewards;
 mod riffle;

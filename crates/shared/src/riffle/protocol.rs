@@ -35,6 +35,10 @@ pub const MAX_AVATAR: usize = 512 * 1024;
 /// emotes come close to it; it has to stay under [`MAX_FRAME`].
 pub const MAX_EMOTE_IMAGE: usize = 960 * 1024;
 
+/// Largest stream preview [`Request::GetPreview`] will return. They are tens of
+/// kilobytes.
+pub const MAX_PREVIEW: usize = 512 * 1024;
+
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///
 /// Keeping them distinct matters: an exact id that happens to look like
@@ -1554,6 +1558,11 @@ pub enum Request {
     GetEmoteImage {
         id: u128,
     },
+    /// Fetch the picture of what a live channel shows right now. Twitch takes a
+    /// new one about every five minutes; [`RpcError::NotFound`] while it has none.
+    GetPreview {
+        channel: u64,
+    },
 }
 
 /// A successful query result. Intents answer `Ack`.
@@ -1569,6 +1578,8 @@ pub enum Response {
     /// The image bytes for a [`Request::GetEmoteImage`], at most
     /// [`MAX_EMOTE_IMAGE`].
     EmoteImage(Vec<u8>),
+    /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
+    Preview(Vec<u8>),
 }
 
 /// Typed failure. The UI renders the message; the daemon never sends a raw

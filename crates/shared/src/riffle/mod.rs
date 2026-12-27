@@ -78,6 +78,7 @@ pub use protocol::MAGIC;
 pub use protocol::MAX_AVATAR;
 pub use protocol::MAX_EMOTE_IMAGE;
 pub use protocol::MAX_FRAME;
+pub use protocol::MAX_PREVIEW;
 pub use protocol::Network;
 pub use protocol::OutcomeColor;
 pub use protocol::PROTOCOL_VERSION;

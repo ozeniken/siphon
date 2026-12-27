@@ -563,6 +563,7 @@ fn WallTile(
 
     let hovered = RwSignal::new_local(false);
     let menu_open = RwSignal::new_local(false);
+    let tiny = Signal::derive_local(move || layout.get().tile_w < 380.0);
     let shown = Signal::derive_local({
         let idle = wall.controls_idle;
         let keys = wall.keys_used;
@@ -649,7 +650,7 @@ fn WallTile(
             class:focused = move || !alone.get() && focus.get() == Some(id),
             class:shown = move || shown.get(),
             class:compact = move || layout.get().tile_w < 560.0,
-            class:tiny = move || layout.get().tile_w < 380.0,
+            class:tiny = move || tiny.get(),
             style:width = move || Some(format!("{:.0}px", layout.get().tile_w)),
             style:height = move || Some(format!("{:.0}px", layout.get().tile_h)),
             on:pointer_enter = move |_| {
@@ -751,7 +752,7 @@ fn WallTile(
                     }
                     spacer()
                     control(
-                        class = "text-btn",
+                        class = "text-btn tile-catch-up",
                         class:on = move || catching_up.get(),
                         tabindex = Focus::Sequential,
                         a11y:label = "Catch up: play faster to stay at the live edge",
@@ -774,7 +775,7 @@ fn WallTile(
                             vector(class = "icon", prop:svg = ICON_CHAT)
                         }
                     }
-                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, main = main, open = menu_open)
+                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, main = main, tiny = tiny, open = menu_open)
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,
@@ -1016,8 +1017,22 @@ fn StreamPicker(
 ) -> impl IntoView {
     let channels = state.channels;
     let start_watch = view.start_watch;
-    let state = StoredValue::new_local(state);
     let live = candidates(channels, members);
+    let previews = StoredValue::new_local(state.previews.clone());
+    // Previews go stale while the list is open, so the clock asks again too.
+    let refresh = RenderEffect::new({
+        let intents = Rc::clone(&view.intents);
+        let now = view.now;
+        let conn = state.conn;
+        move |_previous: Option<()>| {
+            now.track();
+            conn.track();
+            let live = live.get();
+            previews.with_value(|previews| previews.refresh(&live, &intents));
+        }
+    });
+    let _refresh = StoredValue::new_local(refresh);
+    let state = StoredValue::new_local(state);
 
     view! {
         ScrollArea(class = "picker") {
@@ -1041,21 +1056,28 @@ fn StreamPicker(
                                     class = "pick-art",
                                     style:background-image = move || Some(tile_gradient(channel.with(|channel| chat_hue(channel.chat_color))))
                                 ) {
-                                    ChannelAvatar(state = state.get_value(), channel = channel)
+                                    if move || previews.with_value(|previews| previews.source(id)).is_some() {
+                                        image(class = "pick-preview", src = move || previews.with_value(|previews| previews.source(id)))
+                                    }
                                     if move || channel.with(|channel| channel.viewers.is_some()) {
                                         text(class = "pick-viewers") {{move || channel
                                             .with(|channel| channel.viewers)
                                             .map_or_else(String::new, |viewers| format!("{} viewers", format_count(viewers)))}}
                                     }
                                 }
-                                box(class = "pick-name") {
-                                    text {{move || channel.with(channel_display_name)}}
-                                }
-                                box(class = "pick-line") {
-                                    text {{move || channel.with(|channel| channel.title.clone().unwrap_or_default())}}
-                                }
-                                box(class = "pick-line") {
-                                    text {{move || channel.with(|channel| channel.game.clone().unwrap_or_default())}}
+                                row(class = "pick-about") {
+                                    ChannelAvatar(state = state.get_value(), channel = channel)
+                                    column(class = "pick-text") {
+                                        box(class = "pick-name") {
+                                            text {{move || channel.with(channel_display_name)}}
+                                        }
+                                        box(class = "pick-line") {
+                                            text {{move || channel.with(|channel| channel.title.clone().unwrap_or_default())}}
+                                        }
+                                        box(class = "pick-line") {
+                                            text {{move || channel.with(|channel| channel.game.clone().unwrap_or_default())}}
+                                        }
+                                    }
                                 }
                             }
                         }

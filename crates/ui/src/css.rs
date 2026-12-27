@@ -1852,6 +1852,7 @@ pub const SHEET: &str = css!(
 }
 .wall-tile.compact .tile-volume.tile-volume,
 .wall-tile.tiny .tile-solo,
+.wall-tile.tiny .tile-catch-up,
 .wall-tile.tiny .tile-live__word {
     display: none;
 }
@@ -2184,10 +2185,33 @@ pub const SHEET: &str = css!(
 .pick:hover .pick-art {
     border-color: var(--ink);
 }
-.pick-art .avatar {
-    width: 56px;
-    height: 56px;
-    font-size: 20px;
+.pick-preview {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 6px;
+    object-fit: cover;
+}
+.pick-about {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+}
+.pick-about .avatar {
+    width: 34px;
+    height: 34px;
+    flex: none;
+    margin-top: 2px;
+    font-size: 13px;
+}
+.pick-text {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
 }
 .pick-viewers {
     position: absolute;
