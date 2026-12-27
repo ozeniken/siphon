@@ -201,6 +201,14 @@ impl Join {
     }
 }
 
+/// The name, color and badges Twitch shows on our own messages in one room.
+#[derive(Debug, Clone)]
+struct OwnLook {
+    display_name: Option<String>,
+    color: Option<siphon_shared::riffle::ChatColor>,
+    badges: Vec<ChatBadge>,
+}
+
 /// One room's daemon-side state. `ChatMsg` keeps the raw text and Twitch
 /// ranges verbatim so a late-arriving emote set can re-segment the ring.
 pub struct Room {
@@ -211,6 +219,9 @@ pub struct Room {
     /// Own role in this room, from `USERSTATE` (pin-menu gating).
     pub own_mod: bool,
     pub own_vip: bool,
+    /// How our own messages look here, from `USERSTATE`: Twitch never sends
+    /// them back to us.
+    own_look: Option<OwnLook>,
     pinned: Option<Pin>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
@@ -246,6 +257,7 @@ impl Room {
             modes: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            own_look: None,
             pinned: None,
             prediction: None,
             poll: None,
@@ -980,6 +992,7 @@ impl App {
                 }
                 room.own_mod = false;
                 room.own_vip = false;
+                room.own_look = None;
             }
             self.publish_room_state(channel);
             if bet_cleared {
@@ -1326,6 +1339,10 @@ impl App {
         let nonce = crate::utils::NanoId::random().to_string();
         let line = build_send_line(&nonce, &login, &body, reply_to);
         let account = self.chat.account_login.clone().unwrap_or_default();
+        let (display_name, color, badges) = room.own_look.clone().map_or_else(
+            || (None, None, Vec::new()),
+            |look| (look.display_name, look.color, look.badges),
+        );
         let own = ChatMsg {
             reply,
             ..ChatMsg::plain(
@@ -1333,10 +1350,10 @@ impl App {
                 ChatUserView {
                     seven_tv: None,
                     id: self.chat.account_id,
-                    display_name: account.clone(),
+                    display_name: display_name.unwrap_or_else(|| account.clone()),
                     login: account,
-                    color: None,
-                    badges: Vec::new(),
+                    color,
+                    badges,
                 },
                 crate::time::now_ms(),
                 kind,
@@ -2550,6 +2567,14 @@ impl App {
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             room.own_mod = line.tag("mod") == Some("1");
             room.own_vip = line.tag("vip") == Some("1");
+            room.own_look = Some(OwnLook {
+                display_name: line
+                    .tag("display-name")
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
+                color: line.tag("color").and_then(irc::parse_color),
+                badges: line.tag("badges").map_or_else(Vec::new, irc::parse_badges),
+            });
         }
         self.publish_room_state(channel);
         self.mark_joined(channel);
@@ -3301,6 +3326,46 @@ mod tests {
                 .await;
             assert_eq!(app.chat.rooms[&2].status, ChatRoomStatus::Joined);
             assert!(app.chat_deadline().expect("quiet check") > due + CHAT_JOIN_TIMEOUT * 2);
+        });
+    }
+
+    /// Twitch never sends our own message back, so it takes its color and
+    /// badges from the room's `USERSTATE`.
+    #[cfg(not(miri))]
+    #[test]
+    fn an_own_message_has_the_color_twitch_shows() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = crate::app::tests::app();
+            app.config.chat_third_party_emotes = false;
+            app.config.channels.push(siphon_shared::riffle::Channel {
+                rules: siphon_shared::riffle::ChannelRules::default(),
+                login: "nas".to_owned(),
+                id: 1,
+                display_name: None,
+                record: false,
+                presence: siphon_shared::riffle::Presence::Found,
+            });
+            app.chat.rooms.insert(1, Room::new(ChatRoomStatus::Joining));
+            app.login_state.access = Some("token".to_owned());
+            app.login_state.scopes = vec!["chat:edit".to_owned()];
+            app.chat.account_login = Some("me".to_owned());
+            app.handle_chat_text(
+                "@badges=subscriber/6;color=#008000;display-name=Me;mod=0 \
+                 :tmi.twitch.tv USERSTATE #nas",
+            )
+            .await;
+
+            app.handle_chat_send(1, "hello", None)
+                .await
+                .expect("queued");
+            let room = &app.chat.rooms[&1];
+            let own = &room.messages[room.ring.back().expect("message")];
+            assert_eq!(own.sender.display_name, "Me");
+            assert_eq!(own.sender.badges.len(), 1);
+            assert_eq!(
+                own.sender.color,
+                Some(siphon_shared::riffle::ChatColor::Twitch(0x0000_8000))
+            );
         });
     }
 
