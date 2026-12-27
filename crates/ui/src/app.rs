@@ -1673,6 +1673,21 @@ fn release_hidden_memory() {
     }
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// Whether the window is put away in the tray. Read and written on the UI
+    /// thread alone.
+    static IN_TRAY: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Puts the window away; the tray icon is what brings it back.
+#[cfg(windows)]
+fn hide_to_tray(window: &WindowHandle) {
+    IN_TRAY.set(true);
+    window.set_visible(false);
+    release_hidden_memory();
+}
+
 #[component]
 #[allow(
     clippy::needless_pass_by_value,
@@ -1702,20 +1717,22 @@ fn App(
     #[cfg(windows)]
     {
         let windows = use_windows();
+        // Quit means quit: the daemon goes down with the UI instead of
+        // outliving it headless.
+        let quit = move || {
+            crate::service::stop();
+            windows.quit();
+        };
         crate::tray::set_action_handler({
             let window = window.clone();
-            let windows = windows.clone();
+            let quit = quit.clone();
             move |action| match action {
                 TrayAction::Show => {
+                    IN_TRAY.set(false);
                     window.set_visible(true);
                     window.focus();
                 }
-                TrayAction::Quit => {
-                    // Quit means quit: the daemon goes down with the UI
-                    // instead of outliving it headless.
-                    crate::service::stop();
-                    windows.quit();
-                }
+                TrayAction::Quit => quit(),
                 TrayAction::Restart => {
                     if let Err(error) = std::thread::Builder::new()
                         .name("service restart".to_owned())
@@ -1733,8 +1750,13 @@ fn App(
         let close = on_close_request({
             let window = window.clone();
             move || {
-                window.set_visible(false);
-                release_hidden_memory();
+                // Nobody can click the close button of a window that is put
+                // away, so this one is another program asking Siphon to exit.
+                if IN_TRAY.get() {
+                    quit();
+                } else {
+                    hide_to_tray(&window);
+                }
                 CloseResponse::Veto
             }
         });
@@ -1743,10 +1765,7 @@ fn App(
         if std::env::args().any(|argument| argument == "--minimized") {
             let handle = set_timeout(Duration::from_millis(50), {
                 let window = window.clone();
-                move || {
-                    window.set_visible(false);
-                    release_hidden_memory();
-                }
+                move || hide_to_tray(&window)
             });
             std::mem::forget(handle);
         }
@@ -2217,10 +2236,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
         let window = window.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             #[cfg(windows)]
-            {
-                window.set_visible(false);
-                release_hidden_memory();
-            }
+            hide_to_tray(&window);
             #[cfg(not(windows))]
             {
                 // No tray here: closing the window is quitting, so the
