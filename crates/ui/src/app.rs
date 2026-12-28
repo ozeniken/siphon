@@ -1550,7 +1550,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
         None => sheet,
     };
 
-    let logo = ImageBytes::new(include_bytes!("../icons/icon.png").to_vec());
+    let logo = ImageBytes::new(include_bytes!("../icons/icon-small.png").to_vec());
     let logo_url = logo.url();
 
     let window = app()
