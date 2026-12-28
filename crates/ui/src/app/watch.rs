@@ -2,6 +2,7 @@
 //! picture, the bar under it, and the chat dock beside it.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -76,17 +77,16 @@ const LONG_SEEK_MS: i64 = 10_000;
 /// What the up and down keys change the volume by.
 const VOLUME_STEP: f32 = 0.05;
 
-/// What one stream's controls show. Positions are in broadcast milliseconds,
-/// rounded so that a playing stream changes them twice a second.
+/// What one stream's controls show. Its times are in milliseconds, rounded so
+/// that a playing stream changes them twice a second; [`Readout`] has the exact
+/// ones.
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Playback {
     /// Whether it has shown a picture yet.
     pub(super) playing: bool,
-    position_ms: Option<u64>,
     edge_ms: Option<u64>,
-    /// How far behind live it is, to a tenth of a second.
+    /// How far behind live it is.
     lag_ms: Option<u64>,
-    speed: f32,
     pub(super) failure: Option<String>,
     sought_back: bool,
 }
@@ -97,16 +97,13 @@ impl Playback {
         position_ms: Option<u64>,
         edge_ms: Option<u64>,
         lag_ms: Option<u64>,
-        speed: f32,
         failure: Option<String>,
     ) -> Self {
         let round = |ms: u64| ms / 500 * 500;
         Self {
             playing,
-            position_ms: position_ms.map(round),
             edge_ms: edge_ms.max(position_ms).map(round),
-            lag_ms: lag_ms.map(|ms| ms / 100 * 100),
-            speed: (speed * 100.0).round() / 100.0,
+            lag_ms: lag_ms.map(round),
             failure,
             sought_back: false,
         }
@@ -128,22 +125,48 @@ impl Playback {
         };
         (behind > live_within).then_some(behind)
     }
+}
 
-    /// Where it is on its seek bar, which runs from the start of the broadcast
-    /// to the live edge.
+/// The numbers in a stream's controls that change with every frame. They are apart
+/// from [`Playback`] so that such a change only touches what shows them.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Readout {
+    /// How far behind live it is, to a hundredth of a second.
+    lag_ms: Option<u64>,
+    speed: f32,
+    position_ms: Option<u64>,
+    edge_ms: Option<u64>,
+}
+
+impl Readout {
+    pub(super) fn new(
+        lag_ms: Option<u64>,
+        speed: f32,
+        position_ms: Option<u64>,
+        edge_ms: Option<u64>,
+    ) -> Self {
+        Self {
+            lag_ms: lag_ms.map(|ms| ms / 10 * 10),
+            speed: (speed * 100.0).round() / 100.0,
+            position_ms,
+            edge_ms,
+        }
+    }
+
+    /// Where a stream that is behind live is on its seek bar, which runs from the
+    /// start of the broadcast to the live edge.
     fn fraction(&self) -> f64 {
         match (self.position_ms, self.edge_ms) {
-            (Some(_), Some(_)) if self.behind_ms().is_none() => 1.0,
             (Some(position), Some(edge)) if edge > 0 => (position as f64 / edge as f64).min(1.0),
             _ => 1.0,
         }
     }
 }
 
-/// A delay behind live as the controls show it: `-4.2s`, then `-02:36`.
+/// A delay behind live as the controls show it: `-4.27s`, then `-02:36`.
 fn lag_label(lag_ms: u64) -> String {
     if lag_ms < 60_000 {
-        format!("-{}.{}s", lag_ms / 1000, lag_ms % 1000 / 100)
+        format!("-{}.{:02}s", lag_ms / 1000, lag_ms % 1000 / 10)
     } else {
         format!("-{}", format_duration_ms(lag_ms))
     }
@@ -544,7 +567,7 @@ fn WallTile(
     let playing = Signal::derive_local(move || playback.with(|playback| playback.playing));
     let failure = Signal::derive_local(move || playback.with(|playback| playback.failure.clone()));
     let behind = Signal::derive_local(move || playback.with(Playback::behind_ms));
-    let lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms));
+    let has_lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms.is_some()));
     let alone = Signal::derive_local(move || layout.get().cols == 1);
     let main = Signal::derive_local(move || focus.get() == Some(id));
     // Every tile binds its own surface handle from the wall registry;
@@ -574,6 +597,18 @@ fn WallTile(
         move || {
             menu_open.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
+        }
+    });
+
+    let readouts = wall.readouts;
+    // Hidden controls keep their last numbers instead of being laid out again
+    // for each frame.
+    let readout = Signal::derive_local(move || {
+        let of = |readouts: &HashMap<u64, Readout>| readouts.get(&id).copied().unwrap_or_default();
+        if shown.get() {
+            readouts.with(of)
+        } else {
+            readouts.with_untracked(of)
         }
     });
 
@@ -705,7 +740,7 @@ fn WallTile(
                 }
             }
             column(class = "tile-bottom") {
-                SeekBar(id = id, view = bar_view, playback = playback)
+                SeekBar(id = id, view = bar_view, playback = playback, readout = readout)
                 row(class = "tile-controls") {
                     control(
                         class = "icon-btn",
@@ -742,9 +777,9 @@ fn WallTile(
                             text(class = "tile-live__word") {"LIVE"}
                         }
                     }
-                    if move || playing.get() && lag.get().is_some() {
+                    if move || playing.get() && has_lag.get() {
                         text(class = "tile-behind") {
-                            {move || lag.get().map_or_else(String::new, lag_label)}
+                            {move || readout.get().lag_ms.map_or_else(String::new, lag_label)}
                         }
                     }
                     if move || behind.get().is_some() {
@@ -763,7 +798,7 @@ fn WallTile(
                         on:click = toggle_catch_up
                     ) {
                         text {{move || if catching_up.get() {
-                            format!("Catch up {:.2}×", playback.with(|playback| playback.speed))
+                            format!("Catch up {:.2}×", readout.get().speed)
                         } else {
                             "Catch up".to_owned()
                         }}}
@@ -799,7 +834,12 @@ fn WallTile(
 /// edge. A drag shows where it would land and seeks once it is let go.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn SeekBar(id: u64, view: ViewState, playback: Signal<Playback, LocalStorage>) -> impl IntoView {
+fn SeekBar(
+    id: u64,
+    view: ViewState,
+    playback: Signal<Playback, LocalStorage>,
+    readout: Signal<Readout, LocalStorage>,
+) -> impl IntoView {
     let track = NodeRef::new();
     // Where the pointer is on the bar, as a share of it.
     let pointed = RwSignal::new_local(None::<f64>);
@@ -814,10 +854,13 @@ fn SeekBar(id: u64, view: ViewState, playback: Signal<Playback, LocalStorage>) -
     };
     let target_ms = move |share: f64, edge_ms: u64| (share * edge_ms as f64) as u64;
     let shown = Signal::derive_local(move || {
-        pointed
-            .get()
-            .filter(|_| dragging.get())
-            .unwrap_or_else(|| playback.with(Playback::fraction))
+        pointed.get().filter(|_| dragging.get()).unwrap_or_else(|| {
+            if playback.with(|playback| playback.behind_ms().is_some()) {
+                readout.get().fraction()
+            } else {
+                1.0
+            }
+        })
     });
     let bubble = Signal::derive_local(move || {
         let edge_ms = playback.with(|playback| playback.edge_ms)?;
@@ -1100,14 +1143,7 @@ mod tests {
 
     fn at(position_ms: u64, edge_ms: u64) -> Playback {
         let lag_ms = edge_ms.saturating_sub(position_ms);
-        Playback::new(
-            true,
-            Some(position_ms),
-            Some(edge_ms),
-            Some(lag_ms),
-            1.0,
-            None,
-        )
+        Playback::new(true, Some(position_ms), Some(edge_ms), Some(lag_ms), None)
     }
 
     #[test]
@@ -1121,16 +1157,19 @@ mod tests {
     }
 
     #[test]
-    fn the_delay_shows_tenths_under_a_minute() {
-        assert_eq!(lag_label(600), "-0.6s");
-        assert_eq!(lag_label(12_340), "-12.3s");
+    fn the_delay_shows_hundredths_under_a_minute() {
+        assert_eq!(lag_label(600), "-0.60s");
+        assert_eq!(lag_label(12_340), "-12.34s");
         assert_eq!(lag_label(156_000), "-02:36");
     }
 
     #[test]
     fn the_seek_bar_ends_at_the_live_edge() {
-        assert!((at(150_000, 600_000).fraction() - 0.25).abs() < 1e-9);
-        assert!((at(595_000, 600_000).fraction() - 1.0).abs() < 1e-9);
-        assert!((at(0, 0).fraction() - 1.0).abs() < 1e-9);
+        let fraction = |position_ms, edge_ms| {
+            Readout::new(None, 1.0, Some(position_ms), Some(edge_ms)).fraction()
+        };
+        assert!((fraction(150_000, 600_000) - 0.25).abs() < 1e-9);
+        assert!((fraction(601_000, 600_000) - 1.0).abs() < 1e-9);
+        assert!((fraction(0, 0) - 1.0).abs() < 1e-9);
     }
 }

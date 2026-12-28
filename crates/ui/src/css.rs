@@ -1803,6 +1803,10 @@ pub const SHEET: &str = css!(
     flex: none;
     margin: 0 8px 0 2px;
 }
+.tile-behind,
+.tile-catch-up {
+    font-variant-numeric: tabular-nums;
+}
 .tile-behind {
     font-size: 13px;
     color: var(--ink);

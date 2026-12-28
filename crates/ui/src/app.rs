@@ -140,6 +140,7 @@ use self::tabs::TabBarProps;
 use self::tabs::TabPill;
 use self::tray::TrayUi;
 use self::watch::Playback;
+use self::watch::Readout;
 use self::watch::WatchViewProps;
 
 /// Which workspace the window shows.
@@ -213,7 +214,7 @@ struct Tile {
     /// Whether the last seek went to a place behind the live edge.
     sought_back: bool,
     edge: LiveEdge,
-    /// How far behind live its controls say it is, and since when.
+    /// How far behind live it was when the controls last looked, and when.
     lag: Option<(std::time::Instant, u64)>,
     last_heartbeat: std::time::Instant,
     last_sent_ms: Option<i64>,
@@ -308,7 +309,9 @@ impl LiveEdge {
     }
 }
 
-/// How often the controls' delay behind live changes.
+/// How often the controls look again at whether a stream is live or behind. The
+/// delay they show follows every frame (see [`Readout`]), and this keeps up with
+/// it where no frame arrives.
 const LAG_REFRESH: Duration = Duration::from_millis(500);
 
 /// How long a stream may take to get its lane row.
@@ -368,13 +371,12 @@ const fn playback_at(position: PlaybackPosition) -> StreamPlayback {
 
 /// The MPV prototype's catch-up controller: keep the moving average of
 /// remaining time-to-live-edge near a small target by steering playback
-/// tempo (exponential response, hysteresis deadzone, sample window and
-/// decision interval).
+/// tempo (exponential response, hysteresis deadzone and sample window). It
+/// decides again with every tick.
 struct CatchUp {
     enabled: bool,
     correction_active: bool,
     current_speed: f32,
-    last_decision: Option<std::time::Instant>,
     samples: std::collections::VecDeque<(std::time::Instant, f64)>,
     /// The streaming target in seconds behind the newest media.
     floor: f64,
@@ -404,7 +406,6 @@ const CATCH_UP_MAX_SPEED: f32 = 2.0;
 const CATCH_UP_DEADZONE_OUTER: f64 = 0.03;
 const CATCH_UP_DEADZONE_INNER: f64 = 0.015;
 const CATCH_UP_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
-const CATCH_UP_DECISION_INTERVAL: Duration = Duration::from_millis(200);
 const CATCH_UP_RESPONSE_K: f64 = 0.17;
 
 impl Default for CatchUp {
@@ -413,7 +414,6 @@ impl Default for CatchUp {
             enabled: false,
             correction_active: true,
             current_speed: 1.0,
-            last_decision: None,
             samples: std::collections::VecDeque::new(),
             floor: CATCH_UP_FLOOR_START,
             underruns: None,
@@ -428,7 +428,6 @@ impl CatchUp {
         if !self.enabled {
             self.enabled = true;
             self.correction_active = true;
-            self.last_decision = None;
             self.samples.clear();
             self.underruns = None;
         }
@@ -458,7 +457,6 @@ impl CatchUp {
         self.enabled = false;
         self.correction_active = false;
         self.current_speed = 1.0;
-        self.last_decision = None;
         self.samples.clear();
         reset
     }
@@ -488,12 +486,6 @@ impl CatchUp {
         {
             self.samples.pop_front();
         }
-        if let Some(last) = self.last_decision
-            && now.saturating_duration_since(last) < CATCH_UP_DECISION_INTERVAL
-        {
-            return None;
-        }
-        self.last_decision = Some(now);
         // Never empty: the sample pushed above has no age.
         let average =
             self.samples.iter().map(|(_, value)| *value).sum::<f64>() / self.samples.len() as f64;
@@ -785,7 +777,7 @@ impl WatchContext {
                     .find(|(key, _)| key.channel == id)
                     .map(|(_, tile)| tile.is_steady())
             });
-        self.report(&mut current);
+        self.report(&mut current, waiting);
         // Only a draw takes a frame from its slot, and only a change on screen
         // makes ZGUI draw.
         if waiting && self.mode.get_untracked() == Mode::Watch {
@@ -1030,9 +1022,13 @@ impl WatchContext {
         tile.last_sent_ms = position;
     }
 
-    /// Publishes what each tile's controls show, when it changed.
-    fn report(&self, current: &mut WatchState) {
+    /// Publishes what each tile's controls show, when it changed. The readouts go
+    /// with the frames, as `drawing` says one is about to be drawn: on their own
+    /// they would keep the window redrawing.
+    fn report(&self, current: &mut WatchState, drawing: bool) {
         let mut playback = HashMap::new();
+        let mut readouts = HashMap::new();
+        let mut refresh = drawing;
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
             let id = key.channel;
@@ -1054,11 +1050,17 @@ impl WatchContext {
             let settled = tile
                 .lag
                 .is_some_and(|(since, _)| now.duration_since(since) < LAG_REFRESH);
+            let lag_ms = live
+                .zip(position)
+                .map(|(live, position)| live.saturating_sub(position));
             if seeking.is_some() || !settled {
-                tile.lag = live
-                    .zip(position)
-                    .map(|(live, position)| (now, live.saturating_sub(position)));
+                tile.lag = lag_ms.map(|lag_ms| (now, lag_ms));
+                refresh = true;
             }
+            readouts.insert(
+                id,
+                Readout::new(lag_ms, tile.catch_up.current_speed, position, edge),
+            );
             playback.insert(
                 id,
                 Playback::new(
@@ -1066,7 +1068,6 @@ impl WatchContext {
                     position,
                     edge,
                     tile.lag.map(|(_, lag)| lag),
-                    tile.catch_up.current_speed,
                     tile.player.error(),
                 )
                 .sought_back(tile.wanted_seek.map_or(tile.sought_back, |wanted| {
@@ -1086,6 +1087,14 @@ impl WatchContext {
             .with_untracked(|shown| **shown != playback)
         {
             self.wall.playback.set(Rc::new(playback));
+        }
+        if refresh
+            && self
+                .wall
+                .readouts
+                .with_untracked(|shown| *shown != readouts)
+        {
+            self.wall.readouts.set(readouts);
         }
     }
 }
@@ -1314,6 +1323,8 @@ struct Wall {
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
     playback: RwSignal<Rc<HashMap<u64, Playback>>, LocalStorage>,
+    /// The numbers in them that change with every frame, by channel id.
+    readouts: RwSignal<HashMap<u64, Readout>, LocalStorage>,
     /// Flips for every frame there is to draw (see [`arm_watch`]).
     frame_pulse: RwSignal<bool, LocalStorage>,
     /// Whether leaving full screen should maximize the window again.
@@ -1361,6 +1372,7 @@ impl Wall {
             catch_up: RwSignal::new_local(HashSet::new()),
             quality: RwSignal::new_local(HashMap::new()),
             playback: RwSignal::new_local(Rc::new(HashMap::new())),
+            readouts: RwSignal::new_local(HashMap::new()),
             frame_pulse: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
             taps: Rc::new(RefCell::new(HashMap::new())),

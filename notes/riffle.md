@@ -324,7 +324,7 @@ backlog it would have to play through at 1× afterwards.
 
 The speed controller adapts the MPV prototype (`mpv.ts`): a 1 s moving average
 of remaining time-to-live-edge steered by `exp(0.17 * error)` with 0.9–2.0×
-clamp, 200 ms decision interval, 0.03 s outer / 0.015 s inner hysteresis
+clamp, a decision with every 16 ms tick, 0.03 s outer / 0.015 s inner hysteresis
 deadzones, and 0.01 step deadband. Two adaptations for this daemon: the edge is
 the daemon's reported segment edge with no wall-clock extrapolation between
 updates (extrapolating overstates available media and drains the ring), and the
