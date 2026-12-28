@@ -1445,16 +1445,16 @@ pub const SHEET: &str = css!(
 .settings-quit {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 10px 10px 0;
+    gap: 4px;
+    padding: 8px 10px 0;
     border-top: 1px solid var(--line);
 }
 .place-key {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 4px;
-    padding: 0 10px 10px;
+    gap: 2px;
+    padding: 0 10px 6px;
 }
 .earning__title-line {
     display: flex;
