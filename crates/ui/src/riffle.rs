@@ -2313,14 +2313,13 @@ impl UiState {
 #[cfg(test)]
 mod tests {
     use siphon_shared::riffle::ChatColor;
-    use siphon_shared::riffle::DropGoal;
-    use siphon_shared::riffle::LaneState;
-    use zgui::reactive::Mounted;
-    use zgui::reactive::install;
-
     use siphon_shared::riffle::ChatMessageView;
     use siphon_shared::riffle::ChatRowId;
+    use siphon_shared::riffle::DropGoal;
+    use siphon_shared::riffle::LaneState;
     use siphon_shared::riffle::MessageId;
+    use zgui::reactive::Mounted;
+    use zgui::reactive::install;
 
     use super::*;
 
