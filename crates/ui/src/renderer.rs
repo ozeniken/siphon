@@ -38,7 +38,11 @@ use zgui_render_wgpu::WgpuRenderer;
 use crate::chain::Chain;
 use crate::decode::VideoSlot;
 #[cfg(video_backend)]
+use crate::placebo::Drawn;
+#[cfg(video_backend)]
 use crate::placebo::LoadedPreset;
+#[cfg(video_backend)]
+use crate::placebo::Picture;
 #[cfg(video_backend)]
 use crate::placebo::PictureRenderer;
 use crate::placebo::Placebo;
@@ -54,6 +58,8 @@ pub type VideoRect = (f32, f32, f32, f32);
 struct MappedVideo {
     frame: crate::decode::DecodedFrame,
     pl_frame: pl::pl_frame,
+    /// Its place in the order frames were mapped in, over all streams.
+    serial: u64,
 }
 
 pub struct UiRenderer {
@@ -103,6 +109,11 @@ pub struct UiRenderer {
     main_preset: Option<LoadedPreset>,
     #[cfg(video_backend)]
     tile_preset: Option<LoadedPreset>,
+    /// How many frames were mapped so far, which numbers the next one.
+    #[cfg(video_backend)]
+    frames_mapped: u64,
+    #[cfg(video_backend)]
+    tally: Tally,
     /// Replaced mapped frames awaiting unmap: retired during
     /// `update_mapped_all`, unmapped at its end once the GPU is done with
     /// each one's own textures, without draining the whole pipeline.
@@ -122,6 +133,82 @@ pub struct UiRenderer {
 struct StreamRenderer {
     picture: PictureRenderer,
     main: bool,
+}
+
+#[cfg(video_backend)]
+impl StreamRenderer {
+    /// Puts one frame into `target`'s crop with its preset.
+    fn present(
+        &mut self,
+        picture: &Picture<'_>,
+        target: &pl::pl_frame,
+        preset: &LoadedPreset,
+        white: Option<f32>,
+        display: &Display,
+    ) -> Drawn {
+        let drawn = self.picture.present(picture, target, preset, white);
+        if drawn != Drawn::Reused {
+            let problems = self.picture.problems(preset);
+            if !problems.is_empty() {
+                let name = display.preset(self.main);
+                display.presets().add_shader_problems(&name, problems);
+            }
+        }
+        drawn
+    }
+}
+
+/// How often the tally is logged.
+#[cfg(video_backend)]
+const TALLY_EVERY: Duration = Duration::from_secs(10);
+
+/// How many pictures the window was put together from since the last log line,
+/// how many of them had to be filtered, and how many frames there were to
+/// filter.
+#[cfg(video_backend)]
+struct Tally {
+    since: Instant,
+    windows: u32,
+    frames: u32,
+    filtered: u32,
+    reused: u32,
+}
+
+#[cfg(video_backend)]
+impl Tally {
+    fn new() -> Self {
+        Self {
+            since: Instant::now(),
+            windows: 0,
+            frames: 0,
+            filtered: 0,
+            reused: 0,
+        }
+    }
+
+    const fn count(&mut self, drawn: Drawn) {
+        match drawn {
+            Drawn::Filtered | Drawn::Failed => self.filtered += 1,
+            Drawn::Reused => self.reused += 1,
+        }
+    }
+
+    /// Counts one window with video in it, and logs what came together.
+    fn window(&mut self) {
+        self.windows += 1;
+        if self.since.elapsed() < TALLY_EVERY {
+            return;
+        }
+        tracing::debug!(
+            target: "ui",
+            windows = self.windows,
+            frames = self.frames,
+            filtered = self.filtered,
+            reused = self.reused,
+            "video pictures drawn"
+        );
+        *self = Self::new();
+    }
 }
 
 /// The texture ZGUI composes a window of this size into.
@@ -214,6 +301,10 @@ impl UiRenderer {
             main_preset: None,
             #[cfg(video_backend)]
             tile_preset: None,
+            #[cfg(video_backend)]
+            frames_mapped: 0,
+            #[cfg(video_backend)]
+            tally: Tally::new(),
             #[cfg(video_backend)]
             retired: Vec::new(),
             #[cfg(video_backend)]
@@ -457,11 +548,14 @@ impl UiRenderer {
             match self.mapper.map(&self.placebo, &current.frame) {
                 Ok(pl_frame) => {
                     self.retire_key(key);
+                    self.frames_mapped += 1;
+                    self.tally.frames += 1;
                     self.mapped.insert(
                         key.clone(),
                         MappedVideo {
                             frame: current.frame,
                             pl_frame,
+                            serial: self.frames_mapped,
                         },
                     );
                     slot.note_presented();
@@ -560,37 +654,6 @@ impl UiRenderer {
         }
     }
 
-    /// Draws one stream's frame into `target`'s crop with its preset.
-    #[cfg(video_backend)]
-    fn draw_video(
-        &self,
-        key: &StreamKey,
-        frame: &pl::pl_frame,
-        target: &pl::pl_frame,
-        hdr: bool,
-        first: bool,
-    ) -> bool {
-        let Some(renderer) = self.renderers.get(key) else {
-            return false;
-        };
-        let loaded = if renderer.main {
-            &self.main_preset
-        } else {
-            &self.tile_preset
-        };
-        let Some(preset) = loaded else {
-            return false;
-        };
-        let white = hdr.then(crate::chain::sdr_white);
-        let drawn = renderer.picture.draw(frame, target, preset, white, !first);
-        let problems = renderer.picture.problems(preset);
-        if !problems.is_empty() {
-            let name = self.display.preset(renderer.main);
-            self.display.presets().add_shader_problems(&name, problems);
-        }
-        drawn
-    }
-
     #[allow(
         clippy::cast_precision_loss,
         reason = "window and video sizes are well inside f32's exact integer range"
@@ -649,7 +712,7 @@ impl UiRenderer {
                 if let Some(rect) = rects.get(&key.channel) {
                     passes[n] = (
                         fit_rect(*rect, mapped.frame.width(), mapped.frame.height()),
-                        Some((key, mapped.pl_frame)),
+                        Some((key, mapped)),
                     );
                     n += 1;
                 }
@@ -658,6 +721,15 @@ impl UiRenderer {
         };
         #[cfg(not(video_backend))]
         let pass_count = 0;
+        #[cfg(video_backend)]
+        for (key, renderer) in &mut self.renderers {
+            let shown = passes[..pass_count]
+                .iter()
+                .any(|(_, stream)| stream.is_some_and(|(shown, _)| shown == key));
+            if !shown {
+                renderer.picture.forget_picture();
+            }
+        }
 
         // The interface is transparent wherever nothing is painted, so the video
         // shows through it and controls can sit on the picture.
@@ -674,23 +746,40 @@ impl UiRenderer {
             self.ui,
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         );
-        // Video passes first (no overlays), then the interface overlay pass
-        // blended over them. Libplacebo clears
-        // a cropped target on every call and the null-image overlay
-        // pass clears unconditionally, so exactly one pass may clear:
-        // the first video pass when there is one, else the overlay
-        // pass (every later pass skips clearing — measured black
-        // tiles when they did not).
+        // Video first (no overlays), then the interface blended over it.
+        // The target is cleared once: here when there is video, otherwise
+        // by the overlay pass, which clears unless told not to (measured
+        // black tiles when it did).
         let window_crop = target.crop;
         target.overlays = std::ptr::null();
         target.num_overlays = 0;
         let mut rendered = true;
         #[cfg(video_backend)]
-        for (index, (crop, stream)) in passes[..pass_count].iter().enumerate() {
-            if let Some((key, frame)) = stream {
-                target.crop = *crop;
-                rendered &= self.draw_video(key, frame, &target, chain.hdr(), index == 0);
+        if pass_count > 0 {
+            self.placebo.clear(&target);
+            let white = chain.hdr().then(crate::chain::sdr_white);
+            for (crop, stream) in &passes[..pass_count] {
+                let Some((key, mapped)) = stream else {
+                    continue;
+                };
+                let drawn = self.renderers.get_mut(*key).and_then(|renderer| {
+                    let preset = if renderer.main {
+                        self.main_preset.as_ref()
+                    } else {
+                        self.tile_preset.as_ref()
+                    };
+                    target.crop = *crop;
+                    let picture = Picture {
+                        frame: &mapped.pl_frame,
+                        serial: mapped.serial,
+                    };
+                    Some(renderer.present(&picture, &target, preset?, white, &self.display))
+                });
+                let drawn = drawn.unwrap_or(Drawn::Failed);
+                self.tally.count(drawn);
+                rendered &= drawn != Drawn::Failed;
             }
+            self.tally.window();
         }
         target.crop = window_crop;
         target.overlays = &raw const overlay;

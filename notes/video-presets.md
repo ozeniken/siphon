@@ -85,8 +85,18 @@ when it gets another `Rc`, so a save and a menu choice take the same path.
   does not cope.
 - Compiled shaders are kept in the cache folder (`%LOCALAPPDATA%\com.iken.siphon\shaders`,
   `~/.cache/com.iken.siphon/shaders`), 32 MiB at most, oldest out first.
-- Every redraw filters the video again, also one that only chat caused. That is
-  what a heavy preset costs most on.
+- The window is put together again for every change in the interface, but a
+  stream is only filtered for a new frame. `PictureRenderer` keeps the finished
+  picture in a texture the size of the tile, in the window's own format and color
+  space, and copies it until the frame, the preset, the tile's size, the display's
+  color space or the SDR white changes. A tile that is changing size is drawn
+  straight into the window, so a drag makes no textures. That is one extra copy
+  per frame and 4 bytes per pixel of the tile in SDR and HDR alike.
+- What changes with each draw (temporal dither, the smoothed peak) therefore moves
+  with the video's frames, and stands still while it is paused.
+- `RUST_LOG=ui=debug` logs every ten seconds how many windows with video were
+  put together, how many new frames there were, and how many pictures were
+  filtered and reused.
 
 ## Not measured
 
