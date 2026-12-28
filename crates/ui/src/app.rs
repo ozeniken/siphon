@@ -2314,13 +2314,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let maximized = window.maximized();
 
     let pipeline_count = Signal::derive_local(move || pipelines.get().len());
-    let rec_count = Signal::derive_local(move || {
-        pipelines
-            .get()
-            .iter()
-            .filter(|pipeline| pipeline.with(is_recorded))
-            .count()
-    });
+    let rec_count = Signal::derive_local(move || recording_count(&pipelines.get()));
     let status_label = Signal::derive_local(move || match conn.get() {
         ConnHealth::Connecting => "Daemon connecting",
         ConnHealth::Connected | ConnHealth::NoChannels => "Daemon connected",
@@ -5866,6 +5860,14 @@ fn format_balance(amount: u64) -> String {
 
 const fn is_recorded(pipeline: &PipelineView) -> bool {
     pipeline.recording || pipeline.disk.is_some()
+}
+
+/// How many recordings are running.
+fn recording_count(pipelines: &[RwSignal<PipelineView, LocalStorage>]) -> usize {
+    pipelines
+        .iter()
+        .filter(|pipeline| pipeline.with(is_recorded))
+        .count()
 }
 
 /// The followed channel somebody typed the login or name of.
