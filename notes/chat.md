@@ -575,7 +575,7 @@ followed with the button on its panel, or by answering in it. Followed threads
 last until the daemon stops. The window puts each mention in its notification
 list, and shows a toast on Windows when another window is in front.
 
-AutoMod's answer to an own message (`msg_rejected`, `msg_rejected_mandatory`)
+AutoMod's answer to an own message (`msg_rejected`)
 is a row in the chat, not a refusal: the message may still be let through.
 
 `ui/src/app/chat_rows.rs` decides which rows are shown; the daemon always sends
