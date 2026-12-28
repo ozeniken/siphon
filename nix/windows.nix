@@ -24,6 +24,9 @@
   # The flavour in the store name: `siphon-windows` for the generic release,
   # `siphon-windows-zen4` for the one-machine build.
   pname ? "siphon-windows",
+  # Use the debug app id, so the build runs beside an installed Siphon. Only the
+  # binaries get the feature: the dependency layer stays the shared one.
+  debugId ? false,
 }:
 let
   # The debug normalizer needs xxhash: lld derives the CodeView GUID with it.
@@ -117,7 +120,9 @@ let
     cargoLib.mkBin {
       inherit commonArgs deps;
       pname = "${pname}-${name}";
-      cargoExtraArgs = "--workspace --bin ${lib.removeSuffix ".exe" exe}";
+      cargoExtraArgs =
+        "--workspace --bin ${lib.removeSuffix ".exe" exe}"
+        + lib.optionalString debugId " --features siphon-shared/debug-id";
       installPhaseCommand = installExe exe + postInstall;
     };
 
