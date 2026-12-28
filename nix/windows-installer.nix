@@ -9,6 +9,9 @@
 # two builds of one version are distinguishable and the tag keeps the plain
 # name the updater looks for.
 #
+# With `test`, the payload is a build with the debug app id: the names end in
+# `-test` and there is no setup, only the two zips.
+#
 # The setup is what the updater downloads: the release asset must keep the
 # `-setup.exe` suffix, and its name carries the version. The portable zip keeps
 # its payload under one directory so extracting it does not scatter files. The
@@ -23,6 +26,7 @@
   installerSrc,
   version,
   label ? "",
+  test ? false,
   notices,
   sources,
   spdx-license-list-data,
@@ -31,13 +35,13 @@
 let
   # The name every artifact, and the portable zip's inner directory, is built
   # from: `siphon-0.5.1`, or `siphon-0.5.1-18b8dd2` off a branch.
-  base = "siphon-${version}${label}";
+  base = "siphon-${version}${label}${lib.optionalString test "-test"}";
 in
 stdenvNoCC.mkDerivation {
   # The label is part of the derivation name, so a tag build and a branch build
   # of one version are distinguishable in the store as well as in the file
   # names.
-  name = "siphon-windows-installer-${version}${label}";
+  name = "siphon-windows-${if test then "test" else "installer"}-${version}${label}";
 
   # The license texts, the fonts' OFL files, the NSIS script and the VC++
   # redistributable bootstrapper: the whole of what packaging reads, and
@@ -60,10 +64,16 @@ stdenvNoCC.mkDerivation {
     mkdir -p "$stage" "$dist"
 
     # A build with the `debug-id` feature is a development build: installed, it
-    # would come up without the user's settings, login and channels.
+    # would come up without the user's settings, login and channels. A test
+    # build without it would use the installed app's.
     for exe in siphon.exe siphon-daemon.exe; do
       if grep -aqF com.iken.siphon.debug "${windows}/bin/$exe"; then
-        echo "$exe was built with the debug app id; it must not be packaged" >&2
+        id=debug
+      else
+        id=release
+      fi
+      if [ "$id" != ${if test then "debug" else "release"} ]; then
+        echo "$exe was built with the $id app id; it must not be packaged here" >&2
         exit 1
       fi
     done
@@ -102,6 +112,8 @@ stdenvNoCC.mkDerivation {
     # zips differ in their entry headers.
     epoch="$SOURCE_DATE_EPOCH"
     find "$stage" -exec touch -h -d "@$epoch" {} +
+  ''
+  + lib.optionalString (!test) ''
 
     # The manifest is what upgrades and the uninstaller delete by: one name per
     # line, and the payload is flat, so no name has a directory in it.
@@ -115,6 +127,8 @@ stdenvNoCC.mkDerivation {
       -DVCRT_MINOR=${lib.versions.minor sources.crtVersion} \
       -DVCREDIST="$PWD/installer/vcredist.ps1" \
       -DOUTFILE="$dist/${base}-x64-setup.exe" "$PWD/installer/siphon.nsi"
+  ''
+  + ''
 
     # The portable copy is the same payload zipped under its directory: there is
     # no single exe to ship any more. The name deliberately does not end in
@@ -135,7 +149,7 @@ stdenvNoCC.mkDerivation {
   installPhase = ''
     runHook preInstall
     mkdir -p $out
-    cp $TMPDIR/dist/*.exe $TMPDIR/dist/*.zip $out/
+    find $TMPDIR/dist -maxdepth 1 -type f -exec cp {} $out/ \;
     runHook postInstall
   '';
 

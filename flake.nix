@@ -245,6 +245,20 @@
             windows = windows.package;
             label = "-${self.dirtyShortRev or self.shortRev or "dirty"}";
           };
+
+          # The payload to try a branch with: the shipped profile and the same
+          # dependency layer, but the debug app id, so it runs beside an
+          # installed Siphon with its own daemon, login and channels.
+          windows-test = callPackage ./nix/windows-installer.nix {
+            inherit notices;
+            windows =
+              (callPackage ./nix/windows.nix {
+                inherit msvc;
+                debugId = true;
+              }).package;
+            label = "-${self.dirtyShortRev or self.shortRev or "dirty"}";
+            test = true;
+          };
         in
         {
           packages = {
@@ -253,6 +267,7 @@
             windows-zen4 = windows-zen4.package;
             inherit windows-installer;
             inherit windows-installer-sha;
+            inherit windows-test;
             default = linux.package;
 
             # The dependency layers as their own outputs: they only change with
