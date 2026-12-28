@@ -239,14 +239,16 @@ jobs:
         id: build
         run: |
           set -euo pipefail
+          # One derivation at a time: whole-program LTO of the daemon and of the
+          # UI side by side runs the runner out of memory.
           # A release ships the names the updater expects; anything else carries
           # the commit, so two builds of one version can be told apart.
           if [[ "$RELEASE" == true ]]; then
-            out="$(nix build .#windows-installer --print-out-paths)"
+            out="$(nix build --max-jobs 1 .#windows-installer --print-out-paths)"
           elif [[ "$TEST" == true ]]; then
-            out="$(nix build .#windows-test --print-out-paths)"
+            out="$(nix build --max-jobs 1 .#windows-test --print-out-paths)"
           else
-            out="$(nix build .#windows-installer-sha --print-out-paths)"
+            out="$(nix build --max-jobs 1 .#windows-installer-sha --print-out-paths)"
           fi
           # The store path rather than the `result` symlink, so the release and
           # the uploads name the directory this step actually produced.
