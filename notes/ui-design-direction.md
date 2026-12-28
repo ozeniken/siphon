@@ -56,13 +56,14 @@ plain tool labels, no explanatory narration.
 ## Top bar
 
 - 44px, paper background, one hairline bottom border. Left: logo (embedded
-  `icons/icon.png` through `ImageBytes`), "Siphon" wordmark, divider, daemon
+  `icons/icon-small.png` through `ImageBytes`), "Siphon" wordmark, divider, daemon
   status (pulsing green dot when connected, amber while connecting, pipeline
   and recording counts — hidden below 900px). Center: Home / Watch /
   Settings segmented pill in a grey-4 track with the active segment paper-on-ink. Right: account
   login/avatar from `config.account` (dim grey avatar when signed out), then
   46px minimize / maximize-restore / close caption buttons. The logo/window
-  icon source stays in `crates/ui/icons/`.
+  icon source stays in `crates/ui/icons/`. `icon-small.png` and the 16 to 48px
+  images in `icon.ico` are a simplified drawing; the larger ones are detailed.
 - Below the bar: the dismissible error strip (`Update::Error`) and update
   banner (`UpdateView`) when present; both run in either mode.
 
@@ -182,6 +183,12 @@ in `app.rs`.
   menu has then. The time behind live is always
   there; it is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
+- The numbers that move all the time (time behind live, catch-up speed, place on
+  the seek bar) are in their own signal, `Wall.readouts`, and change with each
+  drawn video frame, unthrottled. ZGUI only lays out and paints what shows them,
+  but every change makes the renderer compose the window again, video included.
+  So they never change without a frame to go with, apart from a look every 500 ms,
+  and hidden controls do not follow them.
 - The settings menu (`app/player_menu.rs`) opens from the gear and works like
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so

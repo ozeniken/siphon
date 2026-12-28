@@ -124,8 +124,7 @@ pub const SHEET: &str = css!(
     width: 28px;
     display: block;
     flex: none;
-    border-radius: 8px;
-    object-fit: cover;
+    object-fit: contain;
 }
 .brand-name {
     font-family: BrandFont, Chillax, sans-serif;
@@ -213,25 +212,25 @@ pub const SHEET: &str = css!(
     color: var(--paper);
 }
 /* The one mark of a chosen tab, in every row of tabs (`app/tabs.rs`). A
-   transition ends, so the window rests again once the pill has arrived. */
+   transition ends, so the window rests again once the pill has arrived. It
+   moves by `left` and `top`: ZGUI can leave a strip of the pill behind when a
+   transition moves it by `transform`. */
 .tab-pill {
     position: absolute;
-    top: 0;
-    left: 0;
     border-radius: 6px;
     background-color: var(--raised);
     pointer-events: none;
 }
 .tab-pill.slides {
-    transition-property: transform, width, height;
+    transition-property: left, top, width, height;
     transition-duration: 180ms;
     transition-timing-function: ease-out;
 }
 /* Placed from inside the border, but measured from outside it. */
 .seg > .tab-pill,
 .right-tabs > .tab-pill {
-    top: -1px;
-    left: -1px;
+    margin-top: -1px;
+    margin-left: -1px;
     border-radius: 999px;
     background-color: var(--ink);
 }
@@ -1442,12 +1441,19 @@ pub const SHEET: &str = css!(
     padding: 1px 6px;
     text-transform: none;
 }
+.settings-quit {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 8px 10px 0;
+    border-top: 1px solid var(--line);
+}
 .place-key {
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    gap: 4px;
-    padding: 0 10px 10px;
+    gap: 2px;
+    padding: 0 10px 6px;
 }
 .earning__title-line {
     display: flex;
@@ -1802,6 +1808,10 @@ pub const SHEET: &str = css!(
     width: 84px;
     flex: none;
     margin: 0 8px 0 2px;
+}
+.tile-behind,
+.tile-catch-up {
+    font-variant-numeric: tabular-nums;
 }
 .tile-behind {
     font-size: 13px;
