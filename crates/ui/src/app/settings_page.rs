@@ -198,7 +198,7 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
                     }
                 }
                 column(class = "settings-quit") {
-                    QuitButton(state = quit_state)
+                    {quit_button(&quit_state)}
                     text(class = "s-sub") {"Also stops the daemon on this PC and its recordings."}
                 }
             }
@@ -210,9 +210,9 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
 }
 
 /// Quits, and asks first when that would end a recording.
-#[component]
-#[allow(clippy::needless_pass_by_value)]
-fn QuitButton(state: UiState) -> impl IntoView {
+fn quit_button(state: &UiState) -> impl IntoView {
+    let settings = state.settings;
+    let pipelines = state.pipelines;
     let windows = StoredValue::new_local(use_windows());
     let asking = RwSignal::new_local(false);
     // Counted once per question, so that it does not change while it is read.
@@ -220,11 +220,8 @@ fn QuitButton(state: UiState) -> impl IntoView {
     let ask = move |_: &mut EventCx<'_, events::Click>| {
         // Quitting leaves a daemon on another machine running, and with it the
         // recordings this window lists.
-        let count = if state
-            .settings
-            .with_untracked(|settings| settings.active().is_local())
-        {
-            recording_count(&state.pipelines.get_untracked())
+        let count = if settings.with_untracked(|settings| settings.active().is_local()) {
+            recording_count(&pipelines.get_untracked())
         } else {
             0
         };
