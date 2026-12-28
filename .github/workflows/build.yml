@@ -8,7 +8,9 @@ name: build
 # also have to match a tag, and a tag has no changed files to match against.
 # A branch push of a commit that already carries a release tag is skipped --
 # that tag's run is the build -- so pushing both refs at once builds once.
-# Manual dispatch builds any branch, tag or commit and uploads artifacts only.
+# Manual dispatch builds any branch, tag or commit and uploads artifacts only: by
+# default a test build, which has the debug app id and so runs beside an
+# installed Siphon, or else the same files as a push to main.
 # There is no nightly: a successful main push is the nightly.
 # Nothing runs on pull requests. GitHub adds the source archives itself; the
 # assets below are the setup, the portable zip and the symbols zip.
@@ -44,6 +46,11 @@ on:
         description: "Commit SHA, branch or tag to build (blank = the selected ref)"
         required: false
         type: string
+      test:
+        description: "Test build: a zip that runs beside the installed Siphon, with its own login and settings"
+        required: false
+        default: true
+        type: boolean
 
 # Read-only by default. Only `publish` elevates, and it runs nothing but `gh` and
 # the artifact download, so no build step or third-party action holds a token
@@ -124,6 +131,8 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     env:
       RELEASE: ${{ needs.gate.outputs.release }}
+      # Only a manual run has the input; a push and a release read it as empty.
+      TEST: ${{ inputs.test }}
       # One un-archived file per artifact, so a download is the setup, the
       # portable zip or the symbols zip itself rather than a wrapper around it.
       ARTIFACT_ARCHIVE: "false"
@@ -234,6 +243,8 @@ jobs:
           # the commit, so two builds of one version can be told apart.
           if [[ "$RELEASE" == true ]]; then
             out="$(nix build .#windows-installer --print-out-paths)"
+          elif [[ "$TEST" == true ]]; then
+            out="$(nix build .#windows-test --print-out-paths)"
           else
             out="$(nix build .#windows-installer-sha --print-out-paths)"
           fi
@@ -246,7 +257,7 @@ jobs:
       # file per artifact is what makes that three steps instead of one.
       # `act` sets ACT=true for local runs, where there is nowhere to upload to.
       - name: upload the installer
-        if: ${{ !env.ACT }}
+        if: ${{ !env.ACT && !inputs.test }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.build.outputs.out }}/*-setup.exe

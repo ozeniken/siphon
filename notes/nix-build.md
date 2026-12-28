@@ -308,6 +308,14 @@ write to the repository. Actions are pinned by commit for the same reason. There
 is it. A newer push to `main` cancels the build it supersedes; a release or a
 manual build is never cancelled.
 
+A manual run builds any branch, tag or commit. By default it makes a test build,
+`.#windows-test`: the shipped profile on the same dependency layer, with the
+`debug-id` feature, so it runs beside an installed Siphon with its own daemon,
+login and settings. It uploads the portable zip and the symbols, with `-test` in
+the names, and no setup. Start it from the Actions page, or with
+`gh workflow run build.yml -f commit=<branch>`; add `-f test=false` for the
+installer. The commit has to contain the `windows-test` output itself.
+
 The build job also takes the concurrency group `siphon-build-<commit>`. The
 group is the commit rather than the ref because a `vX.Y.Z` tag names a commit a
 main push has already built: the release run is a `workflow_call` of this same
