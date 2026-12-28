@@ -124,8 +124,7 @@ pub const SHEET: &str = css!(
     width: 28px;
     display: block;
     flex: none;
-    border-radius: 8px;
-    object-fit: cover;
+    object-fit: contain;
 }
 .brand-name {
     font-family: BrandFont, Chillax, sans-serif;
