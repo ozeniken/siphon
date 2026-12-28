@@ -74,7 +74,8 @@ impl TabPill {
                 box(
                     class = "tab-pill",
                     class:slides = move || pill.get().is_some_and(|pill| pill.slides),
-                    style:transform = move || place().map(|at| format!("translate({}px, {}px)", at.x, at.y)),
+                    style:left = move || place().map(|at| format!("{}px", at.x)),
+                    style:top = move || place().map(|at| format!("{}px", at.y)),
                     style:width = move || place().map(|at| format!("{}px", at.width)),
                     style:height = move || place().map(|at| format!("{}px", at.height))
                 ) {}
