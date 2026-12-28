@@ -172,6 +172,7 @@ pub struct Client {
     datagrams: Option<quic::Datagrams>,
     /// The media of a pipe connection, for [`Self::frames`].
     frames: Option<AsyncReceiver<PipeMedia>>,
+    server_version: String,
 }
 
 impl Client {
@@ -240,11 +241,11 @@ impl Client {
 
         let mut reader = FrameReader::new();
         let welcome: ServerMessage = reader.read(&mut rd).await?;
-        let protocol = match welcome {
+        let (protocol, server_version) = match welcome {
             ServerMessage::Welcome {
                 protocol,
-                server_version: _,
-            } => protocol,
+                server_version,
+            } => (protocol, server_version),
             ServerMessage::Rejected(reason) => return Err(ConnectError::Rejected(reason)),
             _ => return Err(ConnectError::Unexpected),
         };
@@ -302,9 +303,16 @@ impl Client {
                 next_id: Cell::new(0),
                 datagrams,
                 frames,
+                server_version,
             },
             snapshot,
         ))
+    }
+
+    /// The daemon's version and commit, as it gave them in its welcome.
+    #[must_use]
+    pub fn server_version(&self) -> &str {
+        &self.server_version
     }
 
     /// The datagram channel of a QUIC connection, or `None` on the pipe.

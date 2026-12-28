@@ -702,6 +702,9 @@ Siphon UI (ZGUI)  ── typed RPC ──  Siphon backend (compio)
   message types.
 - First exchange is `Hello`/`Welcome`: magic, `PROTOCOL_VERSION`, app version.
   A mismatched version is rejected with a typed error, not a decode panic.
+  `app_version` and `server_version` are `<version> (<short commit>)`
+  (`siphon_shared::build`); Settings shows the window's, and the daemon's where
+  the two are different builds.
 
 ```text
 ClientMessage::Hello { magic, protocol, app_version }

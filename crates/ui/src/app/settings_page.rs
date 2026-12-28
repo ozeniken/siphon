@@ -8,6 +8,7 @@
 
 use std::rc::Rc;
 
+use siphon_shared::build::version_with_commit;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
@@ -200,6 +201,49 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
+/// The daemon's version, when it is from another build than this window.
+fn other_build(daemon: Option<String>) -> Option<String> {
+    daemon.filter(|daemon| *daemon != version_with_commit())
+}
+
+/// What a bug report has to name.
+fn build_report(daemon: Option<String>) -> String {
+    let window = format!("Siphon {}", version_with_commit());
+    match other_build(daemon) {
+        Some(daemon) => format!("{window}, daemon {daemon}"),
+        None => window,
+    }
+}
+
+/// The build of this window, and of the daemon where that is another one.
+fn build_version(daemon: RwSignal<Option<String>, LocalStorage>) -> impl IntoView {
+    let clipboard = use_clipboard();
+    let copied = RwSignal::new_local(false);
+    view! {
+        row(class = "settings-subhead") {
+            text {"Version"}
+        }
+        row(class = "setting-row last") {
+            column(class = "s-label") {
+                text(class = "s-label__name") {{format!("Siphon {}", version_with_commit())}}
+                if move || other_build(daemon.get()).is_some() {
+                    text(class = "s-problem") {
+                        {move || format!("The daemon is another build: {}", other_build(daemon.get()).unwrap_or_default())}
+                    }
+                }
+            }
+            control(
+                class = "btn",
+                tabindex = Focus::Sequential,
+                on:click = move |_| {
+                    clipboard.set_text(ClipboardKind::Standard, build_report(daemon.get_untracked()));
+                    copied.set(true);
+                }
+            ) {{move || if copied.get() { "Copied" } else { "Copy" }}}
+        }
+    }
+}
+
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView {
@@ -230,6 +274,7 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
                                 key = view.pair_key,
                                 code = view.pair_code
                             )
+                            column {{build_version(state.daemon_version)}}
                         }),
                     }}
                 }
@@ -1585,6 +1630,17 @@ fn RemoteDaemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_names_the_daemon_only_when_it_is_another_build() {
+        let window = format!("Siphon {}", version_with_commit());
+        assert_eq!(build_report(None), window);
+        assert_eq!(build_report(Some(version_with_commit())), window);
+        assert_eq!(
+            build_report(Some("0.5.0 (abc)".to_owned())),
+            format!("{window}, daemon 0.5.0 (abc)")
+        );
+    }
 
     #[test]
     fn only_what_differs_from_a_new_channel_is_listed() {

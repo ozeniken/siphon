@@ -1095,7 +1095,7 @@ impl App {
         let snapshot = self.snapshot(&conn.lanes);
         let queued = conn.push(&ServerMessage::Welcome {
             protocol: siphon_shared::riffle::PROTOCOL_VERSION,
-            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            server_version: siphon_shared::build::version_with_commit(),
         }) && conn.push(&ServerMessage::Snapshot(Box::new(snapshot)));
         if queued {
             conn.mark_ready();

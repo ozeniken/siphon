@@ -19,6 +19,7 @@ use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::build::version_with_commit;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatKind;
@@ -75,7 +76,10 @@ use crate::presets::Library;
 #[derive(Debug)]
 pub enum UiEvent {
     /// A connection is up, and this is everything its daemon knows.
-    Connected(Box<Snapshot>),
+    Connected {
+        state: Box<Snapshot>,
+        daemon_version: String,
+    },
     /// The same state again on the connection that is already up, because
     /// updates were dropped. Its lanes and their players are untouched.
     Snapshot(Box<Snapshot>),
@@ -459,7 +463,11 @@ impl Worker {
                     backoff = Duration::from_secs(1);
                     // This snapshot is the whole reconnect resync: old rows
                     // would keep rendering as if nothing happened without it.
-                    if !send_event(&self.events, UiEvent::Connected(Box::new(snapshot))).await {
+                    let connected = UiEvent::Connected {
+                        state: Box::new(snapshot),
+                        daemon_version: client.server_version().to_owned(),
+                    };
+                    if !send_event(&self.events, connected).await {
                         return;
                     }
                     let client = Rc::new(client);
@@ -939,14 +947,14 @@ impl Worker {
 /// key.
 async fn connect(target: &Target) -> Result<(Client, Snapshot), String> {
     match target {
-        Target::Local(endpoint) => Client::connect(endpoint, env!("CARGO_PKG_VERSION"))
+        Target::Local(endpoint) => Client::connect(endpoint, &version_with_commit())
             .await
             .map_err(|error| error.to_string()),
         Target::Remote { endpoint, pin } => {
             // Only a remote connection needs this client's key, so a window on
             // the pipe never generates a certificate nobody asked for.
             let identity = crate::service::identity().map_err(|error| error.to_string())?;
-            Client::connect_quic(endpoint, pin, &identity, env!("CARGO_PKG_VERSION"))
+            Client::connect_quic(endpoint, pin, &identity, &version_with_commit())
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -1034,6 +1042,8 @@ async fn wait(wake: &Wake, ready: impl Fn() -> bool) {
 #[derive(Clone)]
 pub struct UiState {
     pub conn: RwSignal<ConnHealth, LocalStorage>,
+    /// The version of the daemon last connected to; `None` before the first.
+    pub daemon_version: RwSignal<Option<String>, LocalStorage>,
     pub error: RwSignal<Option<String>, LocalStorage>,
     pub update: RwSignal<Option<UpdateView>, LocalStorage>,
     /// The daemon's login state: who is signed in and where an
@@ -1461,6 +1471,7 @@ impl UiState {
         let pins = pinned_ids(&settings.get_untracked());
         Self {
             conn: RwSignal::new_local(state.conn),
+            daemon_version: RwSignal::new_local(None),
             error: RwSignal::new_local(state.error),
             update: RwSignal::new_local(state.update),
             drops: RwSignal::new_local(Rc::new(None)),
@@ -2223,8 +2234,12 @@ impl UiState {
     /// Applies one event to the signals the view reads.
     pub fn apply_event(&self, event: UiEvent) {
         match event {
-            UiEvent::Connected(state) => {
+            UiEvent::Connected {
+                state,
+                daemon_version,
+            } => {
                 self.forget_connection();
+                self.daemon_version.set(Some(daemon_version));
                 self.reset(*state);
             }
             UiEvent::Snapshot(state) => self.reset(*state),
@@ -2898,7 +2913,10 @@ mod tests {
                 .expect("a feed");
             state.apply_event(UiEvent::Snapshot(Box::default()));
             assert!(!feed.is_disconnected());
-            state.apply_event(UiEvent::Connected(Box::default()));
+            state.apply_event(UiEvent::Connected {
+                state: Box::default(),
+                daemon_version: String::new(),
+            });
             assert!(feed.is_disconnected());
         });
     }
