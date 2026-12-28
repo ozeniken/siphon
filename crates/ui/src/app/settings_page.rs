@@ -24,6 +24,8 @@ use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
+use zgui::reactive::StoredValue;
+use zgui::runtime::use_windows;
 use zgui_ui::prelude::*;
 
 use super::AccountSignals;
@@ -38,6 +40,8 @@ use super::on_enter;
 use super::priorities::Earning;
 use super::priorities::PrioritiesPageProps;
 use super::priorities::standing;
+use super::quit;
+use super::recording_count;
 use super::send;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
@@ -171,6 +175,7 @@ impl SettingsView {
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
     let page = view.settings.page;
+    let quit_state = state.clone();
     view! {
         row(class = "settings-view") {
             column(class = "settings-nav") {
@@ -192,9 +197,61 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
                         text(class = "s-sub") {{place.meaning()}}
                     }
                 }
+                column(class = "settings-quit") {
+                    {quit_button(&quit_state)}
+                    text(class = "s-sub") {"Also stops the daemon on this PC and its recordings."}
+                }
             }
             for item in move || [page.get()], key = |item: &Page| item.label() {
                 SettingsSection(page = item, state = state.clone(), view = view.clone())
+            }
+        }
+    }
+}
+
+/// Quits, and asks first when that would end a recording.
+fn quit_button(state: &UiState) -> impl IntoView {
+    let settings = state.settings;
+    let pipelines = state.pipelines;
+    let windows = StoredValue::new_local(use_windows());
+    let asking = RwSignal::new_local(false);
+    // Counted once per question, so that it does not change while it is read.
+    let recordings = RwSignal::new_local(0_usize);
+    let ask = move |_: &mut EventCx<'_, events::Click>| {
+        // Quitting leaves a daemon on another machine running, and with it the
+        // recordings this window lists.
+        let count = if settings.with_untracked(|settings| settings.active().is_local()) {
+            recording_count(&pipelines.get_untracked())
+        } else {
+            0
+        };
+        if count == 0 {
+            windows.with_value(quit);
+        } else {
+            recordings.set(count);
+            asking.set(true);
+        }
+    };
+    view! {
+        control(class = "btn", tabindex = Focus::Sequential, on:click = ask) {"Quit Siphon"}
+        AlertDialog(open = asking) {
+            AlertDialogContent {
+                AlertDialogHeader {
+                    AlertDialogTitle {"Quit while recording?"}
+                    AlertDialogDescription {
+                        {move || match recordings.get() {
+                            1 => "A recording is running. Quitting stops it.".to_owned(),
+                            count => format!("{count} recordings are running. Quitting stops them."),
+                        }}
+                    }
+                }
+                AlertDialogFooter {
+                    AlertDialogCancel {"Keep recording"}
+                    AlertDialogAction(
+                        variant = ButtonVariant::Destructive,
+                        on:click = move |_| windows.with_value(quit)
+                    ) {"Stop and quit"}
+                }
             }
         }
     }

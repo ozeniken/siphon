@@ -1833,6 +1833,13 @@ thread_local! {
     static IN_TRAY: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Ends the app. Quit means quit: the daemon goes down with the UI instead of
+/// outliving it headless.
+fn quit(windows: &Windows) {
+    crate::service::stop();
+    windows.quit();
+}
+
 /// Puts the window away; the tray icon is what brings it back.
 #[cfg(windows)]
 fn hide_to_tray(window: &WindowHandle) {
@@ -1870,22 +1877,16 @@ fn App(
     #[cfg(windows)]
     {
         let windows = use_windows();
-        // Quit means quit: the daemon goes down with the UI instead of
-        // outliving it headless.
-        let quit = move || {
-            crate::service::stop();
-            windows.quit();
-        };
         crate::tray::set_action_handler({
             let window = window.clone();
-            let quit = quit.clone();
+            let windows = windows.clone();
             move |action| match action {
                 TrayAction::Show => {
                     IN_TRAY.set(false);
                     window.set_visible(true);
                     window.focus();
                 }
-                TrayAction::Quit => quit(),
+                TrayAction::Quit => quit(&windows),
                 TrayAction::Restart => {
                     if let Err(error) = std::thread::Builder::new()
                         .name("service restart".to_owned())
@@ -1906,7 +1907,7 @@ fn App(
                 // Nobody can click the close button of a window that is put
                 // away, so this one is another program asking Siphon to exit.
                 if IN_TRAY.get() {
-                    quit();
+                    quit(&windows);
                 } else {
                     hide_to_tray(&window);
                 }
@@ -2325,13 +2326,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let maximized = window.maximized();
 
     let pipeline_count = Signal::derive_local(move || pipelines.get().len());
-    let rec_count = Signal::derive_local(move || {
-        pipelines
-            .get()
-            .iter()
-            .filter(|pipeline| pipeline.with(is_recorded))
-            .count()
-    });
+    let rec_count = Signal::derive_local(move || recording_count(&pipelines.get()));
     let status_label = Signal::derive_local(move || match conn.get() {
         ConnHealth::Connecting => "Daemon connecting",
         ConnHealth::Connected | ConnHealth::NoChannels => "Daemon connected",
@@ -5877,6 +5872,14 @@ fn format_balance(amount: u64) -> String {
 
 const fn is_recorded(pipeline: &PipelineView) -> bool {
     pipeline.recording || pipeline.disk.is_some()
+}
+
+/// How many recordings are running.
+fn recording_count(pipelines: &[RwSignal<PipelineView, LocalStorage>]) -> usize {
+    pipelines
+        .iter()
+        .filter(|pipeline| pipeline.with(is_recorded))
+        .count()
 }
 
 /// The followed channel somebody typed the login or name of.
