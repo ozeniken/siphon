@@ -154,7 +154,7 @@ function handleLine(client: Client, line: string): void {
     sendLine(client, `:${client.nick}!${client.nick}@${client.nick}.tmi.twitch.tv JOIN #${channel}`);
     sendLine(
       client,
-      `@emote-only=0;followers-only=0;r9k=0;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #${channel}`,
+      `@emote-only=0;followers-only=-1;r9k=0;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #${channel}`,
     );
     sendLine(
       client,

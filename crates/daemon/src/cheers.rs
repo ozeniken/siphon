@@ -279,7 +279,7 @@ impl App {
                 .pictures
                 .iter()
                 .flatten()
-                .any(|picture| self.chat.images_pending.contains(picture));
+                .any(|picture| self.chat.images_pending.contains_key(picture));
             if !waiting || list.landed >= PICTURES_PER_UPDATE {
                 due.push(channel);
             }

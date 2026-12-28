@@ -35,6 +35,7 @@ use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
+use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteSetView;
 use siphon_shared::riffle::IdentityView;
 use siphon_shared::riffle::LaneView;
@@ -58,6 +59,7 @@ use siphon_shared::settings::Connection;
 use siphon_shared::wake::CellWake;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
+use zgui::reactive::prelude::Update as _;
 use zgui::reactive::prelude::*;
 use zgui::runtime::image::ImageBytes;
 
@@ -88,6 +90,11 @@ pub enum UiEvent {
     EmoteImage {
         id: u128,
         path: Option<String>,
+    },
+    /// The emotes that can be typed in a channel's chat.
+    ChatEmotes {
+        channel: u64,
+        groups: Vec<EmoteGroup>,
     },
     /// The preview of a live channel, or `None` when there is none to show.
     Preview {
@@ -270,8 +277,40 @@ const fn chat_request_channel(request: &Request) -> Option<u64> {
         | Request::ChatPin { channel, .. }
         | Request::ChatPinSetDuration { channel, .. }
         | Request::ChatUnpin { channel }
+        | Request::ChatFollowThread { channel, .. }
         | Request::PredictionPlaceBet { channel, .. } => Some(*channel),
         _ => None,
+    }
+}
+
+/// Which chat messages are mentions the worker has not told of yet. It has no
+/// other view of the state.
+#[derive(Default)]
+struct Mentions {
+    /// The channels' names, by id.
+    names: HashMap<u64, crate::notify::Room>,
+    /// When the last one in each channel was sent: a message comes again when
+    /// its pictures arrive.
+    told: HashMap<u64, i64>,
+}
+
+impl Mentions {
+    fn name(&mut self, channel: &ChannelView) {
+        self.names.insert(
+            channel.id,
+            crate::notify::Room {
+                login: channel.login.clone(),
+                display_name: channel.display_name.clone(),
+            },
+        );
+    }
+
+    fn new_mention(&mut self, message: &ChatMessageView) -> Option<crate::notify::Room> {
+        if !message.mention || self.told.get(&message.channel) >= Some(&message.sent_at_ms) {
+            return None;
+        }
+        self.told.insert(message.channel, message.sent_at_ms);
+        self.names.get(&message.channel).cloned()
     }
 }
 
@@ -529,6 +568,7 @@ impl Worker {
             }
             // The window sends these on its own, and again once it is connected.
             Request::ChatSetRooms { .. }
+            | Request::GetChatEmotes { .. }
             | Request::StreamOpen { .. }
             | Request::StreamUpdate { .. }
             | Request::StreamClose { .. } => {}
@@ -639,6 +679,8 @@ impl Worker {
         // then asks for a snapshot, which supersedes everything that was lost.
         let lost = Rc::new(Cell::new(false));
 
+        let mut mentions = Mentions::default();
+
         // The forwarder owns the async receive; the worker drains its queue. A
         // select between the two receivers would drop a completed receive.
         let feed_queue = Rc::clone(&queue);
@@ -689,6 +731,30 @@ impl Worker {
                         compio::runtime::spawn(async move {
                             let path = crate::avatar::fetch(&client, PictureKind::Emote, id).await;
                             send_event(&events, UiEvent::EmoteImage { id, path }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(Request::GetChatEmotes { channel }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let request = Request::GetChatEmotes { channel };
+                            let Ok(Response::ChatEmotes(groups)) = client.request(request).await
+                            else {
+                                return;
+                            };
+                            let images: Vec<u128> = groups
+                                .iter()
+                                .flat_map(|group| &group.emotes)
+                                .filter_map(|emote| emote.image)
+                                .collect();
+                            send_event(&events, UiEvent::ChatEmotes { channel, groups }).await;
+                            // Into this client's cache before anybody opens the
+                            // picker. One after another: a chat picture that is
+                            // needed now goes in between.
+                            for image in images {
+                                crate::avatar::fetch(&client, PictureKind::Emote, image).await;
+                            }
                         })
                         .detach();
                     }
@@ -787,7 +853,23 @@ impl Worker {
                             let _ =
                                 tx.try_send(crate::notify::NotifyEvent::Impossible(entry.clone()));
                         }
+                        Update::ChatRow(row) => {
+                            if let ChatRow::Message(message) = &**row
+                                && let Some(room) = mentions.new_mention(message)
+                            {
+                                let _ = tx.try_send(crate::notify::NotifyEvent::Mention {
+                                    message: Box::new(message.clone()),
+                                    room,
+                                });
+                            }
+                        }
+                        Update::ChannelUpsert(channel) => mentions.name(channel),
                         _ => {}
+                    }
+                }
+                if let ClientEvent::Snapshot(snapshot) = &event {
+                    for channel in &snapshot.channels {
+                        mentions.name(channel);
                     }
                 }
                 // On QUIC a lane configuration goes to the media task as well as
@@ -1010,6 +1092,8 @@ pub struct UiState {
     pub previews: Previews,
     /// The latest refused-send notice per channel, for the composer line.
     pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
+    /// The emotes that can be typed in each chat that was opened.
+    pub chat_emotes: RwSignal<HashMap<u64, Rc<Vec<EmoteGroup>>>, LocalStorage>,
     /// The account's Bits, once read.
     pub bits: RwSignal<Option<u64>, LocalStorage>,
     /// What each channel offers for its points, or why it could not be read.
@@ -1401,6 +1485,7 @@ impl UiState {
             emotes: Pictures::new(PictureKind::Emote, IntentSender::fetch_emote),
             previews: Previews::new(),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
+            chat_emotes: RwSignal::new_local(HashMap::new()),
             bits: RwSignal::new_local(state.bits),
             rewards: RwSignal::new_local(Rc::new(HashMap::new())),
             redemptions: RwSignal::new_local(Rc::new(HashMap::new())),
@@ -1418,6 +1503,8 @@ impl UiState {
 
     /// Drops what belonged to the connection before this one.
     fn forget_connection(&self) {
+        // Another daemon may know other emotes.
+        self.chat_emotes.update(HashMap::clear);
         // The new receiver starts its counters from zero.
         self.media.set(None);
         // Lane numbers start again too, so nothing may reach a player that was
@@ -1649,8 +1736,30 @@ impl UiState {
         }
     }
 
-    fn ensure_emote(&self, id: u128) {
+    pub fn ensure_emote(&self, id: u128) {
         self.emotes.ensure(id, &self.intents);
+    }
+
+    /// Asks for the third-party emotes of a channel's chat, unless they are
+    /// here.
+    pub fn want_chat_emotes(&self, channel: u64) {
+        if self
+            .chat_emotes
+            .with_untracked(|lists| !lists.contains_key(&channel))
+        {
+            self.intents.send(Request::GetChatEmotes { channel });
+        }
+    }
+
+    /// Asks for the account's Twitch emotes. A list that could not be read is
+    /// only asked for `again` when something changed.
+    pub fn want_own_emotes(&self, channel: u64, again: bool) {
+        let missing = self
+            .own_emotes
+            .with_untracked(|lists| !lists.contains_key(&channel));
+        if missing || again {
+            self.intents.send(Request::GetOwnEmotes { channel });
+        }
     }
 
     /// Clears one channel's composer notice (after a send, or a tab switch).
@@ -1684,6 +1793,7 @@ impl UiState {
             own_vip: false,
             own_ban: None,
             shared_with: Vec::new(),
+            followed: Vec::new(),
             points_icon: None,
             pinned: None,
             prediction: None,
@@ -1707,12 +1817,48 @@ impl UiState {
         }
     }
 
+    /// Puts a new mention in the notification list. The toast for it comes from
+    /// [`crate::notify`]'s own thread.
+    fn note_mention(&self, message: &ChatMessageView) {
+        let known = |room: &ChatRoomView| {
+            room.channel == message.channel
+                && room
+                    .recent
+                    .iter()
+                    .any(|old| old.message().is_some_and(|old| old.id == message.id))
+        };
+        if !message.mention
+            || self
+                .chat_rooms
+                .with_untracked(|rooms| rooms.iter().any(|room| room.with_untracked(known)))
+        {
+            return;
+        }
+        let name = self.channels.with_untracked(|rows| {
+            rows.iter().find_map(|row| {
+                row.with_untracked(|channel| {
+                    (channel.id == message.channel).then(|| channel.display_name.clone())
+                })
+            })
+        });
+        let noted = self.settings.with_untracked(|settings| {
+            let name = name.as_deref().unwrap_or_default();
+            crate::notify::decide_mention(settings, message, name, crate::format::now_ms())
+        });
+        if let Some((summary, body)) = noted {
+            self.push_notice(message.sent_at_ms, summary, body);
+        }
+    }
+
     /// Applies one row to its room's ring: dedupe by id, cap the ring, and let
     /// a deletion tombstone replace the row in place.
     fn apply_chat_row(&self, row: ChatRow) {
         const RING_CAP: usize = 200;
 
         self.ensure_pictures(&row);
+        if let ChatRow::Message(message) = &row {
+            self.note_mention(message);
+        }
         let id = row.id();
         self.upsert_chat_room(row.channel(), |room| {
             if let Some(existing) = room.recent.iter_mut().find(|known| known.id() == id) {
@@ -1970,6 +2116,7 @@ impl UiState {
                 own_vip,
                 own_ban,
                 shared_with,
+                followed,
                 points_icon,
             } => {
                 if let Some(icon) = points_icon {
@@ -1982,6 +2129,7 @@ impl UiState {
                     room.own_vip = own_vip;
                     room.own_ban = own_ban;
                     room.shared_with = shared_with;
+                    room.followed = followed;
                     room.points_icon = points_icon;
                 });
             }
@@ -1989,6 +2137,15 @@ impl UiState {
                 let mut notices = (*self.chat_notices.get_untracked()).clone();
                 notices.insert(channel, message);
                 self.chat_notices.set(Rc::new(notices));
+            }
+            // Only lists somebody looked at are kept fresh.
+            Update::ChatEmotesChanged { channel } => {
+                if self
+                    .chat_emotes
+                    .with_untracked(|lists| lists.contains_key(&channel))
+                {
+                    self.intents.send(Request::GetChatEmotes { channel });
+                }
             }
             Update::Bits(bits) => self.bits.set(bits),
             Update::Rewards { channel, rewards } => {
@@ -2074,6 +2231,9 @@ impl UiState {
             UiEvent::Update(update) => self.apply(*update),
             UiEvent::Avatar { id, path } => self.avatars.answer(id, path),
             UiEvent::EmoteImage { id, path } => self.emotes.answer(id, path),
+            UiEvent::ChatEmotes { channel, groups } => self.chat_emotes.update(|lists| {
+                lists.insert(channel, Rc::new(groups));
+            }),
             UiEvent::Preview { channel, picture } => self.previews.answer(channel, picture),
             UiEvent::Started { key, started } => {
                 self.started.borrow_mut().insert(key, started);
@@ -2460,6 +2620,7 @@ mod tests {
             first_msg: false,
             deleted: false,
             source: None,
+            mention: false,
         }
     }
 
@@ -2536,6 +2697,7 @@ mod tests {
                     own_vip: false,
                     own_ban: None,
                     shared_with: Vec::new(),
+                    followed: Vec::new(),
                     points_icon: None,
                     pinned: None,
                     prediction: None,

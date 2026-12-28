@@ -48,6 +48,49 @@ pub struct OwnEmotes {
     /// it.
     wanted: HashMap<ImageKey, String>,
     landed: Vec<(String, u128)>,
+    /// What each emote's name stands for, by the channel it was asked for:
+    /// Twitch does not send our own messages back with their emotes marked.
+    names: HashMap<u64, HashMap<Box<str>, TwitchEmoteId>>,
+}
+
+impl OwnEmotes {
+    /// Where the account's emotes are in a text it sends to `channel`.
+    pub fn ranges(&self, channel: u64, text: &str) -> Vec<(usize, usize, TwitchEmoteId)> {
+        let Some(names) = self.names.get(&channel) else {
+            return Vec::new();
+        };
+        text.split_whitespace()
+            .filter_map(|word| {
+                let start = word.as_ptr().addr() - text.as_ptr().addr();
+                Some((start, start + word.len(), names.get(word)?.clone()))
+            })
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.names.clear();
+    }
+}
+
+/// How to type one of Twitch's faces, which it names by a pattern.
+fn typed(name: &str) -> &str {
+    match name {
+        r"[oO](_|\.)[oO]" => "O_o",
+        r"\&gt\;\(" => ">(",
+        r"\&lt\;3" => "<3",
+        r"\:-?(o|O)" => ":O",
+        r"\:-?(p|P)" => ":P",
+        r"\:-?[\\/]" => ":/",
+        r"\:-?[z|Z|\|]" => ":Z",
+        r"\:-?\(" => ":(",
+        r"\:-?\)" => ":)",
+        r"\:-?D" => ":D",
+        r"\;-?(p|P)" => ";P",
+        r"\;-?\)" => ";)",
+        r"R-?\)" => "R)",
+        r"B-?\)" => "B)",
+        name => name,
+    }
 }
 
 async fn read(client: &Client, auth: &Auth, channel: u64) -> Result<Vec<EmoteSetView>, String> {
@@ -84,7 +127,7 @@ fn parse_page(data: &Value, sets: &mut Vec<EmoteSetView>) -> Result<Option<Strin
             .filter_map(|emote| {
                 Some(OwnEmoteView {
                     id: str_field(emote, &["id"])?.to_owned(),
-                    name: str_field(emote, &["token"])?.to_owned(),
+                    name: typed(str_field(emote, &["token"])?).to_owned(),
                 })
             })
             .collect();
@@ -153,6 +196,13 @@ impl App {
             return;
         }
         self.own_emotes.reading.remove(&channel);
+        if let Ok(sets) = &result {
+            let emotes = || sets.iter().flat_map(|set| &set.emotes);
+            let id = |emote: &OwnEmoteView| TwitchEmoteId::from(emote.id.as_str());
+            let names = emotes().map(|emote| (emote.name.as_str().into(), id(emote)));
+            self.own_emotes.names.insert(channel, names.collect());
+            self.preload(emotes().map(|emote| ImageKey::TwitchEmote(id(emote))));
+        }
         self.bus.publish(Update::OwnEmotes {
             channel,
             sets: result.map_err(|error| {
@@ -227,6 +277,22 @@ mod tests {
         assert_eq!(sets[1].owner.as_ref().map(|owner| owner.channel), Some(7));
         assert_eq!(parse_page(&page(false), &mut Vec::new()), Ok(None));
         assert!(parse_page(&json!({ "channel": null }), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn own_emotes_are_found_in_a_text() {
+        let mut own = OwnEmotes::default();
+        own.names.insert(
+            1,
+            HashMap::from([("Kappa".into(), TwitchEmoteId::Number(25))]),
+        );
+        let kappa = TwitchEmoteId::Number(25);
+        assert_eq!(
+            own.ranges(1, "é Kappa Kappas  Kappa"),
+            [(3, 8, kappa.clone()), (17, 22, kappa)]
+        );
+        assert_eq!(own.ranges(2, "Kappa"), []);
+        assert_eq!(typed(r"\:-?\)"), ":)");
     }
 
     #[test]

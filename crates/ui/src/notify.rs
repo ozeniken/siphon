@@ -22,6 +22,7 @@
 #[cfg(windows)]
 use std::collections::HashMap;
 
+use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::StreamEvent;
@@ -121,6 +122,55 @@ pub fn decide(
 pub enum NotifyEvent {
     Stream(StreamEvent),
     Impossible(LogEntry),
+    Mention {
+        message: Box<ChatMessageView>,
+        room: Room,
+    },
+}
+
+/// The channel whose chat a mention is in.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct Room {
+    pub login: String,
+    pub display_name: String,
+}
+
+/// How old a mention may be to notify. A room's history comes in when it is
+/// opened, with mentions somebody has seen elsewhere.
+const MENTION_AGE_MS: i64 = 60_000;
+
+/// The notification a chat message becomes, or `None` when it is not a new
+/// mention.
+pub fn decide_mention(
+    settings: &ClientSettings,
+    message: &ChatMessageView,
+    channel: &str,
+    now_ms: i64,
+) -> Option<(String, String)> {
+    let wanted = message.mention && !message.deleted && settings.notifications.mentions;
+    (wanted && now_ms - message.sent_at_ms < MENTION_AGE_MS).then(|| {
+        (
+            format!("[{channel}] {}", message.sender.display_name),
+            message.text.clone(),
+        )
+    })
+}
+
+/// Whether the person is in this program right now: the window shows a mention
+/// itself.
+#[cfg(windows)]
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut process = 0;
+    // SAFETY: both only read; a window that closed in between, or none at all,
+    // leaves the process id at zero.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &raw mut process);
+    }
+    process == std::process::id()
 }
 
 /// Whether a daemon log entry is an `impossible:` — an error-level line
@@ -169,6 +219,23 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                             image.as_deref(),
                             Some(&event.view.login),
                         );
+                    }
+                    NotifyEvent::Mention { message, room } => {
+                        let settings = siphon_shared::settings::load(crate::service::APP_ID);
+                        let now = crate::format::now_ms();
+                        if !in_front()
+                            && let Some((summary, body)) =
+                                decide_mention(&settings, &message, &room.display_name, now)
+                        {
+                            show(
+                                &summary,
+                                &body,
+                                settings.notifications.sound
+                                    && settings.channel(message.channel).sound,
+                                None,
+                                Some(&room.login),
+                            );
+                        }
                     }
                     NotifyEvent::Impossible(entry) => {
                         let settings = siphon_shared::settings::load(crate::service::APP_ID);

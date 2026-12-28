@@ -1625,6 +1625,12 @@ impl App {
                 duration_secs,
             } => self.handle_chat_pin_set_duration(channel, duration_secs),
             Request::ChatUnpin { channel } => self.handle_chat_unpin(channel),
+            Request::GetChatEmotes { channel } => self.get_chat_emotes(channel),
+            Request::ChatFollowThread {
+                channel,
+                root,
+                follow,
+            } => self.handle_chat_follow_thread(channel, root, follow),
             Request::PredictionPlaceBet {
                 channel,
                 prediction_id,

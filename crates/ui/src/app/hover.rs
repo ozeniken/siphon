@@ -9,6 +9,8 @@ use zgui::reactive::Signal;
 use zgui::reactive::on_cleanup_local;
 use zgui::reactive::use_local_context;
 
+use crate::avatar::PictureKind;
+use crate::avatar::cached;
 use crate::riffle::UiState;
 
 /// The picture's height on the card, in CSS pixels. Emotes arrive at up to 64.
@@ -61,6 +63,17 @@ impl Hover {
         impl Fn(&mut EventCx<'_, events::PointerEnter>) + 'static,
         impl Fn(&mut EventCx<'_, events::PointerLeave>) + 'static,
     ) {
+        Self::over_with(move || named.clone())
+    }
+
+    /// [`Self::over`] for a picture whose id may only be known later: `named`
+    /// is asked each time the pointer comes onto it.
+    pub(super) fn over_with(
+        named: impl Fn() -> Named + 'static,
+    ) -> (
+        impl Fn(&mut EventCx<'_, events::PointerEnter>) + 'static,
+        impl Fn(&mut EventCx<'_, events::PointerLeave>) + 'static,
+    ) {
         let hover = use_local_context::<Self>();
         let by = hover.map_or(0, |hover| {
             hover
@@ -87,7 +100,7 @@ impl Hover {
             move |ev: &mut EventCx<'_, events::PointerEnter>| {
                 if let Some(hover) = hover {
                     hover.shown.set(Some(Shown {
-                        named: named.clone(),
+                        named: named(),
                         by,
                         at: (ev.position.x.0, ev.position.y.0),
                     }));
@@ -115,9 +128,14 @@ pub(super) fn HoverCard(state: UiState, hover: Hover, dock: NodeRef) -> impl Int
     let images = state.emotes.paths;
     let shown = hover.shown;
     let named = Signal::derive_local(move || shown.get().map(|shown| shown.named));
+    // The picker draws a picture this client already had without putting it in
+    // the shared table, so the card looks for the file too.
+    let on_disk = Signal::derive_local(move || cached(PictureKind::Emote, named.get()?.image?));
     let source = Signal::derive_local(move || {
         let id = named.get()?.image?;
-        images.with(|paths| paths.get(&id).cloned())
+        images
+            .with(|paths| paths.get(&id).cloned())
+            .or_else(|| on_disk.get())
     });
     let size = Signal::derive_local(move || named.get().map(|named| drawn(named.size)));
     let place = Signal::derive_local(move || {

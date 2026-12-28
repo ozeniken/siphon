@@ -2438,6 +2438,12 @@ pub const SHEET: &str = css!(
     padding: 7px 5px;
     font-size: 13.5px;
 }
+/* The box around it shows the focus. */
+.app .message-input.message-input:focus-visible {
+    border: 0;
+    box-shadow: none;
+    outline: none;
+}
 .app .box-btn {
     flex: none;
     width: 30px;
@@ -2809,6 +2815,137 @@ pub const SHEET: &str = css!(
     width: 112px;
     height: 112px;
     object-fit: contain;
+}
+.chat-composer {
+    position: relative;
+}
+.emote-btn {
+    flex: none;
+    width: 30px;
+    height: 30px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 5px;
+    background-color: transparent;
+    color: var(--ink-2);
+}
+.emote-btn:hover,
+.emote-btn.open {
+    background-color: var(--raised);
+    color: var(--ink);
+}
+.emote-btn .icon {
+    width: 18px;
+    height: 18px;
+}
+.room-modes {
+    font-size: 12px;
+    color: var(--ink-3);
+}
+.suggestions {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 100%;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background-color: var(--panel);
+    box-shadow: 0 6px 20px oklch(0 0 0 / 0.5);
+}
+.suggestion {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 32px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    background-color: transparent;
+    color: var(--ink);
+    font-size: 13px;
+}
+.suggestion:hover,
+.suggestion.on {
+    background-color: var(--raised);
+}
+.suggestion-picture {
+    width: 26px;
+    height: 26px;
+    object-fit: contain;
+}
+.picker {
+    flex: none;
+    height: 320px;
+    max-height: 60%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 8px 10px 0;
+    border-top: 1px solid var(--line);
+    background-color: var(--panel);
+}
+.app .picker-search {
+    flex: none;
+    width: 100%;
+    height: 34px;
+    font-size: 13px;
+}
+.picker-list {
+    flex: 1;
+    min-height: 0;
+}
+.picker-empty {
+    padding: 6px 2px;
+    font-size: 13px;
+    color: var(--ink-3);
+}
+.picker-row {
+    display: flex;
+    height: 42px;
+}
+.picker-row.picker-title {
+    height: 30px;
+    align-items: center;
+    font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: var(--ink-2);
+}
+.picker-emote {
+    width: 42px;
+    height: 42px;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    border-radius: 6px;
+    background-color: transparent;
+    overflow: hidden;
+}
+.picker-emote:hover {
+    background-color: var(--raised);
+}
+.picker-emote image {
+    width: 34px;
+    height: 34px;
+    object-fit: contain;
+}
+.thread-follow {
+    gap: 5px;
+}
+.thread-follow.on {
+    color: oklch(0.78 0.13 300);
+}
+.thread-follow .icon {
+    width: 14px;
+    height: 14px;
 }
 .composer-row {
     display: flex;

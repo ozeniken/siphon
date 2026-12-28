@@ -6,7 +6,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU16;
-use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -63,9 +62,11 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
+use siphon_shared::settings::ChatClientPrefs;
 use siphon_shared::settings::ClientSettings;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
+use zgui::reactive::Memo;
 use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
@@ -99,9 +100,11 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod chat_rows;
 mod cheer;
 mod composer;
 mod drops;
+mod emotes;
 mod hover;
 mod identity;
 mod player_menu;
@@ -115,6 +118,8 @@ mod tabs;
 mod tray;
 mod watch;
 
+use self::chat_rows::Shown;
+use self::chat_rows::shown;
 use self::composer::ChatComposerProps;
 use self::composer::SentHistory;
 use self::drops::DropsPanelProps;
@@ -1211,7 +1216,8 @@ enum Highlight {
 )]
 enum ChatItem {
     Message(ChatRowItem),
-    Moderation(ModerationView),
+    /// With how many timeouts it stands for.
+    Moderation(ModerationView, u32),
     Redemption(RedemptionView),
 }
 
@@ -1219,7 +1225,7 @@ enum ChatItem {
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ChatItemKey {
     Message(MessageKey),
-    /// With the look of the chatter in it, if any.
+    /// With the look of the chatter in it, or how many it stands for.
     Event(ChatRowId, u64),
 }
 
@@ -1265,6 +1271,8 @@ struct Wall {
     sent_chat: Rc<RefCell<Option<SentChat>>>,
     /// The messages Up and Down bring back.
     sent_history: Rc<RefCell<SentHistory>>,
+    /// Whether the emote picker is open.
+    emote_picker: RwSignal<bool, LocalStorage>,
     /// The room the dock last showed: what the three fields around this one
     /// name belongs to it.
     dock_room: Rc<Cell<Option<u64>>>,
@@ -1336,6 +1344,7 @@ impl Wall {
             rewards: RewardsUi::new(),
             sent_chat: Rc::new(RefCell::new(None)),
             sent_history: Rc::new(RefCell::new(SentHistory::default())),
+            emote_picker: RwSignal::new_local(false),
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
@@ -3694,32 +3703,15 @@ fn truncate(text: &str, n: usize) -> String {
     }
 }
 
-fn highlight(
-    msg: &ChatMessageView,
-    account_login: Option<&str>,
-    account_id: Option<u64>,
-) -> Option<Highlight> {
-    let is_account =
-        |id: Option<NonZeroU64>| account_id.is_some() && id.map(Into::into) == account_id;
-    let named = || {
-        account_login
-            .filter(|login| !login.is_empty())
-            .is_some_and(|login| {
-                msg.text
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .any(|word| word.eq_ignore_ascii_case(login))
-            })
-    };
-    let answered = || {
-        let reply = msg.reply.as_ref();
-        reply.is_some_and(|reply| is_account(reply.sender))
-    };
-    if !is_account(msg.sender.id) && (answered() || named()) {
+fn highlight(msg: &ChatMessageView) -> Option<Highlight> {
+    if msg.mention {
         return Some(Highlight::Mention);
     }
     match msg.kind {
         ChatKind::Announcement { .. } => Some(Highlight::Announcement),
-        ChatKind::Gift { .. } | ChatKind::Notice(_) => Some(Highlight::Event),
+        ChatKind::Gift { .. } => Some(Highlight::Event),
+        ChatKind::Notice(_) if msg.sender.id.is_some() => Some(Highlight::Event),
+        ChatKind::Notice(_) | ChatKind::EmoteChange { .. } => None,
         ChatKind::Redeemed { .. } => Some(Highlight::Points),
         ChatKind::Normal | ChatKind::Action | ChatKind::GiantEmote | ChatKind::Effect { .. } => {
             msg.first_msg.then_some(Highlight::First)
@@ -3731,7 +3723,7 @@ fn highlight(
 /// computed once per rebuild of the list.
 fn chat_row_items(
     room: &ChatRoomView,
-    account_login: Option<&str>,
+    prefs: ChatClientPrefs,
     account_id: Option<u64>,
 ) -> Vec<ChatItem> {
     let can_pin_room = room.own_mod || account_id == Some(room.channel);
@@ -3742,19 +3734,19 @@ fn chat_row_items(
         .filter_map(|row| row.message()?.reply.as_ref())
         .flat_map(|reply| std::iter::once(&reply.parent_id).chain(&reply.thread_root_id))
         .collect();
-    room.recent
-        .iter()
-        .map(|row| {
-            let msg = match row {
+    shown(&room.recent, prefs, account_id)
+        .into_iter()
+        .map(|Shown { at, times }| {
+            let msg = match &room.recent[at] {
                 ChatRow::Message(msg) => msg,
-                ChatRow::Moderation(row) => return ChatItem::Moderation(row.clone()),
+                ChatRow::Moderation(row) => return ChatItem::Moderation(row.clone(), times),
                 ChatRow::Redemption(row) => return ChatItem::Redemption(row.clone()),
             };
             let local = msg.id.is_local();
             let can_pin = can_pin_room && !local && !msg.deleted;
             let is_pinned = pinned_id.as_ref() == Some(&msg.id);
             let has_thread = msg.reply.is_some() || answered.contains(&msg.id);
-            let highlight = highlight(msg, account_login, account_id);
+            let highlight = highlight(msg);
             ChatItem::Message(ChatRowItem {
                 key: (
                     msg.id.clone(),
@@ -3778,7 +3770,7 @@ impl ChatItem {
     fn key(&self) -> ChatItemKey {
         match self {
             Self::Message(item) => ChatItemKey::Message(item.key.clone()),
-            Self::Moderation(row) => ChatItemKey::Event(row.id(), 0),
+            Self::Moderation(row, times) => ChatItemKey::Event(row.id(), (*times).into()),
             Self::Redemption(row) => ChatItemKey::Event(
                 ChatRowId::Redemption(row.id),
                 chatter_fingerprint(&row.user),
@@ -3881,9 +3873,9 @@ fn ChatDockBody(
         let auth = state.auth;
         move || auth.with(|auth| auth.account.as_ref().map(|account| account.user_id))
     });
-    let account_login = Signal::derive_local({
-        let auth = state.auth;
-        move || auth.with(|auth| auth.account.as_ref().map(|account| account.login.clone()))
+    let prefs = Memo::new({
+        let settings = state.settings;
+        move |_| settings.with(|settings| settings.chat)
     });
     let show_ts = Signal::derive_local({
         let settings = state.settings;
@@ -3908,6 +3900,7 @@ fn ChatDockBody(
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
                 wall.rewards.close();
+                wall.emote_picker.set(false);
                 wall.tray.leave();
             }
         }
@@ -3940,7 +3933,7 @@ fn ChatDockBody(
                     view = thread_view.clone(),
                     room = room,
                     account_id = account_id,
-                    account_login = account_login,
+                    prefs = prefs,
                     show_ts = show_ts
                 )
             }
@@ -3950,9 +3943,6 @@ fn ChatDockBody(
                     { follow_newest(room, chat_scrolled, chat_jump) }
                     if move || status.get().is_none() {
                         text(class = "chat-empty") {"Joining chat…"}
-                    }
-                    if move || status.get() == Some(ChatRoomStatus::SignedOut) {
-                        text(class = "chat-empty") {"Sign in to read and send chat."}
                     }
                     if move || matches!(status.get(), Some(ChatRoomStatus::Failed(_))) {
                         text(class = "chat-empty") {{move || match status.get() {
@@ -3966,9 +3956,8 @@ fn ChatDockBody(
                         text(class = "chat-empty") {"No messages yet. Say hello."}
                     }
                     for item in move || {
-                        let login = account_login.get();
                         let id = account_id.get();
-                        room.with(|room| chat_row_items(room, login.as_deref(), id)).unwrap_or_default()
+                        room.with(|room| chat_row_items(room, prefs.get(), id)).unwrap_or_default()
                     }, key = ChatItem::key {
                         ChatItemView(
                             state = list_state.clone(),
@@ -4033,6 +4022,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
     });
     let intents = Rc::clone(&view.intents);
     let rewards = view.wall.rewards;
+    let emote_picker = view.wall.emote_picker;
     let bits = state.bits;
     let drops = state.drops;
     let ready = Signal::derive_local(move || {
@@ -4064,6 +4054,7 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
                     on:click = move |_| if rewards.open.get_untracked() {
                         rewards.close();
                     } else {
+                        emote_picker.set(false);
                         rewards.open.set(true);
                     }
                 ) {
@@ -4704,24 +4695,31 @@ fn ChatThreadPanel(
     view: ViewState,
     room: ActiveRoom,
     account_id: Signal<Option<u64>, LocalStorage>,
-    account_login: Signal<Option<String>, LocalStorage>,
+    prefs: Memo<ChatClientPrefs>,
     show_ts: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let open_thread = view.wall.open_thread;
+    let intents = Rc::clone(&view.intents);
+    let followed = Signal::derive_local(move || {
+        open_thread.with(|root| {
+            root.as_ref()
+                .and_then(|root| room.with(|room| room.followed.contains(root)))
+                .unwrap_or_default()
+        })
+    });
     let images = state.emotes.paths;
     let items = Signal::derive_local({
         move || {
             let Some(thread_root_id) = open_thread.get() else {
                 return Vec::<ChatRowItem>::new();
             };
-            let login = account_login.get();
             let id = account_id.get();
-            room.with(|room| chat_row_items(room, login.as_deref(), id))
+            room.with(|room| chat_row_items(room, prefs.get(), id))
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|item| match item {
                     ChatItem::Message(item) => Some(item),
-                    ChatItem::Moderation(_) | ChatItem::Redemption(_) => None,
+                    ChatItem::Moderation(..) | ChatItem::Redemption(_) => None,
                 })
                 .filter(|item| {
                     item.msg.id == thread_root_id
@@ -4742,6 +4740,26 @@ fn ChatThreadPanel(
             row(class = "thread-head") {
                 text(class = "card-title") {"Thread"}
                 spacer()
+                control(
+                    class = "card-btn thread-follow",
+                    class:on = move || followed.get(),
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Notify me of new replies",
+                    on:click = move |_| {
+                        if let (Some(channel), Some(root)) =
+                            (room.active.get_untracked(), open_thread.get_untracked())
+                        {
+                            intents.send(Request::ChatFollowThread {
+                                channel,
+                                root,
+                                follow: !followed.get_untracked(),
+                            });
+                        }
+                    }
+                ) {
+                    vector(class = "icon", prop:svg = ICON_FOLLOW)
+                    text {{move || if followed.get() { "Following" } else { "Follow" }}}
+                }
                 control(
                     class = "card-btn",
                     tabindex = Focus::Sequential,
@@ -4876,8 +4894,11 @@ fn ChatItemView(
             ChatItem::Message(item) => AnyView::new(view! {
                 ChatMessageRow(state = state, view = view, item = item, images = images, show_ts = show_ts, points_icon = points_icon)
             }),
-            ChatItem::Moderation(row) => {
-                let text = moderation_text(&row.action);
+            ChatItem::Moderation(row, times) => {
+                let mut text = moderation_text(&row.action);
+                if times > 1 {
+                    text = format!("{text} ({times} times)");
+                }
                 let copied = text.clone();
                 AnyView::new(view! {
                     column(class = "chat-msg") {
@@ -4971,7 +4992,8 @@ fn ChatMessageRow(
     let has_message = headline.is_none() || !msg.text.is_empty();
     // A message that can only be read: there is no longer one to answer or pin,
     // or Twitch has not named it yet.
-    let fixed = deleted || is_local || !has_message;
+    let nameless = msg.sender.id.is_none();
+    let fixed = deleted || is_local || !has_message || nameless;
     let has_text = has_message || headline.is_some();
     let copied = if has_message {
         msg.text.clone()
@@ -4988,6 +5010,14 @@ fn ChatMessageRow(
         _ => None,
     };
     let is_gift = gift.is_some();
+    let emotes_changed = match &msg.kind {
+        ChatKind::EmoteChange { provider, added } => {
+            let change = if *added { "added:" } else { "removed:" };
+            Some(format!("{} emote {change}", provider.name()))
+        }
+        _ => None,
+    };
+    let changes_emotes = emotes_changed.is_some();
     // A message sent with a reward has that on a line above it.
     let redeemed_with = match &msg.kind {
         ChatKind::Redeemed { title, cost, .. } => Some((
@@ -5104,11 +5134,16 @@ fn ChatMessageRow(
                 for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String, String)| chip.0 {
                     ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), images = images)
                 }
-                ChatSender(state = state, sender = sender, images = images)
+                if move || !nameless {
+                    ChatSender(state = state.clone(), sender = sender.clone(), images = images)
+                }
                 if move || source_cond.is_some() {
                     text(class = "chat-source") {{source_text.clone()}}
                 }
-                text(class = "chat-colon") {":"}
+                text(class = "chat-colon", class:hidden = move || nameless) {":"}
+                if move || changes_emotes {
+                    text(class = "chat-redeemed") {{emotes_changed.clone().unwrap_or_default()}}
+                }
                 ChatSegments(segments = segments_sig, images = images)
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
@@ -6019,6 +6054,8 @@ const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
 const ICON_GIFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_POINTS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7a5 5 0 0 1 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
+const ICON_EMOTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 14a4.500 4.500 0 0 0 8 0M9 9.500v.01M15 9.500v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
+const ICON_FOLLOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_REPLY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 6L4 11l5 5M4 11h10a6 6 0 0 1 6 6v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5v11a3 3 0 0 0 3 3h11M10 6h9M10 12h9" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
@@ -6065,6 +6102,8 @@ mod tests {
         assert!((catch_up.floor(at(3), 4) - raised).abs() < 1e-9);
         assert!(catch_up.floor(at(30), 4) < raised, "and quiet lowers it");
     }
+
+    use std::num::NonZeroU64;
 
     use siphon_shared::riffle::ModeratedUser;
 
@@ -6145,28 +6184,6 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_to_the_account_stands_out_whatever_it_is_called() {
-        let mut msg = message(1);
-        msg.reply = Some(siphon_shared::riffle::ReplyRef {
-            parent_id: MessageId::Twitch(9),
-            thread_root_id: None,
-            sender: NonZeroU64::new(7),
-            sender_display_name: "Old Name".to_owned(),
-            body: String::new(),
-        });
-        let mention =
-            |msg: &ChatMessageView, id| highlight(msg, Some("me"), id) == Some(Highlight::Mention);
-        assert!(mention(&msg, Some(7)));
-        assert!(!mention(&msg, Some(8)));
-        assert!(!mention(&msg, None));
-        assert!(!mention(&msg, Some(1)), "the account answered somebody");
-        msg.sender.id = None;
-        msg.reply = None;
-        msg.text = "hey @Me!".to_owned();
-        assert!(mention(&msg, Some(7)));
-    }
-
-    #[test]
     fn a_timeout_says_how_long() {
         let bob = ModeratedUser {
             id: NonZeroU64::MIN,
@@ -6211,6 +6228,7 @@ mod tests {
             first_msg: false,
             deleted: false,
             source: None,
+            mention: false,
         }
     }
 

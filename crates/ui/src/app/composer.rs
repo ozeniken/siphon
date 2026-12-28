@@ -1,11 +1,17 @@
 //! The box chat messages are typed in, and what it remembers.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::rc::Rc;
 
 use siphon_shared::riffle::ChatRoomStatus;
+use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatRow;
+use siphon_shared::riffle::FollowersOnly;
+use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::RoomModes;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -20,9 +26,17 @@ use zgui_ui::prelude::*;
 use super::ActiveRoom;
 use super::CHAT_ANSWER;
 use super::ChatPointsProps;
+use super::ICON_EMOTE;
 use super::SentChat;
 use super::ViewState;
 use super::cheer::CheerMenuProps;
+use super::emotes;
+use super::emotes::EmotePickerProps;
+use super::emotes::Query;
+use super::emotes::Suggestion;
+use super::emotes::picture;
+use super::emotes::query_at;
+use super::emotes::suggestions;
 use super::identity::IdentityMenuProps;
 use super::tray::TraySignals;
 use super::tray::TrayStripProps;
@@ -91,6 +105,55 @@ impl SentHistory {
     }
 }
 
+/// A length of time as a room mode names it.
+fn short_time(seconds: u32) -> String {
+    let (count, unit) = [(86_400, "d"), (3600, "h"), (60, "m")]
+        .into_iter()
+        .find(|(size, _)| seconds >= *size && seconds.is_multiple_of(*size))
+        .map_or((seconds, "s"), |(size, unit)| (seconds / size, unit));
+    format!("{count}{unit}")
+}
+
+/// The room's modes in words, or nothing in an open chat.
+fn mode_names(modes: RoomModes) -> Vec<String> {
+    let followers = match modes.followers_only {
+        FollowersOnly::Off => None,
+        FollowersOnly::Any => Some("Followers only".to_owned()),
+        FollowersOnly::Minutes(minutes) => Some(format!(
+            "Followers for {}",
+            short_time(minutes.get().saturating_mul(60))
+        )),
+    };
+    [
+        modes
+            .slow_seconds
+            .map(|seconds| format!("Slow mode {}", short_time(seconds))),
+        followers,
+        modes.subs_only.then(|| "Subscribers only".to_owned()),
+        modes.emote_only.then(|| "Emotes only".to_owned()),
+        modes.r9k.then(|| "Unique messages only".to_owned()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// When slow mode lets the account send again. Moderators, VIPs and the
+/// streamer never wait.
+fn slow_until(room: &ChatRoomView, account: u64) -> Option<i64> {
+    let seconds = room.room_state.slow_seconds?;
+    if room.own_mod || room.own_vip || room.channel == account {
+        return None;
+    }
+    let last = room
+        .recent
+        .iter()
+        .rev()
+        .filter_map(ChatRow::message)
+        .find(|msg| msg.sender.id.is_some_and(|id| id.get() == account))?;
+    Some(last.sent_at_ms + i64::from(seconds) * 1000)
+}
+
 /// The message box of the room in the dock, with the lines above it that say
 /// what it is about to do or why it cannot.
 #[component]
@@ -118,6 +181,16 @@ pub(super) fn ChatComposer(
                 OwnBan::Banned => true,
                 OwnBan::Timeout { until_ms } => *until_ms > now.get(),
             })
+    });
+    let signed_out = Signal::derive_local(move || auth.with(|auth| auth.account.is_none()));
+    let wait = Signal::derive_local(move || {
+        let account = auth.with(|auth| auth.account.as_ref().map(|account| account.user_id))?;
+        let until = room.with(|room| slow_until(room, account)).flatten()?;
+        (until > now.get()).then_some(until)
+    });
+    let modes = Signal::derive_local(move || {
+        room.with(|room| mode_names(room.room_state).join(" · "))
+            .unwrap_or_default()
     });
     let disabled = Signal::derive_local(move || {
         status.get() != Some(ChatRoomStatus::Joined) || !chat_edit.get() || own_ban.get().is_some()
@@ -149,7 +222,7 @@ pub(super) fn ChatComposer(
             }
             let draft = wall.chat_draft.get_untracked();
             let text = draft.trim();
-            if text.is_empty() || disabled.get_untracked() {
+            if text.is_empty() || disabled.get_untracked() || wait.get_untracked().is_some() {
                 return;
             }
             let reply = wall.reply_draft.get_untracked();
@@ -185,23 +258,23 @@ pub(super) fn ChatComposer(
     });
     let _paid_effect = StoredValue::new_local(paid_effect);
     // A tray and a reply are two uses of the one box: the later one stands.
-    let one_use = RenderEffect::new(move |before: Option<(bool, bool)>| {
-        let now = (
-            tray.tray.with(Option::is_some),
-            wall_reply.with(Option::is_some),
-        );
-        if now == (true, true) {
-            if before.is_some_and(|before| before.0) {
+    let one_use = RenderEffect::new(move |before: Option<(bool, Option<MessageId>)>| {
+        let tray_open = tray.tray.with(Option::is_some);
+        let parent = wall_reply.with(|reply| reply.as_ref().map(|reply| reply.parent_id.clone()));
+        if tray_open && parent.is_some() {
+            if before.as_ref().is_some_and(|before| before.0) {
                 tray.tray.set(None);
             } else {
                 wall_reply.set(None);
             }
         }
         // What was chosen elsewhere goes on in the box.
-        if now.0 && before.is_some_and(|before| !before.0) {
+        if let Some((was_open, was_parent)) = before
+            && ((tray_open && !was_open) || (parent.is_some() && parent != was_parent))
+        {
             field.focus();
         }
-        now
+        (tray_open, parent)
     });
     let _one_use = StoredValue::new_local(one_use);
     // A refused message goes back into the composer, unless something else is
@@ -240,12 +313,12 @@ pub(super) fn ChatComposer(
             None => {}
         }
         match status.get() {
+            _ if signed_out.get() => "Sign in to chat",
             Some(ChatRoomStatus::Joined) if !chat_edit.get() => "Log in again to send chat",
             Some(ChatRoomStatus::Joined) if tray.tray.with(Option::is_some) => "Your message",
             Some(ChatRoomStatus::Joined) | None => "Send a message",
             Some(ChatRoomStatus::Joining) => "Joining chat…",
             Some(ChatRoomStatus::Failed(_)) => "Chat unavailable",
-            Some(ChatRoomStatus::SignedOut) => "Sign in to chat",
         }
         .to_owned()
     });
@@ -260,8 +333,106 @@ pub(super) fn ChatComposer(
     let draft = wall.chat_draft;
     let history = Rc::clone(&wall.sent_history);
     let key_send = Rc::clone(&send_chat);
+    // The emotes of the room, asked for before anybody types one.
+    let lists = state.chat_emotes;
+    let own = state.own_emotes;
+    let groups = RwSignal::new_local(Rc::new(Vec::new()));
+    let list_effect = RenderEffect::new({
+        let state = state.clone();
+        move |was_signed_out: Option<bool>| {
+            let signed_out = signed_out.get();
+            let Some(channel) = active.get() else {
+                return signed_out;
+            };
+            if status.get() == Some(ChatRoomStatus::Joined) {
+                state.want_chat_emotes(channel);
+                if !signed_out {
+                    state.want_own_emotes(channel, was_signed_out == Some(true));
+                }
+            }
+            let found = lists.with(|lists| {
+                own.with(|own| {
+                    let third_party = lists.get(&channel).map_or(&[][..], |list| list);
+                    let twitch = own.get(&channel).and_then(|sets| sets.as_ref().ok());
+                    emotes::groups(channel, twitch.map_or(&[][..], |sets| sets), third_party)
+                })
+            });
+            if groups.with_untracked(|groups| **groups != found) {
+                groups.set(Rc::new(found));
+            }
+            signed_out
+        }
+    });
+    let _list_effect = StoredValue::new_local(list_effect);
+    let query = RwSignal::new_local(None::<Query>);
+    let chosen = RwSignal::new_local(0_usize);
+    let query_effect = RenderEffect::new(move |_previous: Option<()>| {
+        let found = draft.with(|draft| {
+            let caret = field.selection().map_or(draft.len(), |caret| caret.end);
+            query_at(draft, caret)
+        });
+        chosen.set(0);
+        query.set(found);
+    });
+    let _query_effect = StoredValue::new_local(query_effect);
+    let offered = Signal::derive_local(move || {
+        let Some(query) = query.get() else {
+            return Vec::new();
+        };
+        room.with(|room| groups.with(|groups| suggestions(&query, groups, room)))
+            .unwrap_or_default()
+    });
+    let complete = move |entry: &Suggestion| {
+        if let Some(query) = query.get_untracked() {
+            insert(field, draft, query.range, &entry.text);
+        }
+    };
+    let picker = wall.emote_picker;
+    let rewards = wall.rewards;
+    let pick = UnsyncCallback::new(move |code: String| {
+        let caret = field.selection().map_or_else(
+            || draft.with_untracked(String::len),
+            |selection| selection.end,
+        );
+        insert(field, draft, caret..caret, &code);
+    });
     let on_key = move |ev: &mut EventCx<'_, events::KeyDown>| {
         let modifiers = ev.modifiers;
+        let entries = offered.get_untracked();
+        if !entries.is_empty() && modifiers.is_empty() {
+            let at = chosen.get_untracked().min(entries.len() - 1);
+            let typed = query
+                .get_untracked()
+                .is_some_and(|query| entries[at].is_typed(&query));
+            let taken = match &ev.key {
+                Key::Named(NamedKey::ArrowUp) => {
+                    chosen.set(at.checked_sub(1).unwrap_or(entries.len() - 1));
+                    true
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    chosen.set((at + 1) % entries.len());
+                    true
+                }
+                Key::Named(NamedKey::Tab) => {
+                    complete(&entries[at]);
+                    true
+                }
+                // A name that is already whole is sent.
+                Key::Named(NamedKey::Enter) if !typed => {
+                    complete(&entries[at]);
+                    true
+                }
+                Key::Named(NamedKey::Escape) => {
+                    query.set(None);
+                    true
+                }
+                _ => false,
+            };
+            if taken {
+                ev.prevent_default();
+                return;
+            }
+        }
         let recalled = match &ev.key {
             Key::Named(NamedKey::Enter) if !modifiers.shift() => {
                 key_send(modifiers.control() || modifiers.meta());
@@ -282,6 +453,8 @@ pub(super) fn ChatComposer(
         ev.prevent_default();
     };
 
+    let picker_state = state.clone();
+    let list_state = StoredValue::new_local(state.clone());
     let write_cheer = UnsyncCallback::new(move |text: String| {
         write(field, draft, text);
         field.focus();
@@ -314,7 +487,31 @@ pub(super) fn ChatComposer(
         if move || notice.get().is_some() {
             text(class = "composer-notice") {{move || notice.get().unwrap_or_default()}}
         }
+        if move || picker.get() {
+            EmotePicker(state = picker_state.clone(), groups = groups, pick = pick)
+        }
         column(class = "chat-composer") {
+            if move || !offered.with(Vec::is_empty) {
+                column(class = "suggestions", a11y:role = Role::ListBox, a11y:label = "Suggestions") {
+                    for row in move || offered.get().into_iter().enumerate().collect::<Vec<_>>(), key = |entry: &(usize, Suggestion)| entry.clone() {
+                        SuggestionRow(
+                            state = list_state.get_value(),
+                            entry = row.1.clone(),
+                            on = Signal::derive_local({
+                                let index = row.0;
+                                move || chosen.get() == index
+                            }),
+                            choose = UnsyncCallback::new({
+                                let entry = row.1;
+                                move |()| complete(&entry)
+                            })
+                        )
+                    }
+                }
+            }
+            if move || !modes.with(String::is_empty) {
+                text(class = "room-modes") {{move || modes.get()}}
+            }
             row(class = "message-box", class:disabled = disabled) {
                 IdentityMenu(state = state.clone(), view = view.clone(), room = room)
                 Input(
@@ -326,6 +523,22 @@ pub(super) fn ChatComposer(
                     on:key_down = on_key
                 )
                 CheerMenu(state = state.clone(), view = view.clone(), room = room, write = write_cheer)
+                control(
+                    class = "emote-btn",
+                    class:open = move || picker.get(),
+                    class:disabled = disabled,
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Emotes",
+                    on:click = move |_| {
+                        let open = !picker.get_untracked() && !disabled.get_untracked();
+                        if open {
+                            rewards.close();
+                        }
+                        picker.set(open);
+                    }
+                ) {
+                    vector(class = "icon", prop:svg = ICON_EMOTE)
+                }
             }
             row(class = "composer-row") {
                 ChatPoints(state = state, view = view, room = room)
@@ -335,10 +548,64 @@ pub(super) fn ChatComposer(
                     class:disabled = blocked,
                     tabindex = Focus::Sequential,
                     on:click = move |_| send_chat(false)
-                ) {{move || if tray.tray.with(Option::is_some) { trays.action() } else { "Chat".to_owned() }}}
+                ) {{move || if tray.tray.with(Option::is_some) { trays.action() } else {
+                    wait.get().map_or_else(
+                        || "Chat".to_owned(),
+                        |until| countdown(until, now.get()),
+                    )
+                }}}
             }
         }
     }
+}
+
+/// One entry of the completion list.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn SuggestionRow(
+    state: UiState,
+    entry: Suggestion,
+    on: Signal<bool, LocalStorage>,
+    choose: UnsyncCallback<()>,
+) -> impl IntoView {
+    let source = entry.art.as_ref().map(|art| picture(&state, art));
+    let pictured = source.is_some();
+    let source = move || source.as_ref().and_then(|source| source());
+    view! {
+        control(
+            class = "suggestion",
+            class:on = on,
+            a11y:role = Role::ListBoxOption,
+            on:click = move |_| choose.run(())
+        ) {
+            image(class = "suggestion-picture", class:hidden = move || !pictured, src = source)
+            text(class = "suggestion-name") {{entry.text}}
+        }
+    }
+}
+
+/// Puts `word` in the box in place of `range`, set off by spaces, and the caret
+/// after it.
+fn insert(field: NodeRef, draft: RwSignal<String, LocalStorage>, range: Range<usize>, word: &str) {
+    let (text, caret) = draft.with_untracked(|draft| inserted(draft, range, word));
+    field.set_value(&text);
+    field.set_selection(caret..caret);
+    draft.set(text);
+    field.focus();
+}
+
+fn inserted(draft: &str, range: Range<usize>, word: &str) -> (String, usize) {
+    let end = range.end.min(draft.len());
+    let (before, after) = (&draft[..range.start.min(end)], &draft[end..]);
+    let space = if before.is_empty() || before.ends_with(char::is_whitespace) {
+        ""
+    } else {
+        " "
+    };
+    let head = format!("{before}{space}{word} ");
+    let after = after.strip_prefix(' ').unwrap_or(after);
+    let caret = head.len();
+    (head + after, caret)
 }
 
 /// Puts `text` in the box with the caret after it.
@@ -351,6 +618,34 @@ fn write(field: NodeRef, draft: RwSignal<String, LocalStorage>, text: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_is_set_off_by_one_space() {
+        let put = |draft: &str, range, word| inserted(draft, range, word);
+        assert_eq!(put("", 0..0, "Kappa"), ("Kappa ".to_owned(), 6));
+        assert_eq!(put("hi :kap", 3..7, "Kappa"), ("hi Kappa ".to_owned(), 9));
+        assert_eq!(
+            put("hi there", 2..2, "Kappa"),
+            ("hi Kappa there".to_owned(), 9)
+        );
+        assert_eq!(put("a", 9..9, "Kappa"), ("a Kappa ".to_owned(), 8));
+    }
+
+    #[test]
+    fn room_modes_are_told_in_words() {
+        assert_eq!(mode_names(RoomModes::default()), Vec::<String>::new());
+        let modes = RoomModes {
+            slow_seconds: Some(90),
+            emote_only: true,
+            followers_only: FollowersOnly::Minutes(std::num::NonZeroU32::new(1440).expect("a day")),
+            subs_only: false,
+            r9k: false,
+        };
+        assert_eq!(
+            mode_names(modes),
+            ["Slow mode 90s", "Followers for 1d", "Emotes only"]
+        );
+    }
 
     #[test]
     fn up_and_down_walk_the_sent_messages() {

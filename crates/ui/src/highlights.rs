@@ -210,6 +210,7 @@ mod tests {
             own_vip: false,
             own_ban: None,
             shared_with: vec!["There".to_owned()],
+            followed: Vec::new(),
             points_icon: None,
             pinned: None,
             prediction: None,
