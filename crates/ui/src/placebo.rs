@@ -376,6 +376,16 @@ impl Placebo {
         unsafe { pl::pl_render_image(self.renderer, ptr::null(), target, &params) }
     }
 
+    /// Makes the whole target black, for pictures that then only draw their own
+    /// part of it.
+    #[cfg(video_backend)]
+    pub fn clear(&self, target: &pl::pl_frame) {
+        let black = [0.0f32, 0.0, 0.0, 1.0];
+        // SAFETY: the target describes live textures on this GPU, and the
+        // color is the four values the call reads.
+        unsafe { pl::pl_frame_clear_rgba(self.gpu, target, black.as_ptr()) };
+    }
+
     /// Blocks until every submission on the GPU has completed.
     pub fn finish(&self) {
         // SAFETY: the GPU is live for the borrow.
@@ -398,11 +408,97 @@ impl Placebo {
 }
 
 /// What draws one stream, from frame to frame.
+///
+/// The window is put together again for every change in the interface, and most
+/// of those bring no new frame. The finished picture is therefore kept, and
+/// copied until something it was made from changes.
 #[cfg(video_backend)]
 pub struct PictureRenderer {
     raw: pl::pl_renderer,
+    /// The finished picture, as large as its place in the window. Null until
+    /// there is one.
+    kept: pl::pl_tex,
+    /// What `kept` was made from, while it holds a whole picture.
+    made_from: Option<Ingredients>,
+    /// The place the last picture had.
+    last_place: Option<Place>,
     /// The GPU it is on, which has to outlive it.
-    _placebo: Rc<Placebo>,
+    placebo: Rc<Placebo>,
+}
+
+/// One decoded frame to draw. No two frames of a stream have the same `serial`.
+#[cfg(video_backend)]
+pub struct Picture<'a> {
+    pub frame: &'a pl::pl_frame,
+    pub serial: u64,
+}
+
+/// How a picture got into the window.
+#[cfg(video_backend)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Drawn {
+    /// Scaled and tone mapped now.
+    Filtered,
+    /// Copied from the last time.
+    Reused,
+    Failed,
+}
+
+/// Everything a finished picture depends on.
+#[cfg(video_backend)]
+struct Ingredients {
+    serial: u64,
+    preset: Rc<Preset>,
+    format: pl::pl_fmt,
+    color: pl::pl_color_space,
+    white: Option<f32>,
+}
+
+#[cfg(video_backend)]
+impl Ingredients {
+    fn same(&self, other: &Self) -> bool {
+        self.serial == other.serial
+            && Rc::ptr_eq(&self.preset, &other.preset)
+            && self.format == other.format
+            && self.white == other.white
+            // SAFETY: both are live color spaces.
+            && unsafe { pl::pl_color_space_equal(&self.color, &other.color) }
+    }
+}
+
+/// The pixels a picture covers, and its exact edges measured from the first of
+/// them. libplacebo rounds the edges and moves the source by what it rounded
+/// off, so a picture drawn at the origin with these edges is the same one.
+#[cfg(video_backend)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Place {
+    width: i32,
+    height: i32,
+    edges: [f32; 4],
+}
+
+#[cfg(video_backend)]
+impl Place {
+    /// The place of `crop` in a target of this size, and its first pixel.
+    /// `None` when it covers no pixel.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        reason = "window sizes are well inside f32's exact integer range"
+    )]
+    fn of(crop: &pl::pl_rect2df, width: i32, height: i32) -> Option<(Self, (i32, i32))> {
+        // As libplacebo rounds them.
+        let round = |edge: f32, limit: i32| edge.clamp(0.0, limit as f32).round() as i32;
+        let (x0, x1) = (round(crop.x0, width), round(crop.x1, width));
+        let (y0, y1) = (round(crop.y0, height), round(crop.y1, height));
+        let (left, top) = (x0 as f32, y0 as f32);
+        let place = Self {
+            width: x1 - x0,
+            height: y1 - y0,
+            edges: [crop.x0 - left, crop.y0 - top, crop.x1 - left, crop.y1 - top],
+        };
+        (place.width > 0 && place.height > 0).then_some((place, (x0, y0)))
+    }
 }
 
 #[cfg(video_backend)]
@@ -413,24 +509,125 @@ impl PictureRenderer {
         eros::ensure!(!raw.is_null(), "libplacebo refused to create a renderer");
         Ok(Self {
             raw,
-            _placebo: Rc::clone(placebo),
+            kept: ptr::null(),
+            made_from: None,
+            last_place: None,
+            placebo: Rc::clone(placebo),
         })
     }
 
-    /// Draws a picture into the target's crop, with a preset.
+    /// Puts a picture into the target's crop with a preset, filtering it only
+    /// when the last one cannot be used again.
     ///
     /// `white` is how bright the interface's white is on an HDR target, in
-    /// nits, and `None` on an SDR one. libplacebo clears a cropped target
-    /// before drawing, so with several pictures in one target only the first
-    /// may clear.
-    pub fn draw(
+    /// nits, and `None` on an SDR one. Nothing outside the crop is touched.
+    pub fn present(
+        &mut self,
+        picture: &Picture<'_>,
+        target: &pl::pl_frame,
+        loaded: &LoadedPreset,
+        white: Option<f32>,
+    ) -> Drawn {
+        let window = target.planes[0].texture;
+        // SAFETY: the target describes a live texture.
+        let window_params = unsafe { (*window).params };
+        let place = Place::of(&target.crop, window_params.w, window_params.h);
+        let shape = place.map(|(place, _)| place);
+        // While the tile changes size, a kept picture would never be used, and
+        // its texture would be made anew for every step.
+        let settled = self.last_place == shape;
+        self.last_place = shape;
+        let copyable = window_params.blit_dst && !target.planes[0].flipped;
+        let Some((place, origin)) = place.filter(|_| settled && copyable) else {
+            self.forget_picture();
+            return self.filter(picture.frame, target, loaded, white);
+        };
+        let wanted = Ingredients {
+            serial: picture.serial,
+            preset: Rc::clone(&loaded.preset),
+            format: window_params.format,
+            color: target.color,
+            white,
+        };
+        if self
+            .made_from
+            .as_ref()
+            .is_some_and(|made| made.same(&wanted))
+        {
+            self.copy_kept(window, place, origin);
+            return Drawn::Reused;
+        }
+        self.made_from = None;
+        let params = pl::pl_tex_params {
+            w: place.width,
+            h: place.height,
+            format: window_params.format,
+            renderable: true,
+            // Some of libplacebo's last steps are compute shaders where the
+            // target allows it.
+            storable: window_params.storable,
+            blit_src: true,
+            // libplacebo clears a target it is told to clear with a blit.
+            blit_dst: true,
+            ..Default::default()
+        };
+        // SAFETY: the texture is ours, null or live, and the format is the
+        // target's own.
+        if !unsafe { pl::pl_tex_recreate(self.placebo.gpu, &raw mut self.kept, &params) } {
+            return self.filter(picture.frame, target, loaded, white);
+        }
+        let mut own = *target;
+        own.planes[0].texture = self.kept;
+        let [x0, y0, x1, y1] = place.edges;
+        own.crop = pl::pl_rect2df { x0, y0, x1, y1 };
+        let drawn = self.filter(picture.frame, &own, loaded, white);
+        if drawn == Drawn::Filtered {
+            self.made_from = Some(wanted);
+            self.copy_kept(window, place, origin);
+        }
+        drawn
+    }
+
+    /// Copies the kept picture to its place in `into`.
+    fn copy_kept(&self, into: pl::pl_tex, place: Place, (x, y): (i32, i32)) {
+        let area = |x: i32, y: i32| pl::pl_rect3d {
+            x0: x,
+            y0: y,
+            z0: 0,
+            x1: x + place.width,
+            y1: y + place.height,
+            z1: 1,
+        };
+        let params = pl::pl_tex_blit_params {
+            src: self.kept,
+            dst: into,
+            src_rc: area(0, 0),
+            dst_rc: area(x, y),
+            sample_mode: pl::pl_tex_sample_mode::PL_TEX_SAMPLE_NEAREST,
+        };
+        // SAFETY: both textures are live, of one format, made for blitting, and
+        // hold their rectangle.
+        unsafe { pl::pl_tex_blit(self.placebo.gpu, &params) };
+    }
+
+    /// Frees the kept picture, for a stream that is not on screen or changes
+    /// size.
+    pub fn forget_picture(&mut self) {
+        self.made_from = None;
+        if !self.kept.is_null() {
+            self.placebo.destroy_texture(&mut self.kept);
+        }
+    }
+
+    /// Filters a picture into the target's crop, and leaves the rest of the
+    /// target as it is.
+    fn filter(
         &self,
         image: &pl::pl_frame,
         target: &pl::pl_frame,
         loaded: &LoadedPreset,
         white: Option<f32>,
-        skip_target_clearing: bool,
-    ) -> bool {
+    ) -> Drawn {
         let (mut image, mut target) = (*image, *target);
         // SDR says nothing about how bright its white is. On an HDR display it
         // is as bright as the interface beside it, unless the preset says.
@@ -447,10 +644,14 @@ impl PictureRenderer {
         let mut params = loaded.preset.options.params();
         params.hooks = loaded.hooks.as_ptr();
         params.num_hooks = std::os::raw::c_int::try_from(loaded.hooks.len()).unwrap_or(0);
-        params.skip_target_clearing = skip_target_clearing;
+        params.skip_target_clearing = true;
         // SAFETY: both frames describe live textures on this renderer's GPU,
         // and `loaded` keeps every pointer in the params alive for the call.
-        unsafe { pl::pl_render_image(self.raw, &image, &target, &params) }
+        if unsafe { pl::pl_render_image(self.raw, &image, &target, &params) } {
+            Drawn::Filtered
+        } else {
+            Drawn::Failed
+        }
     }
 
     /// What libplacebo gave up on while drawing with `loaded`. It leaves the
@@ -491,6 +692,7 @@ impl PictureRenderer {
 #[cfg(video_backend)]
 impl Drop for PictureRenderer {
     fn drop(&mut self) {
+        self.forget_picture();
         // SAFETY: created in `new` and destroyed once, before its GPU.
         unsafe { pl::pl_renderer_destroy(&raw mut self.raw) };
     }
@@ -823,6 +1025,7 @@ mod tests {
                 sampleable: true,
                 renderable: true,
                 host_readable: true,
+                blit_dst: true,
                 initial_data: texels.map_or(ptr::null(), |texels| texels.as_ptr().cast()),
                 ..Default::default()
             };
@@ -901,17 +1104,13 @@ mod tests {
         let image = frame(source, color(primaries, transfer, 0.0));
         let ((primaries, transfer), peak) = if hdr { (pq(), 1000.0) } else { (sdr(), 0.0) };
         let target = frame(drawn_into, color(primaries, transfer, peak));
-        assert!(renderer.draw(&image, &target, &loaded, hdr.then_some(200.0), false));
+        assert_eq!(
+            renderer.filter(&image, &target, &loaded, hdr.then_some(200.0)),
+            Drawn::Filtered
+        );
         assert_eq!(renderer.problems(&loaded), failures, "{name}");
 
-        let mut read = vec![0.0f32; pixels(TARGET) * 4];
-        let params = pl::pl_tex_transfer_params {
-            tex: drawn_into,
-            ptr: read.as_mut_ptr().cast(),
-            ..Default::default()
-        };
-        // SAFETY: the texture is live and `read` holds all of it.
-        assert!(unsafe { pl::pl_tex_download(placebo.gpu, &params) });
+        let read = read(placebo, drawn_into, TARGET);
         placebo.destroy_texture(&mut source);
         placebo.destroy_texture(&mut drawn_into);
         read.as_chunks::<4>()
@@ -1030,5 +1229,165 @@ mod tests {
             "expanded",
         );
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Reads a whole texture back.
+    fn read(placebo: &Placebo, texture: pl::pl_tex, size: (i32, i32)) -> Vec<f32> {
+        let mut read = vec![0.0f32; usize::try_from(size.0 * size.1 * 4).expect("a size")];
+        let params = pl::pl_tex_transfer_params {
+            tex: texture,
+            ptr: read.as_mut_ptr().cast(),
+            ..Default::default()
+        };
+        // SAFETY: the texture is live and `read` holds all of it.
+        assert!(unsafe { pl::pl_tex_download(placebo.gpu, &params) });
+        read
+    }
+
+    #[track_caller]
+    fn same_pixels(kept: &[f32], drawn: &[f32]) {
+        for (index, (kept, drawn)) in kept.iter().zip(drawn).enumerate() {
+            assert!(
+                (kept - drawn).abs() < 0.002,
+                "pixel {}: {kept}, not {drawn}",
+                index / 4
+            );
+        }
+    }
+
+    /// A kept picture is the one that would have been drawn, wherever the tile
+    /// sits, and is given up for everything that changes it. Skips without a
+    /// GPU.
+    #[test]
+    fn a_picture_is_filtered_once() {
+        let Ok((gpu, _)) = crate::gpu::create() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let placebo = Rc::new(Placebo::import(&gpu).expect("import into libplacebo"));
+        let folder = std::env::temp_dir().join(format!("siphon-keep-{}", std::process::id()));
+        let library = Library::open(folder.clone());
+        // Dithering and debanding's grain follow the position in the texture,
+        // so only these would differ from a picture drawn in its place.
+        for name in ["fast", "high-quality"] {
+            std::fs::write(
+                folder.join(format!("presets/plain-{name}.conf")),
+                format!("profile={name}\ndither-depth=no\ndeband=no\n"),
+            )
+            .expect("write");
+        }
+        let load = |name: &str| {
+            let preset = library.get(&PresetRef::from(name.to_owned()));
+            LoadedPreset::new(&placebo, preset).0
+        };
+        let (fast, sharp) = (load("plain-fast"), load("plain-high-quality"));
+
+        // A picture with detail in both directions.
+        let texels: Vec<f32> = (0..SOURCE.0 * SOURCE.1)
+            .flat_map(|index| {
+                let (x, y) = (index % SOURCE.0, index / SOURCE.0);
+                let level = |step: i32| if step % 5 < 2 { 0.8 } else { 0.2 };
+                [level(x), level(y), level(x + y), 1.0]
+            })
+            .collect();
+        let mut source = texture(&placebo, SOURCE, Some(&texels));
+        let mut window = texture(&placebo, TARGET, None);
+        let mut direct = texture(&placebo, TARGET, None);
+        let (primaries, transfer) = sdr();
+        let image = frame(source, color(primaries, transfer, 0.0));
+        let target = |into, crop: [f32; 4], hdr: bool| {
+            let ((primaries, transfer), peak) = if hdr { (pq(), 1000.0) } else { (sdr(), 0.0) };
+            let mut target = frame(into, color(primaries, transfer, peak));
+            let [x0, y0, x1, y1] = crop;
+            target.crop = pl::pl_rect2df { x0, y0, x1, y1 };
+            target
+        };
+        let mut renderer = PictureRenderer::new(&placebo).expect("a renderer");
+        // Draws the window the way the app does, and next to it the picture
+        // drawn straight into a window.
+        let mut show = |serial, crop, preset: &LoadedPreset, white: Option<f32>| {
+            let into = target(window, crop, white.is_some());
+            placebo.clear(&into);
+            let picture = Picture {
+                frame: &image,
+                serial,
+            };
+            let drawn = renderer.present(&picture, &into, preset, white);
+            let expected = target(direct, crop, white.is_some());
+            placebo.clear(&expected);
+            let fresh = PictureRenderer::new(&placebo).expect("a renderer");
+            assert_eq!(
+                fresh.filter(&image, &expected, preset, white),
+                Drawn::Filtered
+            );
+            same_pixels(
+                &read(&placebo, window, TARGET),
+                &read(&placebo, direct, TARGET),
+            );
+            drawn
+        };
+
+        // Between pixels, as a letterboxed tile usually is.
+        let tile = [20.3, 9.6, 116.3, 63.6];
+        assert_eq!(
+            show(1, tile, &fast, None),
+            Drawn::Filtered,
+            "its size is new"
+        );
+        assert_eq!(
+            show(1, tile, &fast, None),
+            Drawn::Filtered,
+            "nothing is kept yet"
+        );
+        assert_eq!(show(1, tile, &fast, None), Drawn::Reused);
+        assert_eq!(show(2, tile, &fast, None), Drawn::Filtered, "a new frame");
+        assert_eq!(show(2, tile, &fast, None), Drawn::Reused);
+        assert_eq!(show(2, tile, &sharp, None), Drawn::Filtered, "a new preset");
+        assert_eq!(show(2, tile, &sharp, None), Drawn::Reused);
+        assert_eq!(
+            show(2, tile, &sharp, Some(200.0)),
+            Drawn::Filtered,
+            "to HDR"
+        );
+        assert_eq!(show(2, tile, &sharp, Some(200.0)), Drawn::Reused);
+        assert_eq!(
+            show(2, tile, &sharp, Some(320.0)),
+            Drawn::Filtered,
+            "brighter"
+        );
+        assert_eq!(show(2, tile, &sharp, Some(320.0)), Drawn::Reused);
+
+        // Partly outside of the window.
+        let cut = [-12.4, 40.2, 83.6, 94.2];
+        assert_eq!(show(2, cut, &fast, None), Drawn::Filtered);
+        assert_eq!(show(2, cut, &fast, None), Drawn::Filtered);
+        assert_eq!(show(2, cut, &fast, None), Drawn::Reused);
+        // Wholly outside: nothing to draw, and nothing to fail.
+        let gone = target(window, [170.0, 0.0, 266.0, 54.0], false);
+        let picture = Picture {
+            frame: &image,
+            serial: 2,
+        };
+        renderer.present(&picture, &gone, &fast, None);
+        assert!(renderer.kept.is_null());
+
+        drop(renderer);
+        for texture in [&mut source, &mut window, &mut direct] {
+            placebo.destroy_texture(texture);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// A picture that moves by whole pixels is the same picture.
+    #[test]
+    fn a_place_is_measured_from_its_first_pixel() {
+        let rect = |x0, y0, x1, y1| pl::pl_rect2df { x0, y0, x1, y1 };
+        let (place, origin) =
+            Place::of(&rect(20.25, 10.5, 40.25, 30.5), 100, 100).expect("a place");
+        assert_eq!((place.width, place.height, origin), (20, 20, (20, 11)));
+        let (moved, origin) =
+            Place::of(&rect(23.25, 17.5, 43.25, 37.5), 100, 100).expect("a place");
+        assert_eq!((moved, origin), (place, (23, 18)));
+        assert_eq!(Place::of(&rect(100.0, 0.0, 120.0, 20.0), 100, 100), None);
     }
 }
