@@ -54,6 +54,7 @@ use siphon_shared::store::StoreError;
 use tracing::info;
 use tracing::warn;
 
+use crate::adapt::Action;
 use crate::bus::Bus;
 use crate::gql;
 use crate::gql::Baseline;
@@ -66,6 +67,7 @@ use crate::http::Client;
 use crate::http::ws::WsStream;
 use crate::lane::Lanes;
 use crate::lane::Start;
+use crate::media::lane::MediaSender;
 use crate::registry::Job;
 use crate::registry::LanePlace;
 use crate::registry::Registry;
@@ -352,6 +354,14 @@ struct Asker {
 /// every few seconds, so this is minutes of them.
 const LANE_WAITING_MAX: usize = 64;
 
+/// How often the lanes' qualities are looked at, while one may change.
+const ADAPT_EVERY: Duration = Duration::from_secs(1);
+
+/// How long a lane may wait for its other quality before that is given up. An
+/// archive chunk plays for about ten seconds, and the next one is where a replay
+/// changes.
+const SWITCH_LIMIT: Duration = Duration::from_secs(30);
+
 /// One in-flight config save, or the want of one.
 ///
 /// `Running { dirty }` means the write is in flight and `dirty` says whether a
@@ -401,6 +411,8 @@ pub struct App {
     frame: Vec<u8>,
     /// When the next counter flush is due, while a UI is connected.
     telemetry_at: Instant,
+    /// When the lanes' qualities are looked at next.
+    adapt_at: Instant,
     pub(crate) storage: crate::storage::Schedule,
     /// The id the next admin connection gets. See [`Conns`].
     next_conn: usize,
@@ -521,6 +533,7 @@ impl App {
             jobs_tx,
             frame: Vec::new(),
             telemetry_at: Instant::now() + crate::constants::TELEMETRY_INTERVAL,
+            adapt_at: Instant::now(),
             storage: crate::storage::Schedule::default(),
             next_conn: 0,
             client_id,
@@ -759,6 +772,11 @@ impl App {
                 self.drop_revoked(&mut conns);
             }
 
+            if Instant::now() >= self.adapt_at {
+                self.adapt_at = Instant::now() + ADAPT_EVERY;
+                self.adapt(&mut conns);
+            }
+
             self.chat_maintain().await;
             self.flush_bus(&mut conns, &ops);
             self.flush_unsubscribes().await;
@@ -829,6 +847,9 @@ impl App {
         at = at.min(self.storage_deadline());
         if conns.values().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry_at);
+        }
+        if conns.values().any(riffle::Conn::adapts) {
+            at = at.min(self.adapt_at);
         }
         // The verifier reads a snapshot, so somebody has to keep it in step
         // with the files: once a second while this daemon has a QUIC listener.
@@ -970,8 +991,7 @@ impl App {
         // lane set is borrowed.
         let keys: Vec<StreamKey> = conn.lanes.iter().cloned().collect();
         for key in &keys {
-            conn.stop_lane(key);
-            self.registry.detach(key);
+            self.release_lane(&mut conn, key);
         }
         for (key, work) in conn.lane_work.drain() {
             if work.claimed {
@@ -1866,7 +1886,7 @@ impl App {
         opened: bool,
     ) -> Result<Option<Response>, RpcError> {
         if let PlaybackPosition::Absolute { pts_ms } = playback.position
-            && let Some(runtime) = self.registry.runtime(&key)
+            && let Some(runtime) = self.registry.runtime(&conn.lanes.source(&key))
         {
             self.start_lane_work(conn, asker, key, opened, async move {
                 LaneFound::Open(playback, runtime.seek_point(pts_ms).await)
@@ -1887,7 +1907,7 @@ impl App {
         point: Option<StreamStarted>,
     ) -> Result<Response, RpcError> {
         let now = Instant::now();
-        let place = self.registry.place(key);
+        let place = self.registry.place(&conn.lanes.source(key));
         let current_ms = conn.lanes.handle(key).map(|handle| handle.playhead_ms(now));
         let buffer_ms = u64::from(
             playback
@@ -1901,6 +1921,9 @@ impl App {
         let position_ms = point.map_or(target_ms, |point| point.start_pts_ms);
         conn.lanes
             .open(key.clone(), playback, position_ms, live_edge_ms, now);
+        if opened {
+            conn.lanes.set_ladder(key, self.registry.ladder(key));
+        }
         if let Some(point) = point {
             conn.lanes.begin_at(
                 key,
@@ -1917,9 +1940,7 @@ impl App {
         if (opened || point.is_some())
             && let Err(error) = self.start_producer(conn, key)
         {
-            conn.lanes.remove(key);
-            conn.stop_lane(key);
-            self.registry.detach(key);
+            self.release_lane(conn, key);
             return Err(error);
         }
         if !Self::push_lane(conn, key, now, place) {
@@ -1930,6 +1951,8 @@ impl App {
 
     /// Starts, or restarts, what reads `key`'s pipeline for the lane.
     fn start_producer(&self, conn: &mut riffle::Conn, key: &StreamKey) -> Result<(), RpcError> {
+        // The one that was changing the quality is replaced.
+        self.stop_switch(conn, key);
         let Some(media) = conn.media(Rc::clone(&self.media_wake)) else {
             return Err(quic_without_datagrams());
         };
@@ -1938,7 +1961,7 @@ impl App {
         };
         let consumer = self
             .registry
-            .runtime(key)
+            .runtime(&conn.lanes.source(key))
             .and_then(|runtime| runtime.lane_consumer());
         let started = consumer.is_some_and(|consumer| {
             conn.start_lane(
@@ -1970,7 +1993,7 @@ impl App {
             return Err(RpcError::NotFound);
         }
         let now = Instant::now();
-        let place = self.registry.place(key);
+        let place = self.registry.place(&conn.lanes.source(key));
         let current_ms = conn.lanes.handle(key).map(|handle| handle.playhead_ms(now));
         let buffer_ms = u64::from(
             playback
@@ -2045,12 +2068,10 @@ impl App {
                 }
             }
         }
-        if conn.lanes.remove(&key) {
-            conn.stop_lane(&key);
-            self.registry.detach(&key);
-            if !conn.push(&ServerMessage::Update(Update::LaneRemove(key))) {
-                return Err(RpcError::Disconnected);
-            }
+        if self.release_lane(conn, &key)
+            && !conn.push(&ServerMessage::Update(Update::LaneRemove(key)))
+        {
+            return Err(RpcError::Disconnected);
         }
         Ok(Response::Ack)
     }
@@ -2079,7 +2100,7 @@ impl App {
         if !conn.lanes.contains(&key) {
             return Err(RpcError::NotFound);
         }
-        let Some(runtime) = self.registry.runtime(&key) else {
+        let Some(runtime) = self.registry.runtime(&conn.lanes.source(&key)) else {
             return Err(RpcError::Failed(
                 "the stream stopped before the seek could be served".to_owned(),
             ));
@@ -2101,7 +2122,7 @@ impl App {
         point: Option<StreamStarted>,
     ) -> Result<Response, RpcError> {
         let now = Instant::now();
-        let place = self.registry.place(key);
+        let place = self.registry.place(&conn.lanes.source(key));
         // A pipeline that retains nothing yet has no keyframe to name. The
         // answer is where it will start, and it is a clamp: the target was not
         // honored as asked.
@@ -2123,6 +2144,140 @@ impl App {
             return Err(RpcError::Disconnected);
         }
         Ok(Response::StreamStarted(started))
+    }
+
+    /// Stops a lane and releases what it claims. `false` when it was not
+    /// attached.
+    fn release_lane(&self, conn: &mut riffle::Conn, key: &StreamKey) -> bool {
+        self.stop_switch(conn, key);
+        let source = conn.lanes.source(key);
+        if !conn.lanes.remove(key) {
+            return false;
+        }
+        conn.stop_lane(key);
+        self.registry.detach(&source);
+        true
+    }
+
+    /// Looks after the qualities of every connection's adaptive lanes: see
+    /// [`crate::adapt`].
+    fn adapt(&self, conns: &mut Conns) {
+        let now = Instant::now();
+        for conn in conns.values_mut() {
+            if !conn.adapts() {
+                continue;
+            }
+            let Some(link) = conn.sender().and_then(MediaSender::link) else {
+                continue;
+            };
+            let moving: Vec<(StreamKey, Instant)> = conn
+                .lanes
+                .switching()
+                .map(|(key, since)| (key.clone(), since))
+                .collect();
+            for (key, since) in moving {
+                let late = now.saturating_duration_since(since) > SWITCH_LIMIT;
+                if !self.finish_switch(conn, &key) && late {
+                    warn!(
+                        channel = key.channel,
+                        "daemon: the other quality never came"
+                    );
+                    self.stop_switch(conn, &key);
+                    conn.adapt.switch_failed(now);
+                }
+            }
+            let switching = conn.lanes.switching().next().is_some();
+            let loads = conn.lanes.loads(now);
+            for action in conn.adapt.tick(now, link, &loads, switching) {
+                match action {
+                    Action::Switch { key, rung, urgent } => {
+                        // One that is being placed is not disturbed, and the
+                        // next pass asks again.
+                        if !conn.lane_work.contains_key(&key)
+                            && !self.start_switch(conn, &key, rung, urgent, now)
+                        {
+                            conn.adapt.switch_failed(now);
+                        }
+                        conn.lanes.forgive_debts(now);
+                    }
+                    Action::Probe { bytes } => {
+                        if let Some(sender) = conn.sender() {
+                            sender.probe(bytes);
+                        }
+                    }
+                    Action::StopProbe => {
+                        if let Some(sender) = conn.sender() {
+                            sender.stop_probe();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Has a lane go on with another rung of its ladder. It claims both
+    /// pipelines until it has.
+    fn start_switch(
+        &self,
+        conn: &mut riffle::Conn,
+        key: &StreamKey,
+        rung: usize,
+        urgent: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(id) = conn.lanes.rung_id(key, rung) else {
+            return false;
+        };
+        let source = conn.lanes.source(key);
+        let Some(next) = self.registry.attach_rendition(&source, id) else {
+            return false;
+        };
+        let consumer = self
+            .registry
+            .runtime(&next)
+            .and_then(|runtime| runtime.lane_consumer());
+        let started = consumer.is_some_and(|consumer| {
+            conn.switch_lane(key, consumer, Rc::clone(&self.media_wake), urgent)
+        });
+        if !started {
+            self.registry.detach(&next);
+            return false;
+        }
+        info!(
+            channel = key.channel,
+            quality = ?next.quality,
+            urgent,
+            "daemon: a lane changes its quality for the connection"
+        );
+        conn.lanes.switch_begins(key, next, rung, now);
+        true
+    }
+
+    /// Lets go of the pipeline a lane has left. `false` when it is still on it,
+    /// or was not leaving.
+    fn finish_switch(&self, conn: &mut riffle::Conn, key: &StreamKey) -> bool {
+        if !conn.take_switched(key) {
+            return false;
+        }
+        if let Some(left) = conn.lanes.switch_done(key) {
+            self.registry.detach(&left);
+        }
+        let place = self.registry.place(&conn.lanes.source(key));
+        // A connection that is full is closed by its next message.
+        Self::push_lane(conn, key, Instant::now(), place);
+        true
+    }
+
+    /// Leaves a lane on the pipeline that feeds it, if it was changing to
+    /// another.
+    fn stop_switch(&self, conn: &mut riffle::Conn, key: &StreamKey) {
+        if self.finish_switch(conn, key) {
+            return;
+        }
+        conn.cancel_switch(key);
+        if let Some(next) = conn.lanes.switch_ends(key) {
+            self.registry.detach(&next);
+        }
     }
 
     /// Writes one lane row straight to the owning connection's queue.
@@ -3101,6 +3256,8 @@ pub mod tests {
             position: PlaybackPosition::Absolute { pts_ms: 1_000 },
             rate: 1.0,
             buffer_ms: 30_000,
+            adaptive: false,
+            focused: false,
         }
     }
 
@@ -3283,6 +3440,8 @@ pub mod tests {
         position: PlaybackPosition::Live,
         rate: 1.0,
         buffer_ms: 1_000,
+        adaptive: false,
+        focused: false,
     };
 
     /// Asking Twitch about a channel does not hold the loop. What the client

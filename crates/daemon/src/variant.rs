@@ -9,6 +9,7 @@ use sonic_rs::JsonValueTrait;
 use sonic_rs::pointer;
 use thiserror::Error;
 
+use crate::adapt::Rung;
 use crate::constants::DEFAULT_CLIENT_ID;
 use crate::constants::MAX_JSON;
 use crate::constants::MAX_MANIFEST;
@@ -500,6 +501,30 @@ pub fn qualities(variants: &[Variant]) -> Vec<QualityView> {
             })
         })
         .collect()
+}
+
+/// What `best` can be replaced with when it is too much for a connection, best
+/// first and beginning with `best` itself: the pictures in its orientation that
+/// each take fewer bits than the one before.
+#[must_use]
+pub fn ladder(variants: &[Variant], best: &Variant) -> Vec<Rung> {
+    let mut rungs: Vec<Rung> = variants
+        .iter()
+        .filter(|variant| variant.kind == best.kind && variant.res.is_some())
+        .filter_map(|variant| {
+            Some(Rung {
+                id: variant.id.clone(),
+                bandwidth: variant.bandwidth?,
+            })
+        })
+        .collect();
+    rungs.sort_by_key(|rung| std::cmp::Reverse(rung.bandwidth));
+    let Some(top) = rungs.iter().position(|rung| rung.id == best.id) else {
+        return Vec::new();
+    };
+    rungs.drain(..top);
+    rungs.dedup_by_key(|rung| rung.bandwidth);
+    rungs
 }
 
 /// The best variant at or below `height` pixels: the tallest such variant,

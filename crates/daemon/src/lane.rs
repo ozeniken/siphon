@@ -31,6 +31,8 @@ use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
 
+use crate::adapt::Load;
+use crate::adapt::Rung;
 use crate::media::wire::Track;
 
 /// The client's buffer is clamped to these, in milliseconds
@@ -146,6 +148,12 @@ struct Shared {
     dropped_audio: Cell<u32>,
     /// When the last object was dropped, for `recovering`.
     last_drop: Cell<Option<Instant>>,
+    /// How far sending has fallen behind playing: see [`LaneHandle::debt`].
+    debt: Cell<Duration>,
+    /// Since when the producer has waited for the carrier, while it does.
+    waiting_since: Cell<Option<Instant>>,
+    /// The latest media sent since the lane was last placed.
+    furthest_ms: Cell<Option<u64>>,
 }
 
 /// The index [`Shared::sent_ms`] keeps one track's position under.
@@ -264,15 +272,56 @@ impl LaneHandle {
         self.0.sent_ms[0].get().max(self.0.sent_ms[1].get())
     }
 
+    /// The last media timestamp sent on each track.
+    #[must_use]
+    pub fn sent_by_track(&self) -> [Option<u64>; 2] {
+        [0, 1].map(|index| {
+            let any = self.0.sent_any[index].get();
+            any.then(|| self.0.sent_ms[index].get())
+        })
+    }
+
     /// What was pushed past the playhead, for `LaneView::buffered_ahead_ms`.
     #[must_use]
     pub fn buffered_ahead_ms(&self, now: Instant) -> u64 {
         self.sent_ms().saturating_sub(self.playhead_ms(now))
     }
 
+    /// The time this lane's producer waited for the carrier, less the media it
+    /// sent since, and never less than zero. A carrier that takes media as fast
+    /// as it plays leaves none, however long a burst waits for room.
+    #[must_use]
+    pub fn debt(&self, now: Instant) -> Duration {
+        let waiting = self.0.waiting_since.get();
+        self.0.debt.get() + waiting.map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+    }
+
+    /// Starts the count again: what caused it was dealt with.
+    pub fn forgive_debt(&self, now: Instant) {
+        self.0.debt.set(Duration::ZERO);
+        if self.0.waiting_since.get().is_some() {
+            self.0.waiting_since.set(Some(now));
+        }
+    }
+
+    /// The producer begins to wait for the carrier.
+    pub fn wait_begins(&self, now: Instant) {
+        self.0.waiting_since.set(Some(now));
+    }
+
+    /// The carrier took what the producer offered.
+    pub fn wait_ends(&self, now: Instant) {
+        self.0.debt.set(self.debt(now));
+        self.0.waiting_since.set(None);
+    }
+
     /// Counts one access unit handed to the carrier.
     pub fn note_sent(&self, track: Track, media_ms: u64) {
         let index = slot(track);
+        let furthest = self.0.furthest_ms.get().unwrap_or(media_ms);
+        let paid = Duration::from_millis(media_ms.saturating_sub(furthest));
+        self.0.debt.set(self.0.debt.get().saturating_sub(paid));
+        self.0.furthest_ms.set(Some(furthest.max(media_ms)));
         self.0.sent_ms[index].set(media_ms);
         self.0.sent_any[index].set(true);
     }
@@ -359,6 +408,9 @@ impl LaneHandle {
         for any in &self.0.sent_any {
             any.set(false);
         }
+        self.0.debt.set(Duration::ZERO);
+        self.0.waiting_since.set(None);
+        self.0.furthest_ms.set(None);
     }
 }
 
@@ -367,10 +419,30 @@ const SUPERSEDE_MARGIN_MS: u64 = 1_000;
 
 /// One attached lane's state.
 pub struct Lane {
-    /// The pipeline this lane watches.
+    /// What the client asked to watch, and its name for this lane.
     key: StreamKey,
     /// The playback estimate and the counters, shared with the producer task.
     handle: LaneHandle,
+    adaptive: bool,
+    focused: bool,
+    /// The qualities an adaptive lane can be served in, best first. Empty until
+    /// [`Lanes::set_ladder`].
+    ladder: Rc<[Rung]>,
+    served: Served,
+    next: Option<Next>,
+}
+
+/// The pipeline that feeds a lane. The lane keeps its key when it changes.
+struct Served {
+    source: StreamKey,
+    /// Its place in the lane's ladder.
+    rung: usize,
+}
+
+/// The pipeline that a lane is moving to, which it claims as well by now.
+struct Next {
+    to: Served,
+    since: Instant,
 }
 
 impl Lane {
@@ -422,6 +494,10 @@ impl Lane {
                     .handle
                     .last_drop_age_ms(now)
                     .is_some_and(|age| age < u32::try_from(RECOVERY_MS).unwrap_or(0)),
+            lowered: (self.served.rung > 0)
+                .then(|| self.ladder.get(self.served.rung))
+                .flatten()
+                .map(|rung| rung.id.clone()),
         }
     }
 }
@@ -458,12 +534,110 @@ impl Lanes {
         };
         if let Some(lane) = self.lanes.get_mut(&key) {
             lane.handle.write(state, live_edge_ms);
+            lane.adaptive = playback.adaptive;
+            lane.focused = playback.focused;
             return false;
         }
         let handle = LaneHandle::default();
         handle.write(state, live_edge_ms);
-        self.lanes.insert(key.clone(), Lane { key, handle });
+        let served = Served {
+            source: key.clone(),
+            rung: 0,
+        };
+        self.lanes.insert(
+            key.clone(),
+            Lane {
+                key,
+                handle,
+                adaptive: playback.adaptive,
+                focused: playback.focused,
+                ladder: Rc::default(),
+                served,
+                next: None,
+            },
+        );
         true
+    }
+
+    /// Says what a lane can be served in, best first.
+    pub fn set_ladder(&mut self, key: &StreamKey, ladder: Rc<[Rung]>) {
+        if let Some(lane) = self.lanes.get_mut(key) {
+            lane.ladder = ladder;
+        }
+    }
+
+    /// The pipeline that feeds a lane. A lane that is not attached would be fed
+    /// by the one its key names.
+    #[must_use]
+    pub fn source(&self, key: &StreamKey) -> StreamKey {
+        let lane = self.lanes.get(key);
+        lane.map_or(key, |lane| &lane.served.source).clone()
+    }
+
+    /// The id of a rung of a lane's ladder.
+    #[must_use]
+    pub fn rung_id(&self, key: &StreamKey, rung: usize) -> Option<Box<str>> {
+        let rung = self.lanes.get(key)?.ladder.get(rung)?;
+        Some(rung.id.clone())
+    }
+
+    /// A lane begins to move to `source`, which it claims from now on.
+    pub fn switch_begins(&mut self, key: &StreamKey, source: StreamKey, rung: usize, now: Instant) {
+        if let Some(lane) = self.lanes.get_mut(key) {
+            lane.next = Some(Next {
+                to: Served { source, rung },
+                since: now,
+            });
+        }
+    }
+
+    /// The lane has moved. Returns the pipeline it left.
+    pub fn switch_done(&mut self, key: &StreamKey) -> Option<StreamKey> {
+        let lane = self.lanes.get_mut(key)?;
+        let next = lane.next.take()?;
+        Some(std::mem::replace(&mut lane.served, next.to).source)
+    }
+
+    /// The lane stays where it is. Returns the pipeline it was moving to.
+    pub fn switch_ends(&mut self, key: &StreamKey) -> Option<StreamKey> {
+        let next = self.lanes.get_mut(key)?.next.take()?;
+        Some(next.to.source)
+    }
+
+    /// The lanes that are moving, and since when.
+    pub fn switching(&self) -> impl Iterator<Item = (&StreamKey, Instant)> {
+        self.lanes
+            .values()
+            .filter_map(|lane| Some((&lane.key, lane.next.as_ref()?.since)))
+    }
+
+    /// Whether any lane may change its quality.
+    #[must_use]
+    pub fn adapts(&self) -> bool {
+        self.lanes
+            .values()
+            .any(|lane| lane.adaptive || lane.served.rung > 0 || lane.next.is_some())
+    }
+
+    /// Every lane as the choice of qualities sees it.
+    #[must_use]
+    pub fn loads(&self, now: Instant) -> Vec<Load> {
+        let load = |lane: &Lane| Load {
+            key: lane.key.clone(),
+            ladder: Rc::clone(&lane.ladder),
+            rung: lane.served.rung,
+            adaptive: lane.adaptive,
+            focused: lane.focused,
+            debt: lane.handle.debt(now),
+        };
+        self.lanes.values().map(load).collect()
+    }
+
+    /// Starts counting every lane's debt again.
+    pub fn forgive_debts(&self, now: Instant) {
+        for lane in self.lanes.values() {
+            lane.handle.forgive_debt(now);
+        }
     }
 
     /// One lane's shared state, for the task that feeds it.
@@ -524,7 +698,7 @@ impl Lanes {
     ) -> Vec<LaneView> {
         self.lanes
             .values()
-            .map(|lane| lane.view(now, window_start_ms(&lane.key)))
+            .map(|lane| lane.view(now, window_start_ms(&lane.served.source)))
             .collect()
     }
 
@@ -565,6 +739,8 @@ mod tests {
             position,
             rate,
             buffer_ms,
+            adaptive: false,
+            focused: false,
         }
     }
 

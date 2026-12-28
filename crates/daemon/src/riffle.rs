@@ -36,14 +36,18 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::adapt::Adapt;
 use crate::lane::Lanes;
 use crate::media::lane::ConfigSink;
 use crate::media::lane::LANE_ID_SPAN;
+use crate::media::lane::LaneConsumer;
 use crate::media::lane::LaneProducer;
 use crate::media::lane::MediaSender;
 use crate::media::lane::PipeSignal;
 use crate::media::lane::ProducerHandle;
 use crate::media::lane::Sink;
+use crate::media::lane::SwitchOrder;
+use crate::media::lane::SwitchState;
 
 /// The pairing-trust subsystem's state on `App`: the allowlist and
 /// pairing window, the snapshot the QUIC verifier consults, and when
@@ -269,13 +273,30 @@ pub struct Conn {
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
     media: Option<MediaSender>,
-    /// One producer per attached lane, with the object-id lane it stamps on its
-    /// objects. Dropping a handle stops its producer.
-    producers: HashMap<StreamKey, (u64, Rc<Cell<u64>>, ProducerHandle)>,
-    /// How many lanes this connection has opened, for the disjoint object-id
-    /// range each one gets. A producer that is restarted for a seek keeps the
-    /// lane it already had, so its ids stay in one monotonic range.
+    /// One producer per attached lane. Dropping a handle stops its producer.
+    producers: HashMap<StreamKey, Producing>,
+    /// How many lane numbers this connection has used, for the disjoint
+    /// object-id range each one gets. A producer that is restarted for a seek
+    /// keeps the number it already had, so its ids stay in one monotonic range;
+    /// a lane that changes its quality gets a new one.
     lanes_opened: u64,
+    /// What the lanes' qualities follow from.
+    pub adapt: Adapt,
+}
+
+/// One lane's producer, with the object-id lane it stamps on its objects.
+struct Producing {
+    objects: ObjectLane,
+    handle: ProducerHandle,
+    /// The object-id lane of the quality the producer was told to change to.
+    next: Option<ObjectLane>,
+}
+
+/// A lane number and the next id under it.
+#[derive(Clone)]
+struct ObjectLane {
+    lane: u64,
+    ids: Rc<Cell<u64>>,
 }
 
 impl Conn {
@@ -298,6 +319,7 @@ impl Conn {
             media: None,
             producers: HashMap::new(),
             lanes_opened: 0,
+            adapt: Adapt::new(Instant::now()),
         }
     }
 
@@ -409,34 +431,102 @@ impl Conn {
         &mut self,
         key: StreamKey,
         handle: crate::lane::LaneHandle,
-        consumer: crate::media::lane::LaneConsumer,
+        consumer: LaneConsumer,
         sink: Rc<S>,
         wake: Rc<PipeSignal>,
     ) -> bool {
         // Remove first: the old producer is stopped before the new one
         // registers, so the scheduler never has two live consumers for one lane
         // and nothing the replaced producer holds arrives after the restart.
-        let (lane, ids) = if let Some((lane, ids, _)) = self.producers.remove(&key) {
-            (lane, ids)
-        } else {
-            let lane = self.lanes_opened;
-            self.lanes_opened = self.lanes_opened.wrapping_add(1);
-            (lane, Rc::new(Cell::new(lane.wrapping_mul(LANE_ID_SPAN))))
-        };
+        let objects = self
+            .producers
+            .remove(&key)
+            .map(|producing| producing.objects)
+            .unwrap_or_else(|| self.new_object_lane());
+        let ObjectLane { lane, ids } = objects.clone();
         let config = ConfigSink::new(Rc::clone(&self.out), wake, key.clone(), lane);
-        let Some(producer) = LaneProducer::spawn(
-            key.clone(),
-            handle,
-            consumer,
-            sink,
-            lane,
-            Rc::clone(&ids),
-            config,
-        ) else {
+        let Some(producer) =
+            LaneProducer::spawn(key.clone(), handle, consumer, sink, lane, ids, config)
+        else {
             return false;
         };
-        self.producers.insert(key, (lane, ids, producer));
+        let producing = Producing {
+            objects,
+            handle: producer,
+            next: None,
+        };
+        self.producers.insert(key, producing);
         true
+    }
+
+    fn new_object_lane(&mut self) -> ObjectLane {
+        let lane = self.lanes_opened;
+        self.lanes_opened = self.lanes_opened.wrapping_add(1);
+        ObjectLane {
+            lane,
+            ids: Rc::new(Cell::new(lane.wrapping_mul(LANE_ID_SPAN))),
+        }
+    }
+
+    /// Tells one lane's producer to go on with `consumer`'s pipeline, the same
+    /// broadcast in another quality. `false` when the lane has no producer.
+    pub fn switch_lane(
+        &mut self,
+        key: &StreamKey,
+        consumer: LaneConsumer,
+        wake: Rc<PipeSignal>,
+        urgent: bool,
+    ) -> bool {
+        let next = self.new_object_lane();
+        let config = ConfigSink::new(Rc::clone(&self.out), wake, key.clone(), next.lane);
+        let Some(producing) = self.producers.get_mut(key) else {
+            return false;
+        };
+        producing.handle.switch(SwitchOrder {
+            consumer,
+            lane: next.lane,
+            ids: Rc::clone(&next.ids),
+            config: config.seamless(),
+            urgent,
+        });
+        producing.next = Some(next);
+        true
+    }
+
+    /// Whether the producer has gone on with the pipeline it was told to change
+    /// to. Asked once: that switch is then over.
+    pub fn take_switched(&mut self, key: &StreamKey) -> bool {
+        let Some(producing) = self.producers.get_mut(key) else {
+            return false;
+        };
+        if producing.handle.switch_state() != SwitchState::Done {
+            return false;
+        }
+        producing.handle.clear_switch();
+        if let Some(next) = producing.next.take() {
+            producing.objects = next;
+        }
+        true
+    }
+
+    /// Calls off a switch that has not happened yet.
+    pub fn cancel_switch(&mut self, key: &StreamKey) {
+        if let Some(producing) = self.producers.get_mut(key) {
+            producing.handle.clear_switch();
+            producing.next = None;
+        }
+    }
+
+    /// Whether what the lanes are served may depend on the connection. The pipe
+    /// is as fast as this machine.
+    #[must_use]
+    pub fn adapts(&self) -> bool {
+        matches!(self.carrier, Carrier::Quic(_)) && self.lanes.adapts()
+    }
+
+    /// The connection's sender, once there is one.
+    pub const fn sender(&self) -> Option<&MediaSender> {
+        self.media.as_ref()
     }
 
     /// Stops one lane's producer. Idempotent.
@@ -982,6 +1072,8 @@ mod tests {
                         position: PlaybackPosition::Live,
                         rate: 1.0,
                         buffer_ms: 30_000,
+                        adaptive: false,
+                        focused: false,
                     },
                 })
                 .await
@@ -1016,6 +1108,8 @@ mod tests {
                         position: PlaybackPosition::Live,
                         rate: 1.0,
                         buffer_ms: 30_000,
+                        adaptive: false,
+                        focused: false,
                     },
                 })
                 .await
@@ -1315,6 +1409,8 @@ mod tests {
                         position: PlaybackPosition::Live,
                         rate: 1.0,
                         buffer_ms: 30_000,
+                        adaptive: false,
+                        focused: false,
                     },
                 })
                 .await
@@ -1576,6 +1672,8 @@ mod tests {
                         position: PlaybackPosition::Live,
                         rate: 1.0,
                         buffer_ms: 30_000,
+                        adaptive: false,
+                        focused: false,
                     },
                 })
                 .await

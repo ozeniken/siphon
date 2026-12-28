@@ -79,6 +79,7 @@ fn MenuPages(
     let page = RwSignal::new_local(Page::Main);
     let channels = state.channels;
     let pipelines = state.pipelines;
+    let lanes = state.lanes;
     let preset_state = StoredValue::new_local(state);
     let wall = StoredValue::new_local(view.wall.clone());
     let groups = view.wall.groups;
@@ -111,10 +112,19 @@ fn MenuPages(
     });
     let picked = view.wall.quality;
     let settings = view.wall.settings;
-    // The default one plays when nothing was picked.
+    // Nothing picked means Auto.
+    let automatic = Signal::derive_local(move || !picked.with(|picked| picked.contains_key(&id)));
+    let lowered = Signal::derive_local(move || {
+        let lanes = lanes.get();
+        lanes.iter().find_map(|lane| {
+            lane.with(|lane| (lane.key.channel == id).then(|| lane.lowered.clone()))
+        })?
+    });
     let playing = Signal::derive_local(move || {
         let offered = qualities.get();
-        let picked = picked.with(|picked| picked.get(&id).cloned());
+        let picked = picked
+            .with(|picked| picked.get(&id).cloned())
+            .or_else(|| lowered.get());
         offered
             .iter()
             .find(|quality| Some(&quality.id) == picked.as_ref())
@@ -122,30 +132,27 @@ fn MenuPages(
             .cloned()
     });
     let quality_value = Signal::derive_local(move || {
-        playing
-            .get()
-            .map_or_else(|| "Best".to_owned(), |quality| quality_name(&quality))
+        let name = playing.get().map(|quality| quality_name(&quality));
+        match (automatic.get(), name) {
+            (true, Some(name)) => format!("Auto ({})", name.trim_end_matches(" (source)")),
+            (true, None) => "Auto".to_owned(),
+            (false, name) => name.unwrap_or_else(|| "Best".to_owned()),
+        }
     });
     let quality_note = Signal::derive_local(move || {
         if qualities.get().is_empty() {
             Some("Waiting for the stream…")
+        } else if automatic.get() && lowered.get().is_some() {
+            Some("The connection to the daemon is too slow for more. It goes back up when it can.")
         } else if recording_keys(&pipelines.get(), id).is_empty() {
             None
         } else {
             Some("The recording keeps its own quality. Another one here is a second download.")
         }
     });
-    let pick_quality = move |quality: Box<str>| {
+    let pick_quality = move |quality: Option<Box<str>>| {
         UnsyncCallback::new(move |()| {
-            let offered = qualities.get_untracked();
-            let default = settings.with_untracked(|settings| {
-                settings
-                    .watch_quality
-                    .choose(&offered)
-                    .map(|default| default.id.clone())
-            });
-            let choice = (default.as_ref() != Some(&quality)).then(|| quality.clone());
-            wall.with_value(|wall| wall.set_quality(id, choice));
+            wall.with_value(|wall| wall.set_quality(id, quality.clone()));
         })
     };
     let catch_up_sig = view.wall.catch_up;
@@ -243,15 +250,23 @@ fn MenuPages(
         }
         if move || page.get() == Page::Quality {
             MenuPage(title = "Quality", back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
+                MenuChoice(
+                    label = "Auto",
+                    note = Some(Signal::derive_local(move || {
+                        if automatic.get() { playing.get().map_or_default(|quality| quality_name(&quality)) } else { String::new() }
+                    })),
+                    chosen = automatic,
+                    choose = pick_quality(None)
+                )
                 for quality in move || qualities.get(), key = |quality: &QualityView| quality.id.clone() {
                     MenuChoice(
                         label = quality_name(&quality),
                         note = Some(Signal::stored_local(bitrate(&quality))),
                         chosen = {
                             let own = quality.id.clone();
-                            Signal::derive_local(move || playing.get().is_some_and(|playing| playing.id == own))
+                            Signal::derive_local(move || !automatic.get() && playing.get().is_some_and(|playing| playing.id == own))
                         },
-                        choose = pick_quality(quality.id.clone())
+                        choose = pick_quality(Some(quality.id.clone()))
                     )
                 }
                 if move || quality_note.get().is_some() {

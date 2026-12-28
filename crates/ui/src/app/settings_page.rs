@@ -1235,7 +1235,7 @@ fn video_settings(state: &UiState) -> impl IntoView {
         }
         SettingSelect(
             name = "Watch quality",
-            sub = "What a stream starts in. Its player can pick another. Recordings keep their own.",
+            sub = "The most a stream on Auto uses. Its player can pick another. Recordings keep their own.",
             value = watch_quality,
             options = Signal::derive_local(quality_labels),
             last = false

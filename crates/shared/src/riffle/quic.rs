@@ -144,6 +144,12 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// right failure for a lane that is already lossy.
 const DATAGRAM_RECEIVE_BUFFER: usize = 256 * 1024;
 
+/// Datagrams that wait for the network inside quinn. The sender waits for room
+/// ([`Datagrams::send_wait`]), so this bounds how old a datagram gets there: a
+/// quarter of a second at 4 Mbit/s. Quinn's own megabyte is seconds of media on
+/// a slow path, all of it ahead of the lower quality that is meant to help.
+const DATAGRAM_SEND_BUFFER: usize = 128 * 1024;
+
 /// The transport parameters both endpoints use.
 ///
 /// DATAGRAM is negotiated here and not in the TLS config: it is a transport
@@ -153,6 +159,7 @@ const DATAGRAM_RECEIVE_BUFFER: usize = 256 * 1024;
 fn transport_config() -> Arc<TransportConfig> {
     let mut transport = TransportConfig::default();
     transport.datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER));
+    transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     transport.keep_alive_interval(Some(KEEP_ALIVE));
     transport.max_idle_timeout(Some(
         IDLE_TIMEOUT
@@ -1398,6 +1405,19 @@ impl Datagrams {
     #[must_use]
     pub fn max_size(&self) -> Option<usize> {
         self.connection.max_datagram_size()
+    }
+
+    /// Bytes that were queued and have not left yet.
+    #[must_use]
+    pub fn waiting(&self) -> usize {
+        DATAGRAM_SEND_BUFFER.saturating_sub(self.connection.datagram_send_buffer_space())
+    }
+
+    /// The round trip now, and how many packets were lost so far.
+    #[must_use]
+    pub fn path(&self) -> (Duration, u64) {
+        let path = self.connection.stats().path;
+        (path.rtt, path.lost_packets)
     }
 
     /// The next datagram, or `None` once the connection is closed.

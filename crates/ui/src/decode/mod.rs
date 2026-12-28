@@ -16,6 +16,8 @@ pub mod align;
 mod d3d12;
 #[cfg(video_backend)]
 mod ffmpeg;
+#[cfg(video_backend)]
+mod lanes;
 #[cfg(all(video_backend, target_os = "linux"))]
 mod linux;
 #[cfg(video_backend)]

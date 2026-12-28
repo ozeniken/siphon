@@ -150,9 +150,9 @@ plain tool labels, no explanatory narration.
   the free space to stop at (`SetRecordingRules`), and the Record button's own
   quality. **Notifications**: title and game changes, mentions in chat, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
-  words. **Video**: HDR Off/Auto/On, and the watch quality a
-  stream plays in until its player picks another (`watchQuality`, never the
-  recording's). **Chat**: third-party
+  words. **Video**: HDR Off/Auto/On, and the watch quality, which is
+  the most a stream on Auto plays in until its player picks another
+  (`watchQuality`, never the recording's). **Chat**: third-party
   emotes, 7TV badges and paints, timestamps, and which rows are folded or left
   out.
 
@@ -195,8 +195,10 @@ in `app.rs`.
   that several can be compared. The controls stay on screen while it is open. It
   holds the quality, the sync group (from two streams on), volume up to 150% and
   balance. Quality lists what Twitch offers for this broadcast and lasts until the
-  window closes. A change keeps the place in the broadcast and shows the starting
-  picture for a moment.
+  window closes. Auto comes first and is what a stream starts in: it goes lower
+  while the connection to a remote daemon is too slow, without a break, and the row
+  then reads "Auto (480p)". Any other choice is kept however slow it is. A change by
+  hand keeps the place in the broadcast and shows the starting picture for a moment.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
   beside its name, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).

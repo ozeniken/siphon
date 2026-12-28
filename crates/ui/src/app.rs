@@ -217,6 +217,8 @@ struct Tile {
     /// How far behind live it was when the controls last looked, and when.
     lag: Option<(std::time::Instant, u64)>,
     last_heartbeat: std::time::Instant,
+    /// What the daemon was last told of it.
+    wish: Wish,
     last_sent_ms: Option<i64>,
     /// Catch-up servo state (see [`CatchUp`]).
     catch_up: CatchUp,
@@ -225,7 +227,7 @@ struct Tile {
 }
 
 impl Tile {
-    fn new(player: crate::decode::Player) -> Self {
+    fn new(player: crate::decode::Player, wish: Wish) -> Self {
         let now = std::time::Instant::now();
         Self {
             player,
@@ -237,6 +239,7 @@ impl Tile {
             edge: LiveEdge::default(),
             lag: None,
             last_heartbeat: now,
+            wish,
             last_sent_ms: None,
             catch_up: CatchUp::default(),
             known_gaps: 0,
@@ -361,12 +364,23 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The playback a lane is opened with, or a report of where it is.
-const fn playback_at(position: PlaybackPosition) -> StreamPlayback {
+const fn playback_at(position: PlaybackPosition, wish: Wish) -> StreamPlayback {
     StreamPlayback {
         position,
         rate: 1.0,
         buffer_ms: 0,
+        adaptive: wish.adaptive,
+        focused: wish.focused,
     }
+}
+
+/// What a stream may be served when the connection is short of room.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Wish {
+    /// Its quality is on Auto.
+    adaptive: bool,
+    /// It is the one being watched, and not one beside it.
+    focused: bool,
 }
 
 /// The MPV prototype's catch-up controller: keep the moving average of
@@ -577,11 +591,23 @@ impl WatchContext {
             .borrow_mut()
             .insert(key.channel, player.tap());
         self.wall.invalidate_member(key.channel);
+        let wish = self.wish(key.channel);
         self.intents.send(Request::StreamOpen {
             key: key.clone(),
-            playback: playback_at(PlaybackPosition::Live),
+            playback: playback_at(PlaybackPosition::Live, wish),
         });
-        Ok(Tile::new(player))
+        Ok(Tile::new(player, wish))
+    }
+
+    fn wish(&self, id: u64) -> Wish {
+        let members = self.wall.members(&self.state.channels.get_untracked());
+        Wish {
+            adaptive: self
+                .wall
+                .quality
+                .with_untracked(|picked| !picked.contains_key(&id)),
+            focused: focused(&members, self.wall.anchor.get_untracked()) == Some(id),
+        }
     }
 
     /// Stops decoding one stream (its audio stops with it), closes its lane
@@ -975,12 +1001,15 @@ impl WatchContext {
 
     /// Reports a player's position: the daemon's flow control reads it, and
     /// without it paces against an estimate that races ahead of what is played.
-    /// Every five seconds, or on a jump (a seek landed, a stall recovered).
+    /// Every five seconds, or on a jump (a seek landed, a stall recovered), or
+    /// when what the stream may be served changed.
     fn heartbeat(&self, key: &StreamKey, tile: &mut Tile) {
         let position = tile.player.position();
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(tile.last_heartbeat);
+        let wish = self.wish(key.channel);
         if elapsed < Duration::from_secs(5)
+            && wish == tile.wish
             && !jumped(
                 tile.last_sent_ms,
                 position,
@@ -995,7 +1024,7 @@ impl WatchContext {
         });
         self.intents.send(Request::StreamUpdate {
             key: key.clone(),
-            playback: playback_at(reported),
+            playback: playback_at(reported, wish),
         });
         // The player's counters at the heartbeat cadence, beside the daemon's
         // own stream-update lines: puts vs presented (slot overwrites),
@@ -1019,6 +1048,7 @@ impl WatchContext {
             "player stats"
         );
         tile.last_heartbeat = now;
+        tile.wish = wish;
         tile.last_sent_ms = position;
     }
 
@@ -1318,7 +1348,8 @@ struct Wall {
     /// The streams kept at the live edge by playing them faster.
     catch_up: RwSignal<HashSet<u64>, LocalStorage>,
     /// The quality picked for each stream, by its id at Twitch. One without an
-    /// entry plays in the default watch quality.
+    /// entry is on Auto: the default watch quality, or a lower one while the
+    /// connection to the daemon is too slow.
     quality: RwSignal<HashMap<u64, Box<str>>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
@@ -1503,7 +1534,7 @@ impl Wall {
         StreamKey::new(id, quality.map(QualityRef::Exact).or_else(default))
     }
 
-    /// Picks a stream's quality; `None` is the default. The tick opens it.
+    /// Picks a stream's quality; `None` is Auto. The tick opens it.
     fn set_quality(&self, id: u64, quality: Option<Box<str>>) {
         if self
             .quality

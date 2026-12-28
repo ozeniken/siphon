@@ -292,6 +292,17 @@ impl Decoder {
         }
     }
 
+    /// Has the decoder give up the frames it holds back for their order. It
+    /// takes no more packets after this.
+    pub fn finish(&mut self, mut emit: impl FnMut(&Frame) -> eros::Result<()>) -> eros::Result<()> {
+        // SAFETY: the context is open; no packet is how the end is said.
+        let ret = unsafe { sys::avcodec_send_packet(self.ctx.0, ptr::null()) };
+        if ret < 0 {
+            eros::bail!("avcodec_send_packet ({}): {}", self.kind, av_error(ret));
+        }
+        self.drain(&mut emit)
+    }
+
     /// Drops everything buffered — a seek or a reconfiguration. The next
     /// packet should be a keyframe (the daemon aligns it so).
     pub fn flush(&mut self) {

@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 34; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 35; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -138,6 +138,12 @@ pub struct StreamPlayback {
     /// How far ahead of the playhead the client may be pushed. This is the
     /// client's RAM, clamped to `1_000..=120_000` by the daemon.
     pub buffer_ms: u32,
+    /// The daemon may serve a lower quality than the key asks for while the
+    /// connection cannot carry that one.
+    pub adaptive: bool,
+    /// The stream the person is watching, as opposed to one beside it: it is
+    /// lowered last and raised first.
+    pub focused: bool,
 }
 
 /// One codec's configuration record, sent once and reliably before any object.
@@ -218,6 +224,9 @@ pub struct LaneView {
     pub dropped_video: u32,
     /// True while the picture is smeared and waiting for the next IDR.
     pub recovering: bool,
+    /// The `STABLE-VARIANT-ID` served instead of what `key` asks for, while the
+    /// connection is too slow for that. Only an adaptive lane has one.
+    pub lowered: Option<Box<str>>,
 }
 
 /// One followed channel.
@@ -1882,10 +1891,16 @@ pub enum Update {
     /// until its config has arrived. `lane` is the number the objects'
     /// headers carry, which is also the binding from `lane` to `key` — no
     /// other message names it.
+    ///
+    /// `seamless` says that a stream goes on in another quality: `lane` is a
+    /// new number, its objects continue the timeline of the old one's, and
+    /// nothing is flushed. They can start before the old lane's last ones, so
+    /// the client skips what it has already shown.
     StreamConfig {
         key: StreamKey,
         lane: u16,
         config: StreamConfig,
+        seamless: bool,
     },
     /// Append-only: never coalesced, because the transition is the value.
     StreamEvent(Box<StreamEvent>),

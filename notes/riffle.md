@@ -275,8 +275,8 @@ frame on the pipe (`media::Source`) — and demultiplexes by `(lane, class)`,
 reassembling each object by `obj_id` and `frag_offset`, so fragments may arrive
 out of order and two objects or two lanes may interleave. An object is never
 delivered partial:
-if a fragment is missing when a newer `obj_id` on the lane completes, or the
-500 ms deadline passes, the whole object is dropped and counted by class. An
+if a fragment is missing when a newer `obj_id` on the lane completes, or its
+newest fragment is 500 ms old, the whole object is dropped and counted by class. An
 `obj_id` at or below its class's high-water mark is discarded, which is also what
 makes the duplicated audio object arrive once. The mark is per class, not per
 lane: object ids are lane-global but completion order across classes is not
@@ -608,8 +608,6 @@ on the critical path.
 ## Open
 
 - **AV1** — the same fMP4 path, a different config record and OBU framing.
-- **Quality downgrade under pressure** — audio-only today, a different video track
-  later.
 - **Cross-lane alignment** — the client's modulator owns it and is audio-driven; a
   manual offset knob first. The protocol carries no anchor for it.
 - **Frame-accurate seek** — the daemon is GOP-accurate; going finer needs an AU
@@ -805,6 +803,40 @@ one. Two keys that come to the same variant share a pipeline; any other quality
 gets its own, so what is watched never changes what is recorded. A recording
 that joins a viewer's pipeline keeps the quality it was asked for
 (`Consumers::recorded_as`), which its vertical copy is found by.
+
+### Quality that follows the connection
+
+The daemon is taken to have a good connection to Twitch. What runs short is the
+way from the daemon to a remote client, so the daemon decides, once a second and
+per connection (`crates/daemon/src/adapt.rs`). The pipe never adapts, and
+neither does a recording.
+
+- `StreamPlayback::adaptive` says that a stream is on Auto, and `focused` that it
+  is the one being looked at. The quality in its `StreamKey` stays what was
+  asked for and is the most it gets; `LaneView::lowered` names what it is
+  served in when that is less.
+- **Down**: a lane that needs longer to send its media than the media plays
+  builds up debt. Past one second, the lanes share what the connection was
+  measured to carry: all of them their lowest first, then the focused one as
+  much as fits, then the rest. This does not wait for the end of a segment.
+- **Up**: live media says nothing about spare room, because it arrives at the
+  speed it plays. After 10 s of calm the sender adds filler (`Class::Probe`,
+  which the client ignores) worth the extra bits for two seconds, behind all
+  media. It stops as soon as the round trip grows or packets go missing, since
+  a full link costs the picture. If it fits, the lane goes one quality up at the
+  end of a segment. If not, or if the step has to be taken back within 30 s,
+  the wait doubles, up to 5 minutes.
+- **The change itself** (`media/lane.rs`, "Another quality"): the producer
+  registers with the other quality's pipeline beside the old one, and goes on
+  from there once the segment it needs has arrived. That works because all of a
+  broadcast's qualities share segment numbers and timestamps, and each segment
+  starts on a keyframe. The new quality has a lane number of its own,
+  announced by a `StreamConfig` with `seamless` set, and the client moves each
+  track at its first packet under that number (`decode/lanes.rs`). The sound
+  and the clock go on.
+
+A lost video datagram is still not sent again, so a link that is too slow smears
+the picture until the lane is lower and a keyframe has arrived.
 
 Pins are the one ordering fact the daemon never sees: `ui.json`'s `channels`
 map holds a `pinned` flag per channel id (`siphon_shared::settings`), and a

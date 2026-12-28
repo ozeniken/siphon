@@ -157,6 +157,8 @@ pub enum PipeMedia {
         lane: u16,
         key: StreamKey,
         config: StreamConfig,
+        /// See [`Update::StreamConfig`].
+        seamless: bool,
     },
     /// One object, in the datagram form.
     Object(RiffleFrame),
@@ -514,10 +516,18 @@ async fn drive(
                 continue;
             }
             FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
-                Ok(ServerMessage::Update(Update::StreamConfig { lane, key, config }))
-                    if let Some(frames) = &frames =>
-                {
-                    let config = PipeMedia::Config { lane, key, config };
+                Ok(ServerMessage::Update(Update::StreamConfig {
+                    lane,
+                    key,
+                    config,
+                    seamless,
+                })) if let Some(frames) = &frames => {
+                    let config = PipeMedia::Config {
+                        lane,
+                        key,
+                        config,
+                        seamless,
+                    };
                     if !deliver(&out, &mut wr, frames, config).await {
                         break;
                     }
@@ -639,6 +649,7 @@ mod tests {
                     video: None,
                     audio: None,
                 },
+                seamless: false,
             });
             let mut bytes = Vec::new();
             encode_media(b"old", &mut bytes).expect("encode");

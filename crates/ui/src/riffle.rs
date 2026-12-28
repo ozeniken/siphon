@@ -66,6 +66,7 @@ use zgui::runtime::image::ImageBytes;
 
 use crate::avatar::PictureKind;
 use crate::media::FeedMsg;
+use crate::media::LaneConfig;
 use crate::media::MediaView;
 use crate::presets::Library;
 
@@ -886,9 +887,19 @@ impl Worker {
                 // packets name only the lane number. The pipe's never get here,
                 // they arrive with its frames.
                 if let ClientEvent::Update(update) = &event
-                    && let Update::StreamConfig { key, lane, config } = &**update
+                    && let Update::StreamConfig {
+                        key,
+                        lane,
+                        config,
+                        seamless,
+                    } = &**update
                 {
-                    let _ = config_tx.try_send((*lane, key.clone(), config.clone()));
+                    let _ = config_tx.try_send(LaneConfig {
+                        lane: *lane,
+                        key: key.clone(),
+                        config: config.clone(),
+                        seamless: *seamless,
+                    });
                 }
                 let forwarded = match event {
                     ClientEvent::Snapshot(snapshot) => events.try_send(UiEvent::Snapshot(snapshot)),
@@ -2365,6 +2376,7 @@ mod tests {
             buffered_ahead_ms: 0,
             dropped_video: 0,
             recovering: false,
+            lowered: None,
         }
     }
 

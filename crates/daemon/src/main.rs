@@ -1,6 +1,7 @@
 // compio tasks are deliberately !Send (one thread-per-core reactor).
 #![allow(clippy::future_not_send)]
 
+mod adapt;
 mod app;
 mod arena;
 mod auth;

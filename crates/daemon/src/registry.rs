@@ -44,6 +44,7 @@ use tracing::info;
 use tracing::info_span;
 use tracing::warn;
 
+use crate::adapt::Rung;
 use crate::app::JobDone;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
@@ -81,6 +82,7 @@ use crate::variant::VariantKind;
 use crate::variant::VariantPlaylistError;
 use crate::variant::choose_variant;
 use crate::variant::has_video;
+use crate::variant::ladder;
 use crate::variant::mock_dvr_url;
 use crate::variant::qualities;
 use crate::variant::resolve_variants;
@@ -1591,6 +1593,37 @@ impl Registry {
             "daemon: lane attached"
         );
         Ok(runtime)
+    }
+
+    /// What a lane on `key`'s pipeline can be served in, best first and
+    /// beginning with what it is served now.
+    #[must_use]
+    pub fn ladder(&self, key: &StreamKey) -> Rc<[Rung]> {
+        let runtime = self.runtime(key);
+        let rungs = runtime.and_then(|runtime| {
+            let variants = &runtime.data.variants;
+            let best = variants.iter().find(|one| one.id == runtime.variant)?;
+            Some(ladder(variants, best))
+        });
+        rungs.unwrap_or_default().into()
+    }
+
+    /// Claims the pipeline that has the broadcast behind `source` as the variant
+    /// `id`, and returns its key. `None` when that broadcast is over.
+    ///
+    /// It goes by what is known of the running pipeline, so it neither asks
+    /// Twitch nor ends up on another broadcast.
+    pub fn attach_rendition(&self, source: &StreamKey, id: Box<str>) -> Option<StreamKey> {
+        let current = self.joinable(source)?;
+        let key = StreamKey::new(source.channel, Some(QualityRef::Exact(id)))
+            .with_stream(current.data.broadcast_id);
+        let runtime = self.joinable(&key).or_else(|| {
+            let variant = choose_variant(&current.data.variants, key.quality.as_ref())?;
+            Some(self.spawn_runtime(&key, &current.data, variant))
+        })?;
+        runtime.consumers.borrow_mut().attach();
+        self.publish_pipeline(&runtime);
+        Some(key)
     }
 
     /// Releases one lane's claim on its pipeline, which goes away with its last

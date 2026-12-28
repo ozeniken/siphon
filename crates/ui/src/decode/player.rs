@@ -445,6 +445,8 @@ use super::Stats;
 use super::backend::HwDevice;
 use super::backend::VideoDecoder;
 use super::ffmpeg::AudioDecoder;
+use super::lanes::Lanes;
+use super::lanes::Route;
 use super::slot::SlotFrame;
 use super::slot::VideoSlot;
 use super::tap::AudioTap;
@@ -615,7 +617,7 @@ impl Player {
             inbox: inbox_rx,
             stop: Arc::clone(&stop),
             key,
-            bound_lane: None,
+            lanes: Lanes::default(),
             device,
             slot: Arc::clone(&slot),
             clock: Arc::clone(&clock),
@@ -632,6 +634,8 @@ impl Player {
             origin_ms: None,
             discard_before_ms: i64::MIN,
             pending_anchor_ms: None,
+            newest_frame_ms: i64::MIN,
+            shown_ms: i64::MIN,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
             held: VecDeque::new(),
@@ -1001,9 +1005,9 @@ struct Runner {
     stop: Arc<AtomicBool>,
     /// The stream being played (packets name only its lane number).
     key: StreamKey,
-    /// The lane number that stream's packets carry, learned from its
-    /// first configuration message.
-    bound_lane: Option<u16>,
+    /// The lane numbers that stream's packets carry, learned from its
+    /// configuration messages.
+    lanes: Lanes,
     device: Arc<HwDevice>,
     slot: Arc<VideoSlot>,
     clock: Arc<Clock>,
@@ -1031,6 +1035,11 @@ struct Runner {
     discard_before_ms: i64,
     /// A seek's start, to anchor the clock offset on the next frame.
     pending_anchor_ms: Option<i64>,
+    /// The newest frame decoded, in milliseconds as `SlotFrame` has them. After a
+    /// change of quality everything up to `shown_ms` is there already: the new
+    /// one starts at a keyframe before it.
+    newest_frame_ms: i64,
+    shown_ms: i64,
     /// Decoded frames waiting for the clock to reach them, in pts order.
     /// They wait here rather than in a sleep, because this thread also
     /// decodes the audio that the clock runs on.
@@ -1178,10 +1187,19 @@ impl Runner {
 
     fn on_feed(&mut self, message: FeedMsg, output: &mut Output) {
         match message {
-            FeedMsg::Config { lane, key, config } if key == self.key => {
-                self.awaiting_config = false;
-                self.bound_lane = Some(lane);
-                self.on_config(config);
+            FeedMsg::Config {
+                lane,
+                key,
+                config,
+                seamless,
+            } if key == self.key => {
+                if !seamless || !self.lanes.is_bound() {
+                    self.awaiting_config = false;
+                    self.lanes.bind(lane);
+                    self.on_config(config);
+                } else if !self.awaiting_config {
+                    self.lanes.announce(lane, config);
+                }
             }
             FeedMsg::Config { .. } => {}
             FeedMsg::Packet(_) if self.awaiting_config => {}
@@ -1221,6 +1239,7 @@ impl Runner {
             self.counters.newest_ms.store(0, Ordering::Relaxed);
         }
         self.config = Some(config);
+        self.forget_shown();
         if same {
             if let Some(new) = origin_ms {
                 if let Some(old) = self.origin_ms {
@@ -1244,6 +1263,54 @@ impl Runner {
         self.video_reopens = 0;
         self.open_video();
         self.open_audio();
+    }
+
+    /// The timeline that `shown_ms` is on is over.
+    const fn forget_shown(&mut self) {
+        self.newest_frame_ms = i64::MIN;
+        self.shown_ms = i64::MIN;
+    }
+
+    /// Goes on with `class` in another quality, from the packet that is played
+    /// next. What was decoded before stays, and so does the clock.
+    fn change_quality(&mut self, class: Class, new: StreamConfig) {
+        if class == Class::Audio {
+            // Mostly it is the same sound, and then its decoder just goes on.
+            let kept = self.audio.is_some()
+                && self
+                    .config
+                    .as_ref()
+                    .is_some_and(|old| old.audio == new.audio);
+            if !kept {
+                if let Some(config) = &mut self.config {
+                    config.audio = new.audio;
+                }
+                self.open_audio();
+            }
+            return;
+        }
+        if let Some(mut old) = self.video.take() {
+            let timescale = old.timescale;
+            match old.finish() {
+                Ok(frames) => {
+                    for frame in frames {
+                        self.present_video(frame, timescale);
+                    }
+                }
+                Err(failure) => {
+                    tracing::debug!(target: "media", "the last frames of a quality: {failure}");
+                }
+            }
+        }
+        self.shown_ms = self.newest_frame_ms;
+        self.origin_ms = new.video.as_ref().and_then(|video| video.origin_ms);
+        let size = new.video.as_ref().map(|video| (video.width, video.height));
+        tracing::info!(target: "media", channel = self.key.channel, ?size, "another quality");
+        if let Some(config) = &mut self.config {
+            config.video = new.video;
+        }
+        self.video_reopens = 0;
+        self.open_video();
     }
 
     fn open_video(&mut self) {
@@ -1303,14 +1370,15 @@ impl Runner {
     }
 
     fn note_newest(&self, packet: &Packet) {
-        if packet.class != Class::Video || self.bound_lane != Some(packet.lane) {
+        if packet.class != Class::Video {
             return;
         }
-        let Some(video) = self
-            .config
-            .as_ref()
-            .and_then(|config| config.video.as_ref())
-        else {
+        let config = if self.lanes.plays(Class::Video, packet.lane) {
+            self.config.as_ref()
+        } else {
+            self.lanes.upcoming(packet.lane)
+        };
+        let Some(video) = config.and_then(|config| config.video.as_ref()) else {
             return;
         };
         let offset = self
@@ -1336,6 +1404,8 @@ impl Runner {
         self.deferred.clear();
         self.held.clear();
         self.awaiting_config = false;
+        self.lanes.forget_next();
+        self.forget_shown();
         self.clock.clear();
         self.origin_ms = None;
         // A decoder given up on gets another chance.
@@ -1346,12 +1416,12 @@ impl Runner {
     }
 
     /// A seek restarts the lane, and the new one opens with its configuration:
-    /// whatever came before that is from the position being left.
+    /// whatever came before that is from the position being left, a change of
+    /// quality there included.
     fn drop_old_feed(&mut self) {
-        let start = self
-            .held
-            .iter()
-            .position(|message| matches!(message, FeedMsg::Config { key, .. } if *key == self.key));
+        let start = self.held.iter().position(|message| {
+            matches!(message, FeedMsg::Config { key, seamless: false, .. } if *key == self.key)
+        });
         if let Some(start) = start {
             self.held.drain(..start);
         } else {
@@ -1381,8 +1451,10 @@ impl Runner {
     }
 
     fn on_packet(&mut self, packet: &Packet, output: &mut Output) {
-        if self.bound_lane != Some(packet.lane) {
-            return;
+        match self.lanes.route(packet.class, packet.lane) {
+            Route::Play => {}
+            Route::Change(config) => self.change_quality(packet.class, config),
+            Route::Drop => return,
         }
         if packet.class == Class::Video {
             self.on_video(packet);
@@ -1424,7 +1496,12 @@ impl Runner {
     fn present_video(&mut self, frame: Frame, timescale: u32) {
         let container_ms = ticks_to_ms(frame.pts(), timescale);
         if let Some(start_ms) = self.pending_anchor_ms.take() {
-            self.clock.anchor_offset(container_ms, start_ms);
+            // The seek named the keyframe it starts at, but that one may have been
+            // lost on the way, and this is then a later frame.
+            let at_ms = self
+                .origin_ms
+                .map_or(start_ms, |origin_ms| container_ms.saturating_add(origin_ms));
+            self.clock.anchor_offset(container_ms, at_ms);
         }
         let pts_ms = container_ms.saturating_add(self.clock.offset_ms().unwrap_or(0));
         if pts_ms < self.discard_before_ms {
@@ -1453,6 +1530,10 @@ impl Runner {
             }
             return;
         }
+        if pts_ms <= self.shown_ms {
+            return;
+        }
+        self.newest_frame_ms = self.newest_frame_ms.max(pts_ms);
         self.pending.push_back(SlotFrame { frame, pts_ms });
         self.flush_pending();
     }

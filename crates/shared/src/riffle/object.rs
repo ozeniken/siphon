@@ -37,6 +37,9 @@ pub const TIMESTAMP_PREFIX: usize = 16;
 pub enum Class {
     Video = 1,
     Audio = 2,
+    /// Filler that measures what the connection can carry. The receiver drops
+    /// it.
+    Probe = 3,
 }
 
 impl Class {
@@ -50,6 +53,7 @@ impl Class {
         Some(match value {
             1 => Self::Video,
             2 => Self::Audio,
+            3 => Self::Probe,
             _ => return None,
         })
     }

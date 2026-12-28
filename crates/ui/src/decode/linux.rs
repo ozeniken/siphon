@@ -167,6 +167,16 @@ impl VideoDecoder {
         Ok(frames)
     }
 
+    /// The last frames, which wait for later packets otherwise.
+    pub fn finish(&mut self) -> eros::Result<Vec<Frame>> {
+        let mut frames = Vec::new();
+        self.context.finish(|frame| {
+            frames.push(frame.clone_ref()?);
+            Ok(())
+        })?;
+        Ok(frames)
+    }
+
     pub fn flush(&mut self) {
         self.context.flush();
     }
