@@ -171,6 +171,12 @@ in `app.rs`.
   menu has then. The time behind live is always
   there; it is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
+- The numbers that move all the time (time behind live, catch-up speed, place on
+  the seek bar) are in their own signal, `Wall.readouts`, and change with each
+  drawn video frame, unthrottled. ZGUI only lays out and paints what shows them,
+  but every change makes the renderer compose the window again, video included.
+  So they never change without a frame to go with, apart from a look every 500 ms,
+  and hidden controls do not follow them.
 - The settings menu (`app/player_menu.rs`) opens from the gear and works like
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
