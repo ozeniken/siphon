@@ -74,6 +74,7 @@ use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
 use zgui::runtime::image::ImageBytes;
 use zgui::runtime::use_window;
+#[cfg(windows)]
 use zgui::runtime::use_windows;
 use zgui::vocab::Key;
 use zgui::vocab::NamedKey;
