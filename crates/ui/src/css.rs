@@ -1442,6 +1442,13 @@ pub const SHEET: &str = css!(
     padding: 1px 6px;
     text-transform: none;
 }
+.settings-quit {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 10px 0;
+    border-top: 1px solid var(--line);
+}
 .place-key {
     display: flex;
     flex-direction: column;

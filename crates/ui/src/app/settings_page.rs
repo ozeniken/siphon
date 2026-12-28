@@ -24,6 +24,7 @@ use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
+use zgui::runtime::use_windows;
 use zgui_ui::prelude::*;
 
 use super::AccountSignals;
@@ -38,6 +39,7 @@ use super::on_enter;
 use super::priorities::Earning;
 use super::priorities::PrioritiesPageProps;
 use super::priorities::standing;
+use super::quit;
 use super::send;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
@@ -171,6 +173,7 @@ impl SettingsView {
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
     let page = view.settings.page;
+    let windows = use_windows();
     view! {
         row(class = "settings-view") {
             column(class = "settings-nav") {
@@ -191,6 +194,14 @@ pub(super) fn SettingsDesk(state: UiState, view: ViewState) -> impl IntoView {
                         {place.tag()}
                         text(class = "s-sub") {{place.meaning()}}
                     }
+                }
+                column(class = "settings-quit") {
+                    control(
+                        class = "btn",
+                        tabindex = Focus::Sequential,
+                        on:click = move |_| quit(&windows)
+                    ) {"Quit Siphon"}
+                    text(class = "s-sub") {"Also stops the daemon on this PC and its recordings."}
                 }
             }
             for item in move || [page.get()], key = |item: &Page| item.label() {

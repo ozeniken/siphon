@@ -74,7 +74,6 @@ use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
 use zgui::runtime::image::ImageBytes;
 use zgui::runtime::use_window;
-#[cfg(windows)]
 use zgui::runtime::use_windows;
 use zgui::vocab::Key;
 use zgui::vocab::NamedKey;
@@ -1821,6 +1820,13 @@ thread_local! {
     static IN_TRAY: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Ends the app. Quit means quit: the daemon goes down with the UI instead of
+/// outliving it headless.
+fn quit(windows: &Windows) {
+    crate::service::stop();
+    windows.quit();
+}
+
 /// Puts the window away; the tray icon is what brings it back.
 #[cfg(windows)]
 fn hide_to_tray(window: &WindowHandle) {
@@ -1858,22 +1864,16 @@ fn App(
     #[cfg(windows)]
     {
         let windows = use_windows();
-        // Quit means quit: the daemon goes down with the UI instead of
-        // outliving it headless.
-        let quit = move || {
-            crate::service::stop();
-            windows.quit();
-        };
         crate::tray::set_action_handler({
             let window = window.clone();
-            let quit = quit.clone();
+            let windows = windows.clone();
             move |action| match action {
                 TrayAction::Show => {
                     IN_TRAY.set(false);
                     window.set_visible(true);
                     window.focus();
                 }
-                TrayAction::Quit => quit(),
+                TrayAction::Quit => quit(&windows),
                 TrayAction::Restart => {
                     if let Err(error) = std::thread::Builder::new()
                         .name("service restart".to_owned())
@@ -1894,7 +1894,7 @@ fn App(
                 // Nobody can click the close button of a window that is put
                 // away, so this one is another program asking Siphon to exit.
                 if IN_TRAY.get() {
-                    quit();
+                    quit(&windows);
                 } else {
                     hide_to_tray(&window);
                 }
