@@ -1045,6 +1045,47 @@ pub const SHEET: &str = css!(
 .rec-stop-btn:hover {
     background-color: var(--line);
 }
+.past-head {
+    padding-top: 14px;
+}
+.past {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    padding: 8px 14px;
+    border: 0;
+    border-bottom: 1px solid var(--line-2);
+    background-color: transparent;
+    text-align: left;
+}
+.past:hover,
+.past.playing {
+    background-color: var(--raised);
+}
+.past-play {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    color: var(--ink-3);
+}
+.past:hover .past-play,
+.past.playing .past-play {
+    color: var(--ink);
+}
+.past-more {
+    flex: none;
+    width: 100%;
+    padding: 10px;
+    border: 0;
+    background-color: transparent;
+    color: var(--ink-2);
+    font-size: 12.5px;
+}
+.past-more:hover {
+    color: var(--ink);
+}
 .drop .rec-piece {
     left: 0;
 }
@@ -2277,6 +2318,9 @@ pub const SHEET: &str = css!(
 }
 .app.immersive.chat-open .chat-dock {
     display: flex;
+}
+.app .watch-wrap.recorded .chat-dock {
+    display: none;
 }
 .app.immersive.controls-idle .wall-wrap {
     cursor: none;

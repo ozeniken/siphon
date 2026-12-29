@@ -489,7 +489,7 @@ pub mod tests {
             view.source.as_ref().map(|source| &*source.title),
             Some("Hello")
         );
-        assert_eq!(view.recorded_at_ms, (PDT + 4_000) as i64);
+        assert_eq!(view.recorded_at_ms, 1_700_000_004_000);
         assert_eq!((view.start_ms, view.end_ms, view.bytes), (4_000, 8_000, 20));
 
         assert!(list(&folders, &[42]).is_empty(), "it is still written");
@@ -511,7 +511,7 @@ pub mod tests {
     fn a_hole_is_read_from_where_its_media_is() {
         let temp = TempDir::new();
         let dir = temp.path();
-        let filler = vec![0; encode(&[media(0, 0)]).len()];
+        let unfilled = vec![0; encode(&[media(0, 0)]).len()];
         let around = |complete, filled: &[u8]| {
             [
                 encode(&[media(0, 0), hole(complete)]),
@@ -527,11 +527,11 @@ pub mod tests {
         assert_eq!(starts(&Layout::read(dir)), [(0, 0), (2_000, 0), (4_000, 0)]);
 
         // Given up: the reserved bytes stay zeros.
-        write(&canonical_paths(dir), &around(1, &filler), &[0; 30]);
+        write(&canonical_paths(dir), &around(1, &unfilled), &[0; 30]);
         assert_eq!(starts(&Layout::read(dir)), [(0, 0), (4_000, 2_000)]);
 
         // Never copied: the run still has it.
-        write(&canonical_paths(dir), &around(0, &filler), &[0; 30]);
+        write(&canonical_paths(dir), &around(0, &unfilled), &[0; 30]);
         write(&run_paths(dir, 1), &encode(&[media(2_000, 0)]), &[0; 10]);
         let layout = Layout::read(dir);
         assert_eq!(starts(&layout), [(0, 0), (2_000, 0), (4_000, 0)]);
@@ -562,7 +562,7 @@ pub mod tests {
         write(&canonical_paths(dir), &records[..records.len() - 3], &[0; 20]);
         assert_eq!(starts(&Layout::read(dir)), [(0, 0)]);
         fs::write(canonical_paths(dir).index, "not an index").expect("index");
-        assert!(starts(&Layout::read(dir)).is_empty());
+        assert_eq!(starts(&Layout::read(dir)), []);
     }
 
     #[test]

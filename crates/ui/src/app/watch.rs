@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::Request;
 use siphon_shared::settings::PresetRef;
 use zgui::prelude::*;
@@ -47,6 +48,9 @@ use super::grid_dims;
 use super::hue_signal;
 use super::name_signal;
 use super::player_menu::PlayerMenuProps;
+use super::recordings::RecordingAvatarProps;
+use super::recordings::recording_facts;
+use super::recordings::recording_name;
 use super::seek_target;
 use super::settings_page::preset_options;
 use super::sync::SYNC_COLORS;
@@ -89,6 +93,8 @@ pub(super) struct Playback {
     lag_ms: Option<u64>,
     pub(super) failure: Option<String>,
     sought_back: bool,
+    /// Where the recording that plays starts; `None` for a live stream.
+    recorded_from_ms: Option<u64>,
 }
 
 impl Playback {
@@ -106,7 +112,19 @@ impl Playback {
             lag_ms: lag_ms.map(round),
             failure,
             sought_back: false,
+            recorded_from_ms: None,
         }
+    }
+
+    pub(super) const fn recorded_from(mut self, start_ms: Option<u64>) -> Self {
+        self.recorded_from_ms = start_ms;
+        self
+    }
+
+    /// The part of the broadcast that the seek bar covers: all of it so far, or
+    /// what a recording has.
+    fn bar_ms(&self) -> Option<(u64, u64)> {
+        Some((self.recorded_from_ms.unwrap_or(0), self.edge_ms?))
     }
 
     /// Notes whether its last seek went behind the live edge.
@@ -153,13 +171,23 @@ impl Readout {
         }
     }
 
-    /// Where a stream that is behind live is on its seek bar, which runs from the
-    /// start of the broadcast to the live edge.
-    fn fraction(&self) -> f64 {
+    /// Where a stream is on its seek bar, which runs from `start_ms` to the live
+    /// edge or to the end of a recording.
+    fn fraction(&self, start_ms: u64) -> f64 {
         match (self.position_ms, self.edge_ms) {
-            (Some(position), Some(edge)) if edge > 0 => (position as f64 / edge as f64).min(1.0),
+            (Some(position), Some(edge)) if edge > start_ms => {
+                (position.saturating_sub(start_ms) as f64 / (edge - start_ms) as f64).min(1.0)
+            }
             _ => 1.0,
         }
+    }
+
+    /// How far into a recording from `start_ms` it is, and how long that is.
+    fn time_label(&self, start_ms: u64) -> String {
+        let since = |ms: Option<u64>| {
+            format_duration_ms(ms.unwrap_or(start_ms).saturating_sub(start_ms))
+        };
+        format!("{} / {}", since(self.position_ms), since(self.edge_ms))
     }
 }
 
@@ -266,7 +294,8 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let selected_sig = wall.selected;
     let active_chat_sig = wall.active_chat;
 
-    let members = Signal::derive_local({
+    let recording = wall.recording;
+    let live = Signal::derive_local({
         move || {
             let list = channels.get();
             let anchor = anchor_sig.get();
@@ -274,13 +303,21 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             compute_wall_members(&list, anchor, &selected)
         }
     });
+    let members = Signal::derive_local(move || {
+        recording.with(|recording| {
+            recording
+                .as_ref()
+                .map_or_else(|| live.get(), |recording| vec![recording.key().channel])
+        })
+    });
     let focus = Signal::derive_local(move || focused(&members.get(), anchor_sig.get()));
+    // The chats of the live streams, which stay open behind a recording.
     let active_chat = Signal::derive_local(move || {
-        let members = members.get();
+        let live = live.get();
         active_chat_sig
             .get()
-            .filter(|id| members.contains(id))
-            .or_else(|| focus.get())
+            .filter(|id| live.contains(id))
+            .or_else(|| focused(&live, anchor_sig.get()))
     });
     let empty = Signal::derive_local(move || members.get().is_empty());
 
@@ -368,11 +405,11 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let rooms_effect = RenderEffect::new({
         let intents = Rc::clone(&view.intents);
         move |previous: Option<Vec<u64>>| {
-            let members = members.get();
-            if previous.as_ref() != Some(&members) {
-                intents.send(Request::ChatSetRooms(members.clone()));
+            let live = live.get();
+            if previous.as_ref() != Some(&live) {
+                intents.send(Request::ChatSetRooms(live.clone()));
             }
-            members
+            live
         }
     });
     let _rooms_effect = StoredValue::new_local(rooms_effect);
@@ -384,7 +421,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         move |previous: Option<()>| {
             conn.track();
             if previous.is_some() {
-                intents.send(Request::ChatSetRooms(members.get_untracked()));
+                intents.send(Request::ChatSetRooms(live.get_untracked()));
             }
         }
     });
@@ -437,7 +474,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let frame_pulse = wall.frame_pulse;
 
     view! {
-        row(class = "watch-wrap", class:picking = move || empty.get(), on:pointer_move = poke) {
+        row(class = "watch-wrap", class:picking = move || empty.get(), class:recorded = move || recording.with(Option::is_some), on:pointer_move = poke) {
             column(class = "video-col") {
                 if move || empty.get() {
                     StreamPicker(state = pick_state.clone(), view = pick_view.clone(), members = members)
@@ -475,12 +512,12 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
 
             column(class = "chat-dock", a11y:label = "Chat") {
                 row(class = "chat-head") {
-                    if move || members.get().len() < 2 {
+                    if move || live.get().len() < 2 {
                         text(class = "chat-title") {"Chat"}
                     } else {
                         row(class = "chat-pills", a11y:role = Role::TabList, a11y:label = "Chats") {
                             { chat_pill.mark() }
-                            for id in move || members.get(), key = |id: &u64| *id {
+                            for id in move || live.get(), key = |id: &u64| *id {
                                 ChatPill(
                                     id = id,
                                     state = pill_state.get_value(),
@@ -558,7 +595,15 @@ fn WallTile(
     let window = use_window();
     let channels = state.channels;
     let wall = view.wall.clone();
-    let display_name = name_signal(channels, id);
+    let recording = wall.recording;
+    let recorded = Signal::derive_local(move || recording.with(Option::is_some));
+    let live_name = name_signal(channels, id);
+    let display_name = Signal::derive_local(move || {
+        recording.get().map_or_else(
+            || live_name.get(),
+            |recording| recording_name(channels, &recording),
+        )
+    });
     let hue = hue_signal(channels, id);
     let playback_sig = wall.playback;
     let playback = Signal::derive_local(move || {
@@ -733,7 +778,11 @@ fn WallTile(
                 control(
                     class = "icon-btn",
                     tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Stop watching {}", display_name.get()),
+                    a11y:label = move || if recorded.get() {
+                        "Close recording".to_owned()
+                    } else {
+                        format!("Stop watching {}", display_name.get())
+                    },
                     on:click = move |_| remove_stream.run(id)
                 ) {
                     vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
@@ -771,7 +820,15 @@ fn WallTile(
                             on:click = toggle_solo
                         ) {"Solo"}
                     }
-                    if move || playing.get() && behind.get().is_none() {
+                    if move || recorded.get() {
+                        text(class = "tile-behind") {
+                            {move || {
+                                let start_ms = playback.with(|playback| playback.recorded_from_ms);
+                                readout.get().time_label(start_ms.unwrap_or(0))
+                            }}
+                        }
+                    }
+                    if move || playing.get() && !recorded.get() && behind.get().is_none() {
                         row(class = "tile-live") {
                             box(class = "tile-live__dot") {}
                             text(class = "tile-live__word") {"LIVE"}
@@ -790,20 +847,22 @@ fn WallTile(
                         ) {"Skip to live"}
                     }
                     spacer()
-                    control(
-                        class = "text-btn tile-catch-up",
-                        class:on = move || catching_up.get(),
-                        tabindex = Focus::Sequential,
-                        a11y:label = "Catch up: play faster to stay at the live edge",
-                        on:click = toggle_catch_up
-                    ) {
-                        text {{move || if catching_up.get() {
-                            format!("Catch up {:.2}×", readout.get().speed)
-                        } else {
-                            "Catch up".to_owned()
-                        }}}
+                    if move || !recorded.get() {
+                        control(
+                            class = "text-btn tile-catch-up",
+                            class:on = move || catching_up.get(),
+                            tabindex = Focus::Sequential,
+                            a11y:label = "Catch up: play faster to stay at the live edge",
+                            on:click = toggle_catch_up.clone()
+                        ) {
+                            text {{move || if catching_up.get() {
+                                format!("Catch up {:.2}×", readout.get().speed)
+                            } else {
+                                "Catch up".to_owned()
+                            }}}
+                        }
                     }
-                    if move || focus.get() == Some(id) {
+                    if move || !recorded.get() && focus.get() == Some(id) {
                         control(
                             class = "icon-btn",
                             class:on = move || chat_shown.get(),
@@ -831,7 +890,7 @@ fn WallTile(
 }
 
 /// The seek bar of one stream, from the start of its broadcast to the live
-/// edge. A drag shows where it would land and seeks once it is let go.
+/// edge, or of a recording. A drag shows where it would land and seeks once it is let go.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn SeekBar(
@@ -852,19 +911,25 @@ fn SeekBar(
             f64::from(x / area.size.width.0).clamp(0.0, 1.0)
         })
     };
-    let target_ms = move |share: f64, edge_ms: u64| (share * edge_ms as f64) as u64;
+    let target_ms = move |share: f64, (start_ms, end_ms): (u64, u64)| {
+        start_ms + (share * end_ms.saturating_sub(start_ms) as f64) as u64
+    };
     let shown = Signal::derive_local(move || {
         pointed.get().filter(|_| dragging.get()).unwrap_or_else(|| {
-            if playback.with(|playback| playback.behind_ms().is_some()) {
-                readout.get().fraction()
-            } else {
-                1.0
-            }
+            let start_ms = playback.with(|playback| {
+                playback
+                    .recorded_from_ms
+                    .or_else(|| playback.behind_ms().map(|_| 0))
+            });
+            start_ms.map_or(1.0, |start_ms| readout.get().fraction(start_ms))
         })
     });
     let bubble = Signal::derive_local(move || {
-        let edge_ms = playback.with(|playback| playback.edge_ms)?;
-        let at_ms = target_ms(pointed.get()?, edge_ms);
+        let bar_ms @ (start_ms, edge_ms) = playback.with(Playback::bar_ms)?;
+        let at_ms = target_ms(pointed.get()?, bar_ms);
+        if playback.with(|playback| playback.recorded_from_ms.is_some()) {
+            return Some(format_duration_ms(at_ms - start_ms));
+        }
         Some(match seek_target(at_ms, Some(edge_ms)) {
             PendingSeek::LiveEdge => "Live".to_owned(),
             PendingSeek::Precise(at_ms) => format!(
@@ -895,9 +960,9 @@ fn SeekBar(
                     return;
                 }
                 dragging.set(false);
-                let edge_ms = playback.with_untracked(|playback| playback.edge_ms);
-                if let (Some(share), Some(edge_ms)) = (share_at(ev.position.x.0), edge_ms) {
-                    seek_to.run((id, target_ms(share, edge_ms)));
+                let bar_ms = playback.with_untracked(Playback::bar_ms);
+                if let (Some(share), Some(bar_ms)) = (share_at(ev.position.x.0), bar_ms) {
+                    seek_to.run((id, target_ms(share, bar_ms)));
                 }
             },
             on:pointer_cancel = move |ev: &mut EventCx<'_, events::PointerCancel>| {
@@ -939,12 +1004,18 @@ fn StreamBar(
     let channels = state.channels;
     let now = view.now;
     let info_state = StoredValue::new_local(state.clone());
-    let list_state = state.clone();
-    let list_view = view.clone();
+    let list_view = StoredValue::new_local(view.clone());
+    let recording = view.wall.recording;
+    let close = view.remove_stream;
+    let live_focus =
+        Signal::derive_local(move || focus.get().filter(|_| recording.with(Option::is_none)));
 
     view! {
         row(class = "stream-bar") {
-            for id in move || focus.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
+            for recording in move || recording.get(), key = |recording: &Rc<RecordingView>| recording.clone() {
+                RecordingInfo(state = info_state.get_value(), now = now, recording = recording)
+            }
+            for id in move || live_focus.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
                 for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
                     ChannelAvatar(state = info_state.get_value(), channel = channel)
                     column(class = "stream-info") {
@@ -961,11 +1032,51 @@ fn StreamBar(
                 }
             }
             spacer()
-            Popover {
-                PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
-                PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {
-                    AddStreamList(state = list_state.clone(), view = list_view.clone(), members = members)
+            if move || recording.with(Option::is_some) {
+                Button(
+                    variant = ButtonVariant::Outline,
+                    class = "bar-btn",
+                    on:click = move |_| close.run(focus.get_untracked().unwrap_or(0))
+                ) {"Close recording"}
+            }
+            if move || recording.with(Option::is_none) {
+                Popover {
+                    PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
+                    PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {
+                        AddStreamList(state = info_state.get_value(), view = list_view.get_value(), members = members)
+                    }
                 }
+            }
+        }
+    }
+}
+
+/// What the bar says of a recording.
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn RecordingInfo(
+    state: UiState,
+    now: RwSignal<i64, LocalStorage>,
+    recording: Rc<RecordingView>,
+) -> impl IntoView {
+    let channels = state.channels;
+    let title = recording
+        .source
+        .as_ref()
+        .map(|source| source.title.trim())
+        .filter(|title| !title.is_empty())
+        .unwrap_or("Recording")
+        .to_owned();
+    let shown = StoredValue::new_local(Rc::clone(&recording));
+    view! {
+        RecordingAvatar(state = state, recording = recording)
+        column(class = "stream-info") {
+            box(class = "stream-title") {
+                text {{title}}
+            }
+            box(class = "stream-meta") {
+                text(class = "stream-name") {{move || recording_name(channels, &shown.get_value())}}
+                text {{move || format!(" · recorded {}", recording_facts(&shown.get_value(), now.get()))}}
             }
         }
     }
@@ -1166,10 +1277,20 @@ mod tests {
     #[test]
     fn the_seek_bar_ends_at_the_live_edge() {
         let fraction = |position_ms, edge_ms| {
-            Readout::new(None, 1.0, Some(position_ms), Some(edge_ms)).fraction()
+            Readout::new(None, 1.0, Some(position_ms), Some(edge_ms)).fraction(0)
         };
         assert!((fraction(150_000, 600_000) - 0.25).abs() < 1e-9);
         assert!((fraction(601_000, 600_000) - 1.0).abs() < 1e-9);
         assert!((fraction(0, 0) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_recording_is_timed_from_where_it_starts() {
+        let start_ms = 3_600_000;
+        let at = Readout::new(None, 1.0, Some(3_690_000), Some(3_960_000));
+        assert!((at.fraction(start_ms) - 0.25).abs() < 1e-9);
+        assert_eq!(at.time_label(start_ms), "01:30 / 06:00");
+        let opening = Readout::new(None, 1.0, None, Some(3_960_000));
+        assert_eq!(opening.time_label(start_ms), "00:00 / 06:00");
     }
 }

@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 36; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 37; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -117,7 +117,7 @@ impl StreamKey {
 }
 
 /// One recording on the daemon's disk that nothing writes any more.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RecordingView {
     /// The broadcast that was recorded.
     pub stream_id: NonZeroU64,
@@ -135,7 +135,7 @@ pub struct RecordingView {
 }
 
 /// The channel of a recording, as it was then.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RecordedChannel {
     pub id: u64,
     pub login: String,
