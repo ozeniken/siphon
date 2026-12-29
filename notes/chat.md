@@ -273,7 +273,9 @@ Emote range indices count the Unicode code points of the message text;
 - The window makes the nonce and shows the message itself in the same moment
   (`UiState::show_sent`), under the newest row, and scrolls the chat to it. The
   daemon's copy has the same id and replaces it, with badges and emotes.
-- `Delivery` on the message says what became of it, and the row shows it.
+- `Delivery` on the message says what became of it, and the row shows it as
+  "Not sent" and nothing more. The reason stands once, over the message box, in
+  a few words (`notice_text`, "Slow mode 9 seconds"), in place of the room modes.
   Twitch answers in the order sent: `USERSTATE` with an `id` for a message it
   took, `NOTICE` for a refused one, without saying which. `chat/answers.rs`
   matches a refusal to the oldest unanswered message of that room. No answer

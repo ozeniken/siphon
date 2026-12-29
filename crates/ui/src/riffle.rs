@@ -1942,7 +1942,7 @@ impl UiState {
             message.delivery = match error {
                 // It may have come that far before the connection broke.
                 RpcError::Disconnected => Delivery::Unconfirmed,
-                error => Delivery::Refused(error.to_string()),
+                _ => Delivery::Refused,
             };
             self.apply_chat_row(ChatRow::Message(message));
         }
@@ -2852,8 +2852,8 @@ mod tests {
             let room = room_row(&state, 7);
             let refused = room.recent.iter().filter_map(ChatRow::message);
             assert_eq!(
-                refused.map(|msg| msg.delivery.clone()).collect::<Vec<_>>(),
-                [Delivery::Sent, Delivery::Refused("no".to_owned())]
+                refused.map(|msg| msg.delivery).collect::<Vec<_>>(),
+                [Delivery::Sent, Delivery::Refused]
             );
             assert!(state.chat_notices.get_untracked().contains_key(&7));
         });

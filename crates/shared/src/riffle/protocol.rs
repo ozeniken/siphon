@@ -1415,13 +1415,13 @@ pub struct SharedSource {
 }
 
 /// What became of a message sent from here. One from anybody else is `Sent`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Delivery {
     /// Also while Twitch has not answered yet: it takes nearly every message.
     #[default]
     Sent,
-    /// Twitch, or the daemon, says why it did not go out.
-    Refused(String),
+    /// The reason goes to the composer, as [`Update::ChatNotice`].
+    Refused,
     /// The answer never came, so nobody here can tell.
     Unconfirmed,
 }
@@ -2533,7 +2533,7 @@ mod tests {
             bits: Some(100),
             first_msg: true,
             deleted: false,
-            delivery: Delivery::Refused("Slow down.".to_owned()),
+            delivery: Delivery::Refused,
             source: Some(SharedSource {
                 channel_login: "other".to_owned(),
             }),

@@ -3573,7 +3573,7 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     let mut mix = |bytes: &[u8]| hash = mixed(hash, bytes);
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
-    if let Some(line) = undelivered(&msg.delivery) {
+    if let Some(line) = undelivered(msg.delivery) {
         mix(line.as_bytes());
     }
     // What a reward is called and costs can arrive after the message.
@@ -4858,13 +4858,11 @@ fn ChatSender(
 }
 
 /// What is said under a message sent from here that Twitch does not show.
-fn undelivered(delivery: &Delivery) -> Option<String> {
+const fn undelivered(delivery: Delivery) -> Option<&'static str> {
     match delivery {
         Delivery::Sent => None,
-        Delivery::Refused(reason) => Some(format!("Not sent. {reason}")),
-        Delivery::Unconfirmed => {
-            Some("Twitch did not confirm this message, so it may not have been sent.".to_owned())
-        }
+        Delivery::Refused => Some("Not sent"),
+        Delivery::Unconfirmed => Some("May not have been sent"),
     }
 }
 
@@ -5018,7 +5016,7 @@ fn ChatMessageRow(
     let intents = Rc::clone(&view.intents);
     let msg = item.msg.clone();
     let deleted = msg.deleted;
-    let undelivered = undelivered(&msg.delivery);
+    let undelivered = undelivered(msg.delivery);
     let is_undelivered = undelivered.is_some();
     let is_local = msg.id.is_local();
     // The line above the message: what happened, in Twitch's words.
@@ -5198,7 +5196,7 @@ fn ChatMessageRow(
             }
             }
             if move || is_undelivered {
-                text(class = "chat-undelivered") {{undelivered.clone().unwrap_or_default()}}
+                text(class = "chat-undelivered") {{undelivered.unwrap_or_default()}}
             }
             if move || has_text {
                 row(class = "chat-msg-actions", class:below = move || place.below.get()) {
