@@ -86,6 +86,11 @@ video frames with a busy animated chat, not only chat CPU time.
   Test wrapping, baseline and selection there before switching.
 - Box size comes from the protocol, at one chat line height.
 - `ffzW` doubles the width, capped (done).
+- A stack is as wide as its widest emote, as in Chatterino, and all of it is
+  centred. Modifiers change the base, wherever they stand among the zero-width
+  emotes, and never those.
+- The hover card shows the base unchanged with its name and its service's logo,
+  then a line with a plus for each modifier and zero-width emote.
 
 ## Effects
 

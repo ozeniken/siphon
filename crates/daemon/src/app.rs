@@ -317,6 +317,8 @@ pub enum JobDone {
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
     /// `None` when the request failed.
     ChatCosmetics(Option<Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>>),
+    /// Whether the account follows a channel or subscribes to it.
+    ChatStanding(u64, NonZeroU64, Option<siphon_shared::riffle::OwnStanding>),
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
@@ -1443,6 +1445,9 @@ impl App {
             JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
             JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
+            JobDone::ChatStanding(channel, account, standing) => {
+                self.on_chat_standing(channel, account, standing);
+            }
             JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
