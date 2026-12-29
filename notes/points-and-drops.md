@@ -267,7 +267,11 @@ while signed in. A push for a reward that took a message adds no row of its own.
   badges. Everything is read again after a change.
 - `own_emotes.rs`: `AvailableEmotesForChannelPaginated` lists the Twitch emotes
   the account can use in a channel, by id and name. The window asks for the
-  pictures it is about to draw (`Request::GetEmotePictures`).
+  pictures it is about to draw (`Request::GetEmotePictures`). A modified emote
+  is only named as a `modifiers` code of the emote it changes; its id and name
+  are `<id>_BW` and `<name>_BW`. The lists are read again, two seconds later,
+  whenever points are spent (a redemption here, or a `points-spent` push for one
+  on Twitch's site), because the push does not say what was bought.
 
 Not checked against real Twitch: a cheer, a power-up, and a change of color or
 badge. The payloads follow Twitch's own page.

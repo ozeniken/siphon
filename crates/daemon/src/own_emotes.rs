@@ -5,7 +5,9 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::time::Duration;
 
 use siphon_shared::riffle::EmoteOwner;
 use siphon_shared::riffle::EmoteSetView;
@@ -40,6 +42,9 @@ const MAX_PAGES: usize = 20;
 const MAX_TEXT: usize = 900 * 1024;
 /// Pictures sent to the windows at once.
 const PICTURES_PER_UPDATE: usize = 32;
+/// How long a list waits to be read again after points were spent, so that
+/// Twitch has added the emote they bought.
+const REREAD_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 pub struct OwnEmotes {
@@ -51,6 +56,9 @@ pub struct OwnEmotes {
     /// What each emote's name stands for, by the channel it was asked for:
     /// Twitch does not send our own messages back with their emotes marked.
     names: HashMap<u64, HashMap<Box<str>, TwitchEmoteId>>,
+    /// The channels whose list has to be read again, one at a time.
+    stale: VecDeque<u64>,
+    rereading: bool,
 }
 
 impl OwnEmotes {
@@ -69,6 +77,15 @@ impl OwnEmotes {
 
     pub fn clear(&mut self) {
         self.names.clear();
+        self.stale.clear();
+    }
+
+    /// Marks every list as out of date, `first` before the others.
+    fn mark_stale(&mut self, first: u64) {
+        self.stale = self.names.keys().copied().collect();
+        self.stale
+            .make_contiguous()
+            .sort_unstable_by_key(|channel| *channel != first);
     }
 }
 
@@ -123,14 +140,28 @@ fn parse_page(data: &Value, sets: &mut Vec<EmoteSetView>) -> Result<Option<Strin
         last = str_field(edge, &["cursor"]).or(last);
         let node = &edge["node"];
         let owner = &node["owner"];
-        let emotes: Vec<_> = array(&node["emotes"])
-            .filter_map(|emote| {
-                Some(OwnEmoteView {
-                    id: str_field(emote, &["id"])?.to_owned(),
-                    name: typed(str_field(emote, &["token"])?).to_owned(),
-                })
-            })
-            .collect();
+        let mut emotes = Vec::new();
+        for emote in array(&node["emotes"]) {
+            let (Some(id), Some(token)) = (str_field(emote, &["id"]), str_field(emote, &["token"]))
+            else {
+                continue;
+            };
+            let name = typed(token);
+            emotes.push(OwnEmoteView {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            });
+            // Twitch's page also makes the modified emotes' ids and names from
+            // the emote they change.
+            for modifier in array(&emote["modifiers"]) {
+                if let Some(code) = str_field(modifier, &["code"]) {
+                    emotes.push(OwnEmoteView {
+                        id: format!("{id}_{code}"),
+                        name: format!("{name}_{code}"),
+                    });
+                }
+            }
+        }
         if emotes.is_empty() {
             continue;
         }
@@ -197,11 +228,7 @@ impl App {
         }
         self.own_emotes.reading.remove(&channel);
         if let Ok(sets) = &result {
-            let emotes = || sets.iter().flat_map(|set| &set.emotes);
-            let id = |emote: &OwnEmoteView| TwitchEmoteId::from(emote.id.as_str());
-            let names = emotes().map(|emote| (emote.name.as_str().into(), id(emote)));
-            self.own_emotes.names.insert(channel, names.collect());
-            self.preload(emotes().map(|emote| ImageKey::TwitchEmote(id(emote))));
+            self.keep_own_emotes(channel, sets);
         }
         self.bus.publish(Update::OwnEmotes {
             channel,
@@ -210,6 +237,63 @@ impl App {
                 "Your emotes could not be loaded.".to_owned()
             }),
         });
+    }
+
+    fn keep_own_emotes(&mut self, channel: u64, sets: &[EmoteSetView]) {
+        let emotes = || sets.iter().flat_map(|set| &set.emotes);
+        let id = |emote: &OwnEmoteView| TwitchEmoteId::from(emote.id.as_str());
+        let names = emotes().map(|emote| (emote.name.as_str().into(), id(emote)));
+        self.own_emotes.names.insert(channel, names.collect());
+        self.preload(emotes().map(|emote| ImageKey::TwitchEmote(id(emote))));
+    }
+
+    /// Points were spent on `channel`, here or on Twitch's site. They may have
+    /// unlocked an emote, and Twitch lets the account use it in every chat, so
+    /// all the lists that were read are read again.
+    pub(crate) fn reread_own_emotes(&mut self, channel: u64) {
+        self.own_emotes.mark_stale(channel);
+        if !self.own_emotes.rereading {
+            self.reread_next();
+        }
+    }
+
+    fn reread_next(&mut self) {
+        let next = self.auth().zip(self.own_emotes.stale.pop_front());
+        self.own_emotes.rereading = next.is_some();
+        let Some((auth, channel)) = next else {
+            return;
+        };
+        let client = Rc::clone(&self.client);
+        let epoch = self.watchpoints.epoch();
+        self.spawn_job(async move {
+            compio::time::sleep(REREAD_DELAY).await;
+            JobDone::OwnEmotesReread(epoch, channel, read(&client, &auth, channel).await)
+        });
+    }
+
+    pub(crate) fn on_own_emotes_reread(
+        &mut self,
+        epoch: Generation,
+        channel: u64,
+        result: Result<Vec<EmoteSetView>, String>,
+    ) {
+        if epoch != self.watchpoints.epoch() {
+            return;
+        }
+        match result {
+            Ok(sets) => {
+                self.keep_own_emotes(channel, &sets);
+                self.bus.publish(Update::OwnEmotes {
+                    channel,
+                    sets: Ok(sets),
+                });
+            }
+            // The windows keep the list they have.
+            Err(error) => {
+                tracing::info!(target: "chat", "no new emotes for {channel}: {error}");
+            }
+        }
+        self.reread_next();
     }
 
     /// Downloads the pictures of these emotes. The ones already here are
@@ -277,6 +361,70 @@ mod tests {
         assert_eq!(sets[1].owner.as_ref().map(|owner| owner.channel), Some(7));
         assert_eq!(parse_page(&page(false), &mut Vec::new()), Ok(None));
         assert!(parse_page(&json!({ "channel": null }), &mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn modified_emotes_follow_the_emote_they_change() {
+        let page: Value = sonic_rs::from_str(
+            r#"{"channel": {"self": {"availableEmoteSetsPaginated": {
+                "edges": [{"cursor": "a", "node": {"owner": null, "emotes": [
+                    {"id": "emotesv2_1", "token": "sevenHi",
+                     "modifiers": [{"code": "BW", "name": "Greyscale"}, {"code": "HF"}]},
+                    {"id": "25", "token": "Kappa", "modifiers": null}]}}]}}}}"#,
+        )
+        .unwrap();
+        let mut sets = Vec::new();
+        parse_page(&page, &mut sets).unwrap();
+        let emotes: Vec<_> = sets[0]
+            .emotes
+            .iter()
+            .map(|emote| (emote.id.as_str(), emote.name.as_str()))
+            .collect();
+        assert_eq!(
+            emotes,
+            [
+                ("emotesv2_1", "sevenHi"),
+                ("emotesv2_1_BW", "sevenHi_BW"),
+                ("emotesv2_1_HF", "sevenHi_HF"),
+                ("25", "Kappa"),
+            ]
+        );
+    }
+
+    #[test]
+    fn spent_points_make_every_list_stale() {
+        let mut own = OwnEmotes::default();
+        own.mark_stale(2);
+        assert!(own.stale.is_empty());
+        for channel in [1, 2, 3] {
+            own.names.insert(channel, HashMap::new());
+        }
+        own.mark_stale(2);
+        assert_eq!(own.stale.len(), 3);
+        assert_eq!(own.stale[0], 2);
+        own.mark_stale(3);
+        assert_eq!(own.stale.len(), 3);
+        assert_eq!(own.stale[0], 3);
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_failed_reread_keeps_the_list() {
+        let mut app = crate::app::tests::app();
+        let epoch = app.watchpoints.epoch();
+        app.on_own_emotes_reread(epoch, 7, Ok(Vec::new()));
+        app.on_own_emotes_reread(epoch, 7, Err("offline".to_owned()));
+        assert!(app.own_emotes.names.contains_key(&7));
+        let lists: Vec<_> = app
+            .bus
+            .take_pending()
+            .into_iter()
+            .filter_map(|broadcast| match broadcast.update {
+                Update::OwnEmotes { channel, sets } => Some((channel, sets.is_ok())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lists, [(7, true)]);
     }
 
     #[test]

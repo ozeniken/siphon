@@ -238,13 +238,13 @@ function handleMessage(client: Client, text: string, ended: () => boolean): void
   }
 }
 
-/** Every live socket, for server-side pushes (points-earned below). */
+/** Every live socket, for server-side pushes (such as spent points below). */
 const liveClients = new Set<Client>();
 
 /** Pushes one `community-points-user-v1` notification to whichever
  * sockets subscribed to that user's topic (`main.ts` calls this when a
- * decoded SendEvents heartbeat credits mock points). */
-export function notifyPointsEarned(userId: string, payload: object): void {
+ * decoded SendEvents heartbeat credits mock points, or some are spent). */
+export function notifyPoints(userId: string, payload: object): void {
   const topic = `community-points-user-v1.${userId}`;
   for (const client of liveClients) {
     for (const sub of client.subs.values()) {
