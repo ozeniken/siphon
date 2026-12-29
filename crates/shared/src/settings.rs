@@ -272,6 +272,8 @@ pub struct ChannelPrefs {
     pub sound: bool,
     /// Keep it above the sort, whatever the sort says.
     pub pinned: bool,
+    /// How loud its stream plays, in percent, once somebody has set it.
+    pub volume: Option<u16>,
 }
 
 impl Default for ChannelPrefs {
@@ -281,6 +283,7 @@ impl Default for ChannelPrefs {
             notify_titles: true,
             sound: true,
             pinned: false,
+            volume: None,
         }
     }
 }
@@ -446,6 +449,9 @@ pub struct ClientSettings {
     /// The quality a stream plays in until another is picked on its player.
     /// Never the quality of a recording.
     pub watch_quality: PreferredQuality,
+    /// How loud a channel plays that has no volume of its own, in percent: the
+    /// volume last set on any stream, at most 100.
+    pub volume: u16,
     /// How the main stream is drawn.
     pub video_preset: PresetRef,
     /// How the other tiles of a wall are drawn. A cheap one by default: there
@@ -510,6 +516,25 @@ impl ClientSettings {
         } else {
             self.channels.insert(id, prefs);
         }
+    }
+
+    /// How loud one channel's stream starts, in percent.
+    #[must_use]
+    pub fn volume(&self, id: u64) -> u16 {
+        self.channel(id).volume.unwrap_or(self.volume)
+    }
+
+    /// Remembers a volume set by hand. A channel without one of its own starts
+    /// at the last of them, but never louder than normal. Silence is not
+    /// remembered: a stream that starts without sound looks broken.
+    pub fn remember_volume(&mut self, id: u64, percent: u16) {
+        if percent == 0 {
+            return;
+        }
+        let mut prefs = self.channel(id);
+        prefs.volume = Some(percent);
+        self.set_channel(id, prefs);
+        self.volume = percent.min(100);
     }
 
     #[must_use]
@@ -592,6 +617,7 @@ impl Default for ClientSettings {
             tearing: false,
             preferred_quality: PreferredQuality::default(),
             watch_quality: PreferredQuality::default(),
+            volume: 100,
             video_preset: PresetRef::Default,
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
