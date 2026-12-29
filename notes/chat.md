@@ -725,8 +725,12 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   for a few seconds. `/me ` prefix sends an action; `/pin <text>` uses the
   send-and-pin path when available. A line
   above the box names the room modes (`RoomModes`), and the Chat button counts
-  down while slow mode makes the account wait. Followers-only with zero
-  minutes is on, for any follower.
+  down while slow mode makes the account wait. Followers-only and
+  subscribers-only are named only while they keep the account out
+  (`OwnStanding`), and no mode is named to the streamer, moderators and VIPs.
+  The join query says since when the account follows and whether it
+  subscribes; while a mode keeps it out, `chat/standing.rs` asks again every
+  minute. Followers-only with zero minutes is on, for any follower.
 - **Completion and picker** (`app/emotes.rs`): typing `:` and a word, or `@`,
   opens a list over the box. Tab or Enter takes the marked entry, the arrows
   move, Escape closes it. The smiley button in the box opens the picker: a

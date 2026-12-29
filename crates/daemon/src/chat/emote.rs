@@ -21,6 +21,7 @@ use std::time::Duration;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::EmotePicture;
 pub use siphon_shared::riffle::EmoteProvider as Provider;
+use siphon_shared::riffle::EmoteSource;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
@@ -152,6 +153,7 @@ pub fn resolve_third_party<'a>(
 /// One third-party emote, as a provider set resolves its code.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmoteDef {
+    pub provider: Provider,
     pub image: ImageKey,
     pub animated: bool,
     pub zero_width: bool,
@@ -405,11 +407,12 @@ pub struct CachedImage {
 }
 
 impl CachedImage {
-    pub(super) fn picture(self, code: &str) -> EmotePicture {
+    pub(super) fn picture(self, code: &str, source: EmoteSource) -> EmotePicture {
         EmotePicture {
             image: self.id,
             code: code.to_owned(),
             size: self.size,
+            source,
         }
     }
 }
@@ -459,7 +462,7 @@ pub fn build_segments(
         let code = &text[start..end];
         match images.get(&ImageKey::TwitchEmote(id.clone())) {
             Some(image) => segments.push(ChatSegment::Emote {
-                picture: image.picture(code),
+                picture: image.picture(code, EmoteSource::Twitch),
                 zero_width: false,
             }),
             None => push_text(&mut segments, code),
@@ -542,7 +545,10 @@ fn push_text_run(
             .then(|| resolve_third_party(token, room, global, personal))
             .flatten();
         if let Some(def) = third_party {
-            let picture = images.get(&def.image).map(|image| image.picture(token));
+            let source = EmoteSource::ThirdParty(def.provider);
+            let picture = images
+                .get(&def.image)
+                .map(|image| image.picture(token, source));
             // FFZ effect modifiers (`ffzX`, `ffzY`, `ffzW`, `ffzCursed`, …)
             // are told apart from emotes, and kept even before their picture
             // lands.
@@ -922,6 +928,7 @@ fn parse_seven_tv_v4_item(item: &Value) -> Option<(String, EmoteDef)> {
     Some((
         code.into(),
         EmoteDef {
+            provider: Provider::SevenTv,
             image: url.into(),
             animated,
             zero_width,
@@ -1037,6 +1044,7 @@ pub fn parse_seven_tv_set(value: &Value) -> EmoteMap {
         out.insert(
             code.into(),
             EmoteDef {
+                provider: Provider::SevenTv,
                 image: url.into(),
                 animated: entry["animated"].as_bool().unwrap_or(false),
                 zero_width: entry["zero_width"].as_bool().unwrap_or(false),
@@ -1108,6 +1116,7 @@ pub fn parse_bttv_list(value: &Value) -> EmoteMap {
         out.insert(
             code.into(),
             EmoteDef {
+                provider: Provider::Bttv,
                 image: format!("https://cdn.betterttv.net/emote/{id}/2x.webp").into(),
                 animated,
                 zero_width,
@@ -1146,6 +1155,7 @@ fn parse_ffz_list(value: &Value) -> EmoteMap {
         out.insert(
             code.into(),
             EmoteDef {
+                provider: Provider::Ffz,
                 image: absolute_url(animation.unwrap_or(url)).into(),
                 animated: animation.is_some(),
                 zero_width,
@@ -1381,6 +1391,7 @@ mod tests {
 
     fn def(code: &str, url: &str) -> (Rc<str>, EmoteDef) {
         let def = EmoteDef {
+            provider: Provider::SevenTv,
             image: url.into(),
             animated: false,
             zero_width: false,
@@ -1663,6 +1674,83 @@ mod tests {
             [("ffzX", 3, Some(2)), ("ffzY", 5, None), ("ffzW", 9, None)]
         );
         assert_eq!(text_of(&segments), "Cat ffzX ffzY ffzW");
+    }
+
+    #[test]
+    fn every_modifier_is_told_on_every_providers_emote_beside_a_zero_width_one() {
+        let mut wide_alert = def("WideAlert", "https://cdn/alert.webp");
+        wide_alert.1.zero_width = true;
+        let ffz = [("ffzX", 3), ("ffzY", 5), ("ffzW", 9), ("ffzCursed", 16385)];
+        let modifiers = ffz.map(|(code, flags)| {
+            let mut modifier = def(code, "https://cdn/modifier.webp");
+            modifier.1.provider = Provider::Ffz;
+            modifier.1.zero_width = true;
+            modifier.1.modifier_flags = flags;
+            (Provider::Ffz, modifier)
+        });
+        let bases = Provider::ALL.map(|provider| {
+            let mut base = def(provider.name(), "https://cdn/base.webp");
+            base.1.provider = provider;
+            (provider, base)
+        });
+        let room = room(
+            modifiers
+                .into_iter()
+                .chain(bases)
+                .chain([(Provider::SevenTv, wide_alert)]),
+        );
+        let twitch = TwitchEmoteId::from("25");
+        let images: HashMap<ImageKey, CachedImage> = [
+            ("https://cdn/base.webp".into(), cached(1)),
+            ("https://cdn/alert.webp".into(), cached(2)),
+            ("https://cdn/modifier.webp".into(), cached(3)),
+            (ImageKey::TwitchEmote(twitch.clone()), cached(4)),
+        ]
+        .into();
+        let sources = std::iter::once(("Kappa", EmoteSource::Twitch)).chain(
+            Provider::ALL.map(|provider| (provider.name(), EmoteSource::ThirdParty(provider))),
+        );
+        for (base, source) in sources {
+            let ranges = match source {
+                EmoteSource::Twitch => vec![(0, base.len(), twitch.clone())],
+                EmoteSource::ThirdParty(_) => Vec::new(),
+            };
+            for (modifier, flags) in ffz {
+                for added in [[modifier, "WideAlert"], ["WideAlert", modifier]] {
+                    let text = format!("{base} {} {}", added[0], added[1]);
+                    let segments = build_segments(
+                        &text,
+                        &ranges,
+                        None,
+                        &images,
+                        &room,
+                        &GlobalEmotes::default(),
+                        None,
+                        true,
+                    );
+                    let ChatSegment::Emote {
+                        picture,
+                        zero_width: false,
+                    } = &segments[0]
+                    else {
+                        panic!("{text}: {segments:?}");
+                    };
+                    assert_eq!((picture.code.as_str(), picture.source), (base, source));
+                    assert_eq!(segments.len(), 5, "{text}");
+                    for (segment, code) in [(&segments[2], added[0]), (&segments[4], added[1])] {
+                        match segment {
+                            ChatSegment::Modifier { effects, .. } => {
+                                assert_eq!((code, *effects), (modifier, flags), "{text}");
+                            }
+                            ChatSegment::Emote {
+                                zero_width: true, ..
+                            } => assert_eq!(code, "WideAlert", "{text}"),
+                            other => panic!("{text}: {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

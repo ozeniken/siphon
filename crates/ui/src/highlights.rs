@@ -208,6 +208,7 @@ mod tests {
             room_state: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            own_standing: siphon_shared::riffle::OwnStanding::default(),
             own_ban: None,
             shared_with: vec!["There".to_owned()],
             followed: Vec::new(),

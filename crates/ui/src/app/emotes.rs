@@ -10,6 +10,7 @@ use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteScope;
 use siphon_shared::riffle::EmoteSetView;
+use siphon_shared::riffle::EmoteSource;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -45,6 +46,7 @@ pub(super) enum Art {
 pub(super) struct Emote {
     code: String,
     art: Art,
+    source: EmoteSource,
 }
 
 /// Emotes that belong together, under a title.
@@ -85,6 +87,7 @@ pub(super) fn groups(
         group.emotes.extend(set.emotes.iter().map(|emote| Emote {
             code: emote.name.clone(),
             art: Art::Twitch(emote.id.clone()),
+            source: EmoteSource::Twitch,
         }));
     }
     let scoped = |scope: EmoteScope, whose: &'static str| {
@@ -97,6 +100,7 @@ pub(super) fn groups(
                 .map(|emote| Emote {
                     code: emote.code.clone(),
                     art: Art::Known(emote.image),
+                    source: EmoteSource::ThirdParty(group.provider),
                 })
                 .collect(),
         })
@@ -322,7 +326,11 @@ pub(super) fn EmotePicker(
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn EmoteCell(state: UiState, emote: Emote, pick: UnsyncCallback<String>) -> impl IntoView {
-    let Emote { code, art } = emote;
+    let Emote {
+        code,
+        art,
+        source: whose,
+    } = emote;
     let source = picture(&state, &art);
     let missing = {
         let source = source.clone();
@@ -337,6 +345,8 @@ fn EmoteCell(state: UiState, emote: Emote, pick: UnsyncCallback<String>) -> impl
         },
         name: name.clone(),
         size: None,
+        source: Some(whose),
+        added: Vec::new(),
     });
     let short: String = code.chars().take(4).collect();
     let picked = code.clone();
@@ -403,6 +413,7 @@ mod tests {
                 .map(|code| Emote {
                     code: (*code).to_owned(),
                     art: Art::Known(None),
+                    source: EmoteSource::Twitch,
                 })
                 .collect(),
         }
