@@ -360,6 +360,24 @@ variant rather than grow a second path.
 - After the handoff the recording is DVR-only, so a paused poller costs the
   archive nothing.
 
+## Playing a recording
+
+`disk/library.rs` reads what the recorder wrote. `list` walks
+`<recordDir>/<broadcast id>/<variant>/` for the past recordings; a recording
+without a `recording.json` (all that are older than that file) names no channel.
+The daemon reads the media and sends it over the normal media lane
+(`notes/riffle.md`, "Recorded lanes"), so the window never needs the files, which
+may be on another machine.
+
+- The index is read once, when the recording is opened. What is still recorded is
+  not in the list: watch the live stream and seek back.
+- An open recording is a list of pieces (`segs` file, extent, broadcast time, init),
+  the runs that were never merged included, in time order.
+- A hole that was never filled is skipped, not waited for. The pieces keep their
+  broadcast time, so the seek bar shows the jump.
+- A segment that can't be read or demuxed is skipped with a warning. A recording
+  whose files are gone is an error the Watch page shows.
+
 ## Testing
 
 - Unit: the v4 bytes; whole recordings against a scripted live side and DVR
@@ -394,10 +412,9 @@ variant rather than grow a second path.
 
 ## Deferred
 
-- **Disk-backed Riffle seeking**: read the index/`segs` instead of fetching from
-  Twitch; then the DVR timeline refresh can stop when disk output is on.  The
-  format is designed for it (timestamp-ordered records, exact byte ranges, stop
-  at a pending `Run`).
+- **Disk-backed seeking in a live stream**: a finished recording plays from disk, a
+  live stream that is also recorded still fetches from Twitch.  Reading the
+  index/`segs` there would let the DVR timeline refresh stop.
 - **Non-live (VOD/ended) recording**: the recorder follows live broadcasts only;
   this is the prerequisite for the muted-segment path above, since DVR
   playlists only go muted once the broadcast has ended.

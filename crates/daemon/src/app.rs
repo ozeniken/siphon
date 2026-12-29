@@ -348,7 +348,7 @@ pub enum LaneFound {
     /// The recording to play was opened, and where the lane begins in it.
     Recording(
         StreamPlayback,
-        std::io::Result<(Rc<Recording>, StreamStarted)>,
+        io::Result<(Rc<Recording>, StreamStarted)>,
     ),
     /// Where a lane that opens at a position begins.
     Open(StreamPlayback, Option<StreamStarted>),
