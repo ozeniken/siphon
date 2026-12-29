@@ -325,6 +325,7 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
+            delivery: siphon_shared::riffle::Delivery::Sent,
             source: None,
             mention: false,
         };

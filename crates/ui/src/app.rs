@@ -28,6 +28,7 @@ use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::EmotePicture;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
@@ -3680,6 +3681,9 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     let mut mix = |bytes: &[u8]| hash = mixed(hash, bytes);
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    if let Some(line) = undelivered(&msg.delivery) {
+        mix(line.as_bytes());
+    }
     // What a reward is called and costs can arrive after the message.
     if let ChatKind::Redeemed { title, cost, .. } = &msg.kind {
         mix(title.as_deref().unwrap_or_default().as_bytes());
@@ -4926,6 +4930,17 @@ fn ChatSender(
     }
 }
 
+/// What is said under a message sent from here that Twitch does not show.
+fn undelivered(delivery: &Delivery) -> Option<String> {
+    match delivery {
+        Delivery::Sent => None,
+        Delivery::Refused(reason) => Some(format!("Not sent. {reason}")),
+        Delivery::Unconfirmed => {
+            Some("Twitch did not confirm this message, so it may not have been sent.".to_owned())
+        }
+    }
+}
+
 /// The button that copies a chat row.
 /// The height of a message's buttons, in CSS pixels (`.chat-msg-actions`).
 const ACTIONS_HEIGHT: f32 = 28.0;
@@ -5076,6 +5091,8 @@ fn ChatMessageRow(
     let intents = Rc::clone(&view.intents);
     let msg = item.msg.clone();
     let deleted = msg.deleted;
+    let undelivered = undelivered(&msg.delivery);
+    let is_undelivered = undelivered.is_some();
     let is_local = msg.id.is_local();
     // The line above the message: what happened, in Twitch's words.
     let (headline, accent) = match &msg.kind {
@@ -5188,6 +5205,7 @@ fn ChatMessageRow(
             node_ref = place.message,
             on:pointer_enter = move |_| place.update(),
             class:deleted = move || deleted,
+            class:undelivered = move || is_undelivered,
             class:hl-mention = move || item.highlight == Some(Highlight::Mention),
             class:hl-announcement = move || item.highlight == Some(Highlight::Announcement),
             class:hl-event = move || item.highlight == Some(Highlight::Event),
@@ -5251,6 +5269,9 @@ fn ChatMessageRow(
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
             }
+            }
+            if move || is_undelivered {
+                text(class = "chat-undelivered") {{undelivered.clone().unwrap_or_default()}}
             }
             if move || has_text {
                 row(class = "chat-msg-actions", class:below = move || place.below.get()) {
@@ -6394,6 +6415,7 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
+            delivery: Delivery::Sent,
             source: None,
             mention: false,
         }

@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::future::poll_fn;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -35,6 +36,7 @@ use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
 use siphon_shared::riffle::EmoteGroup;
@@ -42,12 +44,15 @@ use siphon_shared::riffle::EmoteSetView;
 use siphon_shared::riffle::IdentityView;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::LogEntry;
+use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::Pairing;
 use siphon_shared::riffle::PipelineView;
+use siphon_shared::riffle::ReplyRef;
 pub use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
+use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -86,6 +91,12 @@ pub enum UiEvent {
     /// updates were dropped. Its lanes and their players are untouched.
     Snapshot(Box<Snapshot>),
     Update(Box<Update>),
+    /// A message this window already shows was not taken by the daemon.
+    ChatUnsent {
+        channel: u64,
+        nonce: u128,
+        error: RpcError,
+    },
     /// One avatar's bytes landed in this client's cache: the content id and the
     /// local file the image element can read.
     Avatar {
@@ -285,8 +296,7 @@ pub fn intent_channel() -> (IntentSender, kanal::Receiver<Intent>, Arc<Wake>) {
 /// surfaced as that room's composer notice. `None` for every other request.
 const fn chat_request_channel(request: &Request) -> Option<u64> {
     match request {
-        Request::ChatSend { channel, .. }
-        | Request::ChatPin { channel, .. }
+        Request::ChatPin { channel, .. }
         | Request::ChatPinSetDuration { channel, .. }
         | Request::ChatUnpin { channel }
         | Request::ChatFollowThread { channel, .. }
@@ -590,6 +600,13 @@ impl Worker {
                     result: Err(OFFLINE.to_owned()),
                 });
             }
+            Request::ChatSend { channel, nonce, .. } => {
+                let _ = self.events.try_send(UiEvent::ChatUnsent {
+                    channel: *channel,
+                    nonce: *nonce,
+                    error: RpcError::Failed(OFFLINE.to_owned()),
+                });
+            }
             // The window sends these on its own, and again once it is connected.
             Request::ChatSetRooms { .. }
             | Request::GetChatEmotes { .. }
@@ -831,6 +848,23 @@ impl Worker {
                                         Update::Error(Some(error.to_string())),
                                     )));
                                 }
+                            }
+                        })
+                        .detach();
+                    }
+                    // The window shows the message already, so it has to know
+                    // which one did not go out.
+                    Intent::Rpc(request @ Request::ChatSend { channel, nonce, .. }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            if let Err(error) = client.request(request).await {
+                                let unsent = UiEvent::ChatUnsent {
+                                    channel,
+                                    nonce,
+                                    error,
+                                };
+                                send_event(&events, unsent).await;
                             }
                         })
                         .detach();
@@ -1972,6 +2006,110 @@ impl UiState {
         }
     }
 
+    /// Shows a message at once, before the daemon has it. The daemon's own copy
+    /// has the same id and replaces it, with the emotes and badges drawn.
+    pub fn show_sent(&self, channel: u64, nonce: u128, text: &str, reply_to: Option<&MessageId>) {
+        // `/pin` goes out as a pin, not as a message.
+        if text.starts_with("/pin ") {
+            return;
+        }
+        let account = self.auth.with_untracked(|auth| auth.account.clone());
+        let Some((account, id)) = account.and_then(|account| {
+            let id = NonZeroU64::new(account.user_id)?;
+            Some((account, id))
+        }) else {
+            return;
+        };
+        let rooms = self.chat_rooms.get_untracked();
+        let Some(row) = rooms
+            .iter()
+            .find(|row| row.with_untracked(|room| room.channel == channel))
+        else {
+            return;
+        };
+        let (kind, text) = ChatKind::of_typed(text);
+        let message = row.with_untracked(|room| {
+            let messages = || room.recent.iter().rev().filter_map(ChatRow::message);
+            let sender = messages()
+                .find(|msg| msg.sender.id == Some(id))
+                .map_or_else(
+                    || ChatUserView {
+                        seven_tv: None,
+                        id: Some(id),
+                        display_name: account.login.clone(),
+                        login: account.login,
+                        color: None,
+                        badges: Vec::new(),
+                        blocked: false,
+                    },
+                    |msg| msg.sender.clone(),
+                );
+            let reply = reply_to
+                .and_then(|parent| messages().find(|msg| msg.id == *parent))
+                .map(|parent| ReplyRef {
+                    parent_id: parent.id.clone(),
+                    thread_root_id: Some(
+                        parent
+                            .reply
+                            .as_ref()
+                            .map_or(&parent.id, ReplyRef::root)
+                            .clone(),
+                    ),
+                    sender: parent.sender.id,
+                    sender_display_name: parent.sender.display_name.clone(),
+                    body: parent.text.clone(),
+                    sender_blocked: parent.sender.blocked,
+                });
+            let newest = room.recent.last().map_or(0, ChatRow::at_ms);
+            ChatMessageView {
+                channel,
+                id: MessageId::Local(nonce),
+                sender,
+                // Under everything that is here already.
+                sent_at_ms: crate::format::now_ms().max(newest),
+                kind,
+                text: text.to_owned(),
+                segments: vec![ChatSegment::Text(text.to_owned())],
+                reply,
+                bits: None,
+                first_msg: false,
+                deleted: false,
+                delivery: Delivery::Sent,
+                source: None,
+                mention: false,
+            }
+        });
+        self.apply_chat_row(ChatRow::Message(message));
+    }
+
+    /// Marks a message shown by [`Self::show_sent`] that the daemon did not
+    /// take, and says why at the composer.
+    pub fn refuse_sent(&self, channel: u64, nonce: u128, error: &RpcError) {
+        let id = MessageId::Local(nonce);
+        let sent = self.chat_rooms.with_untracked(|rooms| {
+            rooms.iter().find_map(|row| {
+                row.with_untracked(|room| {
+                    let mut messages = room.recent.iter().filter_map(ChatRow::message);
+                    (room.channel == channel)
+                        .then(|| messages.find(|msg| msg.id == id).cloned())
+                        .flatten()
+                })
+            })
+        });
+        if let Some(mut message) = sent {
+            message.delivery = match error {
+                // It may have come that far before the connection broke.
+                RpcError::Disconnected => Delivery::Unconfirmed,
+                error => Delivery::Refused(error.to_string()),
+            };
+            self.apply_chat_row(ChatRow::Message(message));
+        }
+        self.apply(Update::ChatNotice {
+            channel,
+            message: error.to_string(),
+        });
+    }
+
     /// Mutates one chat room row, creating it when the daemon's first word
     /// about the room arrives before any snapshot carried it.
     fn upsert_chat_room(&self, channel: u64, change: impl FnOnce(&mut ChatRoomView)) {
@@ -2425,6 +2563,11 @@ impl UiState {
             }
             UiEvent::Snapshot(state) => self.reset(*state),
             UiEvent::Update(update) => self.apply(*update),
+            UiEvent::ChatUnsent {
+                channel,
+                nonce,
+                error,
+            } => self.refuse_sent(channel, nonce, &error),
             UiEvent::Avatar { id, path } => self.avatars.answer(id, path),
             UiEvent::EmoteImage { id, path } => self.emotes.answer(id, path),
             UiEvent::ChatEmotes { channel, groups } => self.chat_emotes.update(|lists| {
@@ -2880,7 +3023,7 @@ mod tests {
             id: MessageId::from_twitch(id),
             sender: ChatUserView {
                 seven_tv: None,
-                id: std::num::NonZeroU64::new(1),
+                id: NonZeroU64::new(1),
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
                 color: None,
@@ -2895,6 +3038,7 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
+            delivery: Delivery::Sent,
             source: None,
             mention: false,
         }
@@ -2908,6 +3052,52 @@ mod tests {
             .find(|row| row.with_untracked(|room| room.channel == channel))
             .expect("room row")
             .get_untracked()
+    }
+
+    /// A sent message is there before the daemon answers, and its copy and a
+    /// refusal change that same row.
+    #[test]
+    fn a_sent_message_shows_at_once() {
+        mounted(|| {
+            let state = state();
+            state.auth.update(|auth| {
+                auth.account = Some(siphon_shared::riffle::Account {
+                    login: "alice".to_owned(),
+                    user_id: 1,
+                    avatar: None,
+                });
+            });
+            let mut parent = chat_msg("parent", "a question", 7);
+            parent.sent_at_ms = i64::MAX;
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(parent.clone()))));
+            state.show_sent(7, 5, "/me waves", Some(&parent.id));
+            state.show_sent(7, 6, "/pin this", None);
+            let shown = room_row(&state, 7).recent;
+            assert_eq!(shown.len(), 2);
+            let sent = shown[1].message().expect("under the newest").clone();
+            assert_eq!(sent.id, MessageId::Local(5));
+            assert_eq!((&sent.kind, &*sent.text), (&ChatKind::Action, "waves"));
+            assert_eq!(sent.sender.display_name, "Alice");
+            assert_eq!(sent.reply.expect("a reply").root(), &parent.id);
+
+            let mut copy = chat_msg("x", "waves", 7);
+            copy.id = MessageId::Local(5);
+            state.apply(Update::ChatRow(Box::new(ChatRow::Message(copy))));
+            assert_eq!(room_row(&state, 7).recent.len(), 2);
+
+            state.apply_event(UiEvent::ChatUnsent {
+                channel: 7,
+                nonce: 5,
+                error: RpcError::BadRequest("no".to_owned()),
+            });
+            let room = room_row(&state, 7);
+            let refused = room.recent.iter().filter_map(ChatRow::message);
+            assert_eq!(
+                refused.map(|msg| msg.delivery.clone()).collect::<Vec<_>>(),
+                [Delivery::Sent, Delivery::Refused("no".to_owned())]
+            );
+            assert!(state.chat_notices.get_untracked().contains_key(&7));
+        });
     }
 
     /// Chat messages upsert by id (an enrich or a deletion replaces in
@@ -3207,6 +3397,7 @@ mod tests {
         let (worker, intents, events) = worker();
         intents.send(Request::ChatSend {
             channel: 7,
+            nonce: 5,
             text: "hello".to_owned(),
             reply_to: None,
         });
@@ -3220,8 +3411,11 @@ mod tests {
         assert!(worker.intents.is_empty());
         assert!(matches!(
             events.try_recv(),
-            Ok(Some(UiEvent::Update(update)))
-                if matches!(*update, Update::ChatNotice { channel: 7, .. })
+            Ok(Some(UiEvent::ChatUnsent {
+                channel: 7,
+                nonce: 5,
+                ..
+            }))
         ));
         assert!(matches!(
             events.try_recv(),
