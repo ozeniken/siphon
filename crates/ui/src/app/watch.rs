@@ -981,6 +981,12 @@ fn StreamBar(
     let list_state = state.clone();
     let list_view = view.clone();
     let intents = StoredValue::new_local(Rc::clone(&view.intents));
+    let unlisted = Signal::derive_local(move || {
+        let id = focus.get()?;
+        find_channel(channels, id)?
+            .with(|channel| !channel.followed)
+            .then_some(id)
+    });
 
     view! {
         row(class = "stream-bar") {
@@ -998,19 +1004,19 @@ fn StreamBar(
                             text {{move || channel.with(|channel| stream_facts(channel, now.get()))}}
                         }
                     }
-                    if move || channel.with(|channel| !channel.followed) {
-                        control(
-                            class = "btn",
-                            tabindex = Focus::Sequential,
-                            a11y:label = move || format!("Add {} to your channels", channel.with(channel_display_name)),
-                            on:click = move |_| intents.with_value(|intents| {
-                                intents.send(Request::AddChannel(id));
-                            })
-                        ) {"Add to channels"}
-                    }
                 }
             }
             spacer()
+            for id in move || unlisted.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
+                control(
+                    class = "btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Add this channel to your channels",
+                    on:click = move |_| intents.with_value(|intents| {
+                        intents.send(Request::AddChannel(id));
+                    })
+                ) {"Add to channels"}
+            }
             Popover {
                 PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
                 PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {
@@ -1215,16 +1221,16 @@ fn StreamPicker(
     let state = StoredValue::new_local(state);
 
     view! {
-        ScrollArea(class = "picker") {
-            column(class = "picker-body") {
-                text(class = "picker-title") {
+        ScrollArea(class = "streams") {
+            column(class = "streams-body") {
+                text(class = "streams-title") {
                     {move || if live.get().is_empty() { "Nobody is live" } else { "Live now" }}
                 }
                 if move || live.get().is_empty() {
-                    text(class = "picker-empty") {"Channels you added under Home show up here when they go live."}
+                    text(class = "streams-empty") {"Channels you added under Home show up here when they go live."}
                 }
                 OpenChannel(state = open_state, view = open_view)
-                row(class = "picker-grid") {
+                row(class = "streams-grid") {
                     for id in move || live.get(), key = |id: &u64| *id {
                         for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
                             control(

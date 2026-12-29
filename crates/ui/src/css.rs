@@ -2192,28 +2192,28 @@ pub const SHEET: &str = css!(
 }
 
 /* The live channels, while nothing is being watched. */
-.picker {
+.streams {
     flex: 1;
     min-height: 0;
     background-color: var(--paper);
 }
-.picker-body {
+.streams-body {
     display: flex;
     flex-direction: column;
     gap: 14px;
     padding: 22px 24px;
 }
-.picker-title {
+.streams-title {
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
     font-size: 20px;
 }
-.picker-empty {
+.streams-empty {
     font-size: 13.5px;
     color: var(--ink-3);
 }
-.picker-grid {
+.streams-grid {
     display: flex;
     flex-wrap: wrap;
     gap: 18px 14px;
@@ -2371,7 +2371,9 @@ pub const SHEET: &str = css!(
 .chat-pill.on {
     color: var(--ink);
 }
+/* Over the pill that marks the open chat. */
 .chat-tab {
+    position: relative;
     display: flex;
     align-items: center;
 }
