@@ -77,6 +77,9 @@ fn MenuPages(
     tiny: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
+    // A recording has one quality, and no live edge to keep up with.
+    let recording = view.wall.recording;
+    let live = Signal::derive_local(move || recording.with(Option::is_none));
     let channels = state.channels;
     let pipelines = state.pipelines;
     let lanes = state.lanes;
@@ -207,11 +210,13 @@ fn MenuPages(
     view! {
         if move || page.get() == Page::Main {
             column(class = "menu-page") {
-                MenuRow(
-                    label = "Quality",
-                    value = quality_value,
-                    open = UnsyncCallback::new(move |()| page.set(Page::Quality))
-                )
+                if move || live.get() {
+                    MenuRow(
+                        label = "Quality",
+                        value = quality_value,
+                        open = UnsyncCallback::new(move |()| page.set(Page::Quality))
+                    )
+                }
                 if move || !alone.get() {
                     MenuRow(
                         label = "Audio sync",
@@ -224,7 +229,7 @@ fn MenuPages(
                     main = main,
                     open = UnsyncCallback::new(move |()| page.set(Page::Preset))
                 )
-                if move || tiny.get() {
+                if move || tiny.get() && live.get() {
                     control(
                         class = "menu-row",
                         tabindex = Focus::Sequential,

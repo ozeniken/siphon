@@ -367,6 +367,16 @@ impl LaneHandle {
         self.0.live_edge_ms.set(live_edge_ms);
     }
 
+    /// Says where the client is, when that is not where its start is in the
+    /// broadcast: a recording is paced by the media it has.
+    pub fn pace_from(&self, position_ms: u64) {
+        let playback = self.0.playback.get();
+        self.0.playback.set(playback.map(|playback| Playback {
+            reported_ms: position_ms,
+            ..playback
+        }));
+    }
+
     /// Where a producer that has not started yet must begin, taken once.
     ///
     /// A seek that resumes forward or backward moves the start; only the
@@ -862,6 +872,18 @@ mod tests {
             lanes.view(&key(7), start, Some(10_001)).unwrap().state,
             LaneState::Starved
         );
+    }
+
+    #[test]
+    fn a_lane_can_be_paced_from_elsewhere() {
+        let start = Instant::now();
+        let mut lanes = Lanes::default();
+        let position = PlaybackPosition::Absolute { pts_ms: 10_000 };
+        lanes.open(key(7), playback(position, 1.0, 0), 10_000, None, start);
+        let handle = lanes.handle(&key(7)).unwrap();
+        handle.pace_from(4_000);
+        assert_eq!(handle.playhead_ms(start), 4_000);
+        assert_eq!(handle.playhead_ms(start + Duration::from_secs(1)), 5_000);
     }
 
     #[test]

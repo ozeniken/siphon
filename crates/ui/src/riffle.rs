@@ -47,6 +47,7 @@ use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::Pairing;
 use siphon_shared::riffle::PipelineView;
+use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::ReplyRef;
 pub use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
@@ -129,6 +130,13 @@ pub enum UiEvent {
     Started {
         key: StreamKey,
         started: StreamStarted,
+    },
+    /// The recordings on the daemon's disk that can be played, newest first.
+    Recordings(Vec<RecordingView>),
+    /// The daemon cannot play this recording, and why.
+    Unplayable {
+        key: StreamKey,
+        reason: String,
     },
     /// A provisional pairing connection is up: this is the code both sides
     /// derived, which the person compares with the daemon's terminal before
@@ -611,6 +619,7 @@ impl Worker {
             Request::ChatSetRooms { .. }
             | Request::GetChatEmotes { .. }
             | Request::LeaveChannel(_)
+            | Request::GetRecordings
             | Request::StreamOpen { .. }
             | Request::StreamUpdate { .. }
             | Request::StreamClose { .. } => {}
@@ -824,6 +833,58 @@ impl Worker {
                                 Err(error) => Err(error.to_string()),
                             };
                             send_event(&events, UiEvent::Visited { asked, result }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(Request::GetRecordings) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let event = match client.request(Request::GetRecordings).await {
+                                Ok(Response::Recordings(recordings)) => {
+                                    UiEvent::Recordings(recordings)
+                                }
+                                Ok(_) => return,
+                                Err(error) => UiEvent::Update(Box::new(Update::Error(Some(
+                                    format!("the list of recordings: {error}"),
+                                )))),
+                            };
+                            send_event(&events, event).await;
+                        })
+                        .detach();
+                    }
+                    // A file that is gone or broken is not one to try again, so
+                    // the answer counts. Closing goes the same way as opening, or
+                    // it could overtake it.
+                    Intent::Rpc(
+                        request @ (Request::StreamOpen {
+                            key: StreamKey { recorded: true, .. },
+                            ..
+                        }
+                        | Request::StreamClose {
+                            key: StreamKey { recorded: true, .. },
+                        }),
+                    ) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let opened = match &request {
+                                Request::StreamOpen { key, .. } => Some(key.clone()),
+                                _ => None,
+                            };
+                            let answer = client.request(request).await;
+                            let Some(key) = opened else { return };
+                            let event = match answer {
+                                Ok(Response::StreamStarted(started)) => {
+                                    UiEvent::Started { key, started }
+                                }
+                                Ok(_) | Err(RpcError::Disconnected) => return,
+                                Err(error) => UiEvent::Unplayable {
+                                    key,
+                                    reason: error.to_string(),
+                                },
+                            };
+                            send_event(&events, event).await;
                         })
                         .detach();
                     }
@@ -1153,6 +1214,11 @@ pub struct UiState {
     /// The last `StreamStarted` the daemon answered each lane with. Its real
     /// start is the daemon's to decide, not the target the client asked for.
     pub started: Rc<RefCell<HashMap<StreamKey, StreamStarted>>>,
+    /// The recordings that can be played, newest first; `None` until the daemon
+    /// has said.
+    pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
+    /// The recordings that could not be opened, and why.
+    pub unplayable: Rc<RefCell<HashMap<StreamKey, String>>>,
     /// What the receive half has assembled so far: its counters and the last
     /// unit's lane and `pts`. Counted on this side of the connection.
     pub media: RwSignal<Option<MediaView>, LocalStorage>,
@@ -1618,6 +1684,8 @@ impl UiState {
             pipelines: RwSignal::new_local(Rc::new(Vec::new())),
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: Rc::default(),
+            recordings: RwSignal::new_local(None),
+            unplayable: Rc::default(),
             media: RwSignal::new_local(None),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1651,6 +1719,9 @@ impl UiState {
     fn forget_connection(&self) {
         // Another daemon may know other emotes.
         self.chat_emotes.update(HashMap::clear);
+        // And another disk has other recordings.
+        self.recordings.set(None);
+        self.unplayable.borrow_mut().clear();
         // The new receiver starts its counters from zero.
         self.media.set(None);
         // Lane numbers start again too, so nothing may reach a player that was
@@ -2608,6 +2679,10 @@ impl UiState {
             UiEvent::Visited { asked, result } => self.visit_answered(&asked, result),
             UiEvent::Started { key, started } => {
                 self.started.borrow_mut().insert(key, started);
+            }
+            UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::Unplayable { key, reason } => {
+                self.unplayable.borrow_mut().insert(key, reason);
             }
             UiEvent::Media(view) => {
                 if self.media.get_untracked() != Some(view) {

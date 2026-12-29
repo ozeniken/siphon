@@ -496,6 +496,23 @@ also carries the lane itself, so a client watching two lanes on one connection
 demultiplexes by `(lane, class)` and never has to infer the lane from the id
 range — a received object names its lane directly.
 
+## Recorded lanes
+
+`StreamKey.recorded` names a finished recording instead of a pipeline.
+`GetRecordings` lists them. `StreamOpen`, `StreamSeek` and `StreamClose` work as for
+a live stream, except that the open is answered with `StreamStarted`, as a seek is, so
+the player knows its place without a seek of its own. No pipeline exists: the connection holds the open `Recording`, and
+its producer reads segments from disk into the same demuxer, packer and pacing.
+
+- Flow control is the live one: the playhead plus the buffer the client asked for.
+- After a hole the container clock jumps, so the segment counts as a discontinuity: a
+  configuration with a new origin goes out and the player moves its offset. The lane
+  is paced over the media there is (`Recording::paced_ms`), or it would wait out the
+  length of the hole.
+- The channel is 0 when the recording names none.
+- A lane that reached the end stays open. The client knows the end from the list, and
+  a seek plays on.
+
 ## Avatars
 
 `ChannelView` carries `avatar` where the id is a content hash, not a path.

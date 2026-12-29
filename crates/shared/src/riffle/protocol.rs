@@ -89,6 +89,9 @@ pub struct StreamKey {
     /// (`chunked`, `720p60`, `audio_only`, ...), a height cap, or the
     /// default (best) rendition when `None`.
     pub quality: Option<QualityRef>,
+    /// The broadcast as the daemon recorded it, and not as Twitch sends it: see
+    /// [`RecordingView::key`].
+    pub recorded: bool,
 }
 
 impl StreamKey {
@@ -99,6 +102,7 @@ impl StreamKey {
             channel,
             stream_id: None,
             quality,
+            recorded: false,
         }
     }
 
@@ -119,6 +123,47 @@ pub enum ChannelRef {
     Id(u64),
     /// What somebody typed.
     Login(String),
+}
+
+/// One recording on the daemon's disk that nothing writes any more.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RecordingView {
+    /// The broadcast that was recorded.
+    pub stream_id: NonZeroU64,
+    /// The `STABLE-VARIANT-ID` it was recorded in.
+    pub variant: Box<str>,
+    /// Whose broadcast it was. A recording made before Siphon wrote that down
+    /// does not say.
+    pub source: Option<RecordedChannel>,
+    /// When what it holds was on air, in milliseconds since the Unix epoch.
+    pub recorded_at_ms: i64,
+    /// Its first and its last moment, in broadcast milliseconds.
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub bytes: u64,
+}
+
+/// The channel of a recording, as it was then.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RecordedChannel {
+    pub id: u64,
+    pub login: String,
+    pub title: String,
+}
+
+impl RecordingView {
+    /// What a lane that plays this recording is opened with. The daemon finds it
+    /// by the broadcast and the variant; the channel is 0, which Twitch gives to
+    /// nobody, when the recording does not name one.
+    #[must_use]
+    pub fn key(&self) -> StreamKey {
+        StreamKey {
+            channel: self.source.as_ref().map_or(0, |source| source.id),
+            stream_id: Some(self.stream_id),
+            quality: Some(QualityRef::Exact(self.variant.clone())),
+            recorded: true,
+        }
+    }
 }
 
 /// Where a lane is playing.
@@ -2272,7 +2317,7 @@ pub enum Request {
     },
     /// Attach a lane on this connection and set its initial position, rate and
     /// buffer. Re-opening a key already attached here is idempotent: it only
-    /// updates the lane.
+    /// updates the lane. A recording's answer is [`Response::StreamStarted`].
     StreamOpen {
         key: StreamKey,
         playback: StreamPlayback,
@@ -2292,6 +2337,8 @@ pub enum Request {
         key: StreamKey,
         target: PlaybackPosition,
     },
+    /// Asks for [`Response::Recordings`].
+    GetRecordings,
     GetSnapshot,
     /// Fetch one avatar's bytes by content id (see
     /// [`ChannelView::avatar`]).
@@ -2388,8 +2435,10 @@ pub enum Request {
 pub enum Response {
     Ack,
     Snapshot(Box<Snapshot>),
-    /// The position the daemon will start serving a [`Request::StreamSeek`]
-    /// from; the client discards decoded frames before its own target.
+    /// The recordings that can be played, the newest first.
+    Recordings(Vec<RecordingView>),
+    /// The position the daemon will start serving a [`Request::StreamSeek`], or
+    /// a recording's [`Request::StreamOpen`], from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),
     /// The image bytes for a [`Request::GetAvatar`], at most [`MAX_AVATAR`].
     Avatar(Vec<u8>),
