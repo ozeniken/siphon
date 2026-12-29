@@ -181,6 +181,7 @@ const LIVE_QUEUE: usize = 256;
 const MAX_INIT_BYTES: usize = 8 * 1024 * 1024;
 mod index;
 mod io;
+pub mod library;
 mod plan;
 mod resume;
 

@@ -13,7 +13,7 @@ use crate::spool::Reader;
 use crate::spool::Spool;
 use crate::variant::debug_variant;
 
-fn segment(
+pub fn segment(
     source: u8,
     pdt: u64,
     elapsed: u64,
@@ -946,17 +946,17 @@ fn an_event_landing_beside_a_live_message_is_kept() {
 }
 
 /// A directory of its own, removed when the test ends however it ends.
-struct TempDir(PathBuf);
+pub struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let path =
             std::env::temp_dir().join(format!("siphon-disk-{:032x}", rand::random::<u128>()));
         fs::create_dir_all(&path).expect("temp dir");
         Self(path)
     }
 
-    fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.0
     }
 }

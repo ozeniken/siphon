@@ -37,6 +37,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::adapt::Adapt;
+use crate::disk::library::Recording;
 use crate::lane::Lanes;
 use crate::media::lane::ConfigSink;
 use crate::media::lane::LANE_ID_SPAN;
@@ -269,6 +270,8 @@ pub struct Conn {
     /// The lanes with a request that waits for the network. Dropping one ends
     /// its task.
     pub lane_work: HashMap<StreamKey, LaneWork>,
+    /// What the lanes play that no pipeline feeds.
+    pub recordings: HashMap<StreamKey, Rc<Recording>>,
     carrier: Carrier,
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
@@ -290,6 +293,16 @@ struct Producing {
     handle: ProducerHandle,
     /// The object-id lane of the quality the producer was told to change to.
     next: Option<ObjectLane>,
+}
+
+impl Producing {
+    const fn new(objects: ObjectLane, handle: ProducerHandle) -> Self {
+        Self {
+            objects,
+            handle,
+            next: None,
+        }
+    }
 }
 
 /// A lane number and the next id under it.
@@ -315,6 +328,7 @@ impl Conn {
             },
             lanes: Lanes::default(),
             lane_work: HashMap::new(),
+            recordings: HashMap::new(),
             carrier: stream.carrier,
             media: None,
             producers: HashMap::new(),
@@ -435,28 +449,51 @@ impl Conn {
         sink: Rc<S>,
         wake: Rc<PipeSignal>,
     ) -> bool {
-        // Remove first: the old producer is stopped before the new one
-        // registers, so the scheduler never has two live consumers for one lane
-        // and nothing the replaced producer holds arrives after the restart.
-        let objects = self
-            .producers
-            .remove(&key)
-            .map(|producing| producing.objects)
-            .unwrap_or_else(|| self.new_object_lane());
+        let (objects, config) = self.replace_producer(&key, wake);
         let ObjectLane { lane, ids } = objects.clone();
-        let config = ConfigSink::new(Rc::clone(&self.out), wake, key.clone(), lane);
         let Some(producer) =
             LaneProducer::spawn(key.clone(), handle, consumer, sink, lane, ids, config)
         else {
             return false;
         };
-        let producing = Producing {
-            objects,
-            handle: producer,
-            next: None,
-        };
-        self.producers.insert(key, producing);
+        self.producers.insert(key, Producing::new(objects, producer));
         true
+    }
+
+    /// [`Self::start_lane`] for a lane that plays a recording.
+    pub fn start_recorded<S: Sink + 'static>(
+        &mut self,
+        key: StreamKey,
+        handle: crate::lane::LaneHandle,
+        recording: Rc<Recording>,
+        sink: Rc<S>,
+        wake: Rc<PipeSignal>,
+    ) {
+        let (objects, config) = self.replace_producer(&key, wake);
+        let ObjectLane { lane, ids } = objects.clone();
+        let producer =
+            LaneProducer::spawn_recorded(key.clone(), handle, recording, sink, lane, ids, config);
+        self.producers.insert(key, Producing::new(objects, producer));
+    }
+
+    /// Stops the lane's producer, if it has one, and returns what the next one
+    /// continues with.
+    ///
+    /// The old producer is stopped before the new one registers, so the
+    /// scheduler never has two live consumers for one lane and nothing the
+    /// replaced producer holds arrives after the restart.
+    fn replace_producer(
+        &mut self,
+        key: &StreamKey,
+        wake: Rc<PipeSignal>,
+    ) -> (ObjectLane, ConfigSink) {
+        let objects = self
+            .producers
+            .remove(key)
+            .map(|producing| producing.objects)
+            .unwrap_or_else(|| self.new_object_lane());
+        let config = ConfigSink::new(Rc::clone(&self.out), wake, key.clone(), objects.lane);
+        (objects, config)
     }
 
     fn new_object_lane(&mut self) -> ObjectLane {
@@ -1628,6 +1665,98 @@ mod tests {
                 0,
                 "the lane unregistered when it closed"
             );
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A recording is listed, plays from its files over the same lane as a live
+    /// channel, and leaves out what it does not have.
+    #[test]
+    fn a_recording_plays_over_the_pipe() {
+        use siphon_shared::riffle::PipeMedia;
+
+        use crate::disk::library::tests::playable;
+
+        let dir = scratch_dir("pipe-recording");
+        let output = dir.join("recordings");
+        playable(&output.join("99/source"));
+        let runtime = compio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let (endpoint, _) = pipe_daemon(&dir, "recording", Some(output)).await;
+            let (client, _) = Client::connect(&endpoint, "test")
+                .await
+                .expect("pipe connect");
+            let frames = client.frames().cloned().expect("a pipe frame channel");
+            let received = async || {
+                let mut pts = Vec::new();
+                while let Ok(Ok(frame)) =
+                    compio::time::timeout(Duration::from_millis(300), frames.recv()).await
+                {
+                    if let PipeMedia::Object(frame) = frame {
+                        let object =
+                            siphon_shared::riffle::Object::decode_datagram(frame.payload())
+                                .expect("an object");
+                        let at = object.payload[..8].try_into().expect("a timestamp");
+                        // The media's own clock, as `playable` has it.
+                        pts.push(i64::from_be_bytes(at) / 90 - 85_000);
+                    }
+                }
+                pts
+            };
+
+            let response = client.request(Request::GetRecordings).await.unwrap();
+            let Response::Recordings(listed) = response else {
+                panic!("the recordings");
+            };
+            assert_eq!(listed.len(), 1);
+            let key = listed[0].key();
+            let open = |pts_ms| Request::StreamOpen {
+                key: key.clone(),
+                playback: StreamPlayback {
+                    position: PlaybackPosition::Absolute { pts_ms },
+                    rate: 1.0,
+                    buffer_ms: 30_000,
+                    adaptive: false,
+                    focused: false,
+                },
+            };
+
+            // Everything fits the buffer.
+            let response = client.request(open(0)).await.expect("stream open");
+            let Response::StreamStarted(started) = response else {
+                panic!("where it starts");
+            };
+            assert_eq!(started.start_pts_ms, 5_000);
+            let second = |from: i64| (0..10).map(move |frame| from + frame * 100);
+            let all: Vec<i64> = [5_000, 6_000, 17_000].into_iter().flat_map(second).collect();
+            assert_eq!(received().await, all);
+
+            let response = client
+                .request(Request::StreamSeek {
+                    key: key.clone(),
+                    target: PlaybackPosition::Absolute { pts_ms: 6_300 },
+                })
+                .await
+                .expect("a seek");
+            let Response::StreamStarted(started) = response else {
+                panic!("where it starts");
+            };
+            assert_eq!((started.start_pts_ms, started.trimmed), (6_000, false));
+            assert_eq!(received().await, all[10..]);
+
+            // It has no pipeline, and closing it takes none away.
+            let response = client.request(Request::GetSnapshot).await.unwrap();
+            let Response::Snapshot(snapshot) = response else {
+                panic!("a snapshot");
+            };
+            assert_eq!((snapshot.lanes.len(), snapshot.pipelines.len()), (1, 0));
+            let close = Request::StreamClose { key: key.clone() };
+            let response = client.request(close).await.unwrap();
+            assert!(matches!(response, Response::Ack));
+
+            // One that is gone is an error, and not a channel to look up.
+            std::fs::remove_dir_all(dir.join("recordings/99")).expect("removed");
+            assert!(client.request(open(0)).await.is_err());
         });
         let _ = std::fs::remove_dir_all(dir);
     }

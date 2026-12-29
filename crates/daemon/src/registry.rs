@@ -386,7 +386,8 @@ impl StreamRuntime {
     /// Whether `key` means this pipeline. A key that names no broadcast means
     /// any, and two qualities that come out as one variant are one download.
     fn serves(&self, key: &StreamKey) -> bool {
-        self.key.channel == key.channel
+        !key.recorded
+            && self.key.channel == key.channel
             && key
                 .stream_id
                 .is_none_or(|broadcast| broadcast == self.data.broadcast_id)
@@ -1926,11 +1927,8 @@ fn second_variant(runtime: &StreamRuntime) -> Option<&Variant> {
 
 /// The pipeline key of `runtime`'s broadcast in another of its variants.
 fn sibling_key(runtime: &StreamRuntime, variant: &Variant) -> StreamKey {
-    StreamKey {
-        channel: runtime.key.channel,
-        stream_id: Some(runtime.data.broadcast_id),
-        quality: Some(QualityRef::exact(&variant.id)),
-    }
+    StreamKey::new(runtime.key.channel, Some(QualityRef::exact(&variant.id)))
+        .with_stream(runtime.data.broadcast_id)
 }
 
 fn quality_label(key: &StreamKey) -> String {

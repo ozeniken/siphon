@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -56,6 +57,8 @@ use tracing::warn;
 
 use crate::adapt::Action;
 use crate::bus::Bus;
+use crate::disk::library;
+use crate::disk::library::Recording;
 use crate::gql;
 use crate::gql::Baseline;
 use crate::gql::ChannelDetail;
@@ -72,9 +75,11 @@ use crate::registry::Job;
 use crate::registry::LanePlace;
 use crate::registry::Registry;
 use crate::registry::Resolved;
+use crate::registry::StreamRuntime;
 use crate::riffle;
 use crate::riffle::LaneRequest;
 use crate::riffle::LaneWork;
+use crate::storage::blocking;
 use crate::time::now_ms;
 use crate::update;
 use crate::utils::Generation;
@@ -343,10 +348,48 @@ pub enum JobDone {
 pub enum LaneFound {
     /// The channel to open a lane on was resolved.
     Channel(StreamPlayback, Resolved),
+    /// The recording to play was opened, and where the lane begins in it.
+    Recording(
+        StreamPlayback,
+        io::Result<(Rc<Recording>, StreamStarted)>,
+    ),
     /// Where a lane that opens at a position begins.
     Open(StreamPlayback, Option<StreamStarted>),
     /// Where a seek begins.
     Seek(PlaybackPosition, Option<StreamStarted>),
+}
+
+/// What a lane's media comes from.
+enum LaneSource {
+    Pipeline(Rc<StreamRuntime>),
+    Recording(Rc<Recording>),
+}
+
+impl LaneSource {
+    fn place(&self) -> LanePlace {
+        match self {
+            Self::Pipeline(runtime) => runtime.place(),
+            Self::Recording(recording) => recording.place(),
+        }
+    }
+
+    /// Waits a moment for a pipeline that just started to have `target_ms`.
+    async fn past_ready(&self, target_ms: u64) {
+        if let Self::Pipeline(runtime) = self {
+            runtime.past_ready(target_ms).await;
+        }
+    }
+
+    async fn seek_point(&self, target_ms: u64) -> Option<StreamStarted> {
+        match self {
+            Self::Pipeline(runtime) => runtime.seek_point(target_ms).await,
+            Self::Recording(recording) => recording
+                .seek_point(target_ms)
+                .await
+                .inspect_err(|error| warn!(%error, "daemon: cannot read the recording"))
+                .ok(),
+        }
+    }
 }
 
 /// The request a lane's work belongs to: the connection and the request's id.
@@ -1633,6 +1676,10 @@ impl App {
             Request::StreamSeek { key, target } => {
                 return self.lane_request(conn, asker, key, LaneRequest::Seek(target));
             }
+            Request::GetRecordings => {
+                self.get_recordings(asker);
+                return Ok(None);
+            }
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetAvatar { id } => get_avatar(id).await,
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
@@ -1746,6 +1793,24 @@ impl App {
         Ok(None)
     }
 
+    fn recording_folders(&self) -> Vec<PathBuf> {
+        crate::storage::folders(&self.config, self.registry.default_output())
+    }
+
+    /// Looks through the recordings on a thread of its own.
+    fn get_recordings(&self, asker: Asker) {
+        let folders = self.recording_folders();
+        let writing = self.registry.written_broadcasts();
+        self.spawn_job(async move {
+            let listed = blocking(move || library::list(&folders, &writing)).await;
+            JobDone::Answer {
+                conn: asker.conn,
+                request: asker.request,
+                result: Ok(Response::Recordings(listed)),
+            }
+        });
+    }
+
     /// Runs the network half of a lane request in its own task. The loop writes
     /// the pipe and answers every other request, so it must not wait for it.
     fn start_lane_work(
@@ -1812,6 +1877,18 @@ impl App {
                 .registry
                 .attach_resolved(key, resolved)
                 .and_then(|_| self.open_attached(conn, asker, key.clone(), playback, true)),
+            LaneFound::Recording(playback, Ok((recording, point))) => {
+                conn.recordings.insert(key.clone(), recording);
+                self.finish_open(conn, key, playback, true, Some(point))
+                    .map(|_| Some(Response::StreamStarted(point)))
+            }
+            LaneFound::Recording(_, Err(error)) => {
+                Err(RpcError::Failed(if error.kind() == io::ErrorKind::NotFound {
+                    "This recording's files are gone.".to_owned()
+                } else {
+                    format!("Couldn't open this recording: {error}")
+                }))
+            }
             LaneFound::Open(playback, point) => self
                 .finish_open(conn, key, playback, claimed, point)
                 .map(Some),
@@ -1877,6 +1954,23 @@ impl App {
         if conn.lanes.contains(&key) {
             return self.open_attached(conn, asker, key, playback, false);
         }
+        if key.recorded {
+            let folders = self.recording_folders();
+            let wanted = key.clone();
+            self.start_lane_work(conn, asker, key, false, async move {
+                let opened = async {
+                    let recording = Recording::open(folders, wanted).await?;
+                    let target_ms = match playback.position {
+                        PlaybackPosition::Live => recording.end_ms(),
+                        PlaybackPosition::Absolute { pts_ms } => pts_ms,
+                    };
+                    let point = recording.seek_point(target_ms).await?;
+                    Ok((Rc::new(recording), point))
+                };
+                LaneFound::Recording(playback, opened.await)
+            });
+            return Ok(None);
+        }
         if self.registry.attach(&key)?.is_some() {
             return self.open_attached(conn, asker, key, playback, true);
         }
@@ -1900,16 +1994,31 @@ impl App {
         opened: bool,
     ) -> Result<Option<Response>, RpcError> {
         if let PlaybackPosition::Absolute { pts_ms } = playback.position
-            && let Some(runtime) = self.registry.runtime(&conn.lanes.source(&key))
+            && let Some(source) = self.lane_source(conn, &key)
         {
             self.start_lane_work(conn, asker, key, opened, async move {
-                runtime.past_ready(pts_ms).await;
-                LaneFound::Open(playback, runtime.seek_point(pts_ms).await)
+                source.past_ready(pts_ms).await;
+                LaneFound::Open(playback, source.seek_point(pts_ms).await)
             });
             return Ok(None);
         }
         self.finish_open(conn, &key, playback, opened, None)
             .map(Some)
+    }
+
+    /// What feeds `key`'s lane, or will: a recording it has open, or else the
+    /// pipeline.
+    fn lane_source(&self, conn: &riffle::Conn, key: &StreamKey) -> Option<LaneSource> {
+        if let Some(recording) = conn.recordings.get(key) {
+            return Some(LaneSource::Recording(Rc::clone(recording)));
+        }
+        self.registry
+            .runtime(&conn.lanes.source(key))
+            .map(LaneSource::Pipeline)
+    }
+
+    fn lane_place(&self, conn: &riffle::Conn, key: &StreamKey) -> Option<LanePlace> {
+        self.lane_source(conn, key).map(|source| source.place())
     }
 
     /// Places the lane and starts its producer, at `point` if there is one.
@@ -1922,7 +2031,7 @@ impl App {
         point: Option<StreamStarted>,
     ) -> Result<Response, RpcError> {
         let now = Instant::now();
-        let place = self.registry.place(&conn.lanes.source(key));
+        let place = self.lane_place(conn, key);
         let current_ms = conn.lanes.handle(key).map(|handle| handle.playhead_ms(now));
         let buffer_ms = u64::from(
             playback
@@ -1950,6 +2059,7 @@ impl App {
                 now,
             );
         }
+        pace(conn, key, position_ms);
         // A fresh lane needs a producer; so does one re-opened at an absolute
         // position, because where it starts moved.
         if (opened || point.is_some())
@@ -1974,6 +2084,11 @@ impl App {
         let Some(handle) = conn.lanes.handle(key) else {
             return Err(RpcError::NotFound);
         };
+        let wake = Rc::clone(&self.media_wake);
+        if let Some(recording) = conn.recordings.get(key).cloned() {
+            conn.start_recorded(key.clone(), handle, recording, Rc::new(media), wake);
+            return Ok(());
+        }
         let consumer = self
             .registry
             .runtime(&conn.lanes.source(key))
@@ -1984,7 +2099,7 @@ impl App {
                 handle,
                 consumer,
                 Rc::new(media),
-                Rc::clone(&self.media_wake),
+                wake,
             )
         });
         if started {
@@ -2008,7 +2123,7 @@ impl App {
             return Err(RpcError::NotFound);
         }
         let now = Instant::now();
-        let place = self.registry.place(&conn.lanes.source(key));
+        let place = self.lane_place(conn, key);
         let current_ms = conn.lanes.handle(key).map(|handle| handle.playhead_ms(now));
         let buffer_ms = u64::from(
             playback
@@ -2059,6 +2174,7 @@ impl App {
         );
         conn.lanes
             .open(key.clone(), playback, position_ms, live_edge_ms, now);
+        pace(conn, key, position_ms);
         if !Self::push_lane(conn, key, now, place) {
             return Err(RpcError::Disconnected);
         }
@@ -2115,18 +2231,18 @@ impl App {
         if !conn.lanes.contains(&key) {
             return Err(RpcError::NotFound);
         }
-        let Some(runtime) = self.registry.runtime(&conn.lanes.source(&key)) else {
+        let Some(source) = self.lane_source(conn, &key) else {
             return Err(RpcError::Failed(
                 "the stream stopped before the seek could be served".to_owned(),
             ));
         };
         // A seek to live means the edge itself, not a buffer behind it.
-        let target_ms = position_of(target, Some(runtime.place()), None, 0);
+        let target_ms = position_of(target, Some(source.place()), None, 0);
         self.start_lane_work(conn, asker, key, false, async move {
             if matches!(target, PlaybackPosition::Absolute { .. }) {
-                runtime.past_ready(target_ms).await;
+                source.past_ready(target_ms).await;
             }
-            LaneFound::Seek(target, runtime.seek_point(target_ms).await)
+            LaneFound::Seek(target, source.seek_point(target_ms).await)
         });
         Ok(None)
     }
@@ -2140,7 +2256,7 @@ impl App {
         point: Option<StreamStarted>,
     ) -> Result<Response, RpcError> {
         let now = Instant::now();
-        let place = self.registry.place(&conn.lanes.source(key));
+        let place = self.lane_place(conn, key);
         // A pipeline that retains nothing yet has no keyframe to name. The
         // answer is where it will start, and it is a clamp: the target was not
         // honored as asked.
@@ -2157,6 +2273,7 @@ impl App {
         if !conn.lanes.begin_at(key, start, live_edge_ms, now) {
             return Err(RpcError::NotFound);
         }
+        pace(conn, key, start.pts_ms);
         self.start_producer(conn, key)?;
         if !Self::push_lane(conn, key, now, place) {
             return Err(RpcError::Disconnected);
@@ -2173,7 +2290,9 @@ impl App {
             return false;
         }
         conn.stop_lane(key);
-        self.registry.detach(&source);
+        if conn.recordings.remove(key).is_none() {
+            self.registry.detach(&source);
+        }
         true
     }
 
@@ -2863,6 +2982,16 @@ fn position_of(
             })
         }
         PlaybackPosition::Absolute { pts_ms } => pts_ms,
+    }
+}
+
+/// Paces a lane that plays a recording from `position_ms`, on the clock that
+/// the recording has for that.
+fn pace(conn: &riffle::Conn, key: &StreamKey, position_ms: u64) {
+    if let Some(recording) = conn.recordings.get(key)
+        && let Some(handle) = conn.lanes.handle(key)
+    {
+        handle.pace_from(recording.paced_ms(position_ms));
     }
 }
 

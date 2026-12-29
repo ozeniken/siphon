@@ -101,7 +101,9 @@ plain tool labels, no explanatory narration.
     the row, from the start of the broadcast to where it is now, with what is
     on disk (`DiskView::saved`) filled in and the gaps left dark, then where
     the recording and the stream are, how much is saved, size, quality, and
-    how much is missing or behind (`crates/ui/src/app/recording.rs`). Then the
+    how much is missing or behind (`crates/ui/src/app/recording.rs`). Then
+    "Past recordings" (`crates/ui/src/app/recordings.rs`), newest first, 50 at a
+    time; a click plays one on the Watch page. Then the
     empty row, and the pinned ad hoc form at the bottom:
     `Record once` login, free-text quality (Twitch variant id, optional; left
     empty for the default), `Portrait also` bound to `SetRecordDualFormat`, and
@@ -214,6 +216,11 @@ in `app.rs`.
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
   of the edge goes live.
+- A past recording, picked under Home > Recordings, plays in place of the wall
+  (`Wall.recording`). The live streams close, and come back with `Close recording`.
+  Its seek bar runs over the recording, the time reads `01:30 / 06:00`, and
+  everything about live (time behind, `Skip to live`, `Catch up`, quality, chat) is
+  gone. It stops on its last picture; Play then starts over.
 - Keys, for the focused stream: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
   volume, End live, M mute, F full screen, Shift+P the next video
   preset, Escape out of it. Text fields keep
