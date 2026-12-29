@@ -1538,14 +1538,6 @@ pub const SHEET: &str = css!(
     padding: 8px 12px 7px;
     border-bottom: 1px solid var(--line-2);
 }
-.prio-watched {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 0 14px 0 12px;
-    height: 40px;
-    border-bottom: 1px solid var(--line-2);
-}
 /* `ROW_HEIGHT` in `priorities.rs` is this height. */
 .prio-row {
     position: relative;
