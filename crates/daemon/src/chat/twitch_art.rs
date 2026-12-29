@@ -14,30 +14,38 @@ use crate::chat::emote::CachedImage;
 use crate::chat::image::ImageKey;
 use crate::http::Client;
 
-const GLOBAL_QUERY: &str = "query SiphonChatArt { badges { setID version imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }";
+const GLOBAL_QUERY: &str = "query SiphonChatArt { badges { setID version title imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }";
 
 /// One cheer prefix's pictures, by the amount each is shown from.
 type Cheer = BTreeMap<u32, ImageKey>;
+
+/// One version of a badge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Badge {
+    pub image: ImageKey,
+    /// What Twitch calls it, such as `6-Month Subscriber`.
+    pub title: Option<String>,
+}
 
 /// The pictures one scope (global, or one channel) defines.
 #[derive(Debug, Default, Clone)]
 pub struct TwitchArt {
     /// By set, then version.
-    badges: HashMap<String, HashMap<String, ImageKey>>,
+    badges: HashMap<String, HashMap<String, Badge>>,
     /// Lower-case prefix to its cheermote.
     cheers: HashMap<String, Cheer>,
     /// The channel's own points icon, when it has set one.
     pub points_icon: Option<ImageKey>,
 }
 
-/// The picture of a badge, the channel's own over the global one.
+/// Looks a badge up, the channel's own over the global one.
 #[must_use]
 pub fn badge<'a>(
     room: &'a TwitchArt,
     global: &'a TwitchArt,
     set: &str,
     version: &str,
-) -> Option<&'a ImageKey> {
+) -> Option<&'a Badge> {
     let of = |art: &'a TwitchArt| art.badges.get(set)?.get(version);
     of(room).or_else(|| of(global))
 }
@@ -59,6 +67,19 @@ pub fn cheer<'a>(
         .or_else(|| global.cheers.get(&prefix))?;
     let (_, image) = cheer.range(..=bits).next_back()?;
     Some((image, bits))
+}
+
+/// The picture of one cheermote tier, from its group's template.
+#[must_use]
+pub fn cheer_picture(template: &str, prefix: &str, tier: u32) -> ImageKey {
+    template
+        .replace("PREFIX", &prefix.to_ascii_lowercase())
+        .replace("BACKGROUND", "dark")
+        .replace("ANIMATION", "animated")
+        .replace("TIER", &tier.to_string())
+        .replace("SCALE", "2")
+        .replace("EXTENSION", "gif")
+        .into()
 }
 
 /// Turns the cheer tokens of a message that carried bits into cheer segments.
@@ -120,10 +141,16 @@ pub fn parse(data: &Value) -> TwitchArt {
             badge["version"].as_str(),
             badge["imageURL"].as_str(),
         ) {
-            art.badges
-                .entry(set.to_owned())
-                .or_default()
-                .insert(version.to_owned(), ImageKey::badge(url));
+            art.badges.entry(set.to_owned()).or_default().insert(
+                version.to_owned(),
+                Badge {
+                    image: ImageKey::badge(url),
+                    title: badge["title"]
+                        .as_str()
+                        .filter(|title| !title.is_empty())
+                        .map(str::to_owned),
+                },
+            );
         }
     }
     let groups = data["cheerConfig"]["groups"]
@@ -140,21 +167,12 @@ pub fn parse(data: &Value) -> TwitchArt {
                 continue;
             };
             let prefix = prefix.to_ascii_lowercase();
-            let picture = |tier: u32| {
-                template
-                    .replace("PREFIX", &prefix)
-                    .replace("BACKGROUND", "dark")
-                    .replace("ANIMATION", "animated")
-                    .replace("TIER", &tier.to_string())
-                    .replace("SCALE", "2")
-                    .replace("EXTENSION", "gif")
-            };
             let tiers = node["tiers"]
                 .as_array()
                 .into_iter()
                 .flat_map(|list| list.iter())
                 .filter_map(|tier| u32::try_from(tier["bits"].as_u64()?).ok())
-                .map(|tier| (tier, picture(tier).into()))
+                .map(|tier| (tier, cheer_picture(template, &prefix, tier)))
                 .collect();
             art.cheers.insert(prefix, tiers);
         }
@@ -182,7 +200,7 @@ mod tests {
 
     fn art() -> TwitchArt {
         let data: Value = sonic_rs::from_str(
-            r#"{"badges":[{"setID":"vip","version":"1","imageURL":"u/vip"}],
+            r#"{"badges":[{"setID":"vip","version":"1","title":"VIP","imageURL":"u/vip"}],
                 "cheerConfig":{"groups":[{"templateURL":"c/PREFIX/TIER.EXTENSION",
                 "nodes":[{"prefix":"Cheer","tiers":[{"bits":1},{"bits":100}]}]}]}}"#,
         )
@@ -203,19 +221,18 @@ mod tests {
         for token in ["\u{2764}", "\u{2764}5", "caf\u{e9}100"] {
             assert_eq!(cheer(&none, &art(), token), None, "{token}");
         }
-        assert_eq!(badge(&none, &art(), "vip", "1"), Some(&"u/vip".into()));
+        assert_eq!(
+            badge(&none, &art(), "vip", "1"),
+            Some(&Badge {
+                image: "u/vip".into(),
+                title: Some("VIP".to_owned()),
+            })
+        );
     }
 
     #[test]
     fn cheer_tokens_split_the_text_around_them() {
-        let images = HashMap::from([(
-            "c/cheer/1.gif".into(),
-            CachedImage {
-                id: 7,
-                width: 56,
-                height: 56,
-            },
-        )]);
+        let images = HashMap::from([("c/cheer/1.gif".into(), CachedImage { id: 7, size: None })]);
         let segments = apply_cheers(
             vec![ChatSegment::Text("go cheer5 now".to_owned())],
             &TwitchArt::default(),

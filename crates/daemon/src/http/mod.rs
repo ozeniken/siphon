@@ -142,7 +142,7 @@ impl Client {
         content: Option<(&str, &[u8])>,
         replay: Replay,
     ) -> Result<Response, Error> {
-        for _ in 0..=MAX_REDIRECTS {
+        for redirects in 0..=MAX_REDIRECTS {
             let key = pool_key(&uri)?;
             let request = build_request(&uri, &method, headers, content);
             let body = content.map_or(&[][..], |(_, body)| body);
@@ -192,6 +192,7 @@ impl Client {
 
             return Ok(Response {
                 status: head.status,
+                redirected: redirects > 0,
                 body: Body::new(conn, mode, head.leftover, lease, reusable),
             });
         }
@@ -220,6 +221,8 @@ pub enum Replay {
 /// A response whose body streams from the connection.
 pub struct Response {
     pub status: StatusCode,
+    /// Whether it comes from another address than the one asked for.
+    pub redirected: bool,
     pub body: Body,
 }
 
@@ -649,7 +652,13 @@ mod tests {
             },
             step("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone"),
         ]);
-        assert_eq!(run(async { get(&Client::new(), addr).await }), b"done");
+        run(async {
+            let url = format!("http://{addr}/");
+            let mut response = Client::new().get(&url).await.expect("response");
+            assert!(response.redirected);
+            let body = response.body.read_to_end(4).await.expect("body");
+            assert_eq!(body, b"done");
+        });
         server.join().expect("server");
     }
 

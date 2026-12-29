@@ -12,12 +12,15 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::EmotePicture;
+pub use siphon_shared::riffle::EmoteProvider as Provider;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
@@ -37,18 +40,6 @@ use crate::chat::sets::SetKey;
 use crate::chat::twitch_art::TwitchArt;
 use crate::http::Client;
 
-/// A third-party emote provider, in rising priority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Provider {
-    SevenTv,
-    Bttv,
-    Ffz,
-}
-
-impl Provider {
-    pub const ALL: [Self; 3] = [Self::SevenTv, Self::Bttv, Self::Ffz];
-}
-
 /// Emotes by code. The merged maps hold the same emotes again, so copying an
 /// entry copies no text.
 pub type EmoteMap = HashMap<Rc<str>, EmoteDef>;
@@ -57,17 +48,55 @@ pub type EmoteMap = HashMap<Rc<str>, EmoteDef>;
 #[derive(Debug, Default)]
 pub struct ProviderSets {
     sets: [EmoteMap; Provider::ALL.len()],
+    /// Which of them the provider answered itself, rather than the disk.
+    fetched: [bool; Provider::ALL.len()],
     /// The sets merged, so that a token costs one lookup.
     merged: EmoteMap,
 }
 
 impl ProviderSets {
-    pub fn replace(&mut self, provider: Provider, emotes: EmoteMap) {
-        self.sets[provider as usize] = emotes;
+    pub const fn of(&self, provider: Provider) -> &EmoteMap {
+        &self.sets[provider as usize]
+    }
+
+    /// Takes a provider's new set. Returns what the provider changed since it
+    /// last answered: a copy from the disk may be days old.
+    pub fn replace(&mut self, provider: Provider, emotes: EmoteMap, fetched: bool) -> SetChange {
+        let slot = provider as usize;
+        let known = std::mem::replace(&mut self.fetched[slot], fetched) && fetched;
+        let old = std::mem::replace(&mut self.sets[slot], emotes);
+        let change = if known {
+            SetChange::between(&old, &self.sets[slot])
+        } else {
+            SetChange::default()
+        };
         self.merged = HashMap::with_capacity(self.sets.iter().map(HashMap::len).sum());
         for set in &self.sets {
             self.merged
                 .extend(set.iter().map(|(code, def)| (code.clone(), def.clone())));
+        }
+        change
+    }
+}
+
+/// The codes a provider added to a set and took out of it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SetChange {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+impl SetChange {
+    fn between(old: &EmoteMap, new: &EmoteMap) -> Self {
+        let missing = |from: &EmoteMap, other: &EmoteMap| {
+            let codes = from.keys().filter(|code| !other.contains_key(*code));
+            let mut codes: Vec<String> = codes.map(ToString::to_string).collect();
+            codes.sort_unstable();
+            codes
+        };
+        Self {
+            added: missing(new, old),
+            removed: missing(old, new),
         }
     }
 }
@@ -137,7 +166,7 @@ pub struct EmoteDef {
 #[derive(Debug, Default)]
 pub struct PersonalEmotes {
     /// The signed-in account, whose sets are never the ones to go.
-    pub own: u64,
+    pub own: Option<NonZeroU64>,
     /// Twitch user id -> set ids entitled to that user.
     pub by_owner: HashMap<u64, HashSet<String>>,
     /// Set id -> owning Twitch user ids.
@@ -163,7 +192,7 @@ impl PersonalEmotes {
     /// is 500; room channel sets and entitlement subscriptions share it).
     pub const MAX_SETS: usize = 256;
 
-    pub fn new(own: u64) -> Self {
+    pub fn new(own: Option<NonZeroU64>) -> Self {
         Self {
             own,
             ..Self::default()
@@ -192,9 +221,9 @@ impl PersonalEmotes {
                 .order
                 .iter()
                 .position(|id| {
-                    self.by_set
-                        .get(id.as_str())
-                        .is_none_or(|owners| !owners.contains(&self.own))
+                    self.by_set.get(id.as_str()).is_none_or(|owners| {
+                        !self.own.is_some_and(|own| owners.contains(&own.get()))
+                    })
                 })
                 .and_then(|at| self.order.remove(at))
             else {
@@ -317,6 +346,21 @@ impl PersonalEmotes {
         }
     }
 
+    /// The signed-in account's own sets from one provider.
+    pub fn own_from(&self, provider: Provider) -> Vec<&EmoteMap> {
+        let Some(own) = self.own.map(NonZeroU64::get) else {
+            return Vec::new();
+        };
+        match provider {
+            Provider::SevenTv => {
+                let ids = self.by_owner.get(&own).into_iter().flatten();
+                ids.filter_map(|id| self.sets.get(id)).collect()
+            }
+            Provider::Bttv => self.bttv_personal.get(&own).into_iter().collect(),
+            Provider::Ffz => self.ffz_personal.get(&own).into_iter().collect(),
+        }
+    }
+
     /// The merged personal map for one chatter, if any.
     #[must_use]
     pub fn for_owner(&self, owner: u64) -> Option<&EmoteMap> {
@@ -356,8 +400,8 @@ pub fn still_url(url: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CachedImage {
     pub id: u128,
-    pub width: u16,
-    pub height: u16,
+    /// Width and height, when the file could be read.
+    pub size: Option<(NonZeroU16, NonZeroU16)>,
 }
 
 impl CachedImage {
@@ -365,8 +409,7 @@ impl CachedImage {
         EmotePicture {
             image: self.id,
             code: code.to_owned(),
-            width: self.width,
-            height: self.height,
+            size: self.size,
         }
     }
 }
@@ -518,13 +561,18 @@ fn push_text_run(
             } else {
                 push_text(segments, token);
             }
-        } else if let Some(host) = link_host(token) {
-            segments.push(ChatSegment::Link { host });
-        } else if let Some((login, display_name)) = mention_parts(token) {
-            segments.push(ChatSegment::Mention {
-                login,
-                display_name,
+        } else if let Some((before, address, after)) = super::address::split(token) {
+            push_text(segments, before);
+            segments.push(ChatSegment::Link {
+                address: address.to_owned(),
             });
+            push_text(segments, after);
+        } else if let Some((name, after)) = mention_parts(token) {
+            segments.push(ChatSegment::Mention {
+                login: name.to_lowercase(),
+                display_name: name.to_owned(),
+            });
+            push_text(segments, after);
         } else {
             push_text(segments, token);
         }
@@ -548,28 +596,14 @@ fn bttv_modifier(token: &str) -> Option<u32> {
     })
 }
 
-/// The host of a link-looking token, trimmed of trailing sentence
-/// punctuation. `None` when the token is not a link.
-fn link_host(token: &str) -> Option<String> {
-    let after = token
-        .strip_prefix("https://")
-        .or_else(|| token.strip_prefix("http://"))
-        .or_else(|| token.strip_prefix("www."))?;
-    let host = after.split(['/', '?', '#']).next()?;
-    // What stands before an `@` is a user name, whatever it looks like.
-    let host = host.rsplit('@').next()?;
-    let host = host.trim_end_matches(['.', ',', '!', '?', ')', ']']);
-    (!host.is_empty() && host.contains('.')).then(|| host.to_owned())
-}
-
-/// `(login, display_name)` for an `@name` token.
-fn mention_parts(token: &str) -> Option<(String, String)> {
-    let name = token.strip_prefix('@')?;
-    let name = name.trim_end_matches(['.', ',', '!', '?', ':', ';']);
+/// The name of an `@name` token, and the punctuation after it.
+fn mention_parts(token: &str) -> Option<(&str, &str)> {
+    let rest = token.strip_prefix('@')?;
+    let name = rest.trim_end_matches(['.', ',', '!', '?', ':', ';']);
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return None;
     }
-    Some((name.to_lowercase(), name.to_owned()))
+    Some((name, &rest[name.len()..]))
 }
 
 /// Byte cap on one provider set response (7TV sets run to megabytes).
@@ -1199,11 +1233,7 @@ mod tests {
     use super::*;
 
     const fn cached(id: u128) -> CachedImage {
-        CachedImage {
-            id,
-            width: 56,
-            height: 28,
-        }
+        CachedImage { id, size: None }
     }
 
     #[test]
@@ -1265,12 +1295,12 @@ mod tests {
             .iter()
             .map(|segment| match segment {
                 ChatSegment::Text(text) => text.clone(),
-                ChatSegment::Emote { picture, .. } | ChatSegment::Cheer { picture, .. } => {
-                    picture.code.clone()
-                }
+                ChatSegment::Emote { picture, .. }
+                | ChatSegment::GiantEmote(picture)
+                | ChatSegment::Cheer { picture, .. } => picture.code.clone(),
                 ChatSegment::Modifier { code, .. } => code.clone(),
                 ChatSegment::Mention { display_name, .. } => format!("@{display_name}"),
-                ChatSegment::Link { host } => host.clone(),
+                ChatSegment::Link { address } => address.clone(),
             })
             .collect()
     }
@@ -1327,8 +1357,9 @@ mod tests {
 
     #[test]
     fn mentions_and_links_are_classified() {
+        let text = "hey @Alice, see https://Example.com/x, ok";
         let segments = build_segments(
-            "hey @Alice see https://Example.com/x, ok",
+            text,
             &[],
             None,
             &HashMap::new(),
@@ -1343,20 +1374,9 @@ mod tests {
         )));
         assert!(segments.iter().any(|segment| matches!(
             segment,
-            ChatSegment::Link { host } if host == "Example.com"
+            ChatSegment::Link { address } if address == "https://Example.com/x"
         )));
-    }
-
-    #[test]
-    fn a_link_shows_the_host_it_opens() {
-        for (link, host) in [
-            ("https://example.com?ref=abc", "example.com"),
-            ("https://example.com#top", "example.com"),
-            ("https://twitch.tv@evil.com/x", "evil.com"),
-            ("www.example.com/a@b", "example.com"),
-        ] {
-            assert_eq!(link_host(link).as_deref(), Some(host), "{link}");
-        }
+        assert_eq!(text_of(&segments), text, "nothing typed is lost");
     }
 
     fn def(code: &str, url: &str) -> (Rc<str>, EmoteDef) {
@@ -1376,7 +1396,7 @@ mod tests {
         }
         let mut sets = ProviderSets::default();
         for (provider, emotes) in by_provider {
-            sets.replace(provider, emotes);
+            sets.replace(provider, emotes, false);
         }
         sets
     }
@@ -1417,7 +1437,7 @@ mod tests {
             (Provider::SevenTv, "7tv-channel"),
         ] {
             assert_eq!(url(&room, &global, None).as_deref(), Some(expected));
-            room.sets.replace(provider, HashMap::new());
+            room.sets.replace(provider, HashMap::new(), false);
         }
         for (provider, expected) in [
             (Provider::Ffz, "ffz-global"),
@@ -1425,9 +1445,28 @@ mod tests {
             (Provider::SevenTv, "7tv-global"),
         ] {
             assert_eq!(url(&room, &global, None).as_deref(), Some(expected));
-            global.sets.replace(provider, HashMap::new());
+            global.sets.replace(provider, HashMap::new(), false);
         }
         assert_eq!(url(&room, &global, None), None);
+    }
+
+    #[test]
+    fn a_set_change_counts_from_the_providers_last_answer() {
+        let set = |codes: &[&str]| -> EmoteMap {
+            codes.iter().map(|code| def(code, "picture")).collect()
+        };
+        let mut sets = ProviderSets::default();
+        let nothing = SetChange::default();
+        let provider = Provider::SevenTv;
+        assert_eq!(sets.replace(provider, set(&["old"]), false), nothing);
+        assert_eq!(sets.replace(provider, set(&["A", "B"]), true), nothing);
+        assert_eq!(
+            sets.replace(provider, set(&["B", "D", "C"]), true),
+            SetChange {
+                added: vec!["C".to_owned(), "D".to_owned()],
+                removed: vec!["A".to_owned()],
+            }
+        );
     }
 
     #[test]
@@ -1500,7 +1539,7 @@ mod tests {
 
     #[test]
     fn personal_sets_evict_the_oldest_but_never_ours() {
-        let mut personal = PersonalEmotes::new(1);
+        let mut personal = PersonalEmotes::new(NonZeroU64::new(1));
         for owner in 1..=u64::try_from(PersonalEmotes::MAX_SETS).expect("small") {
             personal.add_entitlement(owner, &format!("SET-{owner}"));
         }

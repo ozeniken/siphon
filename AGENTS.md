@@ -18,7 +18,7 @@ through `recordDir`; nothing records until a directory is configured.
 
 ## Notes
 
-- `architecture.md` — pipeline, scheduler, downloader, daemon, listeners.
+- `architecture.md` — the daemon loop, pipeline, scheduler, downloader, listeners.
 - `ts-demux.md` — access units, codec config, timestamps, seek points.
 - `daemon-mode.md` — daemon registry, capacity, stream lifecycle, session gotchas.
 - `tls-client-api.md` — the HTTP/1.1 + rustls client (and why it is unbuffered).
@@ -31,27 +31,27 @@ through `recordDir`; nothing records until a directory is configured.
   HDR across monitors, and the private interfaces it depends on.
 - `windows-installer.md` — the per-user NSIS installer, the update hand-off and
   the FFmpeg/libplacebo payload the installer has to ship.
+- `video-presets.md` — how libplacebo draws a stream: mpv-style preset files, which
+  options work, user shaders, the shader cache.
 - `video-decode.md` — the UI video path: VA-API / D3D12 Video, libav.
 - `riffle.md` — the whole daemon↔UI protocol, in three parts: the media
   transport (lane, object framing and the datagram path built; the zero-copy
   pipe path not), the control plane, and the UI presentation path.
-- `daemon-one-loop.md` — the one-loop daemon: config, registry, listeners and
-  monitors owned by a single loop.
 - `nix-build.md` — the Nix payload, the clippy and installer derivations, and
   the pins behind them.
 - `points-and-drops.md` — channel points, watch streaks, and the Drops
   collector: what Twitch actually credits (measured), the slot gate, the
-  streak lane, and the HLS HEAD watcher. Points and streaks are implemented
-  (`watchpoints.rs`); Drops are design only.
+  streak lane, and the HLS HEAD watcher. Points and streaks (`watchpoints.rs`),
+  channel point rewards and the Bits balance (`rewards.rs`), cheers
+  (`cheers.rs`), the account's color and badges in chat (`identity.rs`), its
+  emotes (`own_emotes.rs`), and Drops progress and claiming (`drops.rs`) are
+  implemented; farming Drops is design only.
 - `chat.md` — Twitch chat: IRC-over-WebSocket messages/replies, Hermes-backed
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ
   emotes, 7TV personal emotes and 7TV/BTTV live emote updates. Implemented;
   the Watch dock is in `crates/ui`.
 - `emote-rendering.md` — animated, provider-agnostic emote rendering,
   modifiers, badges and cheermotes; what is left to check on screen.
-- `audio-sync.md` — findings of the removed `syncprobe` crate: cross-correlating co-located
-  broadcasts (PDT acquisition + continuous GCC-PHAT/Kalman offset/skew
-  tracking + warp) and the live-ring constraints.
 
 ## Commands
 

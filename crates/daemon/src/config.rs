@@ -13,6 +13,8 @@ use siphon_shared::riffle::Account;
 use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::Network;
+use siphon_shared::riffle::Priorities;
+use siphon_shared::riffle::RecordingRules;
 use siphon_shared::riffle::WatchpointsState;
 use siphon_shared::store;
 use siphon_shared::store::StoreError;
@@ -48,12 +50,15 @@ struct RawConfig {
     channels: Option<Vec<Channel>>,
     record_dir: RecordDirField,
     record_dual_format: Option<bool>,
+    recording: Option<RecordingRules>,
+    priorities: Option<Priorities>,
     chat_third_party_emotes: Option<bool>,
     account: Option<Account>,
     network: Option<Network>,
     device_id: Option<String>,
     watchpoints: Option<WatchpointsState>,
     watchpoints_active: Option<bool>,
+    claim_drops: Option<bool>,
 }
 
 /// The config path under the platform config directory.
@@ -154,6 +159,8 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
         channels: raw.channels.unwrap_or_default(),
         record_dir,
         record_dual_format: raw.record_dual_format.unwrap_or(false),
+        recording: raw.recording.unwrap_or_default(),
+        priorities: raw.priorities.unwrap_or_default(),
         chat_third_party_emotes: raw.chat_third_party_emotes.unwrap_or(true),
         account: raw.account,
         network: raw.network.unwrap_or_default(),
@@ -171,6 +178,7 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
         ),
         watchpoints: raw.watchpoints.unwrap_or_default(),
         watchpoints_active: raw.watchpoints_active.unwrap_or(true),
+        claim_drops: raw.claim_drops.unwrap_or(true),
     };
     if from < Config::VERSION {
         tracing::info!(
@@ -195,6 +203,10 @@ pub fn generate_device_id() -> u128 {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use siphon_shared::riffle::ChannelRules;
+    use siphon_shared::riffle::Keep;
+    use siphon_shared::settings::PreferredQuality;
+
     use super::*;
 
     fn load(path: &Path) -> Config {
@@ -333,16 +345,18 @@ mod tests {
     }
 
     #[test]
-    fn watchpoints_active_defaults_on_and_can_be_turned_off() {
-        let path = scratch_path("watchpoints-active");
+    fn earning_and_claiming_default_on_and_can_be_turned_off() {
+        let path = scratch_path("earning-switches");
         std::fs::write(&path, r#"{"version":8,"channels":[]}"#).unwrap();
-        assert!(load(&path).watchpoints_active);
+        let config = load(&path);
+        assert!(config.watchpoints_active && config.claim_drops);
         std::fs::write(
             &path,
-            r#"{"version":9,"channels":[],"watchpointsActive":false}"#,
+            r#"{"version":9,"channels":[],"watchpointsActive":false,"claimDrops":false}"#,
         )
         .unwrap();
-        assert!(!load(&path).watchpoints_active);
+        let config = load(&path);
+        assert!(!config.watchpoints_active && !config.claim_drops);
         std::fs::remove_file(&path).ok();
     }
 
@@ -365,14 +379,34 @@ mod tests {
     #[test]
     fn save_round_trips_through_the_migrating_loader() {
         let path = scratch_path("roundtrip");
+        let rules = ChannelRules {
+            quality: Some(PreferredQuality::P720),
+            keep: Some(Keep::Week),
+            folder: Some("/data/alice".to_owned()),
+            claim_chests: false,
+            ..ChannelRules::default()
+        };
+        let recording = RecordingRules {
+            keep: Keep::Month,
+            min_free_gb: 50,
+            ..RecordingRules::default()
+        };
+        let priorities = Priorities {
+            streaks: vec![7],
+            watched_first: false,
+            ..Priorities::default()
+        };
         let config = Config {
             channels: vec![Channel {
                 login: "alice".to_owned(),
                 id: 7,
                 display_name: Some("Alice".to_owned()),
                 record: true,
+                rules: rules.clone(),
                 ..Channel::default()
             }],
+            recording,
+            priorities: priorities.clone(),
             account: Some(Account {
                 login: "alice".to_owned(),
                 user_id: 7,
@@ -386,6 +420,9 @@ mod tests {
         let loaded = load(&path);
         assert_eq!(loaded.channels.len(), 1);
         assert!(loaded.channels[0].record);
+        assert_eq!(loaded.channels[0].rules, rules);
+        assert_eq!(loaded.recording, recording);
+        assert_eq!(loaded.priorities, priorities);
         assert_eq!(loaded.account.expect("account").user_id, 7);
         std::fs::remove_file(&path).ok();
     }

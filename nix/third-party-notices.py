@@ -43,6 +43,7 @@ PREFERENCE = [
     "BSL-1.0",
     "Unicode-3.0",
     "Unlicense",
+    "CC0-1.0",
     "CDLA-Permissive-2.0",
     "MPL-2.0",
 ]
@@ -145,6 +146,7 @@ FILENAME_HINTS = {
     "BSL-1.0": ("BOOST", "BSL"),
     "Unicode-3.0": ("UNICODE",),
     "Unlicense": ("UNLICENSE",),
+    "CC0-1.0": ("CC0",),
 }
 
 # Content probes for files whose name does not say which license it is.
@@ -509,8 +511,8 @@ def render(crates, generic, version: str, ffmpeg: list[str]) -> str:
     add("Each license appears once: the same grant does not need to be reprinted")
     add("per crate, and variants differ only in title or appendix. The copyright")
     add("line that has to travel with it is on the crate's line above, which is the")
-    add("attribution MIT, BSD, ISC, Zlib, BSL and Unicode require; 0BSD and the")
-    add("Unlicense require none at all.")
+    add("attribution MIT, BSD, ISC, Zlib, BSL and Unicode require; 0BSD, the")
+    add("Unlicense and CC0 require none at all.")
     add("")
     for identifier in [name for name in PREFERENCE if name not in EXCEPTION_TEXTS]:
         body = generic.get(identifier)

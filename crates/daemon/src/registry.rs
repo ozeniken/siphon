@@ -18,14 +18,17 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::num::NonZeroU64;
+use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use compio::buf::IoBuf as _;
 use kanal::AsyncSender;
+use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::DiskView;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::QualityRef;
@@ -33,6 +36,7 @@ use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
+use siphon_shared::settings::PreferredQuality;
 use tracing::Instrument;
 use tracing::debug;
 use tracing::debug_span;
@@ -40,6 +44,7 @@ use tracing::info;
 use tracing::info_span;
 use tracing::warn;
 
+use crate::adapt::Rung;
 use crate::app::JobDone;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
@@ -70,13 +75,16 @@ use crate::spool::ConsumerWake;
 use crate::spool::Reader;
 use crate::spool::Spool;
 use crate::spool::WakeSet;
+use crate::storage::About;
 use crate::variant::Unavailable;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::VariantPlaylistError;
 use crate::variant::choose_variant;
 use crate::variant::has_video;
+use crate::variant::ladder;
 use crate::variant::mock_dvr_url;
+use crate::variant::qualities;
 use crate::variant::resolve_variants;
 use crate::variant::withheld_message;
 
@@ -113,11 +121,14 @@ pub struct Options {
     pub keep_runs: bool,
 }
 
-/// Where complete broadcasts go and whether the second orientation is kept.
+/// Where complete broadcasts go and what of them is recorded, for channels whose
+/// [`ChannelRules`] do not say.
 pub struct Recording {
     pub output: Option<PathBuf>,
     /// Record both orientations of dual-format broadcasts.
     pub dual_format: bool,
+    /// What a channel that is recorded whenever it is live is recorded in.
+    pub quality: PreferredQuality,
 }
 
 /// A recording to start once its channel is resolved.
@@ -209,6 +220,7 @@ pub struct Registry {
 struct Writing {
     broadcast_id: NonZeroU64,
     variant: Box<str>,
+    output: PathBuf,
     disk: Rc<DiskOutput>,
 }
 
@@ -224,6 +236,8 @@ struct Channel {
     title: Option<String>,
     /// The persisted "record when live" preference, mirrored from the config.
     record: bool,
+    /// What this channel does differently, mirrored from the config.
+    rules: ChannelRules,
     /// The user stopped this broadcast. Compared against the broadcast id, so a
     /// restream (a new id) is not suppressed.
     stopped: Option<NonZeroU64>,
@@ -243,6 +257,7 @@ impl Channel {
             login: login.to_owned(),
             title: None,
             record: false,
+            rules: ChannelRules::default(),
             stopped: None,
             ended: None,
             followed: false,
@@ -279,12 +294,13 @@ pub struct ChannelData {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LanePlace {
     /// End of the newest live segment, in broadcast milliseconds.
-    pub position_ms: u64,
-    /// The oldest position this runtime can still serve, or `0` when it is not
-    /// known yet (nothing published, or the runtime is gone).
-    pub window_start_ms: u64,
-    /// Playlist sequence of the newest live segment, or `0`.
-    pub sequence: u64,
+    /// `None` while there is none.
+    pub position_ms: Option<u64>,
+    /// The oldest position this runtime can still serve, once anything is
+    /// published.
+    pub window_start_ms: Option<u64>,
+    /// Playlist sequence of the newest live segment.
+    pub sequence: Option<u64>,
 }
 
 /// One running pipeline.
@@ -332,6 +348,9 @@ struct Consumers {
     /// A recording was asked for while a stopped recorder was still closing the
     /// same directory; it starts when that one is done.
     waiting: bool,
+    /// The quality the recording was asked for. The pipeline's own key can name
+    /// another, when a viewer's choice started it.
+    recorded_as: Option<QualityRef>,
 }
 
 impl Consumers {
@@ -363,13 +382,16 @@ impl StreamRuntime {
         self.consumers.borrow().records()
     }
 
-    /// The key without the broadcast: a restream keeps it.
+    /// Whether `key` means this pipeline. A key that names no broadcast means
+    /// any, and two qualities that come out as one variant are one download.
     fn serves(&self, key: &StreamKey) -> bool {
         self.key.channel == key.channel
-            && self.key.quality == key.quality
             && key
                 .stream_id
                 .is_none_or(|broadcast| broadcast == self.data.broadcast_id)
+            && (self.key.quality == key.quality
+                || choose_variant(&self.data.variants, key.quality.as_ref())
+                    .is_some_and(|variant| variant.id == self.variant))
     }
 
     fn quality_label(&self) -> String {
@@ -472,9 +494,9 @@ impl StreamRuntime {
             let first = window.first().map(|segment| segment.meta.start_ms.get());
             let last = window.last();
             (
-                last.map_or(0, |segment| segment.meta.end_ms().get()),
+                last.map(|segment| segment.meta.end_ms().get()),
                 first,
-                last.map_or(0, |segment| segment.meta.sequence),
+                last.map(|segment| segment.meta.sequence),
             )
         };
         let dvr_start_ms = self.dvr.snapshot().and_then(|timeline| {
@@ -484,9 +506,8 @@ impl StreamRuntime {
                 .map(|segment| segment.meta.start_ms.get())
         });
         let window_start_ms = match (dvr_start_ms, live_start_ms) {
-            (Some(dvr), Some(live)) => dvr.min(live),
-            (Some(dvr), None) => dvr,
-            (None, live) => live.unwrap_or(0),
+            (Some(dvr), Some(live)) => Some(dvr.min(live)),
+            (dvr, live) => dvr.or(live),
         };
         LanePlace {
             position_ms,
@@ -721,6 +742,7 @@ impl Registry {
             };
             row.followed = true;
             row.record = channel.record;
+            row.rules.clone_from(&channel.rules);
             row.login.clone_from(&channel.login);
             // A resolve that found the new login itself is not out of date.
             row.data.take_if(|data| data.login != channel.login);
@@ -795,9 +817,24 @@ impl Registry {
         }
     }
 
+    /// Whether there is anywhere to record this channel to.
     #[must_use]
-    pub fn can_record(&self) -> bool {
-        self.recording.borrow().output.is_some()
+    pub fn can_record(&self, channel: u64) -> bool {
+        self.output(channel).is_some()
+    }
+
+    /// Where this channel's recordings go.
+    fn output(&self, channel: u64) -> Option<PathBuf> {
+        self.channel_row(channel)
+            .and_then(|row| row.rules.folder)
+            .map(PathBuf::from)
+            .or_else(|| self.default_output())
+    }
+
+    /// Where recordings go that have no folder of their own.
+    #[must_use]
+    pub fn default_output(&self) -> Option<PathBuf> {
+        self.recording.borrow().output.clone()
     }
 
     /// Point new recordings at another directory. A running recording keeps the
@@ -810,26 +847,124 @@ impl Registry {
     /// every later start. The primary recording is unaffected either way: a
     /// single-format broadcast is always recorded, whichever orientation it is.
     pub fn set_dual_format(&self, dual: bool) {
-        {
-            let mut recording = self.recording.borrow_mut();
-            if recording.dual_format == dual {
-                return;
-            }
-            recording.dual_format = dual;
-        }
+        self.recording.borrow_mut().dual_format = dual;
+        self.apply_dual_format();
+    }
+
+    /// The quality of recordings that start from now on.
+    pub fn set_quality(&self, quality: PreferredQuality) {
+        self.recording.borrow_mut().quality = quality;
+    }
+
+    /// What one channel does differently. Its folder and quality count from the
+    /// next recording, because a change never splits one broadcast.
+    pub fn set_rules(&self, channel: u64, rules: ChannelRules) {
+        self.update_row(channel, |row| row.rules = rules);
+        self.apply_dual_format();
+    }
+
+    /// Whether this channel is recorded in both orientations.
+    fn dual_format(&self, channel: u64) -> bool {
+        self.channel_row(channel)
+            .and_then(|row| row.rules.vertical_copy)
+            .unwrap_or_else(|| self.recording.borrow().dual_format)
+    }
+
+    fn apply_dual_format(&self) {
         let recording: Vec<Rc<StreamRuntime>> = self
             .streams
             .borrow()
             .iter()
-            .filter(|runtime| runtime.records() && runtime.key.quality.is_none())
+            .filter(|runtime| runtime.records())
             .cloned()
             .collect();
         for runtime in recording {
-            if dual {
+            if self.dual_format(runtime.key.channel) {
                 self.maybe_record_second_orientation(&runtime);
             } else {
                 self.stop_second_orientation(&runtime);
             }
+        }
+    }
+
+    /// The pipeline that records this channel whenever it is live.
+    fn monitor_key(&self, row: &Channel) -> StreamKey {
+        let quality = row
+            .rules
+            .quality
+            .unwrap_or_else(|| self.recording.borrow().quality);
+        StreamKey::new(row.id, quality.quality_ref())
+    }
+
+    /// Whether the broadcast on now is being recorded, in whatever quality. The
+    /// setting may have changed since, and one recording is enough.
+    fn records_already(&self, channel: u64) -> bool {
+        self.runtimes_of(channel)
+            .iter()
+            .any(|runtime| runtime.records() && !runtime.ended.get())
+    }
+
+    /// The channels a lane is open on, oldest pipeline first.
+    #[must_use]
+    pub fn watched_channels(&self) -> Vec<u64> {
+        self.streams
+            .borrow()
+            .iter()
+            .filter(|runtime| runtime.consumers.borrow().viewers > 0)
+            .map(|runtime| runtime.key.channel)
+            .collect()
+    }
+
+    /// The broadcasts recorders are writing.
+    #[must_use]
+    pub fn written_broadcasts(&self) -> Vec<u64> {
+        self.writing
+            .borrow()
+            .iter()
+            .map(|writing| writing.broadcast_id.get())
+            .collect()
+    }
+
+    /// The folders recorders are writing to.
+    #[must_use]
+    pub fn written_folders(&self) -> Vec<PathBuf> {
+        let mut folders: Vec<PathBuf> = self
+            .writing
+            .borrow()
+            .iter()
+            .map(|writing| writing.output.clone())
+            .collect();
+        folders.sort();
+        folders.dedup();
+        folders
+    }
+
+    /// Stops every recording that goes to `folder`, for this broadcast.
+    pub fn stop_recording_to(&self, folder: &Path) {
+        let writing: Vec<Rc<DiskOutput>> = self
+            .writing
+            .borrow()
+            .iter()
+            .filter(|writing| writing.output == folder)
+            .map(|writing| Rc::clone(&writing.disk))
+            .collect();
+        let runtimes: Vec<Rc<StreamRuntime>> = self
+            .streams
+            .borrow()
+            .iter()
+            .filter(|runtime| {
+                let consumers = runtime.consumers.borrow();
+                consumers.recording.as_ref().is_some_and(|recording| {
+                    writing.iter().any(|disk| Rc::ptr_eq(disk, &recording.disk))
+                })
+            })
+            .cloned()
+            .collect();
+        for runtime in runtimes {
+            self.stop_pipeline(
+                &runtime.key.clone().with_stream(runtime.data.broadcast_id),
+                false,
+            );
         }
     }
 
@@ -1072,7 +1207,7 @@ impl Registry {
         if runtime.consumers.borrow().recording.is_some() {
             return;
         }
-        let Some(output) = self.recording.borrow().output.clone() else {
+        let Some(output) = self.output(runtime.key.channel) else {
             self.bus.publish(Update::Error(Some(
                 "recording needs an output directory".to_owned(),
             )));
@@ -1094,8 +1229,13 @@ impl Registry {
         let metrics = Rc::new(DiskMetrics::default());
         let disk = Rc::new(crate::disk::spawn_disk_output(
             DiskOptions {
-                output,
+                output: output.clone(),
                 broadcast_id: broadcast_id.get(),
+                about: Some(About {
+                    channel: runtime.key.channel,
+                    login: runtime.data.login.clone(),
+                    title: runtime.data.title.clone(),
+                }),
                 variant: runtime.variant.clone(),
                 keep_runs: self.keep_runs,
                 notifier: self.notify.clone(),
@@ -1121,6 +1261,7 @@ impl Registry {
         self.writing.borrow_mut().push(Writing {
             broadcast_id,
             variant: runtime.variant.clone(),
+            output,
             disk: Rc::clone(&disk),
         });
         runtime.consumers.borrow_mut().recording = Some(Recorder { disk, metrics });
@@ -1131,9 +1272,9 @@ impl Registry {
         );
         self.bus.log_channel(
             LogLevel::Info,
-            "recording",
+            LogSource::Recording,
             format!("recording started ({})", runtime.quality_label()),
-            Some(runtime.data.login.clone()),
+            Some(runtime.data.id),
             Some(broadcast_id),
         );
         self.publish_pipeline(runtime);
@@ -1143,20 +1284,17 @@ impl Registry {
     /// A dual-format broadcast carries a second variant group, and a recorder
     /// consumes one variant's spool, so the other orientation needs its own
     /// pipeline. It is keyed by that variant id, which is also what stops this
-    /// recursing: only a `quality: None` runtime ever asks for one.
+    /// recursing: a runtime for one exact variant never asks for one.
     ///
     /// The other orientation is the *opposite* of the primary's, so a
     /// single-format broadcast (portrait included) has none and is simply
     /// recorded as its primary variant.
     fn maybe_record_second_orientation(&self, runtime: &Rc<StreamRuntime>) {
-        if !self.recording.borrow().dual_format || runtime.key.quality.is_some() {
+        if !self.dual_format(runtime.key.channel) {
             return;
         }
-        let Some(other) = other_orientation(&runtime.variant_kind) else {
-            return;
-        };
         let data = &runtime.data;
-        let Some(variant) = data.variants.iter().find(|variant| variant.kind == other) else {
+        let Some(variant) = second_variant(runtime) else {
             return;
         };
         let key = sibling_key(runtime, variant);
@@ -1169,6 +1307,9 @@ impl Registry {
             );
             self.spawn_runtime(&key, data, variant)
         });
+        if !sibling.records() {
+            sibling.consumers.borrow_mut().recorded_as = key.quality;
+        }
         self.start_recording(&sibling);
     }
 
@@ -1186,9 +1327,9 @@ impl Registry {
         }
         self.bus.log_channel(
             LogLevel::Info,
-            "recording",
+            LogSource::Recording,
             "recording stopped",
-            Some(runtime.data.login.clone()),
+            Some(runtime.data.id),
             Some(runtime.data.broadcast_id),
         );
         self.publish_pipeline(runtime);
@@ -1198,17 +1339,7 @@ impl Registry {
     /// The second orientation has no owner of its own: it lives as long as the
     /// primary recording, unless a viewer asked for that quality directly.
     fn stop_second_orientation(&self, runtime: &Rc<StreamRuntime>) {
-        if runtime.key.quality.is_some() {
-            return;
-        }
-        let Some(other) = other_orientation(&runtime.variant_kind) else {
-            return;
-        };
-        let sibling = runtime
-            .data
-            .variants
-            .iter()
-            .find(|variant| variant.kind == other)
+        let sibling = second_variant(runtime)
             .and_then(|variant| self.runtime(&sibling_key(runtime, variant)));
         if let Some(sibling) = sibling {
             self.stop_recording(&sibling);
@@ -1233,10 +1364,13 @@ impl Registry {
         let Some(row) = self.channel_row(channel).filter(|row| row.record) else {
             return;
         };
-        let key = StreamKey::new(channel, None);
+        if self.records_already(channel) {
+            return;
+        }
+        let key = self.monitor_key(&row);
         if let Some(runtime) = self.joinable(&key) {
             if row.stopped != Some(runtime.data.broadcast_id) {
-                self.record(&runtime);
+                self.record(&runtime, key.quality.as_ref());
             }
             return;
         }
@@ -1260,10 +1394,11 @@ impl Registry {
     /// Records a pipeline somebody asked to record, and says so when that settles
     /// for less than the master has: a line in the UI's log, plus the webhook
     /// when one is configured. That is while it can still change, by logging in.
-    fn record(&self, runtime: &Rc<StreamRuntime>) {
+    fn record(&self, runtime: &Rc<StreamRuntime>, quality: Option<&QualityRef>) {
         if runtime.records() {
             return;
         }
+        runtime.consumers.borrow_mut().recorded_as = quality.cloned();
         let data = &runtime.data;
         let recorded = data
             .variants
@@ -1274,9 +1409,9 @@ impl Registry {
         }) {
             self.bus.log_channel(
                 LogLevel::Error,
-                "variant",
+                LogSource::Variant,
                 message.clone(),
-                Some(data.login.clone()),
+                None,
                 Some(data.broadcast_id),
             );
             if let Some(notify) = &self.notify {
@@ -1294,7 +1429,7 @@ impl Registry {
         let Some(row) = self.channel_row(channel) else {
             return;
         };
-        if !request.once && !row.record {
+        if !request.once && (!row.record || self.records_already(row.id)) {
             return;
         }
         if let Some(runtime) = self.joinable(&request.key) {
@@ -1316,7 +1451,7 @@ impl Registry {
 
     fn record_runtime(&self, request: &RecordRequest, row: &Channel, runtime: &Rc<StreamRuntime>) {
         if request.once || row.stopped != Some(runtime.data.broadcast_id) {
-            self.record(runtime);
+            self.record(runtime, request.key.quality.as_ref());
         }
     }
 
@@ -1330,7 +1465,7 @@ impl Registry {
         let Some(row) = self.channel_row(request.key.channel) else {
             return;
         };
-        if !request.once && !row.record {
+        if !request.once && (!row.record || self.records_already(row.id)) {
             return;
         }
         let fail = |message: String| {
@@ -1366,14 +1501,14 @@ impl Registry {
             }
             return;
         }
-        if !self.can_record() {
+        if !self.can_record(row.id) {
             return fail("no output directory is set".to_owned());
         }
         let Some(variant) = choose_variant(&data.variants, request.key.quality.as_ref()) else {
             return fail(format!("no {} variant", quality_label(&request.key)));
         };
         let runtime = self.spawn_runtime(&request.key, &data, variant);
-        self.record(&runtime);
+        self.record(&runtime, request.key.quality.as_ref());
     }
 
     fn retry(&self, mut request: RecordRequest) {
@@ -1460,6 +1595,37 @@ impl Registry {
         Ok(runtime)
     }
 
+    /// What a lane on `key`'s pipeline can be served in, best first and
+    /// beginning with what it is served now.
+    #[must_use]
+    pub fn ladder(&self, key: &StreamKey) -> Rc<[Rung]> {
+        let runtime = self.runtime(key);
+        let rungs = runtime.and_then(|runtime| {
+            let variants = &runtime.data.variants;
+            let best = variants.iter().find(|one| one.id == runtime.variant)?;
+            Some(ladder(variants, best))
+        });
+        rungs.unwrap_or_default().into()
+    }
+
+    /// Claims the pipeline that has the broadcast behind `source` as the variant
+    /// `id`, and returns its key. `None` when that broadcast is over.
+    ///
+    /// It goes by what is known of the running pipeline, so it neither asks
+    /// Twitch nor ends up on another broadcast.
+    pub fn attach_rendition(&self, source: &StreamKey, id: Box<str>) -> Option<StreamKey> {
+        let current = self.joinable(source)?;
+        let key = StreamKey::new(source.channel, Some(QualityRef::Exact(id)))
+            .with_stream(current.data.broadcast_id);
+        let runtime = self.joinable(&key).or_else(|| {
+            let variant = choose_variant(&current.data.variants, key.quality.as_ref())?;
+            Some(self.spawn_runtime(&key, &current.data, variant))
+        })?;
+        runtime.consumers.borrow_mut().attach();
+        self.publish_pipeline(&runtime);
+        Some(key)
+    }
+
     /// Releases one lane's claim on its pipeline, which goes away with its last
     /// consumer. A pipeline that is already gone is not an error.
     ///
@@ -1485,10 +1651,10 @@ impl Registry {
         self.runtime(key).map(|runtime| runtime.place())
     }
 
-    /// The oldest position `key`'s pipeline can still serve; `0` when unknown.
+    /// The oldest position `key`'s pipeline can still serve, when known.
     #[must_use]
-    pub fn window_start_ms(&self, key: &StreamKey) -> u64 {
-        self.place(key).map_or(0, |place| place.window_start_ms)
+    pub fn window_start_ms(&self, key: &StreamKey) -> Option<u64> {
+        self.place(key)?.window_start_ms
     }
 
     /// Recording was turned off for a channel: stop the disk, keep viewers.
@@ -1555,8 +1721,11 @@ impl Registry {
         }
         // The next broadcast may have been announced while this one was still
         // recording, when there was nothing to start.
+        let Some(row) = self.channel_row(channel) else {
+            return;
+        };
         self.resolve_and_record(RecordRequest {
-            key: StreamKey::new(channel, None),
+            key: self.monitor_key(&row),
             once: false,
             attempt: 0,
         });
@@ -1661,6 +1830,7 @@ impl Registry {
             key: runtime.key.clone(),
             title: runtime.data.title.clone(),
             variant: metrics.variant.clone(),
+            qualities: qualities(&runtime.data.variants),
             state,
             recording: recording.is_some(),
             live_edge_ms,
@@ -1695,6 +1865,32 @@ const fn other_orientation(kind: &VariantKind) -> Option<VariantKind> {
         VariantKind::Landscape => Some(VariantKind::Portrait),
         VariantKind::Portrait => Some(VariantKind::Landscape),
         VariantKind::Audio | VariantKind::ERmtp => None,
+    }
+}
+
+/// The variant that shows the other orientation of what `runtime` records, at
+/// the quality it records at. A recording of one exact variant has none.
+fn second_variant(runtime: &StreamRuntime) -> Option<&Variant> {
+    let other = other_orientation(&runtime.variant_kind)?;
+    let mut variants = runtime
+        .data
+        .variants
+        .iter()
+        .filter(|variant| variant.kind == other);
+    // A cap counts the lines of a landscape picture: the shorter side.
+    let lines = |variant: &Variant| {
+        variant
+            .res
+            .map_or(0, |(width, height)| width.min(height).get())
+    };
+    match runtime.consumers.borrow().recorded_as {
+        None => variants.next(),
+        Some(QualityRef::Exact(_)) => None,
+        Some(QualityRef::Height(cap)) => variants
+            .clone()
+            .filter(|variant| lines(variant) <= cap.get())
+            .max_by_key(|variant| lines(variant))
+            .or_else(|| variants.min_by_key(|variant| lines(variant))),
     }
 }
 
@@ -1879,6 +2075,7 @@ mod tests {
                     recording: Recording {
                         output: Some(output.clone()),
                         dual_format: false,
+                        quality: PreferredQuality::Source,
                     },
                     notify: None,
                     keep_runs: false,
@@ -2320,6 +2517,112 @@ mod tests {
             registry.set_dual_format(false);
             assert_eq!(recording(registry), 1);
             assert!(harness.is_recording(OLD), "the primary is the one left");
+        });
+    }
+
+    /// A viewer's quality is a download of its own, and the recording never
+    /// notices it. Only a choice that is the recorded variant shares it.
+    #[test]
+    fn a_viewers_quality_leaves_the_recording_alone() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            let low = Variant {
+                id: "480p30".into(),
+                ..debug_variant("mock")
+            };
+            let variants = vec![debug_variant("mock"), low];
+            registry.seed_channel("sunnys", 7, true, variants, OLD);
+            registry.set_record(7, true);
+
+            let best = StreamKey::new(7, None);
+            let same = StreamKey::new(7, Some(QualityRef::exact("1080p")));
+            let low = StreamKey::new(7, Some(QualityRef::exact("480p30")));
+            let recorded = attached(registry, &best);
+            assert!(recorded.records());
+            assert!(Rc::ptr_eq(&recorded, &attached(registry, &same)));
+            registry.detach(&same);
+
+            let watched = attached(registry, &low);
+            registry.detach(&best);
+            assert_eq!(&*watched.variant, "480p30");
+            assert!(!watched.records());
+            assert!(recorded.records());
+            assert_eq!(&*recorded.variant, "1080p");
+
+            registry.detach(&low);
+            let views = registry.views();
+            assert_eq!(views.len(), 1, "only the recording is left");
+            assert!(views[0].recording);
+        });
+    }
+
+    /// The recording joins the viewer's download, whose key names one variant.
+    #[test]
+    fn a_recording_that_joins_a_viewer_still_has_its_vertical_copy() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            attached(
+                registry,
+                &StreamKey::new(7, Some(QualityRef::exact("1080p"))),
+            );
+            registry.set_dual_format(true);
+            registry.set_record(7, true);
+            let views = registry.views();
+            assert_eq!(views.len(), 2);
+            assert!(views.iter().all(|view| view.recording));
+        });
+    }
+
+    #[test]
+    fn a_channel_records_by_its_own_rules() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            let own = harness.output.join("own");
+            registry.set_rules(
+                7,
+                ChannelRules {
+                    quality: Some(PreferredQuality::P720),
+                    vertical_copy: Some(true),
+                    folder: Some(own.to_string_lossy().into_owned()),
+                    ..ChannelRules::default()
+                },
+            );
+            registry.set_output(None);
+            registry.set_record(7, true);
+            let views = registry.views();
+            assert_eq!(views.iter().filter(|view| view.recording).count(), 2);
+            assert_eq!(views[0].key.quality, PreferredQuality::P720.quality_ref());
+            assert_eq!(registry.written_folders(), [own]);
+
+            // The next recording follows the new quality; this one goes on alone.
+            registry.set_rules(7, ChannelRules::default());
+            registry.monitor_live(7);
+            let recording = registry.views();
+            assert_eq!(recording.iter().filter(|view| view.recording).count(), 1);
+            assert_eq!(recording[0].key, views[0].key);
+        });
+    }
+
+    #[test]
+    fn a_full_disk_stops_only_what_goes_there() {
+        run(async {
+            let harness = Harness::new();
+            let registry = &harness.registry;
+            harness.live(OLD);
+            registry.set_record(7, true);
+            registry.stop_recording_to(Path::new("/elsewhere"));
+            assert!(harness.is_recording(OLD));
+            registry.stop_recording_to(&harness.output);
+            assert!(!harness.is_recording(OLD));
+            harness.live(OLD);
+            registry.monitor_live(7);
+            assert!(!harness.is_recording(OLD), "not for this broadcast again");
         });
     }
 

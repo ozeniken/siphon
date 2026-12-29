@@ -5,3 +5,6 @@
 #include <libplacebo/renderer.h>
 #include <libplacebo/colorspace.h>
 #include <libplacebo/filters.h>
+#include <libplacebo/options.h>
+#include <libplacebo/cache.h>
+#include <libplacebo/shaders/custom.h>

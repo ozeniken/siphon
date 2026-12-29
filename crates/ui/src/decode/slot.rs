@@ -92,6 +92,12 @@ impl VideoSlot {
         drop(queue);
     }
 
+    /// Whether a frame is queued.
+    #[must_use]
+    pub fn is_waiting(&self) -> bool {
+        !self.lock().is_empty()
+    }
+
     /// Takes the oldest queued frame.
     pub fn pop(&self) -> Option<SlotFrame> {
         self.lock().pop_front()

@@ -7,6 +7,7 @@
 
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -138,11 +139,9 @@ impl ChatBttv {
     }
 
     /// Queues a user announcement if this user has not been looked up yet.
-    pub fn request_lookup(&mut self, channel: u64, twitch_id: u64) {
-        if twitch_id == 0
-            || self.lookup_known.contains(&twitch_id)
-            || self.lookup_queue.len() >= Self::MAX_QUEUE
-        {
+    pub fn request_lookup(&mut self, channel: u64, twitch_id: NonZeroU64) {
+        let twitch_id = twitch_id.get();
+        if self.lookup_known.contains(&twitch_id) || self.lookup_queue.len() >= Self::MAX_QUEUE {
             return;
         }
         self.lookup_known.insert(twitch_id);
@@ -219,12 +218,13 @@ mod tests {
     #[test]
     fn a_dropped_announcement_can_be_queued_again() {
         let mut bttv = ChatBttv::new();
-        bttv.request_lookup(1, 7);
-        bttv.request_lookup(2, 7);
+        let chatter = NonZeroU64::new(7).expect("an id");
+        bttv.request_lookup(1, chatter);
+        bttv.request_lookup(2, chatter);
         assert_eq!(bttv.lookup_queue.len(), 1, "asked for once");
         bttv.lookup_queue.clear();
         bttv.forget_lookup(7);
-        bttv.request_lookup(2, 7);
+        bttv.request_lookup(2, chatter);
         assert_eq!(bttv.lookup_queue, [(2, 7)]);
     }
 

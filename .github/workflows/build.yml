@@ -174,14 +174,17 @@ jobs:
             experimental-features = nix-command flakes
 
       # The runner image already has `/swapfile` active, so fallocate on it
-      # fails with ETXTBSY. Report what is there and top it up to 8 GiB.
+      # fails with ETXTBSY. Report what is there and top it up to 24 GiB: the
+      # UI's whole-program LTO alone takes more than the runner's memory and
+      # 8 GiB of swap on a bad day.
       - name: swap
         run: |
           set -euo pipefail
           free -h
+          df -h /
           swapon --show
           total=$(swapon --show=SIZE --noheadings --bytes | awk '{ s += $1 } END { print s + 0 }')
-          need=$(( 8 * 1024 * 1024 * 1024 - total ))
+          need=$(( 24 * 1024 * 1024 * 1024 - total ))
           echo "swap total: $total bytes, adding $need"
           if [ "$need" -gt 0 ] && [ ! -e /swapfile-extra ]; then
             sudo fallocate -l "$need" /swapfile-extra
@@ -239,14 +242,16 @@ jobs:
         id: build
         run: |
           set -euo pipefail
+          # One derivation at a time: whole-program LTO of the daemon and of the
+          # UI side by side runs the runner out of memory.
           # A release ships the names the updater expects; anything else carries
           # the commit, so two builds of one version can be told apart.
           if [[ "$RELEASE" == true ]]; then
-            out="$(nix build .#windows-installer --print-out-paths)"
+            out="$(nix build --max-jobs 1 .#windows-installer --print-out-paths)"
           elif [[ "$TEST" == true ]]; then
-            out="$(nix build .#windows-test --print-out-paths)"
+            out="$(nix build --max-jobs 1 .#windows-test --print-out-paths)"
           else
-            out="$(nix build .#windows-installer-sha --print-out-paths)"
+            out="$(nix build --max-jobs 1 .#windows-installer-sha --print-out-paths)"
           fi
           # The store path rather than the `result` symlink, so the release and
           # the uploads name the directory this step actually produced.

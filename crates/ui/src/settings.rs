@@ -14,11 +14,13 @@ use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 
+use crate::presets::Library;
 use crate::service::APP_ID;
 
 /// The settings a window is presented with.
 pub struct Display {
     settings: RwSignal<ClientSettings, LocalStorage>,
+    presets: Rc<Library>,
 }
 
 impl Display {
@@ -27,7 +29,23 @@ impl Display {
         let settings = siphon_shared::settings::load(APP_ID);
         Rc::new(Self {
             settings: RwSignal::new_local(settings),
+            presets: Rc::new(Library::open(siphon_shared::store::config_dir(APP_ID))),
         })
+    }
+
+    /// The video presets the settings choose from.
+    #[must_use]
+    pub const fn presets(&self) -> &Rc<Library> {
+        &self.presets
+    }
+
+    /// The preset a stream is drawn with now: the main one for the wall's main
+    /// stream, the cheap one for the tiles beside it.
+    #[cfg(video_backend)]
+    #[must_use]
+    pub fn preset(&self, main: bool) -> siphon_shared::settings::PresetRef {
+        self.settings
+            .with_untracked(|settings| settings.preset(main).clone())
     }
 
     /// The one handle to the document, shared with the RPC state so both write

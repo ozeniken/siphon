@@ -1,0 +1,476 @@
+//! What else is going on in a room: raids, hype trains, shared chat, and the
+//! signed-in account's own timeouts and bans there. Hermes tells all of it;
+//! the join query says what was already under way.
+
+use std::num::NonZeroU64;
+use std::rc::Rc;
+
+use siphon_shared::riffle::HypeTrainView;
+use siphon_shared::riffle::OwnBan;
+use siphon_shared::riffle::RaidView;
+use siphon_shared::riffle::Update;
+use sonic_rs::JsonContainerTrait as _;
+use sonic_rs::JsonValueTrait as _;
+
+use super::Room;
+use super::epoch_ms;
+use super::irc;
+use super::iso_ms;
+use crate::app::App;
+use crate::app::JobDone;
+
+/// The names behind a shared chat. Hermes gives only channel IDs.
+pub(super) const SHARED_FIELDS: &str =
+    "status participants { status channel { id owner { displayName } } }";
+
+/// What a Hermes payload did to a card.
+#[derive(Debug, PartialEq, Eq)]
+enum Change<T> {
+    Set(T),
+    Over,
+}
+
+/// An ID that Twitch sends as text in some payloads and a number in others.
+fn id(value: &sonic_rs::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|text| text.parse().ok()))
+}
+
+/// One `raid.<channel>` payload. The topic carries raids leaving the channel.
+fn raid_change(pubsub: &sonic_rs::Value, now_ms: i64) -> Option<Change<RaidView>> {
+    let gone = match pubsub["type"].as_str()? {
+        "raid_update_v2" => false,
+        "raid_go_v2" => true,
+        "raid_cancel_v2" => return Some(Change::Over),
+        _ => return None,
+    };
+    let raid = &pubsub["raid"];
+    let planned = epoch_ms(&raid["raid_created_at"])?
+        + raid["force_raid_now_seconds"].as_i64().unwrap_or(0) * 1000;
+    Some(Change::Set(RaidView {
+        target: id(&raid["target_id"])?,
+        target_login: raid["target_login"].as_str()?.to_owned(),
+        target_display_name: raid["target_display_name"].as_str()?.to_owned(),
+        viewers: raid["viewer_count"]
+            .as_u64()
+            .and_then(|viewers| viewers.try_into().ok())
+            .unwrap_or(0),
+        // The streamer can send it off early.
+        goes_at_ms: if gone { planned.min(now_ms) } else { planned },
+        gone,
+    }))
+}
+
+/// A hype train as GQL and most Hermes payloads describe it.
+pub(super) fn train_from_execution(execution: &sonic_rs::Value) -> Option<HypeTrainView> {
+    let progress = &execution["progress"];
+    Some(HypeTrainView {
+        level: progress["level"]["value"].as_u64()?,
+        progress: progress["progression"].as_u64()?,
+        goal: progress["goal"].as_u64()?,
+        expires_at_ms: iso_ms(&execution["expiresAt"])?,
+        golden_kappa: execution["isGoldenKappaTrain"].as_bool().unwrap_or(false),
+    })
+}
+
+/// One `hype-train-events-v2.<channel>` payload.
+fn train_change(
+    pubsub: &sonic_rs::Value,
+    known: Option<&HypeTrainView>,
+) -> Option<Change<HypeTrainView>> {
+    let data = &pubsub["data"];
+    match pubsub["type"].as_str()? {
+        "hype-train-start" => train_from_execution(data).map(Change::Set),
+        "hype-train-level-up" => train_from_execution(&data["hype_train"]).map(Change::Set),
+        "hype-train-progression" => {
+            let progress = &data["progress"];
+            Some(Change::Set(HypeTrainView {
+                level: progress["level"]["value"].as_u64()?,
+                progress: progress["value"].as_u64()?,
+                goal: progress["goal"].as_u64()?,
+                expires_at_ms: iso_ms(&data["expires_at"])?,
+                golden_kappa: known.is_some_and(|train| train.golden_kappa)
+                    || data["variantTrainDetails"]["__typename"].as_str()
+                        == Some("GoldenKappaTrainDetails"),
+            }))
+        }
+        "hype-train-end" => Some(Change::Over),
+        _ => None,
+    }
+}
+
+/// The other channels in a shared chat, by name.
+pub(super) fn shared_with(session: &sonic_rs::Value, channel: u64) -> Vec<String> {
+    if session["status"].as_str() != Some("ACTIVE") {
+        return Vec::new();
+    }
+    let Some(participants) = session["participants"].as_array() else {
+        return Vec::new();
+    };
+    participants
+        .iter()
+        .filter(|participant| participant["status"].as_str() == Some("ACTIVE"))
+        .map(|participant| &participant["channel"])
+        .filter(|other| id(&other["id"]) != Some(channel))
+        .filter_map(|other| other["owner"]["displayName"].as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `chatRoomBanStatus` of the join query.
+pub(super) fn ban_from_gql(status: &sonic_rs::Value) -> Option<OwnBan> {
+    if status["isPermanent"].as_bool()? {
+        return Some(OwnBan::Banned);
+    }
+    iso_ms(&status["expiresAt"]).map(|until_ms| OwnBan::Timeout { until_ms })
+}
+
+/// One `chatrooms-user-v1.<account>` payload: the channel, and the ban or
+/// timeout now in force there.
+fn own_ban_change(pubsub: &sonic_rs::Value, account: u64) -> Option<(u64, Option<OwnBan>)> {
+    if pubsub["type"].as_str() != Some("user_moderation_action") {
+        return None;
+    }
+    let data = &pubsub["data"];
+    if id(&data["target_id"]) != Some(account) {
+        return None;
+    }
+    let ban = match data["action"].as_str()? {
+        "ban" => Some(OwnBan::Banned),
+        "timeout" => Some(OwnBan::Timeout {
+            until_ms: iso_ms(&data["expires_at"])?,
+        }),
+        "unban" | "untimeout" => None,
+        _ => return None,
+    };
+    Some((id(&data["channel_id"])?, ban))
+}
+
+async fn fetch_shared_with(client: &crate::http::Client, channel: u64) -> Option<Vec<String>> {
+    let body = sonic_rs::json!({
+        "query": format!(
+            "query SiphonSharedChat($channelID: ID!) {{ sharedChatSession(channelID: $channelID) {{ {SHARED_FIELDS} }} }}"
+        ),
+        "variables": { "channelID": channel.to_string() },
+    });
+    match super::post_chat_gql(client, None, &body).await {
+        Ok((200, value)) if !value["data"].is_null() => {
+            Some(shared_with(&value["data"]["sharedChatSession"], channel))
+        }
+        Ok((status, _)) => {
+            tracing::info!(target: "chat", "shared chat of {channel} returned {status}");
+            None
+        }
+        Err(error) => {
+            tracing::info!(target: "chat", "shared chat of {channel} failed: {error}");
+            None
+        }
+    }
+}
+
+impl App {
+    /// One Hermes raid payload.
+    pub(crate) fn on_raid(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let Some(change) = raid_change(pubsub, crate::time::now_ms()) else {
+            return;
+        };
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        let raid = match change {
+            Change::Set(raid) => Some(raid),
+            Change::Over => None,
+        };
+        if room.raid != raid {
+            room.raid.clone_from(&raid);
+            self.bus.publish(Update::ChatRaid { channel, raid });
+        }
+    }
+
+    /// One Hermes hype train payload.
+    pub(crate) fn on_hype_train(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        let Some(change) = train_change(pubsub, room.train.as_ref()) else {
+            return;
+        };
+        room.moved.train = true;
+        let train = match change {
+            Change::Set(train) => Some(train),
+            Change::Over => None,
+        };
+        self.set_hype_train(channel, train);
+    }
+
+    /// The hype train as the join query found it.
+    pub(super) fn on_hype_train_found(&mut self, channel: u64, train: Option<HypeTrainView>) {
+        if self
+            .chat
+            .rooms
+            .get(&channel)
+            .is_some_and(|room| !room.moved.train)
+        {
+            self.set_hype_train(channel, train);
+        }
+    }
+
+    fn set_hype_train(&mut self, channel: u64, train: Option<HypeTrainView>) {
+        if let Some(room) = self.chat.rooms.get_mut(&channel)
+            && room.train != train
+        {
+            room.train.clone_from(&train);
+            self.bus.publish(Update::ChatHypeTrain { channel, train });
+        }
+    }
+
+    /// One Hermes shared chat payload. It names nobody, so ask who is in it.
+    pub(crate) fn on_shared_chat(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        room.moved.shared = true;
+        if pubsub["type"].as_str() == Some("session-ended") {
+            self.set_shared_with(channel, Vec::new());
+            return;
+        }
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            JobDone::ChatSharedWith(channel, fetch_shared_with(&client, channel).await)
+        });
+    }
+
+    /// The shared chat as the join query found it.
+    pub(super) fn on_shared_chat_found(&mut self, channel: u64, names: Vec<String>) {
+        if self
+            .chat
+            .rooms
+            .get(&channel)
+            .is_some_and(|room| !room.moved.shared)
+        {
+            self.set_shared_with(channel, names);
+        }
+    }
+
+    pub(crate) fn set_shared_with(&mut self, channel: u64, names: Vec<String>) {
+        self.change_room_state(channel, |room| room.shared_with = names);
+    }
+
+    /// One Hermes payload about the signed-in account.
+    pub(crate) fn on_own_moderation(&mut self, pubsub: &sonic_rs::Value) {
+        if let Some(account_id) = self.chat.account_id
+            && let Some((channel, ban)) = own_ban_change(pubsub, account_id.get())
+        {
+            self.set_own_ban(channel, ban);
+        }
+    }
+
+    /// A `CLEARCHAT` naming the signed-in account, which arrives even while
+    /// Hermes is down.
+    pub(super) fn note_own_clearchat(&mut self, channel: u64, line: &irc::IrcLine<'_>) {
+        // In a shared chat, the timeout may be in the other channel.
+        let elsewhere = line
+            .tag("source-room-id")
+            .is_some_and(|source| source.parse() != Ok(channel));
+        let target = line
+            .tag("target-user-id")
+            .and_then(|raw| raw.parse::<NonZeroU64>().ok());
+        if elsewhere || target.is_none() || target != self.chat.account_id {
+            return;
+        }
+        let seconds = line
+            .tag("ban-duration")
+            .and_then(|raw| raw.parse::<i64>().ok());
+        let sent_at_ms = line
+            .tag("tmi-sent-ts")
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or_else(crate::time::now_ms);
+        let ban = seconds.map_or(OwnBan::Banned, |seconds| OwnBan::Timeout {
+            until_ms: sent_at_ms + seconds * 1000,
+        });
+        self.set_own_ban(channel, Some(ban));
+    }
+
+    fn set_own_ban(&mut self, channel: u64, ban: Option<OwnBan>) {
+        self.change_room_state(channel, |room| {
+            room.own_ban = ban;
+            room.moved.own_ban = true;
+        });
+    }
+
+    /// The account's ban as the join query found it.
+    pub(super) fn on_own_ban_found(&mut self, channel: u64, ban: Option<OwnBan>) {
+        self.change_room_state(channel, |room| {
+            if !room.moved.own_ban {
+                room.own_ban = ban;
+            }
+        });
+    }
+
+    /// Changes a room, and publishes its state if that changed.
+    fn change_room_state(&mut self, channel: u64, change: impl FnOnce(&mut Room)) {
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        let before = (room.shared_with.clone(), room.own_ban);
+        change(room);
+        if before != (room.shared_with.clone(), room.own_ban) {
+            self.publish_room_state(channel);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json(text: &str) -> sonic_rs::Value {
+        sonic_rs::from_str(text).expect("json")
+    }
+
+    fn raid(kind: &str) -> sonic_rs::Value {
+        json(&format!(
+            r#"{{"type":"{kind}","raid":{{"id":"8648afea-1d2e-45c9-925a-69d3e5e53baf","source_id":"7","target_id":"137","target_login":"target","target_display_name":"Target","target_viewer_count":"11","force_raid_now_seconds":90,"viewer_count":22,"raid_created_at":1798405967}}}}"#
+        ))
+    }
+
+    #[test]
+    fn a_raid_counts_down_goes_and_can_be_called_off() {
+        let created = 1_798_405_967_000;
+        let view = RaidView {
+            target: 137,
+            target_login: "target".to_owned(),
+            target_display_name: "Target".to_owned(),
+            viewers: 22,
+            goes_at_ms: created + 90_000,
+            gone: false,
+        };
+        assert_eq!(
+            raid_change(&raid("raid_update_v2"), created),
+            Some(Change::Set(view.clone()))
+        );
+        assert_eq!(
+            raid_change(&raid("raid_go_v2"), created + 20_000),
+            Some(Change::Set(RaidView {
+                goes_at_ms: created + 20_000,
+                gone: true,
+                ..view
+            }))
+        );
+        assert_eq!(
+            raid_change(&raid("raid_cancel_v2"), created),
+            Some(Change::Over)
+        );
+        assert_eq!(raid_change(&raid("raid_something"), created), None);
+    }
+
+    #[test]
+    fn a_hype_train_starts_moves_and_ends() {
+        let start = json(
+            r#"{"type":"hype-train-start","data":{"id":"t","expiresAt":"2026-12-27T21:20:30.394636983Z","endReason":"IN_PROGRESS","isGoldenKappaTrain":true,"progress":{"goal":1373,"progression":0,"total":0,"level":{"value":2,"goal":1373}}}}"#,
+        );
+        let Some(Change::Set(train)) = train_change(&start, None) else {
+            panic!("a start sets the train");
+        };
+        assert_eq!((train.level, train.progress, train.goal), (2, 0, 1373));
+        assert!(train.golden_kappa);
+
+        let progression = json(
+            r#"{"type":"hype-train-progression","data":{"id":"t","quantity":500,"progress":{"level":{"value":2,"goal":1373},"value":500,"goal":1373,"total":500,"remaining_seconds":200},"expires_at":"2026-12-27T21:20:30Z","is_boost_train":false}}"#,
+        );
+        let Some(Change::Set(moved)) = train_change(&progression, Some(&train)) else {
+            panic!("a progression moves the train");
+        };
+        assert_eq!(moved.progress, 500);
+        assert!(moved.golden_kappa, "it stays a Golden Kappa train");
+
+        let end = json(r#"{"type":"hype-train-end","data":{}}"#);
+        assert_eq!(train_change(&end, Some(&moved)), Some(Change::Over));
+        let near = json(r#"{"type":"hype-train-approaching","data":{"goal":5}}"#);
+        assert_eq!(train_change(&near, None), None);
+    }
+
+    #[test]
+    fn a_shared_chat_names_the_other_active_channels() {
+        let session = |status: &str| {
+            json(&format!(
+                r#"{{"status":"{status}","participants":[{{"status":"ACTIVE","channel":{{"id":"7","owner":{{"displayName":"Here"}}}}}},{{"status":"ACTIVE","channel":{{"id":"8","owner":{{"displayName":"There"}}}}}},{{"status":"INVITED","channel":{{"id":"9","owner":{{"displayName":"Later"}}}}}}]}}"#
+            ))
+        };
+        assert_eq!(shared_with(&session("ACTIVE"), 7), ["There"]);
+        assert_eq!(shared_with(&session("ENDED"), 7), [""; 0]);
+        assert_eq!(shared_with(&json("null"), 7), [""; 0]);
+    }
+
+    #[test]
+    fn own_bans_and_timeouts_are_read_for_this_account_only() {
+        let action = |action: &str, expires: &str| {
+            json(&format!(
+                r#"{{"type":"user_moderation_action","data":{{"action":"{action}","target_id":"42","channel_id":"7","reason":"","expires_at":"{expires}"}}}}"#
+            ))
+        };
+        let timeout = action("timeout", "2026-12-27T21:20:30Z");
+        assert_eq!(
+            own_ban_change(&timeout, 42),
+            Some((
+                7,
+                Some(OwnBan::Timeout {
+                    until_ms: 1_798_406_430_000
+                })
+            ))
+        );
+        assert_eq!(own_ban_change(&timeout, 43), None);
+        assert_eq!(
+            own_ban_change(&action("ban", ""), 42),
+            Some((7, Some(OwnBan::Banned)))
+        );
+        assert_eq!(own_ban_change(&action("unban", ""), 42), Some((7, None)));
+
+        assert_eq!(
+            ban_from_gql(&json(r#"{"isPermanent":true,"expiresAt":null}"#)),
+            Some(OwnBan::Banned)
+        );
+        assert_eq!(ban_from_gql(&json("null")), None);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_clearchat_naming_the_account_is_its_own_timeout() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = crate::app::tests::app();
+            app.chat
+                .rooms
+                .insert(7, Room::new(super::super::ChatRoomStatus::Joined));
+            app.chat.account_id = NonZeroU64::new(42);
+            for (line, ban) in [
+                (
+                    "@ban-duration=60;room-id=7;target-user-id=43;tmi-sent-ts=1000 :tmi.twitch.tv CLEARCHAT #nas :other",
+                    None,
+                ),
+                (
+                    "@ban-duration=60;room-id=7;source-room-id=8;target-user-id=42;tmi-sent-ts=1000 :tmi.twitch.tv CLEARCHAT #nas :me",
+                    None,
+                ),
+                (
+                    "@ban-duration=60;room-id=7;target-user-id=42;tmi-sent-ts=1000 :tmi.twitch.tv CLEARCHAT #nas :me",
+                    Some(OwnBan::Timeout { until_ms: 61_000 }),
+                ),
+                (
+                    "@room-id=7;target-user-id=42;tmi-sent-ts=2000 :tmi.twitch.tv CLEARCHAT #nas :me",
+                    Some(OwnBan::Banned),
+                ),
+            ] {
+                app.handle_chat_text(line).await;
+                assert_eq!(app.chat.rooms[&7].own_ban, ban, "{line}");
+            }
+            // Asked before the ban, answered after it.
+            app.on_own_ban_found(7, None);
+            assert_eq!(app.chat.rooms[&7].own_ban, Some(OwnBan::Banned));
+            app.on_own_moderation(&json(
+                r#"{"type":"user_moderation_action","data":{"action":"unban","target_id":"42","channel_id":"7"}}"#,
+            ));
+            assert_eq!(app.chat.rooms[&7].own_ban, None);
+        });
+    }
+}

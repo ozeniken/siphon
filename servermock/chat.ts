@@ -6,7 +6,7 @@
  * rooms, and sends `PRIVMSG`s. This server answers the greeting, echoes
  * joins with the `ROOMSTATE`/`USERSTATE` pair Twitch sends, replays a small
  * scripted exchange per room (an emote-ranged message, a reply, an action,
- * a sub notice, then a deletion), and answers a client's own `PRIVMSG` with
+ * a sub notice, messages paid with Bits, then a deletion), and answers a client's own `PRIVMSG` with
  * a canned reply from a mock fan.
  */
 import { type Connection, serveWebSocket } from "./ws.ts";
@@ -44,7 +44,7 @@ function replay(client: Client, channel: string): void {
   );
   sendLine(
     client,
-    `@badges=;color=#1E90FF;display-name=MockFan;id=${msgId()};reply-parent-display-name=MockFan;reply-parent-msg-body=hello Kappa world;reply-parent-msg-id=${firstId};reply-parent-user-id=424242;reply-parent-user-login=mockfan;reply-thread-parent-msg-id=${firstId};reply-thread-parent-user-login=mockfan;tmi-sent-ts=${now};user-id=424242;user-type= :mockfan!mockfan@mockfan.tmi.twitch.tv PRIVMSG #${channel} :@MockFan nice one`,
+    `@badges=;color=#1E90FF;display-name=MockFan;id=${msgId()};reply-parent-display-name=MockFan;reply-parent-msg-body=hello\\sKappa\\sworld;reply-parent-msg-id=${firstId};reply-parent-user-id=424242;reply-parent-user-login=mockfan;reply-thread-parent-msg-id=${firstId};reply-thread-parent-user-login=mockfan;tmi-sent-ts=${now};user-id=424242;user-type= :mockfan!mockfan@mockfan.tmi.twitch.tv PRIVMSG #${channel} :@MockFan nice one`,
   );
   sendLine(
     client,
@@ -54,6 +54,44 @@ function replay(client: Client, channel: string): void {
     client,
     `@badges=subscriber/12;id=${msgId()};msg-id=sub;msg-param-cumulative-months=3;msg-param-sub-plan=Prime;system-msg=MockSub\\ssubscribed\\sat\\sTier\\s1.;tmi-sent-ts=${now};user-id=777;user-type= :mocksub!mocksub@mocksub.tmi.twitch.tv USERNOTICE #${channel} :thanks for the show`,
   );
+  sendLine(
+    client,
+    `@badges=premium/1;color=#00FF7F;display-name=BigFan;emotes=25:9-13;id=${msgId()};msg-id=gigantified-emote-message;tmi-sent-ts=${now};user-id=555;user-type= :bigfan!bigfan@bigfan.tmi.twitch.tv PRIVMSG #${channel} :so large Kappa`,
+  );
+  for (const effect of ["simmer", "rainbow-eclipse", "cosmic-abyss"]) {
+    sendLine(
+      client,
+      `@animation-id=${effect};badges=premium/1;color=#00FF7F;display-name=BigFan;emotes=25:21-25;id=${msgId()};msg-id=animated-message;tmi-sent-ts=${now};user-id=555;user-type= :bigfan!bigfan@bigfan.tmi.twitch.tv PRIVMSG #${channel} :what a play that was Kappa`,
+    );
+  }
+  for (const [tag, text] of [
+    ["msg-id=highlighted-message", "What is your username though, I could not find it Kappa"],
+    ["custom-reward-id=00000000-0000-4000-8000-000000000002", "read this out please"],
+  ] as const) {
+    sendLine(client, privmsg(channel, "mockfan", "MockFan", text).replace("@", `@${tag};`));
+  }
+  // A gift to the community: the whole of it, then each person's.
+  const gift = (kind: string, params: string, text: string) =>
+    `@badges=subscriber/18;color=#05F4FE;display-name=MockGiver;id=${msgId()};login=mockgiver;msg-id=${kind};msg-param-community-gift-id=77;msg-param-sub-plan=1000;${params};system-msg=${text.replaceAll(" ", "\\s")};tmi-sent-ts=${now};user-id=888 :tmi.twitch.tv USERNOTICE #${channel}`;
+  const people = ["ViewerOne", "ViewerTwo", "ViewerThree", "ViewerFour", "ViewerFive"];
+  sendLine(
+    client,
+    gift(
+      "submysterygift",
+      `msg-param-mass-gift-count=${people.length};msg-param-sender-count=10`,
+      `MockGiver is gifting ${people.length} Tier 1 Subs to ${channel}'s community! They've gifted a total of 10 in the channel!`,
+    ),
+  );
+  for (const person of people) {
+    sendLine(
+      client,
+      gift(
+        "subgift",
+        `msg-param-recipient-display-name=${person};msg-param-recipient-user-name=${person.toLowerCase()}`,
+        `MockGiver gifted a Tier 1 sub to ${person}!`,
+      ),
+    );
+  }
   const doomed = msgId();
   sendLine(
     client,
@@ -61,8 +99,29 @@ function replay(client: Client, channel: string): void {
   );
   sendLine(
     client,
-    `@login=spammer;room-id=1;target-msg-id=${doomed};tmi-sent-ts=${now} :tmi.twitch.tv CLEARMSG #${channel} :buy things`,
+    `@login=spammer;target-msg-id=${doomed};tmi-sent-ts=${now} :tmi.twitch.tv CLEARMSG #${channel} :buy things`,
   );
+  // A chatter who is timed out.
+  sendLine(
+    client,
+    `@badges=;display-name=Rowdy;id=${msgId()};tmi-sent-ts=${now};user-id=556;user-type= :rowdy!rowdy@rowdy.tmi.twitch.tv PRIVMSG #${channel} :this chat is terrible`,
+  );
+  sendLine(
+    client,
+    `@ban-duration=5400;target-user-id=556;tmi-sent-ts=${now + 1} :tmi.twitch.tv CLEARCHAT #${channel} :rowdy`,
+  );
+}
+
+const clients = new Set<Client>();
+
+/** Shows a message in a room of every client. */
+export function say(channel: string, user: string, text: string, tags: string): void {
+  for (const client of clients) {
+    sendLine(
+      client,
+      `@badges=premium/1;color=#FF69B4;display-name=${user};id=${msgId()};tmi-sent-ts=${Date.now()};user-id=424242;user-type=;${tags} :${user}!${user}@${user}.tmi.twitch.tv PRIVMSG #${channel} :${text}`,
+    );
+  }
 }
 
 function handleLine(client: Client, line: string): void {
@@ -95,7 +154,7 @@ function handleLine(client: Client, line: string): void {
     sendLine(client, `:${client.nick}!${client.nick}@${client.nick}.tmi.twitch.tv JOIN #${channel}`);
     sendLine(
       client,
-      `@emote-only=0;followers-only=0;r9k=0;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #${channel}`,
+      `@emote-only=0;followers-only=-1;r9k=0;slow=0;subs-only=0 :tmi.twitch.tv ROOMSTATE #${channel}`,
     );
     sendLine(
       client,
@@ -122,7 +181,9 @@ function handleLine(client: Client, line: string): void {
 export function startChat(): void {
   const onOpen = (connection: Connection) => {
     const client: Client = { connection, nick: "mockuser" };
+    clients.add(client);
     return {
+      onClose: () => void clients.delete(client),
       onText: (text: string) => {
         for (const line of text.split(/\r?\n/)) {
           if (line.trim()) {

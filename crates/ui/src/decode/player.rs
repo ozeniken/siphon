@@ -390,6 +390,41 @@ mod tests {
         let now = clock.now_ms(&ring).expect("anchored");
         assert!((3_600_000..3_601_000).contains(&now), "got {now}");
     }
+
+    fn packet() -> FeedMsg {
+        FeedMsg::Packet(Packet {
+            lane: 1,
+            class: Class::Audio,
+            pts: 0,
+            dts: 0,
+            keyframe: true,
+            bytes: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn the_forwarder_ends_with_either_side() {
+        // `Player::close` closes the feed while the forwarder waits on it.
+        let (tx, feed) = kanal::bounded(4);
+        let (inbox, messages) = kanal::bounded(4);
+        let forwarder = std::thread::spawn({
+            let feed = feed.clone();
+            move || forward_feed(&feed, &inbox)
+        });
+        tx.send(packet()).expect("the feed is open");
+        assert!(matches!(messages.recv(), Ok(InMsg::Feed(_))));
+        feed.close().expect("the feed is open");
+        assert!(matches!(messages.recv(), Ok(InMsg::FeedClosed)));
+        forwarder.join().expect("the forwarder ends");
+
+        // A decode thread that is gone closes the feed for its sender.
+        let (tx, feed) = kanal::bounded(4);
+        let (inbox, messages) = kanal::bounded(4);
+        drop(messages);
+        tx.send(packet()).expect("the feed is open");
+        forward_feed(&feed, &inbox);
+        assert!(tx.send(packet()).is_err());
+    }
 }
 
 // ------------------------------------------------------- decode thread
@@ -410,6 +445,8 @@ use super::Stats;
 use super::backend::HwDevice;
 use super::backend::VideoDecoder;
 use super::ffmpeg::AudioDecoder;
+use super::lanes::Lanes;
+use super::lanes::Route;
 use super::slot::SlotFrame;
 use super::slot::VideoSlot;
 use super::tap::AudioTap;
@@ -496,9 +533,11 @@ type Faults = Mutex<[Option<String>; 3]>;
 pub struct Player {
     cmd: Option<kanal::Sender<PlayerCmd>>,
     thread: Option<JoinHandle<()>>,
+    /// Closed to end `feed_thread`, which waits on it without a timeout.
+    feed: kanal::Receiver<FeedMsg>,
     /// The feed-forwarder thread (see `start`), joined in `close`.
     feed_thread: Option<JoinHandle<()>>,
-    /// Tells both threads to end.
+    /// Tells the decode thread to end.
     stop: Arc<AtomicBool>,
     slot: Arc<VideoSlot>,
     clock: Arc<Clock>,
@@ -563,24 +602,9 @@ impl Player {
         let (inbox_tx, inbox_rx) = kanal::bounded(256);
         let stop = Arc::new(AtomicBool::new(false));
         let feed_thread = {
-            let stop = Arc::clone(&stop);
+            let feed = feed.clone();
             let inbox = inbox_tx.clone();
-            spawn("siphon-feed-fwd", move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let message = match feed.recv_timeout(Duration::from_millis(50)) {
-                        Ok(message) => InMsg::Feed(message),
-                        Err(kanal::ReceiveErrorTimeout::Timeout) => continue,
-                        Err(
-                            kanal::ReceiveErrorTimeout::Closed
-                            | kanal::ReceiveErrorTimeout::SendClosed,
-                        ) => InMsg::FeedClosed,
-                    };
-                    let last = matches!(message, InMsg::FeedClosed);
-                    if inbox.send(message).is_err() || last {
-                        break;
-                    }
-                }
-            })?
+            spawn("siphon-feed-fwd", move || forward_feed(&feed, &inbox))?
         };
         spawn("siphon-cmd-fwd", move || {
             while let Ok(cmd) = cmd_rx.recv() {
@@ -593,7 +617,7 @@ impl Player {
             inbox: inbox_rx,
             stop: Arc::clone(&stop),
             key,
-            bound_lane: None,
+            lanes: Lanes::default(),
             device,
             slot: Arc::clone(&slot),
             clock: Arc::clone(&clock),
@@ -607,9 +631,11 @@ impl Player {
             video_reopens: 0,
             audio_broken: false,
             config: None,
-            origin_ms: 0,
+            origin_ms: None,
             discard_before_ms: i64::MIN,
             pending_anchor_ms: None,
+            newest_frame_ms: i64::MIN,
+            shown_ms: i64::MIN,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
             held: VecDeque::new(),
@@ -624,6 +650,7 @@ impl Player {
         Ok(Self {
             cmd: Some(cmd_tx),
             thread: Some(thread),
+            feed,
             feed_thread: Some(feed_thread),
             stop,
             slot,
@@ -710,6 +737,8 @@ impl Player {
         self.stop.store(true, Ordering::Relaxed);
         // Without either sender, a decode thread waiting on its inbox wakes.
         self.cmd = None;
+        // Fails only when it is closed already.
+        let _ = self.feed.close();
         for thread in [self.thread.take(), self.feed_thread.take()]
             .into_iter()
             .flatten()
@@ -792,6 +821,21 @@ fn set_fault(faults: &Faults, fault: Fault, message: Option<String>) {
     faults
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)[fault as usize] = message;
+}
+
+/// Moves the feed onto the decode thread's inbox until either end closes.
+fn forward_feed(feed: &kanal::Receiver<FeedMsg>, inbox: &kanal::Sender<InMsg>) {
+    // `recv` parks the thread. A timed wait would not: kanal's yields in a loop
+    // until the deadline, which is a whole core per stream.
+    while let Ok(message) = feed.recv() {
+        if inbox.send(InMsg::Feed(message)).is_err() {
+            // `Player` still holds a receiver, so nothing else tells the sender
+            // that the decode thread is gone.
+            let _ = feed.close();
+            return;
+        }
+    }
+    let _ = inbox.send(InMsg::FeedClosed);
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> eros::Result<JoinHandle<()>> {
@@ -961,9 +1005,9 @@ struct Runner {
     stop: Arc<AtomicBool>,
     /// The stream being played (packets name only its lane number).
     key: StreamKey,
-    /// The lane number that stream's packets carry, learned from its
-    /// first configuration message.
-    bound_lane: Option<u16>,
+    /// The lane numbers that stream's packets carry, learned from its
+    /// configuration messages.
+    lanes: Lanes,
     device: Arc<HwDevice>,
     slot: Arc<VideoSlot>,
     clock: Arc<Clock>,
@@ -985,12 +1029,17 @@ struct Runner {
     /// The last configuration seen, to reopen from after an error.
     config: Option<StreamConfig>,
     /// The container origin (`VideoConfig::origin_ms`) that the clock's
-    /// offset was anchored under; zero while unknown.
-    origin_ms: i64,
+    /// offset was anchored under, once known.
+    origin_ms: Option<i64>,
     /// Discard decoded video before this broadcast-ms position (a seek).
     discard_before_ms: i64,
     /// A seek's start, to anchor the clock offset on the next frame.
     pending_anchor_ms: Option<i64>,
+    /// The newest frame decoded, in milliseconds as `SlotFrame` has them. After a
+    /// change of quality everything up to `shown_ms` is there already: the new
+    /// one starts at a keyframe before it.
+    newest_frame_ms: i64,
+    shown_ms: i64,
     /// Decoded frames waiting for the clock to reach them, in pts order.
     /// They wait here rather than in a sleep, because this thread also
     /// decodes the audio that the clock runs on.
@@ -1138,10 +1187,19 @@ impl Runner {
 
     fn on_feed(&mut self, message: FeedMsg, output: &mut Output) {
         match message {
-            FeedMsg::Config { lane, key, config } if key == self.key => {
-                self.awaiting_config = false;
-                self.bound_lane = Some(lane);
-                self.on_config(config);
+            FeedMsg::Config {
+                lane,
+                key,
+                config,
+                seamless,
+            } if key == self.key => {
+                if !seamless || !self.lanes.is_bound() {
+                    self.awaiting_config = false;
+                    self.lanes.bind(lane);
+                    self.on_config(config);
+                } else if !self.awaiting_config {
+                    self.lanes.announce(lane, config);
+                }
             }
             FeedMsg::Config { .. } => {}
             FeedMsg::Packet(_) if self.awaiting_config => {}
@@ -1166,7 +1224,7 @@ impl Runner {
     }
 
     fn on_config(&mut self, config: StreamConfig) {
-        let origin_ms = config.video.as_ref().map_or(0, |video| video.origin_ms);
+        let origin_ms = config.video.as_ref().and_then(|video| video.origin_ms);
         // An origin-only re-send (the producer's anchor correction, once per
         // segment on TS lanes) must not flush the decoders.
         let same = self.config.as_ref().is_some_and(|old| {
@@ -1181,11 +1239,11 @@ impl Runner {
             self.counters.newest_ms.store(0, Ordering::Relaxed);
         }
         self.config = Some(config);
+        self.forget_shown();
         if same {
-            if origin_ms != 0 {
-                if self.origin_ms != 0 {
-                    self.clock
-                        .shift_offset(origin_ms.saturating_sub(self.origin_ms));
+            if let Some(new) = origin_ms {
+                if let Some(old) = self.origin_ms {
+                    self.clock.shift_offset(new.saturating_sub(old));
                 }
                 self.origin_ms = origin_ms;
             }
@@ -1205,6 +1263,54 @@ impl Runner {
         self.video_reopens = 0;
         self.open_video();
         self.open_audio();
+    }
+
+    /// The timeline that `shown_ms` is on is over.
+    const fn forget_shown(&mut self) {
+        self.newest_frame_ms = i64::MIN;
+        self.shown_ms = i64::MIN;
+    }
+
+    /// Goes on with `class` in another quality, from the packet that is played
+    /// next. What was decoded before stays, and so does the clock.
+    fn change_quality(&mut self, class: Class, new: StreamConfig) {
+        if class == Class::Audio {
+            // Mostly it is the same sound, and then its decoder just goes on.
+            let kept = self.audio.is_some()
+                && self
+                    .config
+                    .as_ref()
+                    .is_some_and(|old| old.audio == new.audio);
+            if !kept {
+                if let Some(config) = &mut self.config {
+                    config.audio = new.audio;
+                }
+                self.open_audio();
+            }
+            return;
+        }
+        if let Some(mut old) = self.video.take() {
+            let timescale = old.timescale;
+            match old.finish() {
+                Ok(frames) => {
+                    for frame in frames {
+                        self.present_video(frame, timescale);
+                    }
+                }
+                Err(failure) => {
+                    tracing::debug!(target: "media", "the last frames of a quality: {failure}");
+                }
+            }
+        }
+        self.shown_ms = self.newest_frame_ms;
+        self.origin_ms = new.video.as_ref().and_then(|video| video.origin_ms);
+        let size = new.video.as_ref().map(|video| (video.width, video.height));
+        tracing::info!(target: "media", channel = self.key.channel, ?size, "another quality");
+        if let Some(config) = &mut self.config {
+            config.video = new.video;
+        }
+        self.video_reopens = 0;
+        self.open_video();
     }
 
     fn open_video(&mut self) {
@@ -1264,17 +1370,22 @@ impl Runner {
     }
 
     fn note_newest(&self, packet: &Packet) {
-        if packet.class != Class::Video || self.bound_lane != Some(packet.lane) {
+        if packet.class != Class::Video {
             return;
         }
-        let Some(video) = self
-            .config
-            .as_ref()
-            .and_then(|config| config.video.as_ref())
-        else {
+        let config = if self.lanes.plays(Class::Video, packet.lane) {
+            self.config.as_ref()
+        } else {
+            self.lanes.upcoming(packet.lane)
+        };
+        let Some(video) = config.and_then(|config| config.video.as_ref()) else {
             return;
         };
-        let offset = self.clock.offset_ms().unwrap_or(video.origin_ms);
+        let offset = self
+            .clock
+            .offset_ms()
+            .or(video.origin_ms)
+            .unwrap_or_default();
         let pts_ms = ticks_to_ms(packet.pts, video.timescale).saturating_add(offset);
         self.counters.newest_ms.fetch_max(pts_ms, Ordering::Relaxed);
     }
@@ -1293,8 +1404,10 @@ impl Runner {
         self.deferred.clear();
         self.held.clear();
         self.awaiting_config = false;
+        self.lanes.forget_next();
+        self.forget_shown();
         self.clock.clear();
-        self.origin_ms = 0;
+        self.origin_ms = None;
         // A decoder given up on gets another chance.
         self.video_reopens = 0;
         if let Some(tempo) = self.tempo.as_mut() {
@@ -1303,12 +1416,12 @@ impl Runner {
     }
 
     /// A seek restarts the lane, and the new one opens with its configuration:
-    /// whatever came before that is from the position being left.
+    /// whatever came before that is from the position being left, a change of
+    /// quality there included.
     fn drop_old_feed(&mut self) {
-        let start = self
-            .held
-            .iter()
-            .position(|message| matches!(message, FeedMsg::Config { key, .. } if *key == self.key));
+        let start = self.held.iter().position(|message| {
+            matches!(message, FeedMsg::Config { key, seamless: false, .. } if *key == self.key)
+        });
         if let Some(start) = start {
             self.held.drain(..start);
         } else {
@@ -1338,8 +1451,10 @@ impl Runner {
     }
 
     fn on_packet(&mut self, packet: &Packet, output: &mut Output) {
-        if self.bound_lane != Some(packet.lane) {
-            return;
+        match self.lanes.route(packet.class, packet.lane) {
+            Route::Play => {}
+            Route::Change(config) => self.change_quality(packet.class, config),
+            Route::Drop => return,
         }
         if packet.class == Class::Video {
             self.on_video(packet);
@@ -1381,7 +1496,12 @@ impl Runner {
     fn present_video(&mut self, frame: Frame, timescale: u32) {
         let container_ms = ticks_to_ms(frame.pts(), timescale);
         if let Some(start_ms) = self.pending_anchor_ms.take() {
-            self.clock.anchor_offset(container_ms, start_ms);
+            // The seek named the keyframe it starts at, but that one may have been
+            // lost on the way, and this is then a later frame.
+            let at_ms = self
+                .origin_ms
+                .map_or(start_ms, |origin_ms| container_ms.saturating_add(origin_ms));
+            self.clock.anchor_offset(container_ms, at_ms);
         }
         let pts_ms = container_ms.saturating_add(self.clock.offset_ms().unwrap_or(0));
         if pts_ms < self.discard_before_ms {
@@ -1410,6 +1530,10 @@ impl Runner {
             }
             return;
         }
+        if pts_ms <= self.shown_ms {
+            return;
+        }
+        self.newest_frame_ms = self.newest_frame_ms.max(pts_ms);
         self.pending.push_back(SlotFrame { frame, pts_ms });
         self.flush_pending();
     }
@@ -1455,7 +1579,8 @@ impl Runner {
                     .config
                     .as_ref()
                     .and_then(|config| config.video.as_ref())
-                    .map_or(0, |video| video.origin_ms),
+                    .and_then(|video| video.origin_ms)
+                    .unwrap_or_default(),
             };
             self.counters
                 .last_put_pts

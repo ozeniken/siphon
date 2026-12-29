@@ -22,6 +22,7 @@
 #[cfg(windows)]
 use std::collections::HashMap;
 
+use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::StreamEvent;
@@ -121,26 +122,61 @@ pub fn decide(
 pub enum NotifyEvent {
     Stream(StreamEvent),
     Impossible(LogEntry),
+    Mention {
+        message: Box<ChatMessageView>,
+        room: Room,
+    },
+}
+
+/// The channel whose chat a mention is in.
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct Room {
+    pub login: String,
+    pub display_name: String,
+}
+
+/// How old a mention may be to notify. A room's history comes in when it is
+/// opened, with mentions somebody has seen elsewhere.
+const MENTION_AGE_MS: i64 = 60_000;
+
+/// The notification a chat message becomes, or `None` when it is not a new
+/// mention.
+pub fn decide_mention(
+    settings: &ClientSettings,
+    message: &ChatMessageView,
+    channel: &str,
+    now_ms: i64,
+) -> Option<(String, String)> {
+    let wanted = message.mention && !message.deleted && settings.notifications.mentions;
+    (wanted && now_ms - message.sent_at_ms < MENTION_AGE_MS).then(|| {
+        (
+            format!("[{channel}] {}", message.sender.display_name),
+            message.text.clone(),
+        )
+    })
+}
+
+/// Whether the person is in this program right now: the window shows a mention
+/// itself.
+#[cfg(windows)]
+fn in_front() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut process = 0;
+    // SAFETY: both only read; a window that closed in between, or none at all,
+    // leaves the process id at zero.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), &raw mut process);
+    }
+    process == std::process::id()
 }
 
 /// Whether a daemon log entry is an `impossible:` — an error-level line
 /// carrying the prefix both impossible helpers (`hermes` and `gql`) stamp.
 pub fn is_impossible(entry: &LogEntry) -> bool {
     entry.level == LogLevel::Error && entry.message.starts_with("impossible:")
-}
-
-/// The toast an [`is_impossible`] entry becomes.
-/// No settings gate: these are diagnostics about Twitch states nobody
-/// opted into, and muting them per-channel would need an identity the
-/// entry does not carry beyond its login.
-// Only the Windows toast thread (and tests) consume this: see `NotifyEvent`.
-#[allow(dead_code)]
-pub fn decide_impossible(entry: &LogEntry) -> (String, String) {
-    let summary = entry.login.as_ref().map_or_else(
-        || "Siphon: impossible state".to_owned(),
-        |login| format!("[{login}] impossible state"),
-    );
-    (summary, entry.message.clone())
 }
 
 /// Starts the toast thread and returns the sender the RPC worker clones
@@ -179,20 +215,37 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                         show(
                             &summary,
                             &body,
-                            settings.notifications.sound,
+                            settings.notifications.sound && settings.channel(event.view.id).sound,
                             image.as_deref(),
                             Some(&event.view.login),
                         );
                     }
+                    NotifyEvent::Mention { message, room } => {
+                        let settings = siphon_shared::settings::load(crate::service::APP_ID);
+                        let now = crate::format::now_ms();
+                        if !in_front()
+                            && let Some((summary, body)) =
+                                decide_mention(&settings, &message, &room.display_name, now)
+                        {
+                            show(
+                                &summary,
+                                &body,
+                                settings.notifications.sound
+                                    && settings.channel(message.channel).sound,
+                                None,
+                                Some(&room.login),
+                            );
+                        }
+                    }
                     NotifyEvent::Impossible(entry) => {
                         let settings = siphon_shared::settings::load(crate::service::APP_ID);
-                        let (summary, body) = decide_impossible(&entry);
+                        // No other switch: nobody asked for these.
                         show(
-                            &summary,
-                            &body,
+                            "Siphon: impossible state",
+                            &entry.message,
                             settings.notifications.sound,
                             None,
-                            entry.login.as_deref(),
+                            None,
                         );
                     }
                 }
@@ -340,6 +393,24 @@ pub fn shell_open(target: &str) -> bool {
     result as isize > 32
 }
 
+/// Opens a folder in the file manager. Best effort.
+pub fn open_folder(folder: &std::path::Path) {
+    #[cfg(windows)]
+    let opened = shell_open(&folder.to_string_lossy());
+    #[cfg(not(windows))]
+    let opened = std::process::Command::new(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    })
+    .arg(folder)
+    .spawn()
+    .is_ok();
+    if !opened {
+        tracing::warn!(target: "ui", "could not open {folder:?}");
+    }
+}
+
 /// Opens a page in the default browser of this machine, even when the daemon
 /// that named it is remote. Best effort.
 pub fn open_browser(url: &str) {
@@ -467,52 +538,28 @@ mod tests {
         assert!(decide(&settings, &event(StreamEventKind::Offline, false), None).is_none());
     }
 
-    fn log_entry(level: LogLevel, message: &str, login: Option<&str>) -> LogEntry {
+    fn log_entry(level: LogLevel, message: &str) -> LogEntry {
         LogEntry {
             seq: 1,
             at_ms: 1_000_000,
             level,
-            target: "hermes".to_owned(),
+            source: siphon_shared::riffle::LogSource::Hermes,
             message: message.to_owned(),
-            login: login.map(str::to_owned),
+            channel: None,
             stream_id: None,
         }
     }
 
     #[test]
     fn every_impossible_toasts_but_nothing_else_does() {
-        let with_login = log_entry(
-            LogLevel::Error,
-            "impossible: GQL user without id (someone)",
-            Some("someone"),
-        );
-        assert!(is_impossible(&with_login));
-        assert_eq!(
-            decide_impossible(&with_login),
-            (
-                "[someone] impossible state".to_owned(),
-                "impossible: GQL user without id (someone)".to_owned(),
-            )
-        );
-
-        let anonymous = log_entry(
-            LogLevel::Error,
-            "impossible: reconnect message without a url",
-            None,
-        );
-        assert_eq!(
-            decide_impossible(&anonymous),
-            (
-                "Siphon: impossible state".to_owned(),
-                "impossible: reconnect message without a url".to_owned(),
-            )
-        );
-
+        let impossible = "impossible: reconnect message without a url";
+        assert!(is_impossible(&log_entry(LogLevel::Error, impossible)));
         // The prefix alone is not enough, nor is the level alone: both
         // daemon impossible helpers stamp error + prefix together.
-        let info = log_entry(LogLevel::Info, "impossible: not an error", None);
-        assert!(!is_impossible(&info));
-        let other_error = log_entry(LogLevel::Error, "disconnected from Twitch", None);
-        assert!(!is_impossible(&other_error));
+        assert!(!is_impossible(&log_entry(LogLevel::Info, impossible)));
+        assert!(!is_impossible(&log_entry(
+            LogLevel::Error,
+            "disconnected from Twitch"
+        )));
     }
 }

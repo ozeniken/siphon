@@ -25,6 +25,17 @@
 //! unit is a broken bitstream rather than a cheaper picture. That is the
 //! datamosh drop, and it is the sender-side win.
 //!
+//! # Another quality
+//!
+//! A [`SwitchOrder`] moves a running lane to another quality of the same
+//! broadcast. The producer registers with that pipeline and goes on with the
+//! old one until the new one has what comes next, so nothing is missing in
+//! between. All qualities are cut at the same places and share their clocks, so
+//! the lane goes on at the next segment, or at the start of the current one when
+//! the connection cannot wait for the rest of it: the client skips what it has
+//! already shown. The new quality's objects carry a lane number of their own,
+//! which is how the client knows which decoder each belongs to.
+//!
 //! # Tasks and lifetime
 //!
 //! A producer owns one spool reader at a time and exits when its
@@ -53,12 +64,17 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::codec;
 use siphon_shared::riffle::object::DATAGRAM_HEADER;
+use siphon_shared::riffle::object::Flags;
+use siphon_shared::riffle::object::Object;
 use siphon_shared::riffle::quic::Datagrams;
 use siphon_shared::wake::WakeList;
 use tracing::debug;
 use tracing::debug_span;
 use tracing::warn;
 
+use crate::adapt::Link;
+use crate::adapt::PROBE_TIME;
+use crate::adapt::Probe;
 use crate::arena::ArenaSet;
 use crate::constants::DVR_SLOTS_MAX;
 use crate::downloader::FetchRequest;
@@ -103,7 +119,7 @@ impl Priority {
         match class {
             Class::Audio => Self::High,
             _ if at_edge => Self::High,
-            Class::Video => Self::Low,
+            Class::Video | Class::Probe => Self::Low,
         }
     }
 }
@@ -130,8 +146,9 @@ pub trait Sink {
 
 /// Datagrams one priority may hold before its producers wait.
 ///
-/// A second of a 1080p60 edge lane in fragments is a few hundred.
-pub const QUEUE_DEPTH: usize = 512;
+/// Enough to keep the carrier busy between two turns of a producer, and no more:
+/// what waits here goes out before a lower quality that is meant to help.
+pub const QUEUE_DEPTH: usize = 128;
 
 /// Datagram buffers kept for reuse. The sender frees each one back after the
 /// carrier has copied it.
@@ -181,6 +198,49 @@ impl MediaStats {
 
     fn note_failed(&self) {
         self.failed.set(self.failed.get().saturating_add(1));
+    }
+}
+
+/// What the sender task measured of its carrier.
+#[derive(Default)]
+struct Meter {
+    /// Bytes the carrier took, and the time the queues were not empty, since
+    /// [`Self::take`].
+    bytes: Cell<u64>,
+    busy: Cell<Duration>,
+    busy_since: Cell<Option<Instant>>,
+}
+
+/// The least time the queues must have been filled for the bytes to say how
+/// fast the carrier is.
+const BUSY_ENOUGH: Duration = Duration::from_millis(500);
+
+impl Meter {
+    fn begin(&self) {
+        self.busy_since.set(Some(Instant::now()));
+    }
+
+    fn end(&self) {
+        if let Some(since) = self.busy_since.take() {
+            self.busy.set(self.busy.get() + since.elapsed());
+        }
+    }
+
+    fn count(&self, bytes: usize) {
+        self.bytes
+            .set(self.bytes.get().saturating_add(bytes as u64));
+    }
+
+    /// Bits per second since the last call, if the carrier was the limit.
+    fn take(&self) -> Option<u64> {
+        let running = self.busy_since.get().is_some();
+        self.end();
+        if running {
+            self.begin();
+        }
+        let (bytes, busy) = (self.bytes.take(), self.busy.take());
+        let millis = u64::try_from(busy.as_millis()).unwrap_or(u64::MAX);
+        (busy >= BUSY_ENOUGH).then(|| bytes.saturating_mul(8_000) / millis)
     }
 }
 
@@ -294,8 +354,58 @@ pub struct MediaSender {
     pool: DatagramPool,
     carrier: Carrier,
     stats: Rc<MediaStats>,
+    meter: Rc<Meter>,
+    /// The probe that was started last.
+    probe: Rc<RefCell<Rc<Cell<Probe>>>>,
     /// Dropped after both queues, so the task it wakes sees them closed.
     _last: Rc<LastSender>,
+}
+
+/// How much of a probe may wait in the connection's own buffer.
+const PROBE_QUEUE: usize = 16 * 1024;
+
+/// Whether a probe is too much for the connection: its packets pile up before
+/// the slow part of the way, or go missing there.
+struct Crowding {
+    rtt: Duration,
+    lost: u64,
+    /// Since when the round trip has been longer than it was.
+    slow_since: Option<Instant>,
+}
+
+impl Crowding {
+    /// This much longer a round trip is a queue and not chance.
+    const DELAY: Duration = Duration::from_millis(80);
+    const LOSSES: u64 = 10;
+    /// A burst of media makes a queue too, but a short one.
+    const PATIENCE: Duration = Duration::from_millis(200);
+
+    fn new(datagrams: &Datagrams) -> Self {
+        let (rtt, lost) = datagrams.path();
+        Self {
+            rtt,
+            lost,
+            slow_since: None,
+        }
+    }
+
+    fn seen(&mut self, datagrams: &Datagrams) -> bool {
+        let (rtt, lost) = datagrams.path();
+        self.judge(Instant::now(), rtt, lost)
+    }
+
+    fn judge(&mut self, now: Instant, rtt: Duration, lost: u64) -> bool {
+        self.rtt = self.rtt.min(rtt);
+        if rtt <= self.rtt + Self::DELAY {
+            self.slow_since = None;
+        } else if self.slow_since.is_none() {
+            self.slow_since = Some(now);
+        }
+        let slow = self
+            .slow_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= Self::PATIENCE);
+        slow || lost.saturating_sub(self.lost) > Self::LOSSES
+    }
 }
 
 /// Wakes the sender task when the last [`MediaSender`] is gone.
@@ -346,6 +456,7 @@ impl MediaSender {
         let wake = SendWake::default();
         let pool = DatagramPool::default();
         let stats = Rc::new(MediaStats::default());
+        let meter = Rc::new(Meter::default());
         compio::runtime::spawn(run(
             high_rx,
             low_rx,
@@ -353,6 +464,7 @@ impl MediaSender {
             carrier.clone(),
             pool.clone(),
             Rc::clone(&stats),
+            Rc::clone(&meter),
         ))
         .detach();
         Self {
@@ -363,7 +475,95 @@ impl MediaSender {
             pool,
             carrier,
             stats,
+            meter,
+            probe: Rc::default(),
         }
+    }
+
+    /// What the connection has shown of its speed since the last call. `None`
+    /// for the pipe, which is as fast as this machine.
+    #[must_use]
+    pub fn link(&self) -> Option<Link> {
+        if self.carrier.is_pipe() {
+            return None;
+        }
+        Some(Link {
+            rate: self.meter.take(),
+            probe: self.probe.borrow().get(),
+        })
+    }
+
+    /// Sends `bytes` of filler, spread over [`PROBE_TIME`] and behind all media,
+    /// to see whether they fit beside it. [`Self::link`] says how it went: one
+    /// that starts to crowd the connection stops by itself and is
+    /// [`Probe::Idle`] again, before it costs the media much.
+    pub fn probe(&self, bytes: usize) {
+        self.stop_probe();
+        let Carrier::Datagrams(datagrams) = &self.carrier else {
+            return;
+        };
+        let (sender, datagrams) = (self.clone(), datagrams.clone());
+        let state = Rc::new(Cell::new(Probe::Running));
+        *self.probe.borrow_mut() = Rc::clone(&state);
+        compio::runtime::spawn(async move {
+            let started = Instant::now();
+            let filler = vec![0; sender.budget() - DATAGRAM_HEADER];
+            let mut datagram = vec![0; sender.budget()];
+            let object = Object {
+                class: Class::Probe,
+                lane: 0,
+                flags: Flags::NONE,
+                obj_id: 0,
+                total_len: u32::try_from(filler.len()).unwrap_or(u32::MAX),
+                frag_offset: 0,
+                payload: &filler,
+            };
+            let Ok(written) = object.encode_datagram(&mut datagram) else {
+                return;
+            };
+            let count = u32::try_from(bytes / written).unwrap_or(u32::MAX).max(1);
+            let mut crowding = Crowding::new(&datagrams);
+            for index in 0..count {
+                let due = started + PROBE_TIME * index / count;
+                let early = due.saturating_duration_since(Instant::now());
+                // A timer for each would not keep up with a fast probe.
+                if early > Duration::from_millis(5) {
+                    compio::time::sleep(early).await;
+                }
+                // Filler that is queued can neither be overtaken nor called
+                // off, so little of it ever is.
+                while datagrams.waiting() > PROBE_QUEUE && state.get() == Probe::Running {
+                    compio::time::sleep(Duration::from_millis(5)).await;
+                    if sender.low.is_disconnected() {
+                        return;
+                    }
+                    if crowding.seen(&datagrams) {
+                        state.set(Probe::Idle);
+                    }
+                }
+                if state.get() == Probe::Running && crowding.seen(&datagrams) {
+                    state.set(Probe::Idle);
+                }
+                if state.get() != Probe::Running {
+                    return;
+                }
+                sender.offer(Priority::Low, &datagram[..written]).await;
+            }
+            // Queued is not sent.
+            while !sender.low.is_empty() || datagrams.waiting() > written {
+                compio::time::sleep(Duration::from_millis(10)).await;
+                if state.get() != Probe::Running || sender.low.is_disconnected() {
+                    return;
+                }
+            }
+            state.set(Probe::Done(started.elapsed()));
+        })
+        .detach();
+    }
+
+    /// Stops a probe that is still running.
+    pub fn stop_probe(&self) {
+        self.probe.borrow().set(Probe::Idle);
     }
 
     #[must_use]
@@ -455,6 +655,7 @@ async fn send_queued(
     carrier: &Carrier,
     pool: &DatagramPool,
     stats: &MediaStats,
+    meter: &Meter,
     space: &WakeList,
     high: &mut Outgoing,
     low: &mut Outgoing,
@@ -469,7 +670,7 @@ async fn send_queued(
             return sent;
         };
         match carrier.send(&buffer).await {
-            Carried::Queued => {}
+            Carried::Queued => meter.count(buffer.len()),
             Carried::Full => {
                 from.held = Some(buffer);
                 return sent;
@@ -488,13 +689,26 @@ async fn run(
     carrier: Carrier,
     pool: DatagramPool,
     stats: Rc<MediaStats>,
+    meter: Rc<Meter>,
 ) {
     let mut high = Outgoing::new(high);
     let mut low = Outgoing::new(low);
     // Every sender is gone, and the connection with them: there is nobody left
     // to send to, or to drain the pipe's out buffer.
     while !high.queue.is_disconnected() {
-        if send_queued(&carrier, &pool, &stats, &wake.space, &mut high, &mut low).await {
+        meter.begin();
+        let sent = send_queued(
+            &carrier,
+            &pool,
+            &stats,
+            &meter,
+            &wake.space,
+            &mut high,
+            &mut low,
+        )
+        .await;
+        meter.end();
+        if sent {
             wake.space.wake_all();
             carrier.notify();
         }
@@ -587,6 +801,8 @@ struct SegmentStream {
     /// scheduler drop us and what wakes a parked `recv`.
     tx: kanal::Sender<SegmentMessage>,
     messages: kanal::AsyncReceiver<SegmentMessage>,
+    /// Messages taken off the channel before their turn: see [`Self::pull`].
+    held: VecDeque<SegmentMessage>,
 }
 
 impl SegmentStream {
@@ -616,6 +832,7 @@ impl SegmentStream {
             reader_wake: Rc::clone(reader_wake),
             tx,
             messages: rx.to_async(),
+            held: VecDeque::new(),
         })
     }
 
@@ -652,14 +869,41 @@ impl SegmentStream {
     }
 
     /// The next message, or `None` once the lane has been closed under us.
-    async fn next(&self) -> Option<SegmentMessage> {
-        self.messages.recv().await.ok()
+    async fn next(&mut self) -> Option<SegmentMessage> {
+        match self.held.pop_front() {
+            Some(message) => Some(message),
+            None => self.messages.recv().await.ok(),
+        }
+    }
+
+    /// Takes what has arrived off the channel, to be looked at.
+    fn pull(&mut self) {
+        while let Ok(Some(message)) = self.messages.try_recv() {
+            self.held.push_back(message);
+        }
+    }
+
+    /// Whether what was pulled goes up to `sequence`, or right before it.
+    fn reaches(&self, sequence: u64) -> bool {
+        self.held
+            .iter()
+            .filter_map(sequence_of)
+            .any(|held| held + 1 >= sequence)
+    }
+
+    /// Drops the pulled segments before `sequence`.
+    fn skip_to(&mut self, sequence: u64) {
+        self.held
+            .retain(|message| sequence_of(message).is_none_or(|held| held >= sequence));
     }
 
     /// One queued message without waiting, or `None` when the queue is
     /// empty or closed (the pause drain cannot tell the two apart and
     /// does not need to: a closed lane ends the producer on resume).
-    fn try_next(&self) -> Option<SegmentMessage> {
+    fn try_next(&mut self) -> Option<SegmentMessage> {
+        if let Some(held) = self.held.pop_front() {
+            return Some(held);
+        }
         match self.messages.try_recv() {
             Ok(Some(message)) => Some(message),
             _ => None,
@@ -676,6 +920,80 @@ impl SegmentStream {
     }
 }
 
+/// The sequence number of a message that carries a segment.
+const fn sequence_of(message: &SegmentMessage) -> Option<u64> {
+    match message {
+        SegmentMessage::Segment(segment) | SegmentMessage::Prefetch(segment) => {
+            Some(segment.meta.sequence)
+        }
+        _ => None,
+    }
+}
+
+/// Moves a running lane to another quality of the same broadcast.
+pub struct SwitchOrder {
+    /// The pipeline of the new quality.
+    pub consumer: LaneConsumer,
+    /// The number the new quality's objects carry, and their ids.
+    pub lane: u64,
+    pub ids: Rc<Cell<u64>>,
+    pub config: ConfigSink,
+    /// Do not wait for the end of the current segment.
+    pub urgent: bool,
+}
+
+/// How far a [`SwitchOrder`] is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwitchState {
+    /// There is none.
+    #[default]
+    Idle,
+    /// The lane still plays the old quality.
+    Waiting,
+    /// The lane plays the new quality and has let go of the old pipeline.
+    Done,
+}
+
+/// What a lane's owner and its producer share about a switch.
+#[derive(Default)]
+struct Switching {
+    order: RefCell<Option<SwitchOrder>>,
+    state: Cell<SwitchState>,
+}
+
+/// The new quality's side of a switch that is waiting for its moment.
+struct Incoming {
+    stream: SegmentStream,
+    wake: Rc<ConsumerWake>,
+    vod: Option<Vod>,
+    lane: u64,
+    ids: Rc<Cell<u64>>,
+    config: ConfigSink,
+    urgent: bool,
+}
+
+/// Where the old quality of a lane ended, until the first segment of the new
+/// one is sent.
+#[derive(Clone, Copy)]
+struct Rejoin {
+    /// Per track, the last position sent.
+    sent_ms: [Option<u64>; 2],
+    /// The video units of the segment being fed that are not needed: the ones
+    /// before the last keyframe that precedes `sent_ms`.
+    video_from: u64,
+}
+
+impl Rejoin {
+    /// The video is decoded again from a keyframe, and audio units each stand
+    /// on their own.
+    fn skips(&self, track: Track, index: u64, media_ms: u64) -> bool {
+        match track {
+            Track::Video => index < self.video_from,
+            Track::Audio => self.sent_ms[slot(track)].is_some_and(|sent| media_ms <= sent),
+        }
+    }
+}
+
 /// Stops one lane's producer.
 ///
 /// Dropping the stop sender ends whatever the producer waits for. Closing the
@@ -685,9 +1003,28 @@ impl SegmentStream {
 pub struct ProducerHandle {
     tx: kanal::Sender<SegmentMessage>,
     stop: Option<kanal::Sender<()>>,
+    switching: Rc<Switching>,
 }
 
 impl ProducerHandle {
+    /// Asks for another quality. An order the producer has not carried out yet
+    /// is replaced.
+    pub fn switch(&self, order: SwitchOrder) {
+        self.switching.order.replace(Some(order));
+        self.switching.state.set(SwitchState::Waiting);
+    }
+
+    #[must_use]
+    pub fn switch_state(&self) -> SwitchState {
+        self.switching.state.get()
+    }
+
+    /// Forgets the last order, whether it was carried out or not.
+    pub fn clear_switch(&self) {
+        self.switching.order.take();
+        self.switching.state.set(SwitchState::Idle);
+    }
+
     /// Ends the producer now. Idempotent.
     pub fn stop(&mut self) {
         let _ = self.tx.close();
@@ -717,6 +1054,8 @@ pub struct ConfigSink {
     wake: Rc<PipeSignal>,
     key: StreamKey,
     lane: u16,
+    /// The next configuration continues the timeline of another lane's.
+    seamless: Cell<bool>,
 }
 
 impl ConfigSink {
@@ -728,7 +1067,22 @@ impl ConfigSink {
             wake,
             key,
             lane: u16::try_from(lane).unwrap_or(u16::MAX),
+            seamless: Cell::new(false),
         }
+    }
+
+    /// The first configuration sent here takes over from the lane's last one,
+    /// in another quality.
+    #[must_use]
+    pub fn seamless(self) -> Self {
+        self.seamless.set(true);
+        self
+    }
+
+    /// The timeline breaks before the new quality begins, so the client has to
+    /// start over after all.
+    fn interrupt(&self) {
+        self.seamless.set(false);
     }
 
     /// Queues one configuration for the client and wakes the loop to write
@@ -739,6 +1093,7 @@ impl ConfigSink {
             key: self.key.clone(),
             lane: self.lane,
             config: config.clone(),
+            seamless: self.seamless.take(),
         });
         if codec::encode(&message, &mut self.out.borrow_mut()).is_ok() {
             self.wake.wake();
@@ -770,6 +1125,8 @@ enum Outcome {
     Done,
     /// The client's buffer is full: stop reading until the playhead moves.
     Paused,
+    /// The rest is better sent in the new quality, which is ready.
+    Switch,
     /// The lane was closed.
     Closed,
 }
@@ -792,6 +1149,9 @@ struct Demux {
     /// seconds of audio/video desync on live TS streams).
     anchor: [Option<i64>; 2],
     shared_anchor: Option<i64>,
+    /// The clock of the quality the lane came from, until the first segment of
+    /// the new one shows that it has the same container.
+    carried: Option<(Container, [Option<i64>; 2], Option<i64>)>,
 }
 
 impl Demux {
@@ -802,6 +1162,19 @@ impl Demux {
         self.shared_anchor = None;
     }
 
+    /// The next segment is of another quality, whose clocks are the same.
+    fn change_quality(&mut self) {
+        let container = self.source.as_ref().map(SegmentSource::container);
+        self.carried = container.map(|container| (container, self.anchor, self.shared_anchor));
+        self.source = None;
+        self.init = None;
+        // MPEG-TS needs nothing first, and a segment that is still downloading
+        // can only be fed to a source that exists.
+        if container == Some(Container::Ts) {
+            self.source = SegmentSource::new(Container::Ts, None).ok();
+        }
+    }
+
     /// A new init segment: the container's framing changed, so everything
     /// derived from it is stale.
     fn set_init(&mut self, init: Vec<u8>) {
@@ -810,10 +1183,20 @@ impl Demux {
     }
 
     /// A source for a different container: its clock has nothing to do with
-    /// the previous one's.
-    fn set_source(&mut self, source: SegmentSource) {
+    /// the previous one's, unless only the quality changed. `false` when the
+    /// clock starts over.
+    fn set_source(&mut self, source: SegmentSource) -> bool {
+        let carried = self
+            .carried
+            .take()
+            .filter(|(container, ..)| *container == source.container());
         self.reset();
         self.source = Some(source);
+        if let Some((_, anchor, shared)) = carried {
+            self.anchor = anchor;
+            self.shared_anchor = shared;
+        }
+        carried.is_some()
     }
 
     /// The offset of `track`'s clock from the broadcast's, taken now if this is
@@ -850,9 +1233,16 @@ pub struct LaneProducer<S: Sink> {
 
     demux: Demux,
     config: ConfigSink,
+    /// The orders to change the quality, and the new one's side of it.
+    switching: Rc<Switching>,
+    incoming: Option<Incoming>,
+    rejoin: Option<Rejoin>,
+    /// The tracks the old quality had, until the new one's configuration is
+    /// sent: it is sent once, whole.
+    expected: Option<(bool, bool)>,
     /// The last configuration sent and the origin stamped into it, so a segment
     /// that changes neither sends nothing. The configuration here keeps origin 0.
-    sent_config: Option<(StreamConfig, i64)>,
+    sent_config: Option<(StreamConfig, Option<i64>)>,
     /// Whether the playhead estimate has been anchored to the broadcast
     /// timeline. A seek-at-open anchors it in `app` (the GOP keyframe);
     /// a live open anchors it at the first access unit (see `feed_units`).
@@ -929,6 +1319,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // The header's lane field is 16 bits; ids stay disjoint on the full
         // `u64`, so a lane past 65535 would share a tag but never an id.
         let lane_id = u16::try_from(lane).unwrap_or(u16::MAX);
+        let switching = Rc::new(Switching::default());
         let producer = Self {
             key,
             handle,
@@ -937,6 +1328,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
             stop: stop_rx.to_async(),
             demux: Demux::default(),
             config,
+            switching: Rc::clone(&switching),
+            incoming: None,
+            rejoin: None,
+            expected: None,
             sent_config: None,
             live_anchored: false,
             start,
@@ -959,6 +1354,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         Some(ProducerHandle {
             tx: control,
             stop: Some(stop_tx),
+            switching,
         })
     }
 
@@ -972,6 +1368,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 break;
             }
             self.feed_ahead().await;
+            if self.start.is_none() && self.can_switch(self.next_sequence()) {
+                self.switch();
+                continue;
+            }
             let Some(Some(message)) = or_stop(&self.stop, self.stream.next()).await else {
                 break;
             };
@@ -1041,6 +1441,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                             self.wait_for_room().await;
                             self.reregister();
                         }
+                        Outcome::Switch => self.switch(),
                     }
                 }
                 SegmentMessage::Discontinuity => self.reset_timeline(),
@@ -1064,8 +1465,114 @@ impl<S: Sink + 'static> LaneProducer<S> {
     /// pause resets its clock again, and its first units must not go twice.
     fn reset_timeline(&mut self) {
         self.demux.reset();
+        self.config.interrupt();
         self.sent_through = [None, None];
         self.forget_order();
+    }
+
+    /// Takes a new order, or drops one that was called off, and looks at what
+    /// has arrived of the new quality. `false` when there is none.
+    fn follow_orders(&mut self) -> bool {
+        if self.switching.state.get() != SwitchState::Waiting {
+            if let Some(incoming) = self.incoming.take() {
+                incoming.stream.close_registration();
+            }
+            return false;
+        }
+        if let Some(order) = self.switching.order.take() {
+            let consumer = order.consumer;
+            let stream = SegmentStream::register(consumer.slot, true, &consumer.reader_wake);
+            // Without a stream the pipeline is gone, and the owner gives up on
+            // it after a while.
+            self.incoming = stream.map(|stream| Incoming {
+                stream,
+                wake: consumer.wake,
+                vod: consumer.vod,
+                lane: order.lane,
+                ids: order.ids,
+                config: order.config,
+                urgent: order.urgent,
+            });
+        }
+        if let Some(incoming) = &mut self.incoming {
+            incoming.stream.pull();
+        }
+        self.incoming.is_some()
+    }
+
+    /// Whether the new quality can go on at `sequence`.
+    fn can_switch(&mut self, sequence: Option<u64>) -> bool {
+        self.follow_orders()
+            && self.incoming.as_ref().is_some_and(|incoming| {
+                sequence.map_or(!incoming.stream.held.is_empty(), |sequence| {
+                    incoming.stream.reaches(sequence)
+                })
+            })
+    }
+
+    /// Whether the new quality's archive can go on at `cursor`.
+    fn can_switch_replay(&mut self, cursor: u64) -> bool {
+        if !self.follow_orders() {
+            return false;
+        }
+        let Some(incoming) = &self.incoming else {
+            return false;
+        };
+        incoming.vod.as_ref().is_some_and(|vod| {
+            vod.live_start_ms()
+                .is_some_and(|start| cursor >= start || vod.dvr.chunk_at(cursor).is_some())
+        })
+    }
+
+    /// The segment the lane goes on with: the one after the last, or the one it
+    /// has sent a part of.
+    fn next_sequence(&self) -> Option<u64> {
+        let sent = self.sent_through.iter().flatten().map(|(seq, _)| *seq);
+        match (sent.max(), self.fed_through) {
+            (None, fed) => fed.map(|fed| fed + 1),
+            (Some(sent), Some(fed)) if fed >= sent => Some(fed + 1),
+            (Some(sent), _) => Some(sent),
+        }
+    }
+
+    /// Goes on with the new quality.
+    fn switch(&mut self) {
+        let next = self.next_sequence();
+        let Some(incoming) = self.incoming.take() else {
+            return;
+        };
+        std::mem::replace(&mut self.stream, incoming.stream).close_registration();
+        if self.replaying {
+            // The replay ends with a new registration, which starts over.
+            self.stream.held.clear();
+        } else if let Some(next) = next {
+            self.stream.skip_to(next);
+            self.fed_through = next.checked_sub(1);
+        }
+        self.ahead.clear();
+        self.prefetched_through = None;
+        self.sent_through = [None, None];
+        self.video_gap = false;
+        self.rejoin = Some(Rejoin {
+            sent_ms: self.handle.sent_by_track(),
+            video_from: 0,
+        });
+        self.demux.change_quality();
+        self.expected = self
+            .sent_config
+            .take()
+            .map(|(config, _)| (config.video.is_some(), config.audio.is_some()));
+        self.vod = incoming.vod;
+        self.wake = incoming.wake;
+        self.config = incoming.config;
+        let lane = u16::try_from(incoming.lane).unwrap_or(u16::MAX);
+        self.packer = Packer::for_lane(lane, incoming.ids.get(), self.sink.budget());
+        self.ids = incoming.ids;
+        self.switching.state.set(SwitchState::Done);
+        debug!(
+            channel = self.key.channel,
+            lane, "media: the lane goes on in another quality"
+        );
     }
 
     /// Drops the prefetch bookkeeping when the sequence stops being one run.
@@ -1109,6 +1616,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     self.prefetched_through = Some(next);
                 }
                 Outcome::Closed => return,
+                Outcome::Switch => {
+                    self.switch();
+                    return;
+                }
                 // The window replay covers it once the playlist lists it.
                 Outcome::Paused => {
                     self.ahead.clear();
@@ -1146,7 +1657,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             let units = source.access_units_from(taken);
             if units.len() > 0 {
                 taken += units.len();
-                self.announce(&source, Container::Ts);
+                self.announce(&source, Container::Ts, view.is_none());
                 let outcome = self
                     .feed_units(
                         units,
@@ -1162,6 +1673,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
             }
             if view.is_none() {
+                self.rejoin = None;
                 break Outcome::Done;
             }
         };
@@ -1197,7 +1709,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
     /// then registers again so the window replays. `false` when the VOD had
     /// nothing to add, which leaves the lane as it was.
     async fn replay_vod(&mut self, from_ms: u64, mut align: Option<u64>) -> bool {
-        let Some(vod) = self.vod.take() else {
+        let Some(mut vod) = self.vod.take() else {
             return false;
         };
         let mut cursor = from_ms;
@@ -1249,6 +1761,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             }
             // `reader` never advances: a paused chunk is fed again from a
             // fresh copy, and the dedup skips what already went.
+            let mut switch = false;
             loop {
                 self.drain_live().await;
                 let segment = LiveSegment {
@@ -1259,6 +1772,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 match self.feed(segment, align).await {
                     Outcome::Paused => self.wait_for_room().await,
                     Outcome::Done | Outcome::Closed => break,
+                    Outcome::Switch => {
+                        switch = true;
+                        break;
+                    }
                 }
                 if self.stopped() {
                     break;
@@ -1271,6 +1788,21 @@ impl<S: Sink + 'static> LaneProducer<S> {
             align = None;
             if self.stopped() {
                 break;
+            }
+            if switch {
+                // Back to the chunk that was cut short.
+                let sent = self.handle.sent_by_track();
+                cursor = sent.into_iter().flatten().min().unwrap_or(cursor);
+            } else {
+                switch = self.can_switch_replay(cursor);
+            }
+            if switch {
+                self.switch();
+                map = None;
+                match self.vod.take() {
+                    Some(next) => vod = next,
+                    None => break,
+                }
             }
         }
         self.vod = Some(vod);
@@ -1335,6 +1867,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         } = segment;
         if discontinuity {
             self.demux.reset();
+            self.config.interrupt();
         }
         if !self.read_segment(&mut reader).await {
             return Outcome::Closed;
@@ -1350,7 +1883,11 @@ impl<S: Sink + 'static> LaneProducer<S> {
         if previous != Some(container) {
             let init = self.demux.init.as_deref();
             match SegmentSource::new(container, init) {
-                Ok(source) => self.demux.set_source(source),
+                Ok(source) => {
+                    if !self.demux.set_source(source) {
+                        self.config.interrupt();
+                    }
+                }
                 Err(error) => {
                     warn!(%error, "media: cannot demux this segment");
                     return Outcome::Done;
@@ -1372,7 +1909,19 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 self.demux.offset(container, unit, meta.start_ms.get());
             }
         }
-        self.announce(&source, container);
+        if let Some(mut rejoin) = self.rejoin
+            && let Some(sent) = rejoin.sent_ms[slot(Track::Video)]
+        {
+            let video = |unit: &AccessUnit<'_>| unit.track == Track::Video;
+            rejoin.video_from = 0;
+            for (index, unit) in (0..).zip(source.access_units().filter(video)) {
+                if unit.keyframe && self.media_ms(unit, meta.start_ms.get(), container) <= sent {
+                    rejoin.video_from = index;
+                }
+            }
+            self.rejoin = Some(rejoin);
+        }
+        self.announce(&source, container, true);
         // The iterator borrows the source, which is out of `self` for exactly
         // this reason: packing needs `self` mutably.
         let outcome = self
@@ -1386,12 +1935,17 @@ impl<S: Sink + 'static> LaneProducer<S> {
             )
             .await;
         self.demux.source = Some(source);
+        if matches!(outcome, Outcome::Done) {
+            self.rejoin = None;
+        }
         outcome
     }
 
     /// Sends the configuration ahead of the access units that need it, and
     /// sizes the packer to the carrier.
-    fn announce(&mut self, source: &SegmentSource, container: Container) {
+    ///
+    /// `whole` says that the segment has nothing more to tell.
+    fn announce(&mut self, source: &SegmentSource, container: Container, whole: bool) {
         // The configuration this segment proved, sent before its access
         // units are offered. A source that knows neither track yet (the
         // first TS segment before its parameter sets) sends nothing, and
@@ -1405,12 +1959,16 @@ impl<S: Sink + 'static> LaneProducer<S> {
         let origin_ms = self
             .demux
             .video_offset(container)
-            .or_else(|| self.sent_config.as_ref().map(|(_, origin)| *origin))
-            .unwrap_or(0);
+            .or_else(|| self.sent_config.as_ref().and_then(|(_, origin)| *origin));
         let unchanged = self.sent_config.as_ref().is_some_and(|(sent, origin)| {
             sent.video.as_ref() == video && sent.audio.as_ref() == audio && *origin == origin_ms
         });
-        if (video.is_some() || audio.is_some()) && !unchanged {
+        let waits = !whole
+            && self.expected.is_some_and(|(had_video, had_audio)| {
+                (had_video && video.is_none()) || (had_audio && audio.is_none())
+            });
+        if (video.is_some() || audio.is_some()) && !unchanged && !waits {
+            self.expected = None;
             let mut config = StreamConfig {
                 video: video.cloned(),
                 audio: audio.cloned(),
@@ -1448,6 +2006,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
             seen[slot] += 1;
             if self.stopped() {
                 return Outcome::Closed;
+            }
+            if self.must_switch(sequence) {
+                return Outcome::Switch;
             }
             // The anchor is taken before the seek filter: it is the mapping for
             // the whole track, and the units before the keyframe are still part
@@ -1490,6 +2051,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
             {
                 continue;
             }
+            if self
+                .rejoin
+                .is_some_and(|rejoin| rejoin.skips(unit.track, idx, media_ms))
+            {
+                continue;
+            }
             let now = Instant::now();
 
             // The push rule first: a paused lane does not read at all, so
@@ -1507,7 +2074,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             // the first segment it serves.
             let already = match self.sent_through[slot] {
                 Some((seq, through)) => sequence < seq || (sequence == seq && idx <= through),
-                None => self.handle.already_sent(unit.track, media_ms),
+                None => self.rejoin.is_none() && self.handle.already_sent(unit.track, media_ms),
             };
             if already {
                 continue;
@@ -1560,18 +2127,39 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 // sees one object twice and one that loses either is whole.
                 let copies = if unit.track == Track::Audio { 2 } else { 1 };
                 for _ in 0..copies {
+                    self.handle.wait_begins(Instant::now());
                     let offer = self.sink.offer(priority, &self.datagram[..written]);
                     // A seek may have placed the lane anew while this waited, and
                     // the counters below are the next producer's by then.
                     if or_stop(&self.stop, offer).await.is_none() {
                         return Outcome::Closed;
                     }
+                    self.handle.wait_ends(Instant::now());
                 }
             }
             self.handle.note_sent(unit.track, media_ms);
             self.sent_through[slot] = Some((sequence, idx));
         }
         Outcome::Done
+    }
+
+    /// Whether the rest of the segment being fed should come from the new
+    /// quality already.
+    fn must_switch(&mut self, sequence: u64) -> bool {
+        if self.switching.state.get() == SwitchState::Idle && self.incoming.is_none() {
+            return false;
+        }
+        let ready = if self.replaying {
+            let sent = self.handle.sent_by_track().into_iter().flatten().min();
+            sent.is_some_and(|sent| self.can_switch_replay(sent))
+        } else {
+            self.start.is_none() && self.can_switch(Some(sequence))
+        };
+        ready
+            && self
+                .incoming
+                .as_ref()
+                .is_some_and(|incoming| incoming.urgent)
     }
 
     /// Maps one access unit onto the broadcast's millisecond timeline.
@@ -1730,6 +2318,8 @@ mod tests {
         budget: Cell<usize>,
         /// The queue is full: an offer waits.
         full: Cell<bool>,
+        /// The offers taken before the queue is full.
+        room: Cell<Option<usize>>,
         space: WakeList,
     }
 
@@ -1748,6 +2338,19 @@ mod tests {
         fn offered(&self) -> Vec<(Priority, Vec<u8>)> {
             self.offered.borrow().clone()
         }
+
+        /// The milliseconds of what was sent under one lane number.
+        fn sent_ms(&self, lane: u16) -> Vec<i64> {
+            self.offered
+                .borrow()
+                .iter()
+                .filter_map(|(_, datagram)| {
+                    let object = Object::decode_datagram(datagram).expect("an object");
+                    let pts = object.payload[..8].try_into().expect("a timestamp");
+                    (object.lane == lane).then(|| i64::from_be_bytes(pts) / 90)
+                })
+                .collect()
+        }
     }
 
     impl Sink for Collector {
@@ -1758,13 +2361,14 @@ mod tests {
         async fn offer(&self, priority: Priority, datagram: &[u8]) {
             poll_fn(|context| {
                 self.space.park(context);
-                if self.full.get() {
+                if self.full.get() || self.room.get() == Some(0) {
                     Poll::Pending
                 } else {
                     Poll::Ready(())
                 }
             })
             .await;
+            self.room.set(self.room.get().map(|room| room - 1));
             self.offered
                 .borrow_mut()
                 .push((priority, datagram.to_vec()));
@@ -1842,6 +2446,8 @@ mod tests {
                     },
                     rate,
                     buffer_ms,
+                    adaptive: false,
+                    focused: false,
                 },
                 position_ms,
                 None,
@@ -1993,6 +2599,27 @@ mod tests {
     /// forever without it (watch-only pipelines park; recording ones
     /// never do, because the disk consumer never deregisters).
     #[test]
+    fn a_probe_crowds_when_the_delay_stays_or_packets_go_missing() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let calm = || Crowding {
+            rtt: ms(30),
+            lost: 5,
+            slow_since: None,
+        };
+        // A short queue is a burst of media.
+        let mut burst = calm();
+        assert!(!burst.judge(start, ms(200), 5));
+        assert!(!burst.judge(start + ms(150), ms(60), 5));
+        assert!(!burst.judge(start + ms(250), ms(200), 5));
+        assert!(burst.judge(start + ms(450), ms(200), 5));
+
+        let mut lossy = calm();
+        assert!(!lossy.judge(start, ms(30), 15));
+        assert!(lossy.judge(start, ms(30), 16));
+    }
+
+    #[test]
     fn registering_wakes_a_parked_scheduler() {
         let (slot, _registrations) = kanal::unbounded();
         let reader_wake = ConsumerWake::new();
@@ -2085,7 +2712,7 @@ mod tests {
             );
             let view = harness
                 .lanes
-                .view(&StreamKey::new(1, None), Instant::now(), 0)
+                .view(&StreamKey::new(1, None), Instant::now(), None)
                 .expect("lane");
             assert!(view.dropped_video > 0);
             assert!(view.recovering, "a video drop now is a smear now");
@@ -2112,7 +2739,7 @@ mod tests {
             let (lane, config) = &configs[0];
             assert_eq!(*lane, 3, "the number the objects' headers carry");
             let video = config.video.as_ref().expect("the TS fixture has video");
-            assert_ne!(video.origin_ms, 0, "the origin is known from the start");
+            let origin_ms = video.origin_ms.expect("the origin is known from the start");
             assert_eq!(video.codec, VideoCodec::H264);
             assert_eq!(video.timescale, 90_000);
             assert!(video.width > 0 && video.height > 0);
@@ -2133,7 +2760,7 @@ mod tests {
             until(|| harness.sent_configs().len() == 2).await;
             let mut again = harness.sent_configs()[1].1.clone();
             let moved = again.video.as_mut().expect("video config");
-            assert_eq!(moved.origin_ms, video.origin_ms + 4_000);
+            assert_eq!(moved.origin_ms, Some(origin_ms + 4_000));
             moved.origin_ms = video.origin_ms;
             assert_eq!(&again, config);
             harness.stop();
@@ -2205,7 +2832,7 @@ mod tests {
             );
             let view = harness
                 .lanes
-                .view(&StreamKey::new(1, None), now, 0)
+                .view(&StreamKey::new(1, None), now, None)
                 .expect("lane");
             assert_eq!(
                 view.state,
@@ -2246,10 +2873,10 @@ mod tests {
                 })
                 .collect();
             assert!(
-                objects.iter().any(|object| object.class == Class::Video
-                    && object
-                        .flags
-                        .contains(siphon_shared::riffle::Flags::KEYFRAME)),
+                objects
+                    .iter()
+                    .any(|object| object.class == Class::Video
+                        && object.flags.contains(Flags::KEYFRAME)),
                 "the fMP4 segment opens with an IRAP"
             );
             assert!(objects.iter().any(|object| object.class == Class::Audio));
@@ -2482,6 +3109,139 @@ mod tests {
             let _ = feed.try_send(SegmentMessage::Segment(live));
             until(|| handle.sent_ms() == 20_400).await;
             assert!(matches!(fetches.try_recv(), Ok(None)), "not fetched again");
+            harness.stop();
+        });
+    }
+
+    impl Harness {
+        /// Tells the producer to go on as lane 7 with another quality, whose
+        /// pipeline's registrations are returned.
+        fn order(&self, urgent: bool) -> kanal::Receiver<ConsumerRegistration> {
+            let (slot, registrations) = kanal::unbounded();
+            let sink = Rc::clone(&self.config_out);
+            let config = ConfigSink::new(sink, Rc::default(), StreamKey::new(1, None), 7);
+            let producer = self.producer.as_ref().expect("running");
+            producer.switch(SwitchOrder {
+                consumer: LaneConsumer {
+                    slot,
+                    wake: ConsumerWake::new(),
+                    reader_wake: ConsumerWake::new(),
+                    vod: None,
+                },
+                lane: 7,
+                ids: Rc::new(Cell::new(7 * LANE_ID_SPAN)),
+                config: config.seamless(),
+                urgent,
+            });
+            registrations
+        }
+
+        fn half_seconds(&self, feed: &kanal::Sender<SegmentMessage>, sequences: &[u64]) {
+            for &sequence in sequences {
+                let start_ms = sequence * 500;
+                let bytes = ts_segment(i64::try_from(start_ms).expect("small"), 5);
+                let segment = spooled_at(&self.arena, &bytes, sequence, start_ms);
+                let _ = feed.try_send(SegmentMessage::Segment(segment));
+            }
+        }
+
+        fn state(&self) -> SwitchState {
+            self.producer.as_ref().expect("running").switch_state()
+        }
+    }
+
+    async fn registered(
+        registrations: &kanal::Receiver<ConsumerRegistration>,
+    ) -> kanal::Sender<SegmentMessage> {
+        let mut found = None;
+        until(|| {
+            found = registrations.try_recv().ok().flatten();
+            found.is_some()
+        })
+        .await;
+        found.expect("registered").tx
+    }
+
+    /// Nothing is missing and nothing is sent twice, however much of the past
+    /// the new pipeline starts with.
+    #[test]
+    fn a_lane_changes_its_quality_between_two_segments() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 0, 1_182);
+            let handle = harness.handle();
+            harness.half_seconds(&harness.feed, &[1]);
+            until(|| handle.sent_ms() == 900).await;
+
+            let registrations = harness.order(false);
+            harness.half_seconds(&harness.feed, &[2]);
+            let next = registered(&registrations).await;
+            assert_eq!(harness.state(), SwitchState::Waiting);
+            harness.half_seconds(&next, &[1, 2, 3]);
+            harness.half_seconds(&harness.feed, &[3]);
+            until(|| harness.state() == SwitchState::Done).await;
+            assert!(harness.feed.is_closed(), "the old pipeline is let go of");
+
+            harness.half_seconds(&next, &[4]);
+            until(|| handle.sent_ms() == 2_400).await;
+            let before: Vec<i64> = (5..20).map(|tenth| tenth * 100).collect();
+            let after: Vec<i64> = (20..25).map(|tenth| tenth * 100).collect();
+            assert_eq!(harness.collector.sent_ms(0), before);
+            assert_eq!(harness.collector.sent_ms(7), after);
+            let lanes: Vec<u16> = harness
+                .sent_configs()
+                .iter()
+                .map(|(lane, _)| *lane)
+                .collect();
+            assert_eq!(lanes, [3, 7]);
+            harness.stop();
+            until(|| next.is_disconnected()).await;
+        });
+    }
+
+    /// The rest of a segment that the connection cannot carry is not waited
+    /// for. The new quality starts at the keyframe before it.
+    #[test]
+    fn an_urgent_change_cuts_the_segment_short() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 0, 1_182);
+            let handle = harness.handle();
+            harness.half_seconds(&harness.feed, &[1]);
+            until(|| handle.sent_ms() == 900).await;
+
+            harness.collector.room.set(Some(2));
+            let registrations = harness.order(true);
+            harness.half_seconds(&harness.feed, &[2]);
+            let next = registered(&registrations).await;
+            harness.half_seconds(&next, &[1, 2, 3]);
+            compio::time::sleep(Duration::from_millis(30)).await;
+            assert!(handle.debt(Instant::now()) >= Duration::from_millis(20));
+            harness.collector.room.set(None);
+            harness.collector.space.wake_all();
+            until(|| handle.sent_ms() == 1_900).await;
+
+            assert_eq!(harness.collector.sent_ms(0)[5..], [1_000, 1_100, 1_200]);
+            let after: Vec<i64> = (10..20).map(|tenth| tenth * 100).collect();
+            assert_eq!(harness.collector.sent_ms(7), after);
+            assert_eq!(handle.debt(Instant::now()), Duration::ZERO);
+            harness.stop();
+        });
+    }
+
+    #[test]
+    fn a_change_that_is_called_off_leaves_the_lane_alone() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 0, 1_182);
+            let handle = harness.handle();
+            let registrations = harness.order(true);
+            harness.half_seconds(&harness.feed, &[1]);
+            let next = registered(&registrations).await;
+            harness.producer.as_ref().expect("running").clear_switch();
+            harness.half_seconds(&next, &[1, 2, 3]);
+            harness.half_seconds(&harness.feed, &[2, 3]);
+            until(|| handle.sent_ms() == 1_900).await;
+            until(|| next.is_closed()).await;
+            assert_eq!(harness.state(), SwitchState::Idle);
+            assert_eq!(harness.collector.sent_ms(0).len(), 15);
             harness.stop();
         });
     }

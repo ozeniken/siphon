@@ -54,6 +54,8 @@ both are zero when it cannot, and the UI then lets the picture size itself.
 
 - The animated rendition where one exists; `still_url` names each provider's
   first-frame fallback for one over the cap.
+- Every emote somebody could use in a watched room is fetched ahead
+  (`chat/preload.rs`), so the picker and new messages draw from disk.
 - `MAX_EMOTE_IMAGE` is 960 KiB (under `MAX_FRAME`). Across 598 animated 7TV
   emotes from cached channel sets: median 93 KiB, p90 315, p99 765, max 1703.
 

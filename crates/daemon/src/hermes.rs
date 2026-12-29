@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::riffle::Update;
@@ -292,16 +293,28 @@ pub enum Topic {
     CommunityPointsUser(u64),
     /// The signed-in account's streak milestones (`viewer-milestones`).
     ViewerMilestones(u64),
+    /// The signed-in account's Drops (`user-drop-events`).
+    UserDrops(u64),
+    /// The signed-in account's Bits balance (`user-bits-updates-v1`).
+    UserBits(u64),
     /// A channel's pinned-chat updates (`pinned-chat-updates-v1`).
     PinnedChatUpdates(u64),
     /// A channel's prediction events (`predictions-channel-v1`).
     PredictionsChannel(u64),
     /// A channel's poll events (`polls`).
     Polls(u64),
-    /// A channel's reward redemptions (`community-points-channel-v1`).
+    /// A channel's rewards and their redemptions (`community-points-channel-v1`).
     PointsChannel(u64),
     /// The signed-in account's own prediction bets (`predictions-user-v1`).
     PredictionsUser(u64),
+    /// A channel's outgoing raids (`raid`).
+    Raid(u64),
+    /// A channel's hype trains (`hype-train-events-v2`).
+    HypeTrain(u64),
+    /// A channel's shared chat sessions (`shared-chat-channel-v1`).
+    SharedChat(u64),
+    /// Moderation of the signed-in account, in any channel (`chatrooms-user-v1`).
+    ChatUser(u64),
 }
 
 impl Topic {
@@ -317,7 +330,12 @@ impl Topic {
     pub const fn is_oauth(&self) -> bool {
         matches!(
             self,
-            Self::CommunityPointsUser(_) | Self::ViewerMilestones(_) | Self::PredictionsUser(_)
+            Self::CommunityPointsUser(_)
+                | Self::ViewerMilestones(_)
+                | Self::UserDrops(_)
+                | Self::UserBits(_)
+                | Self::PredictionsUser(_)
+                | Self::ChatUser(_)
         )
     }
 }
@@ -329,11 +347,17 @@ impl core::fmt::Display for Topic {
             Self::VideoPlaybackById(id) => write!(f, "video-playback-by-id.{id}"),
             Self::CommunityPointsUser(id) => write!(f, "community-points-user-v1.{id}"),
             Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
+            Self::UserDrops(id) => write!(f, "user-drop-events.{id}"),
+            Self::UserBits(id) => write!(f, "user-bits-updates-v1.{id}"),
             Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
             Self::PredictionsChannel(id) => write!(f, "predictions-channel-v1.{id}"),
             Self::Polls(id) => write!(f, "polls.{id}"),
             Self::PointsChannel(id) => write!(f, "community-points-channel-v1.{id}"),
             Self::PredictionsUser(id) => write!(f, "predictions-user-v1.{id}"),
+            Self::Raid(id) => write!(f, "raid.{id}"),
+            Self::HypeTrain(id) => write!(f, "hype-train-events-v2.{id}"),
+            Self::SharedChat(id) => write!(f, "shared-chat-channel-v1.{id}"),
+            Self::ChatUser(id) => write!(f, "chatrooms-user-v1.{id}"),
         }
     }
 }
@@ -571,7 +595,7 @@ impl App {
             Err(error) => {
                 self.bus.log(
                     LogLevel::Error,
-                    "hermes",
+                    LogSource::Hermes,
                     format!("GQL baseline failed: {error}"),
                 );
                 tracing::error!(target: "hermes", "GQL baseline failed: {error}");
@@ -625,7 +649,7 @@ impl App {
             }
             self.bus.log(
                 LogLevel::Error,
-                "channel",
+                LogSource::Channel,
                 format!("Twitch no longer returns {} ({id})", channel.login),
             );
             self.set_presence(id, Presence::Missing);
@@ -636,12 +660,12 @@ impl App {
     /// Hermes will not replay `stream-up` for a channel that was already live
     /// when the baseline landed, so its recorder starts here. Idempotent.
     pub(crate) fn monitor_live_channels(&self) {
-        if !self.registry.can_record() {
-            return;
-        }
         for channel in &self.config.channels {
             let detail = self.channels_state.by_id.get(&channel.id);
-            if channel.record && detail.is_some_and(|detail| detail.live) {
+            if channel.record
+                && self.registry.can_record(channel.id)
+                && detail.is_some_and(|detail| detail.live)
+            {
                 self.registry.monitor_live(channel.id);
             }
         }
@@ -650,11 +674,14 @@ impl App {
     /// Logs a state Twitch is not supposed to produce and that we cannot
     /// assert on here: we have no access to its backend to verify the premise.
     /// The log is the evidence when the row later looks impossible.
-    fn impossible(&self, what: &str, login: Option<String>, stream_id: Option<NonZeroU64>) {
-        let message = format!("impossible: {what}");
+    fn impossible(&self, what: &str, login: Option<&str>, stream_id: Option<NonZeroU64>) {
+        let message = login.map_or_else(
+            || format!("impossible: {what}"),
+            |login| format!("impossible: {what} ({login})"),
+        );
         tracing::error!(target: "hermes", "{message}");
         self.bus
-            .log_channel(LogLevel::Error, "hermes", message, login, stream_id);
+            .log_channel(LogLevel::Error, LogSource::Hermes, message, None, stream_id);
     }
 
     /// Surfaces GQL parse impossibilities the same way `impossible` surfaces
@@ -664,7 +691,7 @@ impl App {
     pub(crate) fn report_impossibles(&self, notes: Vec<gql::ImpossibleNote>) {
         for note in notes {
             self.bus
-                .log_channel(LogLevel::Error, "gql", note.message, note.login, None);
+                .log_channel(LogLevel::Error, LogSource::Gql, note.0, None, None);
         }
     }
 
@@ -733,13 +760,12 @@ impl App {
             );
             self.bus.log_channel(
                 LogLevel::Info,
-                "hermes",
+                LogSource::Hermes,
                 format!(
-                    "{} stream {} started at {started}",
-                    user.login,
+                    "stream {} started at {started}",
                     stream_id_label(user.stream_id)
                 ),
-                Some(user.login.clone()),
+                Some(user.id),
                 user.stream_id,
             );
         }
@@ -801,7 +827,7 @@ impl App {
         entry.display_name = Some(user.display_name.clone());
         self.bus.log(
             LogLevel::Info,
-            "channel",
+            LogSource::Channel,
             format!("{old} is now {}", user.login),
         );
         self.sync_channels();
@@ -910,7 +936,7 @@ impl App {
         self.schedule_reconnect(up, attempt);
         self.bus.log(
             LogLevel::Error,
-            "hermes",
+            LogSource::Hermes,
             "disconnected from Twitch, reconnecting",
         );
         self.publish_conn_health();
@@ -1082,6 +1108,8 @@ impl App {
         // socket lives.
         self.maybe_baseline_refresh();
         self.watchpoints_tick();
+        self.drops_tick();
+        self.storage_tick();
         let silent = match &self.hermes_state.socket {
             Hermes::Open(open) if Instant::now() > open.dead_at() => Some(open.welcomed),
             _ => None,
@@ -1275,7 +1303,7 @@ impl App {
                     );
                     self.bus.log(
                         LogLevel::Info,
-                        "hermes",
+                        LogSource::Hermes,
                         format!("subscription to {topic} rejected ({detail}), retrying"),
                     );
                 } else if code == Some(SUBSCRIPTION_EXISTS) {
@@ -1666,6 +1694,12 @@ impl App {
             Topic::ViewerMilestones(_) => {
                 self.on_milestones_notification(&pubsub);
             }
+            Topic::UserDrops(_) => {
+                self.on_drop_event(&pubsub);
+            }
+            Topic::UserBits(_) => {
+                self.on_bits_push(&pubsub);
+            }
             Topic::PinnedChatUpdates(id) => {
                 self.on_pinned_chat(id, &pubsub);
             }
@@ -1677,9 +1711,22 @@ impl App {
             }
             Topic::PointsChannel(id) => {
                 self.on_redemption(id, &pubsub);
+                self.on_reward_push(id, &pubsub);
             }
             Topic::PredictionsUser(_) => {
                 self.on_prediction_user(&pubsub);
+            }
+            Topic::Raid(id) => {
+                self.on_raid(id, &pubsub);
+            }
+            Topic::HypeTrain(id) => {
+                self.on_hype_train(id, &pubsub);
+            }
+            Topic::SharedChat(id) => {
+                self.on_shared_chat(id, &pubsub);
+            }
+            Topic::ChatUser(_) => {
+                self.on_own_moderation(&pubsub);
             }
         }
     }
@@ -1704,12 +1751,11 @@ impl App {
         let title_changed = user.stream_title.as_deref() != Some(status.as_str());
         let game_changed = game.as_deref() != user.game.as_ref().map(|game| game.name.as_str());
         let game_id = pubsub["game_id"].as_u64();
-        let login = user.login.clone();
         let stream_id = user.stream_id;
         if game_changed && game_id.is_none() {
             self.impossible(
                 "game changed without a game_id",
-                Some(login.clone()),
+                Some(&user.login),
                 stream_id,
             );
         }
@@ -1743,9 +1789,9 @@ impl App {
         if !changes.is_empty() {
             self.bus.log_channel(
                 LogLevel::Info,
-                "hermes",
+                LogSource::Hermes,
                 changes.join(", "),
-                Some(login),
+                Some(id),
                 stream_id,
             );
         }
@@ -1794,12 +1840,11 @@ impl App {
                     self.impossible("stream-up for an untracked channel", None, None);
                     return;
                 };
-                let login = user.login.clone();
                 let stream_id = user.stream_id;
                 if user.live {
                     self.impossible(
                         "stream-up for a channel already marked live",
-                        Some(login.clone()),
+                        Some(&user.login),
                         stream_id,
                     );
                 }
@@ -1826,8 +1871,13 @@ impl App {
                     self.publish_event(StreamEventKind::Live, None, view);
                 }
                 self.publish_conn_health();
-                self.bus
-                    .log_channel(LogLevel::Info, "hermes", "is live", Some(login), stream_id);
+                self.bus.log_channel(
+                    LogLevel::Info,
+                    LogSource::Hermes,
+                    "is live",
+                    Some(id),
+                    stream_id,
+                );
                 if channel.as_ref().is_some_and(|channel| channel.record) {
                     self.registry.monitor_live(id);
                 }
@@ -1851,7 +1901,7 @@ impl App {
                 if !user.live {
                     self.impossible(
                         "stream-down for a channel already marked offline",
-                        Some(user.login.clone()),
+                        Some(&user.login),
                         user.stream_id,
                     );
                 }
@@ -1868,7 +1918,6 @@ impl App {
         let Some(user) = self.channels_state.by_id.get_mut(&id) else {
             return;
         };
-        let login = user.login.clone();
         let stream_id = user.stream_id;
         user.live = false;
         // The episode is over: the next broadcast must announce
@@ -1899,9 +1948,9 @@ impl App {
         self.publish_event(StreamEventKind::Offline, None, view);
         self.bus.log_channel(
             LogLevel::Info,
-            "hermes",
+            LogSource::Hermes,
             "went offline",
-            Some(login),
+            Some(id),
             stream_id,
         );
         self.hermes_state.retries.remove(&id);

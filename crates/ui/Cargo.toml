@@ -30,6 +30,8 @@ eros = { workspace = true, features = ["alloc", "context"] }
 fontique = "0.11.1"
 kanal = { workspace = true }
 libplacebo-sys = { path = "../libplacebo-sys" }
+# Preset files are reloaded when they are saved: inotify, ReadDirectoryChangesW.
+notify = { version = "9", default-features = false }
 pollster = "0.4"
 raw-window-handle = "0.6"
 realfft = "3.5"
@@ -37,6 +39,7 @@ siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
 zgui = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
+zgui-ui-primitives = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }

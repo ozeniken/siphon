@@ -17,14 +17,15 @@ use zgui_render_wgpu::Gpu;
 use super::Acquired;
 use super::composition::Composition;
 use super::corners::Corners;
+use super::display::Watch;
 use super::wsi;
 use crate::placebo::Placebo;
 
-fn corners(gpu_surface: &Arc<dyn GpuSurface>) -> Option<Corners> {
+fn window(gpu_surface: &Arc<dyn GpuSurface>) -> Option<HWND> {
     let RawWindowHandle::Win32(window) = gpu_surface.window_handle().ok()?.as_raw() else {
         return None;
     };
-    Some(Corners::round(HWND(window.hwnd.get() as *mut c_void)))
+    Some(HWND(window.hwnd.get() as *mut c_void))
 }
 
 enum Backend {
@@ -42,8 +43,9 @@ pub struct Chain {
     gpu_surface: Arc<dyn GpuSurface>,
     display: Rc<crate::settings::Display>,
     size: (u32, u32),
-    /// The window's own, so it outlives a change of backend.
+    /// The window's own, so they outlive a change of backend.
     _corners: Option<Corners>,
+    _watch: Option<Watch>,
 }
 
 impl Chain {
@@ -56,6 +58,7 @@ impl Chain {
         height: u32,
         display: &Rc<crate::settings::Display>,
     ) -> eros::Result<Self> {
+        let window = window(gpu_surface);
         let mut this = Self {
             backend: Backend::None,
             gpu: Arc::clone(gpu),
@@ -64,7 +67,9 @@ impl Chain {
             gpu_surface: Arc::clone(gpu_surface),
             display: Rc::clone(display),
             size: (width, height),
-            _corners: corners(gpu_surface),
+            _corners: window.map(Corners::round),
+            // Before a backend, which picks its format by it.
+            _watch: window.map(|window| Watch::new(window, Arc::clone(surface))),
         };
         // SIPHON_PRESENT=vulkan: the Vulkan chain, to compare the two.
         if std::env::var_os("SIPHON_PRESENT").is_none_or(|value| value != "vulkan") {

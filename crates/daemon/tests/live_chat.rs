@@ -20,9 +20,11 @@ use std::time::Instant;
 use futures_util::FutureExt as _;
 use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::ChatMessageView;
+use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
+use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonContainerTrait as _;
@@ -134,7 +136,7 @@ fn live_yugi2x_chat_flows() {
                 .send(Request::ChatSetRooms(vec![YUGI2X]))
                 .expect("send ChatSetRooms");
 
-            let mut by_id: HashMap<String, ChatMessageView> = HashMap::new();
+            let mut by_id: HashMap<MessageId, ChatMessageView> = HashMap::new();
             let mut updates_seen = 0usize;
             let mut room_states = 0usize;
             let mut printed = 0usize;
@@ -172,7 +174,8 @@ fn live_yugi2x_chat_flows() {
                     }
                 }
                 if let ClientEvent::Update(update) = event
-                    && let Update::ChatMessage(message) = *update
+                    && let Update::ChatRow(row) = *update
+                    && let ChatRow::Message(message) = *row
                     && message.channel == YUGI2X
                 {
                     if printed < 5 {
@@ -189,7 +192,7 @@ fn live_yugi2x_chat_flows() {
                         );
                         printed += 1;
                     }
-                    by_id.insert(message.id.clone(), *message);
+                    by_id.insert(message.id.clone(), message);
                 }
             }
             let daemon_log = std::fs::read_to_string(state_dir.join(APP_ID).join("daemon.log"))

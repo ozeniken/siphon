@@ -30,11 +30,13 @@ mod decode;
 mod emote;
 mod format;
 mod gpu;
+mod highlights;
 #[cfg(windows)]
 mod interop;
 mod media;
 mod notify;
 mod placebo;
+mod presets;
 mod renderer;
 mod riffle;
 mod service;

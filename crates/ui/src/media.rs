@@ -129,8 +129,20 @@ pub enum FeedMsg {
         lane: u16,
         key: StreamKey,
         config: StreamConfig,
+        /// The stream goes on in another quality: nothing is flushed, and the
+        /// packets under this number take over from the old one's.
+        seamless: bool,
     },
     Packet(Packet),
+}
+
+/// One lane's configuration, on its way to the media task.
+pub struct LaneConfig {
+    pub lane: u16,
+    pub key: StreamKey,
+    pub config: StreamConfig,
+    /// See [`FeedMsg::Config`].
+    pub seamless: bool,
 }
 
 /// How many packets may wait for a lane's config, and how many bytes: the
@@ -332,7 +344,13 @@ impl FeedSink {
     /// A lane's configuration arrived: queue it, then everything held
     /// behind it, in order. Called by [`run`] as control updates arrive; a
     /// re-sent config (unchanged) forwards again, which is the flush cue.
-    pub fn set_config(&mut self, lane: u16, key: &StreamKey, config: StreamConfig) {
+    pub fn set_config(&mut self, config: LaneConfig) {
+        let LaneConfig {
+            lane,
+            key,
+            config,
+            seamless,
+        } = config;
         self.queues
             .entry(key.clone())
             .or_default()
@@ -341,6 +359,7 @@ impl FeedSink {
                 lane,
                 key: key.clone(),
                 config,
+                seamless,
             });
         let pending = {
             let feed = self.lanes.entry(lane).or_default();
@@ -351,7 +370,7 @@ impl FeedSink {
         for packet in pending {
             self.forward(packet);
         }
-        self.try_drain_key(key);
+        self.try_drain_key(&key);
     }
 }
 
@@ -502,7 +521,7 @@ struct Partial {
     class: Class,
     keyframe: bool,
     total_len: u32,
-    first_seen: Instant,
+    last_seen: Instant,
     buffer: Buffer,
 }
 
@@ -577,6 +596,10 @@ impl<S: Sink> MediaReceiver<S> {
         let Ok(object) = Object::decode_datagram(datagram) else {
             return;
         };
+        // Filler: that it was sent is all there is to it.
+        if object.class == Class::Probe {
+            return;
+        }
         let Ok(start) = usize::try_from(object.frag_offset) else {
             return;
         };
@@ -607,7 +630,7 @@ impl<S: Sink> MediaReceiver<S> {
                     class: object.class,
                     keyframe: object.flags.contains(Flags::KEYFRAME),
                     total_len: object.total_len,
-                    first_seen: now,
+                    last_seen: now,
                     buffer: pool.take(object.total_len),
                 });
                 pending.len() - 1
@@ -621,6 +644,7 @@ impl<S: Sink> MediaReceiver<S> {
             pool.give(partial.buffer);
             return;
         }
+        partial.last_seen = now;
         partial.buffer.insert(start, object.payload);
         if !partial.is_complete() {
             return;
@@ -673,8 +697,7 @@ impl<S: Sink> MediaReceiver<S> {
             for pending in &mut lane.pending {
                 let mut at = 0;
                 while at < pending.len() {
-                    if now.saturating_duration_since(pending[at].first_seen) >= REASSEMBLY_DEADLINE
-                    {
+                    if now.saturating_duration_since(pending[at].last_seen) >= REASSEMBLY_DEADLINE {
                         let dropped = pending.swap_remove(at);
                         stats.note_drop(dropped.class);
                         pool.give(dropped.buffer);
@@ -741,7 +764,7 @@ pub async fn run(
     source: Source,
     events: kanal::Sender<UiEvent>,
     feed: FeedSinks,
-    configs: kanal::Receiver<(u16, StreamKey, StreamConfig)>,
+    configs: kanal::Receiver<LaneConfig>,
 ) {
     let mut receiver = MediaReceiver::new(FeedSink::new(feed));
     let mut last_report = Instant::now();
@@ -754,8 +777,8 @@ pub async fn run(
         // segment behind its packets is the normal QUIC case, and the tick
         // alone would hold a whole segment for up to 100 ms. Before the
         // object, so a restarted lane's config stays ahead of its packets.
-        while let Ok(Some((lane, key, config))) = configs.try_recv() {
-            receiver.sink_mut().set_config(lane, &key, config);
+        while let Ok(Some(config)) = configs.try_recv() {
+            receiver.sink_mut().set_config(config);
         }
         match arrival {
             Ok(Some(arrival)) => {
@@ -765,8 +788,18 @@ pub async fn run(
                     Arrival::Pipe(PipeMedia::Object(frame)) => {
                         receiver.push(frame.payload(), Instant::now());
                     }
-                    Arrival::Pipe(PipeMedia::Config { lane, key, config }) => {
-                        receiver.sink_mut().set_config(lane, &key, config);
+                    Arrival::Pipe(PipeMedia::Config {
+                        lane,
+                        key,
+                        config,
+                        seamless,
+                    }) => {
+                        receiver.sink_mut().set_config(LaneConfig {
+                            lane,
+                            key,
+                            config,
+                            seamless,
+                        });
                     }
                 }
             }
@@ -1070,6 +1103,15 @@ mod tests {
         assert_eq!(receiver.sink.units.len(), 0, "no partial is delivered");
     }
 
+    fn lane_config(lane: u16, key: StreamKey) -> LaneConfig {
+        LaneConfig {
+            lane,
+            key,
+            config: test_config(),
+            seamless: false,
+        }
+    }
+
     fn test_config() -> StreamConfig {
         use siphon_shared::riffle::VideoCodec;
         use siphon_shared::riffle::VideoConfig;
@@ -1081,7 +1123,7 @@ mod tests {
                 timescale: 90_000,
                 width: 1920,
                 height: 1080,
-                origin_ms: 0,
+                origin_ms: None,
             }),
             audio: None,
         }
@@ -1116,7 +1158,7 @@ mod tests {
 
         receiver
             .sink_mut()
-            .set_config(4, &StreamKey::new(4, None), test_config());
+            .set_config(lane_config(4, StreamKey::new(4, None)));
         match next_feed(&rx) {
             Some(FeedMsg::Config { lane, config, .. }) => {
                 assert_eq!(lane, 4);
@@ -1142,7 +1184,7 @@ mod tests {
         let (mut receiver, rx) = feed_receiver(1, 8);
         receiver
             .sink_mut()
-            .set_config(1, &StreamKey::new(1, None), test_config());
+            .set_config(lane_config(1, StreamKey::new(1, None)));
         for datagram in fragments(2, Class::Video, 1, (5, 5), true, &[0x01; 10], 100) {
             receiver.push(&datagram, now);
         }
@@ -1173,7 +1215,7 @@ mod tests {
         let (mut receiver, rx) = feed_receiver(1, 1);
         receiver
             .sink_mut()
-            .set_config(1, &StreamKey::new(1, None), test_config());
+            .set_config(lane_config(1, StreamKey::new(1, None)));
         for datagram in fragments(1, Class::Video, 1, (7, 7), true, &[0x03; 10], 100) {
             receiver.push(&datagram, now);
         }
@@ -1203,7 +1245,7 @@ mod tests {
         let (mut receiver, rx) = feed_receiver(1, 1);
         let sink = receiver.sink_mut();
         // The config takes the channel's one slot.
-        sink.set_config(1, &StreamKey::new(1, None), test_config());
+        sink.set_config(lane_config(1, StreamKey::new(1, None)));
         for pts in 0..=QUEUED_PACKETS as i64 {
             sink.deliver(unit(Class::Video, pts, false));
         }
@@ -1227,7 +1269,7 @@ mod tests {
         let (mut receiver, rx) = feed_receiver(1, 1);
         let key = StreamKey::new(1, None);
         let sink = receiver.sink_mut();
-        sink.set_config(1, &key, test_config());
+        sink.set_config(lane_config(1, key.clone()));
         sink.deliver(unit(Class::Video, 1, true));
         drop(rx);
         sink.try_drain();

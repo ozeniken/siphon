@@ -16,6 +16,8 @@ pub mod align;
 mod d3d12;
 #[cfg(video_backend)]
 mod ffmpeg;
+#[cfg(video_backend)]
+mod lanes;
 #[cfg(all(video_backend, target_os = "linux"))]
 mod linux;
 #[cfg(video_backend)]
@@ -124,6 +126,12 @@ mod stub {
         #[must_use]
         pub const fn new() -> Self {
             Self
+        }
+
+        #[must_use]
+        #[allow(clippy::unused_self)]
+        pub const fn is_waiting(&self) -> bool {
+            false
         }
     }
 

@@ -20,6 +20,7 @@ use std::time::Instant;
 use siphon_shared::riffle::Account;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::LogLevel;
+use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::Update;
 use sonic_rs::json;
@@ -237,6 +238,7 @@ impl App {
         self.chat_on_logout().await;
         self.drop_oauth_subs();
         self.reset_watchpoints();
+        self.reset_drops();
         if let Err(error) = auth::clear().await {
             self.set_error(format!(
                 "Signed out, but the stored login could not be deleted ({error}). \
@@ -246,7 +248,7 @@ impl App {
         self.publish_auth();
         self.publish_config();
         self.queue_save();
-        self.bus.log(LogLevel::Info, "auth", "signed out");
+        self.bus.log(LogLevel::Info, LogSource::Auth, "signed out");
         self.end_session("logout").await;
     }
 
@@ -419,8 +421,12 @@ impl App {
                 self.publish_config();
                 self.queue_save();
                 self.reset_watchpoints();
-                self.bus
-                    .log(LogLevel::Info, "auth", format!("signed in as {login}"));
+                self.reset_drops();
+                self.bus.log(
+                    LogLevel::Info,
+                    LogSource::Auth,
+                    format!("signed in as {login}"),
+                );
                 self.chat_on_login().await;
                 self.ensure_oauth_subs();
                 self.send_authenticate().await;
@@ -696,10 +702,11 @@ impl App {
         self.chat_on_logout().await;
         self.drop_oauth_subs();
         self.reset_watchpoints();
+        self.reset_drops();
         self.publish_auth();
         let message = format!("TV login no longer works ({reason}); log in again");
         tracing::error!(target: "auth", "{message}");
-        self.bus.log(LogLevel::Error, "auth", message);
+        self.bus.log(LogLevel::Error, LogSource::Auth, message);
         self.end_session("tv-revoked").await;
     }
 
@@ -731,7 +738,8 @@ impl App {
     }
 
     fn fail_login(&mut self, message: String) {
-        self.bus.log(LogLevel::Error, "auth", message.clone());
+        self.bus
+            .log(LogLevel::Error, LogSource::Auth, message.clone());
         self.login_state.flow = LoginFlow::Failed(message);
         self.publish_auth();
     }

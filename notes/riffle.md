@@ -275,8 +275,8 @@ frame on the pipe (`media::Source`) — and demultiplexes by `(lane, class)`,
 reassembling each object by `obj_id` and `frag_offset`, so fragments may arrive
 out of order and two objects or two lanes may interleave. An object is never
 delivered partial:
-if a fragment is missing when a newer `obj_id` on the lane completes, or the
-500 ms deadline passes, the whole object is dropped and counted by class. An
+if a fragment is missing when a newer `obj_id` on the lane completes, or its
+newest fragment is 500 ms old, the whole object is dropped and counted by class. An
 `obj_id` at or below its class's high-water mark is discarded, which is also what
 makes the duplicated audio object arrive once. The mark is per class, not per
 lane: object ids are lane-global but completion order across classes is not
@@ -324,7 +324,7 @@ backlog it would have to play through at 1× afterwards.
 
 The speed controller adapts the MPV prototype (`mpv.ts`): a 1 s moving average
 of remaining time-to-live-edge steered by `exp(0.17 * error)` with 0.9–2.0×
-clamp, 200 ms decision interval, 0.03 s outer / 0.015 s inner hysteresis
+clamp, a decision with every 16 ms tick, 0.03 s outer / 0.015 s inner hysteresis
 deadzones, and 0.01 step deadband. Two adaptations for this daemon: the edge is
 the daemon's reported segment edge with no wall-clock extrapolation between
 updates (extrapolating overstates available media and drains the ring), and the
@@ -351,7 +351,8 @@ soloed. The anchor is only the focused tile (seek, status, chat, catch-up), not
 the audio owner. Each player still owns one cpal output stream; its callback
 reads the strip's atomic routing, gain and pan and applies them with a
 per-buffer ramp so a fader or mute move does not click. Gain is linear (0–4
-internally, 0–1.5 on the strip fader, unity 1.0); pan is stereo balance (−1
+internally, 0–1 on the video's own slider, 0–1.5 in its settings menu, unity
+1.0); pan is stereo balance (−1
 left .. 1 right) that attenuates the opposite channel. Routing is applied in
 the callback, not by stopping the transport: a muted player still pops the
 ring and advances its audio clock and video pacer, with its effective target
@@ -361,31 +362,37 @@ point with no seek/resync. The `Wall` stores mute/solo/gain/pan per channel in
 reads them.
 
 A sync group is a set of wall streams that carry shared audio (co-streams,
-watch-party feeds) and should play that audio together. **Sync** starts one
-listening pass at a time:
+watch-party feeds) and should play that audio together. There are four, each a
+color, and a stream is in one or none (`app/sync.rs`). Picking the color in a
+stream's settings menu is all the user does. The watch tick starts a listening
+pass once two members have a player, every one of those plays at normal speed
+with no seek on its way, and nothing moved for 1.5 s:
 
-1. Each member's output tap asks its audio callback to record a 5 s mono
+1. Each member's output tap asks its audio callback to record an 8.5 s mono
    downmix resampled to 8 kHz. The tap is taken from the samples actually
    handed to the device, before the strip's gain/pan, and reserves its capture
    buffer up front so the real-time callback never allocates. Every capture
    starts with what is heard at one shared instant, because each player has its
    own output stream and callback phase.
-2. After 5.25 s the UI finds each member's lag against the first member
-   (`decode/align.rs`) with GCC-PHAT over ±2 s: one real FFT per capture, the
+2. After 8.75 s the tick finds each member's lag against the first member
+   (`decode/align.rs`) with GCC-PHAT over ±4 s, because two streams opened at
+   different moments are easily a segment or two apart: one real FFT per
+   capture, the
    reference's shared by every member, and the cross-spectrum whitened over
    100–3800 Hz so that each frequency votes equally on the delay. The result
    is accepted only if the whitened peak reaches 0.04 (unrelated audio gives
    about 0.02) and the waveforms correlate by at least 0.15 at that lag;
    anything else is reported as unrelated audio instead of applying a bogus
    offset. An underrun during the pass voids that member's capture, since
-   what follows it plays later than before. Captures shorter than the full 5 s
+   what follows it plays later than before. Captures shorter than the full 8.5 s
    shrink the search range so that more than half of the capture still
    overlaps. A positive lag `d` means `other[n + d] == reference[n]`, so
    `other` is late.
 
    This runs on the window thread, once per pass: 2.6 ms for a pair and 8.4 ms
    for a nine-stream group, against 22 ms per member for the waveform search
-   it replaced. On synthetic speech (200 trials a case) that search was also
+   it replaced. That was measured with 5 s captures and ±2 s; the transforms
+   are twice as long now. On synthetic speech (200 trials a case) that search was also
    off by up to 40 samples in 61 trials with 0.3 s of room reverb, and accepted
    16 of 200 unrelated pairs; PHAT had no wrong lag in either. A plain
    correlation over the full window is not a substitute: with this many lags to
@@ -394,18 +401,17 @@ listening pass at a time:
    gets an output delay of `latest - lag`. The callback emits exactly that
    much silence without popping the ring, which freezes that player's audio
    clock and therefore its video pacer; the early stream resumes where it left
-   off, aligned with the latest one. The UI records each member's applied
-   delay in `shifts_ms` and reports it in the strip status.
+   off, aligned with the latest one.
 
-The pass reports missing players, silent/no-audio captures, and unrelated
-streams explicitly instead of claiming success. Unsync, group delete, member
-removal, player close/stop and stream end clear the members' delays and reset
-the group to Not synced; a sequence counter cancels a pass whose wall or
-members changed while listening. Alignment is integer-millisecond and only
-delays early streams (it does not trim late ones or stretch tempo), so synced
-streams trade some live latency for a common playback point. Because the tap
-records pre-fader samples, a mixer-muted member still has a running audio
-callback and participates in listening normally.
+A pass that finds a gap, silence or unrelated audio says so in the menu and is
+tried again after 5 s, then after twice as long each time, up to a minute.
+Whatever moves one member against the others makes the group measure again: a
+seek, a player that opens or closes, a catch-up speed, an underrun or dropped
+audio samples, and a stream that joins the group. One that leaves does not,
+since the others still play together. Alignment only delays early streams (it
+does not trim late ones or stretch tempo), so synced streams trade some live
+latency for a common playback point. Because the tap records pre-fader samples,
+a muted member still has a running audio callback and takes part normally.
 
 ## Seek, join and the window
 
@@ -504,6 +510,14 @@ element reads files and not URLs. There is no size hint yet: the daemon has no
 image encoder, so it serves the picture as Twitch did and the client scales it
 where it draws.
 
+`GetPreview { channel }` returns what a live channel shows right now, the picture
+Twitch lists streams with. It sits at one address per username and Twitch replaces
+it about every five minutes, so nobody caches it on disk: the daemon fetches it
+under the name it last read for that channel id, and the UI holds it in memory. The
+list of live channels asks when it opens and again every five minutes while it is
+on screen. Twitch redirects to a placeholder in a stream's first minutes; the
+daemon answers `NotFound` and the UI asks again a minute later.
+
 ## Zero copy ends at the pipe
 
 The spool is a chain of 192 KiB arena slots with cursor readers. On the same
@@ -594,8 +608,6 @@ on the critical path.
 ## Open
 
 - **AV1** — the same fMP4 path, a different config record and OBU framing.
-- **Quality downgrade under pressure** — audio-only today, a different video track
-  later.
 - **Cross-lane alignment** — the client's modulator owns it and is audio-driven; a
   manual offset knob first. The protocol carries no anchor for it.
 - **Frame-accurate seek** — the daemon is GOP-accurate; going finer needs an AU
@@ -688,6 +700,9 @@ Siphon UI (ZGUI)  ── typed RPC ──  Siphon backend (compio)
   message types.
 - First exchange is `Hello`/`Welcome`: magic, `PROTOCOL_VERSION`, app version.
   A mismatched version is rejected with a typed error, not a decode panic.
+  `app_version` and `server_version` are `<version> (<short commit>)`
+  (`siphon_shared::build`); Settings shows the window's, and the daemon's where
+  the two are different builds.
 
 ```text
 ClientMessage::Hello { magic, protocol, app_version }
@@ -780,7 +795,48 @@ machine is served too. The workspace version (`0.5.0`) is shared by `daemon`,
 `libplacebo-sys` and the
 `video` prototype keep their own `0.1.0`. `PipelineView` carries key, title, variant,
 state (starting/live/failed), recording, live edge, last error and the attached
-recorder's `disk` counters.
+recorder's `disk` counters. It also carries `qualities`: the pictures a viewer can pick
+between, best first, of the orientation that plays by default.
+
+A viewer's quality is part of the `StreamKey` it opens, and `None` is the best
+one. Two keys that come to the same variant share a pipeline; any other quality
+gets its own, so what is watched never changes what is recorded. A recording
+that joins a viewer's pipeline keeps the quality it was asked for
+(`Consumers::recorded_as`), which its vertical copy is found by.
+
+### Quality that follows the connection
+
+The daemon is taken to have a good connection to Twitch. What runs short is the
+way from the daemon to a remote client, so the daemon decides, once a second and
+per connection (`crates/daemon/src/adapt.rs`). The pipe never adapts, and
+neither does a recording.
+
+- `StreamPlayback::adaptive` says that a stream is on Auto, and `focused` that it
+  is the one being looked at. The quality in its `StreamKey` stays what was
+  asked for and is the most it gets; `LaneView::lowered` names what it is
+  served in when that is less.
+- **Down**: a lane that needs longer to send its media than the media plays
+  builds up debt. Past one second, the lanes share what the connection was
+  measured to carry: all of them their lowest first, then the focused one as
+  much as fits, then the rest. This does not wait for the end of a segment.
+- **Up**: live media says nothing about spare room, because it arrives at the
+  speed it plays. After 10 s of calm the sender adds filler (`Class::Probe`,
+  which the client ignores) worth the extra bits for two seconds, behind all
+  media. It stops as soon as the round trip grows or packets go missing, since
+  a full link costs the picture. If it fits, the lane goes one quality up at the
+  end of a segment. If not, or if the step has to be taken back within 30 s,
+  the wait doubles, up to 5 minutes.
+- **The change itself** (`media/lane.rs`, "Another quality"): the producer
+  registers with the other quality's pipeline beside the old one, and goes on
+  from there once the segment it needs has arrived. That works because all of a
+  broadcast's qualities share segment numbers and timestamps, and each segment
+  starts on a keyframe. The new quality has a lane number of its own,
+  announced by a `StreamConfig` with `seamless` set, and the client moves each
+  track at its first packet under that number (`decode/lanes.rs`). The sound
+  and the clock go on.
+
+A lost video datagram is still not sent again, so a link that is too slow smears
+the picture until the lane is lower and a keyframe has arrived.
 
 Pins are the one ordering fact the daemon never sees: `ui.json`'s `channels`
 map holds a `pinned` flag per channel id (`siphon_shared::settings`), and a
@@ -790,16 +846,19 @@ therefore differs per window, which is the point. There is no separate
 `pins.json`.
 
 `LogEntry` is the daemon's bounded event ring (`LOG_CAP`, 512): `seq`, `at_ms`,
-level, subsystem target, message, and the stream identity beside it (`login`,
-`stream_id`) so the Notifications tab's Logs section can correlate a line with the recording on disk. `Update::Log` is append-only and never coalesced. The ringlives on the bus, not the app, so the registry can log a recording start/stop
+level, `LogSource`, message, and the stream identity beside it (`channel`, which is
+set only when the message does not name the channel, and `stream_id`) so the Notifications tab's Logs section can correlate a line with the recording on disk. `Update::Log` is append-only and never coalesced. The ring lives on the bus, not the app, so the registry can log a recording start/stop
 and the snapshot still carries the whole history.
 
 Requests:
 
-- intents: `AddLogin { login }`, `RemoveChannel`, `SetRecordDir(Option<String>)`,
-  `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`, `ClearError`,
+- intents: `AddLogin { login }` for a name somebody typed, `AddChannel(id)` for
+  putting a removed channel back, `RemoveChannel`, `SetRecordDir(Option<String>)`,
+  `SetRecordDualFormat(bool)`, `SetRecord { channel, record }`,
+  `SetRecordingRules(RecordingRules)`, `SetChannelRules { channel, rules }`,
+  `SetPriorities(Priorities)`, `ClearError`,
   `ApplyUpdate`, `PipelineStop { key, force }`,
-  `RecordOnce { login, quality }`. The
+  `RecordOnce { channel, quality }`. The
   notification switches and the word filter are not here: they are client
   settings, written to the client's own `ui.json`;
 - queries: `GetSnapshot`, `GetAvatar { id }`, `GetEmoteImage { id }`.
@@ -849,8 +908,8 @@ listeners are tasks around it.
 
 ### Config
 
-- The daemon owns `Config` (the follow list and its `record` switch, the
-  recording defaults, the cached `account` and the `network` section) and its
+- The daemon owns `Config` (the follow list with each channel's `record`
+  switch and `rules`, the recording defaults, the `priorities` lists, the cached `account` and the `network` section) and its
   migrations. Everything a notification is made of moved out of it.
 - Two files, one owner each: `config.json` in `%APPDATA%\com.iken.siphon`
   (`$XDG_CONFIG_HOME` on Unix) is the daemon's, `ui.json` in the same directory
@@ -1113,7 +1172,7 @@ after `open_bi`, which is what completes the server's `accept_bi`.
   the handshake and stops so the code can be shown, `sas()` is what the screen
   displays, `confirm(name)` sends it — over an identity from
   `service::identity()`.
-- The screen is the **Remote daemon** section of the right-rail Settings tab.
+- The screen is the **Remote daemon** section of Settings, under Connections.
   Three fields (address, daemon key, code) and one button,
   because two facts come from the terminal and one from the handshake: `pair`
   prints `daemon key:` and the `address:`, and only after the UI has connected
@@ -1194,8 +1253,8 @@ renderers genuinely differ.
 
 ## UI and video context
 
-The window has two modes selected from the top bar: **Manage** is a two-column
-desk — the channels panel (per-row status ball, notify/record switches, Watch,
+The window has two modes selected from the top bar: **Home** is a two-column
+desk — the channels panel (per-row status ball, Record, Settings, Watch,
 pin/remove) with a tabbed right rail (**Recordings** with live `PipelineView`
 rows and the one-off `RecordOnce` form, **Notifications** with the client
 notices and the daemon log ring, **Settings** with the word filter, display,

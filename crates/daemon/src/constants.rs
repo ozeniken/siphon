@@ -30,6 +30,8 @@ pub const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Every further one waits twice as long, up to [`CHAT_JOIN_TIMEOUT_MAX`].
 pub const CHAT_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CHAT_JOIN_TIMEOUT_MAX: Duration = Duration::from_mins(5);
+/// The longest chat message Twitch takes.
+pub const MAX_MESSAGE_CHARS: usize = 500;
 /// Messages kept per chat room ring.
 pub const CHAT_RING_CAP: usize = 200;
 /// Ring messages a snapshot carries per room.

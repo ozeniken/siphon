@@ -20,10 +20,12 @@ use realfft::RealFftPlanner;
 use realfft::RealToComplex;
 use realfft::num_complex::Complex;
 
-/// Maximum lag searched, in seconds.
-pub const MAX_LAG_SECS: f64 = 2.0;
-/// Capture duration for a sync pass, in seconds.
-pub const CAPTURE_SECS: f64 = 5.0;
+/// Maximum lag searched, in seconds. Two streams opened at different moments
+/// are easily a segment or two of 2 s apart.
+pub const MAX_LAG_SECS: f64 = 4.0;
+/// Capture duration for a sync pass, in seconds: the lag may take up to half
+/// of it (see [`max_lag`]).
+pub const CAPTURE_SECS: f64 = 8.5;
 /// Minimum waveform correlation at the lag to treat two feeds as shared audio.
 pub const MIN_CORR: f64 = 0.15;
 /// Minimum whitened peak, as the fraction of the band that agrees on the lag.
@@ -160,7 +162,7 @@ mod tests {
     use super::*;
 
     const RATE: u32 = 8_000;
-    const LEN: usize = 40_000;
+    const LEN: usize = 68_000;
 
     /// Deterministic noise under a slow speech-like envelope.
     fn voice(len: usize, seed: u32) -> Vec<f32> {
@@ -201,7 +203,7 @@ mod tests {
     #[test]
     fn finds_every_lag_from_one_reference() {
         let reference = voice(LEN, 7);
-        let lags = [1234, -1234, 0, 16_000, -16_000];
+        let lags = [1234, -1234, 0, 32_000, -32_000];
         let others = lags.map(|lag| shifted(&reference, lag));
         let found = find_lags(&reference, &others.each_ref().map(Vec::as_slice), RATE);
         for (lag, found) in lags.iter().zip(found) {

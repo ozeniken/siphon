@@ -1,8 +1,11 @@
 # Channel points, watch streaks, and Drops
 
 Status: points, watch streaks and bonus chests are implemented in
-`crates/daemon/src/watchpoints.rs`; Drops are design only. The rules
-and constants are ported from measured behaviour.
+`crates/daemon/src/watchpoints.rs`, redeeming rewards and the Bits balance in
+`crates/daemon/src/rewards.rs` (with cheers in `cheers.rs` and the account's look
+in chat in `identity.rs`), and Drops progress and claiming in
+`crates/daemon/src/drops.rs`. Farming Drops on channels nobody watches is design
+only. The rules and constants are ported from measured behaviour.
 
 ## Goal
 
@@ -59,8 +62,8 @@ From the measurements, all in `constants.rs` when implemented:
   only as a fallback, and only until 40 min after the last event: a channel
   that stays offline settles neither way. A new attempt starts from the streak
   Twitch already counts, since it settles when that number goes up. A resting
-  or suspended channel is not due and gives its slot up. Ordering: in-round attempts first,
-  then highest streak count, then the user's channel order. One attempt is
+  or suspended channel is not due and gives its slot up. Ordering: the
+  user's Watch streaks list (step 3 below), whatever the streaks are worth. One attempt is
   kept per channel; a new broadcast or a newer Twitch stamp restarts it.
 - **HLS watcher:** media playlist poll every 10 s, HEADs the newest ≤6
   unseen segments, successful-only dedup capped at 256 per broadcast, poll
@@ -215,6 +218,69 @@ hash already exists in-tree:
   hashes live in the sibling `../twitch-gql-queries` catalog; verify each
   live before use rather than trusting the catalog blindly.
 
+## Rewards and Bits (`rewards.rs`)
+
+The balance at the bottom left of chat opens the channel's rewards. The list is
+read when the panel opens (`Request::GetRewards`) and kept current by the
+`custom-reward-*` and `automatic-reward-updated` messages on
+`community-points-channel-v1`. The Bits balance is read once after login and
+then follows `user-bits-updates-v1.<account>`. Bits are only shown: buying them
+stays on Twitch's website.
+
+A reward that takes only a message is written in the chat box itself: the
+window shows a strip above the box (`ui/src/app/tray.rs`), and sending redeems.
+Cheers, a gigantified emote and the message effects go through the same strip.
+The strip works out the price or what is wrong; the daemon checks it again.
+On-screen celebrations are neither offered nor drawn.
+
+Every operation is Twitch's own persisted query, sent under the TV credential.
+Twitch's site only ships the query documents, so a hash is computed the way the
+site does it: SHA-256 of graphql-js `print()` over the operation **with its
+fragments** and with `__typename` added to every selection set. A hash with a
+fragment left out answers `PersistedQueryNotFound`.
+
+- `ChannelPointsContext`: rewards, unlockable emotes, balance. Lives in
+  `watchpoints.rs`.
+- `CommunityPointsRewardRedemptionContext`: whether the account is subscribed,
+  and its Bits.
+- `RewardCenter_BitsBalance`: Bits alone.
+- `RedeemCustomReward`, `SendHighlightedChatMessage`, `SendSubsOnlyMessage`,
+  `UnlockRandomSubscriberEmote`, `UnlockChosenSubscriberEmote`,
+  `UnlockModifiedEmote`: the redemptions. They spend points, so they are never
+  sent again after an unclear answer (`Replay::Never`).
+
+Checked live on 2026-12-27, signed out: Twitch knows every one of these hashes
+under the TV client ID. Not checked: a real redemption, and a real
+`user-bits-updates-v1` message.
+
+### Rewards in chat
+
+A message sent with a reward names it in its IRC tags: `custom-reward-id`, or
+`msg-id` `highlighted-message`, `skip-subs-mode-message`,
+`gigantified-emote-message` or `animated-message` (with `animation-id`:
+`simmer` is Emote Party). The tags carry no title or price. Those come from the
+`reward-redeemed` push for a custom reward, in either order, and otherwise from
+the channel's reward list, which is read once when it is first needed and only
+while signed in. A push for a reward that took a message adds no row of its own.
+
+### Cheers, badges and emotes
+
+- `cheers.rs`: `BitsConfigContext_Global` and `BitsConfigContext_Channel` name
+  the cheermotes and the channel's minimums, `ChatInput_SendCheer` sends. A
+  typed `cheer100` is a cheer only while the strip says so; otherwise it is an
+  ordinary message and costs nothing.
+- `identity.rs`: `ChatSettings_Badges` and `ChatSettings_CurrentUser` read the
+  account's look in one channel, and five mutations change its name color and
+  badges. Everything is read again after a change.
+- `own_emotes.rs`: `AvailableEmotesForChannelPaginated` lists the Twitch emotes
+  the account can use in a channel, by id and name. The window asks for the
+  pictures it is about to draw (`Request::GetEmotePictures`).
+
+Not checked against real Twitch: a cheer, a power-up, and a change of color or
+badge. The payloads follow Twitch's own page.
+
+Known gap: the emote pickers also list emotes the account already has.
+
 ## The watchpoints module (new `crates/daemon/src/watchpoints.rs`)
 
 Owned by the app loop like `Baseline` and the registry: state on `App`,
@@ -232,20 +298,21 @@ the loop tick. One 20 s cycle:
    this state, and answers to jobs started before it.
 2. Compute due streak channels (list-driven; local credit-age fallback only
    when the list read fails). Reserve their slots.
-3. Pick credited channels (≤2), precedence **due > genuine > farm**: due
-   streak channels preempt immediately on the next cycle. Genuine
-   pipelines (UI attach or recording, via a new registry query) hold slots
-   in attach order and preempt farm fillers immediately — a third genuine
-   pipeline earns nothing until one detaches or a due streak preempts.
-   Remaining slots go to sticky farm fillers in config order, held until
-   the channel goes offline or its attempt completes (no timer rotation).
-   This is what makes genuine watching earn points.
+3. Pick credited channels (≤2) from the two lists in `Config.priorities`:
+   first the live channels with a due streak, in the order of `streaks`, then
+   the live channels in the order of `points`. While `watchedFirst` is on, the
+   channels a window plays go before the rest of `points`; recording is not
+   watching. A followed channel that a list lacks comes after the ones it has,
+   in the order channels were added. A changed list starts a cycle at once.
 4. Per credited channel: HLS `poll_if_due` is deferred with Drops (below);
    phase 1 sends the heartbeat alone (skipped segment evidence is moot —
    the scheduler's segment dispatch counts as stronger evidence where a
    pipeline exists, but no farm HEADs run). Claim a slot and send the
    Spade heartbeat ≤1/min. If the channel is streak-due, record the event
    on its attempt and persist.
+
+A channel whose `rules.claimChests` is off keeps its bonus chests unclaimed,
+until the user claims one from its row.
 
 Segment-dispatch evidence: the scheduler already dispatches live segments
 for pipeline channels; the watcher only needs "segments flowed for this
@@ -293,6 +360,36 @@ For credited channels with no pipeline:
 - Reset on broadcast change or `stream-down`; token backoff state lives in
   the session, exactly as measured (a suppressed poll must not re-arm the
   backoff — bug found and fixed in the TS port's tests).
+
+## Drops: progress and claiming
+
+`drops.rs` shows what the account has in progress and claims each drop as soon as
+it is finished. `Config::claim_drops` (`claimDrops`, default on) turns that off;
+the Claim button works either way. All of it runs under the TV credential.
+
+- **Reads.** `Inventory` (campaigns of timed drops) and
+  `ViewerRewardDropInventory` (the newer campaigns of reward groups, of which
+  only started or claimable groups are listed). Every 15 minutes, 3 s after a
+  push that finishes a drop, and 3 s after a claim, which is how long Twitch's
+  own page waits. A failed read is tried again after a minute.
+- **Pushes.** `user-drop-events.<user id>`: `drop-progress`
+  (`data.drop_id`, `current_progress_min`, `required_progress_min`) and
+  `drop-claim` (`data.drop_id`, `drop_instance_id`).
+- **Claim.** `DropsPage_ClaimDropRewards` with `input.dropInstanceID`. While the
+  inventory names no instance it is `<user id>#<campaign id>#<drop id>`, as
+  Twitch's page builds it. The accepted statuses are also the page's.
+- **Refused claims.** The reason stays on the row. Siphon tries again by itself
+  after an hour, or at the next read once a missing game account is linked. The
+  button tries at once.
+- **Stale reads.** A drop claimed less than a minute ago is left out of a read
+  that still lists it.
+- **Hashes.** Twitch's scripts carry the query documents, not their hashes: a
+  hash is the SHA-256 of the document printed by graphql-js with `__typename`
+  added to every selection set below the top one. That reproduces the hashes in a
+  real capture.
+
+Not yet seen live: a push, a reward-group campaign, and a claim under the TV
+credential.
 
 ## Drops collector (deferred)
 
@@ -380,8 +477,8 @@ prompt exists anywhere in the UI.
 - Streak recovery is deferred: a `SUSPENDED` streak settles dead in v1.
   Whatever Twitch allows to revive one is future attempt-lifecycle work.
 - Multi-view genuine watching: if the UI pulls 3+ channels, only two can be
-  credited — settled: attach order holds genuine slots, due streaks preempt
-  immediately, genuine preempts farm immediately (watchpoints step 3). The
+  credited — settled: due streaks first, then the Channel points order among
+  the watched ones (watchpoints step 3). The
   slot gate owns the precedence so no lane double-sends.
 - `Variant` needs a bandwidth field for lowest-variant selection (see
   above); `get_variants`' authed token path already exists for genuine

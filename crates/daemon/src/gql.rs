@@ -161,12 +161,7 @@ pub struct StreamGame {
 /// fetch result carries it back so the app can also surface it to the UI
 /// (every `impossible:` gets a notification, not just a log line).
 #[derive(Debug, Clone)]
-pub struct ImpossibleNote {
-    pub message: String,
-    /// The login the bad user carried, when it had one: attaches the
-    /// notification to that channel's log view.
-    pub login: Option<String>,
-}
+pub struct ImpossibleNote(pub String);
 
 /// One resolved login's outcome: the user if it parsed, plus any
 /// `impossible:` notes dropped along the way.
@@ -392,10 +387,7 @@ fn parse_twitch_color(raw: &str) -> Option<ChatColor> {
 fn impossible_gql(field: &str, login: &str) -> ImpossibleNote {
     let message = format!("impossible: GQL user without {field} ({login})");
     tracing::error!(target: "gql", "{message}");
-    ImpossibleNote {
-        message,
-        login: (!login.is_empty()).then(|| login.to_owned()),
-    }
+    ImpossibleNote(message)
 }
 
 impl GqlUser {
@@ -727,10 +719,9 @@ mod tests {
             panic!("one impossible note: {:?}", fetched.impossibles);
         };
         assert_eq!(
-            note.message,
+            note.0,
             "impossible: GQL user without profileImageURL (sunnys)"
         );
-        assert_eq!(note.login.as_deref(), Some("sunnys"));
     }
 
     /// The mock edge (`servermock/main.ts`) answers this exact shape.

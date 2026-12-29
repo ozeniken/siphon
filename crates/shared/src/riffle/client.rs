@@ -157,6 +157,8 @@ pub enum PipeMedia {
         lane: u16,
         key: StreamKey,
         config: StreamConfig,
+        /// See [`Update::StreamConfig`].
+        seamless: bool,
     },
     /// One object, in the datagram form.
     Object(RiffleFrame),
@@ -172,6 +174,7 @@ pub struct Client {
     datagrams: Option<quic::Datagrams>,
     /// The media of a pipe connection, for [`Self::frames`].
     frames: Option<AsyncReceiver<PipeMedia>>,
+    server_version: String,
 }
 
 impl Client {
@@ -240,11 +243,11 @@ impl Client {
 
         let mut reader = FrameReader::new();
         let welcome: ServerMessage = reader.read(&mut rd).await?;
-        let protocol = match welcome {
+        let (protocol, server_version) = match welcome {
             ServerMessage::Welcome {
                 protocol,
-                server_version: _,
-            } => protocol,
+                server_version,
+            } => (protocol, server_version),
             ServerMessage::Rejected(reason) => return Err(ConnectError::Rejected(reason)),
             _ => return Err(ConnectError::Unexpected),
         };
@@ -302,9 +305,16 @@ impl Client {
                 next_id: Cell::new(0),
                 datagrams,
                 frames,
+                server_version,
             },
             snapshot,
         ))
+    }
+
+    /// The daemon's version and commit, as it gave them in its welcome.
+    #[must_use]
+    pub fn server_version(&self) -> &str {
+        &self.server_version
     }
 
     /// The datagram channel of a QUIC connection, or `None` on the pipe.
@@ -506,10 +516,18 @@ async fn drive(
                 continue;
             }
             FrameClass::Control => match decode::<ServerMessage>(frame.payload()) {
-                Ok(ServerMessage::Update(Update::StreamConfig { lane, key, config }))
-                    if let Some(frames) = &frames =>
-                {
-                    let config = PipeMedia::Config { lane, key, config };
+                Ok(ServerMessage::Update(Update::StreamConfig {
+                    lane,
+                    key,
+                    config,
+                    seamless,
+                })) if let Some(frames) = &frames => {
+                    let config = PipeMedia::Config {
+                        lane,
+                        key,
+                        config,
+                        seamless,
+                    };
                     if !deliver(&out, &mut wr, frames, config).await {
                         break;
                     }
@@ -631,6 +649,7 @@ mod tests {
                     video: None,
                     audio: None,
                 },
+                seamless: false,
             });
             let mut bytes = Vec::new();
             encode_media(b"old", &mut bytes).expect("encode");

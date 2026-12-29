@@ -70,7 +70,7 @@ impl H264Params {
             timescale: TS_TIMESCALE,
             width,
             height,
-            origin_ms: 0,
+            origin_ms: None,
         })
     }
 }

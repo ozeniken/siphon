@@ -6,14 +6,17 @@
 //! the shape and the frame codec.
 
 use std::num::NonZeroU16;
+use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::settings::PreferredQuality;
+
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 24; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 35; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -32,6 +35,10 @@ pub const MAX_AVATAR: usize = 512 * 1024;
 /// Largest emote image [`Request::GetEmoteImage`] will return. Large animated
 /// emotes come close to it; it has to stay under [`MAX_FRAME`].
 pub const MAX_EMOTE_IMAGE: usize = 960 * 1024;
+
+/// Largest stream preview [`Request::GetPreview`] will return. They are tens of
+/// kilobytes.
+pub const MAX_PREVIEW: usize = 512 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///
@@ -131,6 +138,12 @@ pub struct StreamPlayback {
     /// How far ahead of the playhead the client may be pushed. This is the
     /// client's RAM, clamped to `1_000..=120_000` by the daemon.
     pub buffer_ms: u32,
+    /// The daemon may serve a lower quality than the key asks for while the
+    /// connection cannot carry that one.
+    pub adaptive: bool,
+    /// The stream the person is watching, as opposed to one beside it: it is
+    /// lowered last and raised first.
+    pub focused: bool,
 }
 
 /// One codec's configuration record, sent once and reliably before any object.
@@ -156,8 +169,8 @@ pub struct VideoConfig {
     /// `ticks * 1000 / timescale + origin_ms`. The client adds it
     /// when reporting consumed position for flow control (its own
     /// frame pts are container-based; the daemon's playhead is
-    /// broadcast-based). Zero until the producer's anchor is known.
-    pub origin_ms: i64,
+    /// broadcast-based). `None` until the producer's anchor is known.
+    pub origin_ms: Option<i64>,
 }
 
 /// Audio configuration: raw AAC, no ADTS, with the `AudioSpecificConfig` in
@@ -211,14 +224,17 @@ pub struct LaneView {
     pub dropped_video: u32,
     /// True while the picture is smeared and waiting for the next IDR.
     pub recovering: bool,
+    /// The `STABLE-VARIANT-ID` served instead of what `key` asks for, while the
+    /// connection is too slow for that. Only an adaptive lane has one.
+    pub lowered: Option<Box<str>>,
 }
 
 /// One followed channel.
 ///
 /// `record` is the per-channel monitor: true starts a recording pipeline on
-/// `stream-up`. It is the only switch left here, because it is the only one
-/// that makes the daemon *do* something; the notification switches belong to
-/// the client and live in its own settings file (`siphon_shared::settings`).
+/// `stream-up`. Only what makes the daemon *do* something is here; the
+/// notification switches belong to the client and live in its own settings file
+/// (`siphon_shared::settings`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Channel {
@@ -227,6 +243,120 @@ pub struct Channel {
     pub display_name: Option<String>,
     pub record: bool,
     pub presence: Presence,
+    pub rules: ChannelRules,
+}
+
+/// How the daemon treats one channel where that differs from the others. `None`
+/// follows the setting for all channels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ChannelRules {
+    /// The quality "record when live" records.
+    pub quality: Option<PreferredQuality>,
+    /// Also record the other orientation of a dual-format broadcast.
+    pub vertical_copy: Option<bool>,
+    pub keep: Option<Keep>,
+    /// Where this channel's recordings go instead of [`Config::record_dir`].
+    pub folder: Option<String>,
+    pub claim_chests: bool,
+}
+
+impl Default for ChannelRules {
+    fn default() -> Self {
+        Self {
+            quality: None,
+            vertical_copy: None,
+            keep: None,
+            folder: None,
+            claim_chests: true,
+        }
+    }
+}
+
+/// How long a finished recording stays on disk.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Keep {
+    #[default]
+    Forever,
+    Week,
+    TwoWeeks,
+    Month,
+    ThreeMonths,
+}
+
+impl Keep {
+    pub const ALL: [Self; 5] = [
+        Self::Forever,
+        Self::Week,
+        Self::TwoWeeks,
+        Self::Month,
+        Self::ThreeMonths,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Forever => "Forever",
+            Self::Week => "7 days",
+            Self::TwoWeeks => "14 days",
+            Self::Month => "30 days",
+            Self::ThreeMonths => "90 days",
+        }
+    }
+
+    /// `None` keeps it for good.
+    #[must_use]
+    pub const fn days(self) -> Option<u64> {
+        match self {
+            Self::Forever => None,
+            Self::Week => Some(7),
+            Self::TwoWeeks => Some(14),
+            Self::Month => Some(30),
+            Self::ThreeMonths => Some(90),
+        }
+    }
+}
+
+/// How channels are recorded unless their [`ChannelRules`] say otherwise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecordingRules {
+    /// The quality "record when live" records. "Record once" names its own.
+    pub quality: PreferredQuality,
+    pub keep: Keep,
+    /// Recording stops while its disk has less than this free; `0` never does.
+    pub min_free_gb: u32,
+}
+
+/// Which channels earn first, as channel ids. A followed channel that a list
+/// lacks comes after the ones it has, in the order the channels were added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Priorities {
+    pub streaks: Vec<u64>,
+    pub points: Vec<u64>,
+    /// Channels being watched earn points before the others.
+    pub watched_first: bool,
+}
+
+impl Default for Priorities {
+    fn default() -> Self {
+        Self {
+            streaks: Vec::new(),
+            points: Vec::new(),
+            watched_first: true,
+        }
+    }
+}
+
+/// `order`, with the followed channels it lacks at its end and without those no
+/// longer followed.
+#[must_use]
+pub fn ranked(order: &[u64], followed: &[u64]) -> Vec<u64> {
+    let known = order.iter().filter(|id| followed.contains(id));
+    let new = followed.iter().filter(|id| !order.contains(id));
+    known.chain(new).copied().collect()
 }
 
 /// Whether Twitch still knows a followed channel. Siphon never removes one by
@@ -426,6 +556,7 @@ pub struct Network {
 /// client's own settings file, so two clients on one daemon can differ.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     pub version: u64,
     pub channels: Vec<Channel>,
@@ -435,9 +566,11 @@ pub struct Config {
     pub record_dir: Option<String>,
     /// Record both orientations of a dual-format broadcast. A single-format
     /// broadcast is always recorded, whichever orientation it carries, so this
-    /// only ever adds a second recording. It is a global preference, not a
-    /// per-channel one: it never changes *what* is recorded as the primary.
+    /// only ever adds a second recording: it never changes *what* is recorded
+    /// as the primary.
     pub record_dual_format: bool,
+    pub recording: RecordingRules,
+    pub priorities: Priorities,
     /// Resolve third-party (7TV/BTTV/FFZ) emote codes into images in chat.
     /// The daemon resolves segments for every client, so this is daemon
     /// config rather than a client preference. Off still renders Twitch
@@ -461,8 +594,11 @@ pub struct Config {
     /// Send minute-watched heartbeats, work streak attempts, and claim
     /// bonus chests on the user's behalf. Off still reads the streak list
     /// and points balance for display, but sends no earning or claim
-    /// mutations to Twitch.
+    /// mutations to Twitch. Drops have their own switch.
     pub watchpoints_active: bool,
+    /// Claim each drop as soon as it is finished. Off leaves them to
+    /// [`Request::ClaimDrop`].
+    pub claim_drops: bool,
 }
 
 impl Config {
@@ -477,12 +613,15 @@ impl Default for Config {
             channels: Vec::new(),
             record_dir: None,
             record_dual_format: false,
+            recording: RecordingRules::default(),
+            priorities: Priorities::default(),
             chat_third_party_emotes: true,
             account: None,
             network: Network::default(),
             device_id: None,
             watchpoints: WatchpointsState::default(),
             watchpoints_active: true,
+            claim_drops: true,
         }
     }
 }
@@ -603,6 +742,255 @@ pub struct PointsChannelView {
     pub balance: Option<u64>,
 }
 
+/// What Twitch calls one channel-points reward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[allow(variant_size_differences, reason = "a UUID is 16 bytes")]
+pub enum RewardId {
+    /// One the streamer made: Twitch's UUID.
+    Custom(u128),
+    Automatic(AutomaticReward),
+}
+
+/// The rewards every channel has, of which a streamer sets only the price.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AutomaticReward {
+    HighlightMessage,
+    /// One message in a chat that only subscribers can write in.
+    SubModeMessage,
+    RandomEmote,
+    ChooseEmote,
+    ModifyEmote,
+    /// A message whose last emote is drawn large. Paid with Bits.
+    GiantEmote,
+    /// A message drawn with a [`MessageEffect`]. Paid with Bits.
+    MessageEffect,
+}
+
+/// What a reward is paid with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Currency {
+    Points,
+    Bits,
+}
+
+/// A look a chatter can buy for one message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MessageEffect {
+    EmoteParty,
+    RainbowEclipse,
+    CosmicAbyss,
+}
+
+/// What a reward needs from the person who redeems it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RewardInput {
+    Text(String),
+    /// The id of the emote to unlock.
+    Emote(String),
+    GiantEmote {
+        /// The emote's id.
+        emote: String,
+        /// Can be empty.
+        text: String,
+    },
+    Effect {
+        effect: MessageEffect,
+        text: String,
+    },
+}
+
+/// Whether a reward can be redeemed, as far as Twitch's list says. Twitch
+/// decides when one is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RewardState {
+    Available,
+    /// The streamer is not taking redemptions right now.
+    Paused,
+    /// Redeemed as often as one stream allows.
+    SoldOut,
+    /// Redeemed as often as this account may in one stream.
+    LimitReached,
+    /// Nobody can redeem it until then: milliseconds since the unix epoch.
+    Cooldown {
+        until_ms: i64,
+    },
+    SubscribersOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardView {
+    pub id: RewardId,
+    pub title: String,
+    /// What the streamer says about it.
+    pub prompt: Option<String>,
+    pub cost: u64,
+    pub currency: Currency,
+    /// `0xRRGGBB`.
+    pub color: u32,
+    /// Fetched like an emote's picture.
+    pub image: Option<u128>,
+    /// Redeeming it takes a message and nothing else.
+    pub needs_text: bool,
+    pub state: RewardState,
+}
+
+/// A look a [`AutomaticReward::ModifyEmote`] can give an emote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteModifier {
+    Greyscale,
+    Flipped,
+    Sunglasses,
+    Squished,
+    Thinking,
+}
+
+/// One of the channel's emotes, as the emote rewards offer it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardEmoteView {
+    pub id: String,
+    pub name: String,
+    /// Fetched like any emote's picture.
+    pub image: Option<u128>,
+    /// [`AutomaticReward::ChooseEmote`] can unlock it as it is.
+    pub unlockable: bool,
+    /// The emote ids of its modified versions.
+    pub modified: Vec<(EmoteModifier, String)>,
+}
+
+/// What a channel offers for its points, and for Bits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RewardsView {
+    pub rewards: Vec<RewardView>,
+    /// Empty unless one of the emote rewards is on.
+    pub emotes: Vec<RewardEmoteView>,
+}
+
+/// What Twitch calls one badge.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BadgeId {
+    pub set: String,
+    pub version: String,
+}
+
+/// The badges to choose from in one place, and the chosen one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeChoices {
+    pub offered: Vec<ChatBadge>,
+    pub chosen: Option<BadgeId>,
+}
+
+/// How the account looks in one channel's chat, and what it can change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityView {
+    pub login: String,
+    pub display_name: String,
+    pub color: Option<ChatColor>,
+    /// The badges Twitch draws before the name here.
+    pub worn: Vec<ChatBadge>,
+    /// Worn in every channel without a badge of its own.
+    pub global: BadgeChoices,
+    /// This channel's badges. A chosen one replaces the global badge here.
+    pub channel: BadgeChoices,
+}
+
+/// One change to how the account looks. A badge that is `None` is taken off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IdentityChange {
+    Color(ChatColor),
+    GlobalBadge(Option<BadgeId>),
+    ChannelBadge(Option<BadgeId>),
+}
+
+/// The cheermotes to choose from in one channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheersView {
+    /// The channel takes Bits.
+    pub enabled: bool,
+    /// The fewest Bits one message can cheer.
+    pub message_minimum: u32,
+    /// The fewest Bits one cheermote can stand for.
+    pub cheermote_minimum: u32,
+    pub cheermotes: Vec<CheermoteView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheermoteView {
+    /// Written before the amount: `Cheer` in `Cheer100`.
+    pub prefix: String,
+    /// The amount each picture is shown from, lowest first. A picture is
+    /// fetched like an emote's.
+    pub tiers: Vec<(u32, Option<u128>)>,
+}
+
+/// The most Bits one cheermote can stand for.
+pub const MAX_CHEERMOTE: u32 = 100_000;
+
+impl CheersView {
+    /// The Bits of every cheermote in `text`, in order.
+    pub fn amounts<'a>(&'a self, text: &'a str) -> impl Iterator<Item = u32> + 'a {
+        text.split_whitespace().filter_map(|word| {
+            let prefix = word.trim_end_matches(|c: char| c.is_ascii_digit());
+            let bits = word[prefix.len()..].parse().ok().filter(|bits| *bits > 0)?;
+            self.cheermotes
+                .iter()
+                .any(|cheermote| cheermote.prefix.eq_ignore_ascii_case(prefix))
+                .then_some(bits)
+        })
+    }
+
+    /// The Bits that sending `text` costs, or why it cannot be sent.
+    ///
+    /// # Errors
+    /// Says in a few words what is wrong with it.
+    pub fn price(&self, text: &str) -> Result<u32, String> {
+        let mut total = 0_u32;
+        for bits in self.amounts(text) {
+            if bits < self.cheermote_minimum {
+                return Err(format!(
+                    "A cheermote takes at least {} Bits here",
+                    self.cheermote_minimum
+                ));
+            }
+            if bits > MAX_CHEERMOTE {
+                return Err("One cheermote takes at most 100,000 Bits".to_owned());
+            }
+            total = total.saturating_add(bits);
+        }
+        if total == 0 {
+            Err("Choose an amount".to_owned())
+        } else if total < self.message_minimum {
+            Err(format!(
+                "This channel takes cheers from {} Bits",
+                self.message_minimum
+            ))
+        } else {
+            Ok(total)
+        }
+    }
+}
+
+/// One set of Twitch emotes the account can use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteSetView {
+    /// The channel it belongs to. `None` for Twitch's own.
+    pub owner: Option<EmoteOwner>,
+    pub emotes: Vec<OwnEmoteView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteOwner {
+    pub channel: u64,
+    pub display_name: String,
+}
+
+/// An emote the account can use. [`Request::GetEmotePictures`] asks for its
+/// picture.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnEmoteView {
+    pub id: String,
+    pub name: String,
+}
+
 /// Lifecycle of a pipeline's scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PipelineState {
@@ -611,12 +999,26 @@ pub enum PipelineState {
     Failed,
 }
 
+/// One quality a broadcast is offered in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualityView {
+    /// Twitch's `STABLE-VARIANT-ID`, for [`QualityRef::Exact`].
+    pub id: Box<str>,
+    pub height: NonZeroU16,
+    /// Bits per second, as Twitch claims it.
+    pub bandwidth: Option<u32>,
+    /// The broadcaster's own encode, not one Twitch made from it.
+    pub source: bool,
+}
+
 /// One running (or last-known) pipeline.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PipelineView {
     pub key: StreamKey,
     pub title: String,
     pub variant: Option<String>,
+    /// What a viewer of this broadcast can pick between, best first.
+    pub qualities: Vec<QualityView>,
     pub state: PipelineState,
     pub recording: bool,
     pub live_edge_ms: Option<u64>,
@@ -632,6 +1034,18 @@ pub struct DiskView {
     pub bytes: u64,
     pub position_ms: u64,
     pub last_error: Option<String>,
+    /// The parts of the broadcast that are on disk, in order and apart. What
+    /// lies between two of them is missing, at least so far: the archive
+    /// playlist can still fill it.
+    pub saved: Vec<SavedSpan>,
+}
+
+/// One unbroken stretch of a recorded broadcast, in milliseconds since the
+/// broadcast began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 /// Why a stream event was published.
@@ -667,6 +1081,40 @@ pub enum LogLevel {
     Error,
 }
 
+/// Subsystem that produced a log line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LogSource {
+    App,
+    Auth,
+    Channel,
+    Cheers,
+    Drops,
+    Gql,
+    Hermes,
+    Recording,
+    Rewards,
+    Variant,
+    Watchpoints,
+}
+
+impl std::fmt::Display for LogSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::App => "app",
+            Self::Auth => "auth",
+            Self::Channel => "channel",
+            Self::Cheers => "cheers",
+            Self::Drops => "drops",
+            Self::Gql => "gql",
+            Self::Hermes => "hermes",
+            Self::Recording => "recording",
+            Self::Rewards => "rewards",
+            Self::Variant => "variant",
+            Self::Watchpoints => "watchpoints",
+        })
+    }
+}
+
 /// One line of the daemon's event log.
 ///
 /// The stream identity is carried beside the message rather than folded into
@@ -680,10 +1128,10 @@ pub struct LogEntry {
     /// Milliseconds since the unix epoch.
     pub at_ms: i64,
     pub level: LogLevel,
-    /// Subsystem that produced the line (`hermes`, `recording`, `notify`, ...).
-    pub target: String,
+    pub source: LogSource,
     pub message: String,
-    pub login: Option<String>,
+    /// The channel it is about, unless the message names it.
+    pub channel: Option<u64>,
     pub stream_id: Option<NonZeroU64>,
 }
 
@@ -703,6 +1151,8 @@ pub struct UpdateView {
 pub struct ChatBadge {
     pub set: String,
     pub version: String,
+    /// What Twitch calls it, once known.
+    pub title: Option<String>,
     /// The badge's picture, once downloaded; fetched like an emote's.
     pub image: Option<u128>,
 }
@@ -711,6 +1161,7 @@ pub struct ChatBadge {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SevenTvStyle {
     pub badge: Option<u128>,
+    pub badge_title: Option<String>,
     pub paint: Option<String>,
     /// The picture of an image paint.
     pub image: Option<u128>,
@@ -720,7 +1171,8 @@ pub struct SevenTvStyle {
 /// A chat sender as the UI renders them: identity, chosen color, badges.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatUserView {
-    pub id: u64,
+    /// `None` when Twitch did not say.
+    pub id: Option<NonZeroU64>,
     pub login: String,
     pub display_name: String,
     /// Twitch's `color` tag, packed as `0xRRGGBB`; `None` when the sender
@@ -738,17 +1190,114 @@ pub enum ChatKind {
     Normal,
     /// An `/me` action (`PRIVMSG` with the `ACTION` wrapper).
     Action,
-    /// An announcement, with its accent as a CSS colour.
-    Announcement { color: String },
-    /// An event Twitch words itself (a sub, a raid, a watch streak) or a
-    /// moderation action. The row's text is only what the chatter attached; a
-    /// row with no sender is moderation.
+    /// An announcement, with its accent.
+    Announcement { color: ChatColor },
+    /// An event Twitch words itself (a sub, a raid, a watch streak). The row's
+    /// text is only what the chatter attached.
     Notice(String),
-    /// A message the chatter paid channel points to have stand out.
-    Highlighted,
-    /// A channel-points reward someone redeemed, from Hermes. One that takes
-    /// a message is followed by that message over IRC.
-    Redemption { reward: String, cost: u64 },
+    /// Subs someone gave away, in Twitch's words. A gift to the community comes
+    /// first as a whole, without a recipient, and then once for each person.
+    Gift {
+        text: String,
+        recipient: Option<String>,
+    },
+    /// A message sent with a channel-points reward. The title and the points
+    /// are missing until they are known.
+    Redeemed {
+        reward: RewardId,
+        title: Option<String>,
+        cost: Option<u64>,
+    },
+    /// A message whose last Twitch emote is drawn large.
+    GiantEmote,
+    Effect {
+        effect: MessageEffect,
+        /// The pictures that fall behind an [`MessageEffect::EmoteParty`].
+        falling: Vec<u128>,
+    },
+    /// Emotes the channel added or removed. The row's text is their codes, and
+    /// it has no sender.
+    EmoteChange {
+        provider: EmoteProvider,
+        added: bool,
+    },
+}
+
+/// What names one chat message.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[allow(variant_size_differences, reason = "a UUID is 16 bytes")]
+pub enum MessageId {
+    /// Twitch's own, a UUID. `Display` spells it as Twitch does.
+    Twitch(u128),
+    /// Made here: a message sent from here, by its nonce, because Twitch never
+    /// echoes our own `PRIVMSG`, or a line nobody wrote.
+    Local(u128),
+    /// One of Twitch's that is not a lower-case, hyphenated UUID.
+    Other(Box<str>),
+}
+
+impl MessageId {
+    /// Reads the id Twitch gave a message.
+    #[must_use]
+    pub fn from_twitch(text: &str) -> Self {
+        parse_uuid(text).map_or_else(|| Self::Other(text.into()), Self::Twitch)
+    }
+
+    /// Twitch does not know this one, so it can be neither answered nor pinned.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+}
+
+impl std::fmt::Display for MessageId {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Twitch(id) => Uuid(*id).fmt(formatter),
+            Self::Local(nonce) => write!(formatter, "local:{nonce:x}"),
+            Self::Other(text) => formatter.write_str(text),
+        }
+    }
+}
+
+/// Reads a lower-case, hyphenated UUID, the only spelling [`Uuid`] gives
+/// back.
+#[must_use]
+pub fn parse_uuid(text: &str) -> Option<u128> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 36 {
+        return None;
+    }
+    let mut id = 0;
+    for (at, &byte) in bytes.iter().enumerate() {
+        let digit = match (at, byte) {
+            (8 | 13 | 18 | 23, b'-') => continue,
+            (8 | 13 | 18 | 23, _) => return None,
+            (_, b'0'..=b'9') => byte - b'0',
+            (_, b'a'..=b'f') => byte - b'a' + 10,
+            _ => return None,
+        };
+        id = (id << 4) | u128::from(digit);
+    }
+    Some(id)
+}
+
+/// Writes a UUID in lower case with hyphens.
+pub struct Uuid(pub u128);
+
+impl std::fmt::Display for Uuid {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let id = self.0;
+        write!(
+            formatter,
+            "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+            id >> 96,
+            (id >> 80) & 0xffff,
+            (id >> 64) & 0xffff,
+            (id >> 48) & 0xffff,
+            id & 0xffff_ffff_ffff
+        )
+    }
 }
 
 /// FFZ modifier-effect flags (`modifier_flags` in the FFZ API).
@@ -786,9 +1335,9 @@ pub struct EmotePicture {
     pub image: u128,
     /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
     pub code: String,
-    /// The picture's pixel size; both zero when the daemon could not read it.
-    pub width: u16,
-    pub height: u16,
+    /// The picture's width and height in pixels, when the daemon could read
+    /// them.
+    pub size: Option<(NonZeroU16, NonZeroU16)>,
 }
 
 /// One inline piece of a chat message, in display order.
@@ -818,13 +1367,15 @@ pub enum ChatSegment {
         /// Typed before its target.
         before: bool,
     },
+    /// The enlarged emote of a [`ChatKind::GiantEmote`] message.
+    GiantEmote(EmotePicture),
     /// A cheer token in a message that carried bits: its cheermote, then the
     /// amount.
     Cheer { picture: EmotePicture, bits: u32 },
     /// An `@name` mention in the text.
     Mention { login: String, display_name: String },
-    /// A link, by its host (the text itself stays in the raw message).
-    Link { host: String },
+    /// A link, as typed. One without a scheme is meant for `https`.
+    Link { address: String },
 }
 
 /// The message a reply answers, resolved by the daemon (ring copy when the
@@ -833,12 +1384,21 @@ pub enum ChatSegment {
 pub struct ReplyRef {
     /// The **direct parent's** room-local id: replying names this message,
     /// never the thread root.
-    pub parent_id: String,
+    pub parent_id: MessageId,
     /// The thread root's id, when Twitch named one.
-    pub thread_root_id: Option<String>,
-    pub sender_login: String,
+    pub thread_root_id: Option<MessageId>,
+    /// Who wrote the parent.
+    pub sender: Option<NonZeroU64>,
     pub sender_display_name: String,
     pub body: String,
+}
+
+impl ReplyRef {
+    /// The first message of the thread this answers in.
+    #[must_use]
+    pub fn root(&self) -> &MessageId {
+        self.thread_root_id.as_ref().unwrap_or(&self.parent_id)
+    }
 }
 
 /// Where a shared-chat message came from: the other room it was sent in.
@@ -852,9 +1412,7 @@ pub struct SharedSource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessageView {
     pub channel: u64,
-    /// The room-local message id, or `local:<nonce>` for a message this
-    /// daemon sent over IRC (Twitch never echoes our own `PRIVMSG`).
-    pub id: String,
+    pub id: MessageId,
     pub sender: ChatUserView,
     /// Milliseconds since the unix epoch (`tmi-sent-ts`).
     pub sent_at_ms: i64,
@@ -869,6 +1427,123 @@ pub struct ChatMessageView {
     /// placeholder, never silently vanished.
     pub deleted: bool,
     pub source: Option<SharedSource>,
+    /// It names the signed-in account, or answers it, or is new in a thread
+    /// that is followed.
+    pub mention: bool,
+}
+
+/// What a moderator did to the chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModerationAction {
+    /// The whole chat was cleared.
+    Clear,
+    Timeout {
+        user: ModeratedUser,
+        seconds: NonZeroU32,
+    },
+    Ban(ModeratedUser),
+}
+
+/// Whom a timeout or ban hit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModeratedUser {
+    pub id: NonZeroU64,
+    pub display_name: String,
+}
+
+/// A timeout, a ban or a cleared chat, as a row of the chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModerationView {
+    pub channel: u64,
+    /// Milliseconds since the unix epoch.
+    pub at_ms: i64,
+    pub action: ModerationAction,
+}
+
+/// A channel-points reward someone redeemed, as a row of the chat. One that
+/// takes a message is followed by that message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedemptionView {
+    pub channel: u64,
+    /// Twitch's id of this redemption.
+    pub id: u128,
+    /// Milliseconds since the unix epoch.
+    pub at_ms: i64,
+    pub user: ChatUserView,
+    pub reward: RewardId,
+    pub title: String,
+    pub cost: u64,
+}
+
+/// One row of a chat.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    variant_size_differences,
+    clippy::large_enum_variant,
+    reason = "nearly every row is a message"
+)]
+pub enum ChatRow {
+    Message(ChatMessageView),
+    Moderation(ModerationView),
+    Redemption(RedemptionView),
+}
+
+/// What tells the rows of one chat apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ChatRowId {
+    Message(MessageId),
+    /// When, and whom it hit.
+    Moderation(i64, Option<NonZeroU64>),
+    Redemption(u128),
+}
+
+impl ModerationView {
+    #[must_use]
+    pub const fn id(&self) -> ChatRowId {
+        let user = match &self.action {
+            ModerationAction::Clear => None,
+            ModerationAction::Timeout { user, .. } | ModerationAction::Ban(user) => Some(user.id),
+        };
+        ChatRowId::Moderation(self.at_ms, user)
+    }
+}
+
+impl ChatRow {
+    #[must_use]
+    pub fn id(&self) -> ChatRowId {
+        match self {
+            Self::Message(message) => ChatRowId::Message(message.id.clone()),
+            Self::Moderation(moderation) => moderation.id(),
+            Self::Redemption(redemption) => ChatRowId::Redemption(redemption.id),
+        }
+    }
+
+    #[must_use]
+    pub const fn channel(&self) -> u64 {
+        match self {
+            Self::Message(message) => message.channel,
+            Self::Moderation(moderation) => moderation.channel,
+            Self::Redemption(redemption) => redemption.channel,
+        }
+    }
+
+    /// Milliseconds since the unix epoch.
+    #[must_use]
+    pub const fn at_ms(&self) -> i64 {
+        match self {
+            Self::Message(message) => message.sent_at_ms,
+            Self::Moderation(moderation) => moderation.at_ms,
+            Self::Redemption(redemption) => redemption.at_ms,
+        }
+    }
+
+    #[must_use]
+    pub const fn message(&self) -> Option<&ChatMessageView> {
+        match self {
+            Self::Message(message) => Some(message),
+            Self::Moderation(_) | Self::Redemption(_) => None,
+        }
+    }
 }
 
 /// The channel's pinned message, from the Hermes pin topic (seeded by the
@@ -911,6 +1586,14 @@ pub struct TopPredictor {
     pub points_won: Option<u64>,
 }
 
+/// How a bet ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BetResult {
+    Won,
+    Lost,
+    Refunded,
+}
+
 /// The signed-in account's own bet on a prediction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct YourBet {
@@ -918,8 +1601,8 @@ pub struct YourBet {
     pub points: u64,
     /// Points won; `None` while pending (lost bets report `Some(0)`).
     pub points_won: Option<u64>,
-    /// The result type once settled (`WIN`, `LOSE`, `REFUND`, ...).
-    pub result: Option<String>,
+    /// Once settled.
+    pub result: Option<BetResult>,
 }
 
 /// One prediction outcome with its totals.
@@ -958,11 +1641,53 @@ pub struct PollChoiceView {
 pub struct PollView {
     pub id: String,
     pub title: String,
-    /// Twitch's status string (`ACTIVE`, `TERMINATED`, ...), kept verbatim:
-    /// the poll vocabulary is not yet fully enumerated by probes.
-    pub status: String,
+    /// It still takes votes.
+    pub active: bool,
     pub choices: Vec<PollChoiceView>,
     pub total_votes: u64,
+}
+
+/// A raid leaving the channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RaidView {
+    /// The channel being raided.
+    pub target: u64,
+    pub target_login: String,
+    pub target_display_name: String,
+    pub viewers: u32,
+    /// When it leaves, or left. The streamer can send it off early.
+    pub goes_at_ms: i64,
+    pub gone: bool,
+}
+
+/// A running hype train.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HypeTrainView {
+    pub level: u64,
+    /// Points towards `goal`, the end of this level.
+    pub progress: u64,
+    pub goal: u64,
+    /// When it ends unless someone keeps it going.
+    pub expires_at_ms: i64,
+    pub golden_kappa: bool,
+}
+
+/// What keeps the signed-in account from chatting in a room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OwnBan {
+    Timeout { until_ms: i64 },
+    Banned,
+}
+
+/// Who a room's followers-only mode keeps out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FollowersOnly {
+    #[default]
+    Off,
+    /// Any follower may chat.
+    Any,
+    /// Only who has followed for this long.
+    Minutes(NonZeroU32),
 }
 
 /// A room's `ROOMSTATE` modes, as the composer hints read them.
@@ -970,9 +1695,56 @@ pub struct PollView {
 pub struct RoomModes {
     pub slow_seconds: Option<u32>,
     pub emote_only: bool,
-    pub followers_only: Option<u32>,
+    pub followers_only: FollowersOnly,
     pub subs_only: bool,
     pub r9k: bool,
+}
+
+/// Where an emote comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteProvider {
+    SevenTv,
+    Bttv,
+    Ffz,
+}
+
+impl EmoteProvider {
+    /// In rising priority, for a code more than one has.
+    pub const ALL: [Self; 3] = [Self::SevenTv, Self::Bttv, Self::Ffz];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::SevenTv => "7TV",
+            Self::Bttv => "BTTV",
+            Self::Ffz => "FFZ",
+        }
+    }
+}
+
+/// Who an emote group belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteScope {
+    /// The signed-in account, which can use it in every chat.
+    Own,
+    Channel,
+    Global,
+}
+
+/// One emote somebody can type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListedEmote {
+    pub code: String,
+    /// Fetched like any emote's picture; `None` until the daemon has it.
+    pub image: Option<u128>,
+}
+
+/// Emotes that belong together, by code.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteGroup {
+    pub provider: EmoteProvider,
+    pub scope: EmoteScope,
+    pub emotes: Vec<ListedEmote>,
 }
 
 /// One joined (or joining, or unavailable) chat room.
@@ -982,8 +1754,6 @@ pub enum ChatRoomStatus {
     Joined,
     /// The room could not be joined; the string is the reason.
     Failed(String),
-    /// Chat is signed out, so no room is joined.
-    SignedOut,
 }
 
 /// One chat room as a snapshot carries it: status, modes, the pin/prediction/
@@ -998,12 +1768,22 @@ pub struct ChatRoomView {
     pub own_mod: bool,
     /// The signed-in account is a VIP here (`USERSTATE`).
     pub own_vip: bool,
+    /// A timeout stays here after it has run out.
+    pub own_ban: Option<OwnBan>,
+    /// The other channels in this room's shared chat, by name.
+    pub shared_with: Vec<String>,
+    /// The first messages of the threads followed here.
+    pub followed: Vec<MessageId>,
     /// The channel's own points icon, fetched like an emote's picture.
     pub points_icon: Option<u128>,
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
-    pub recent: Vec<ChatMessageView>,
+    /// Stays here after the raid has left.
+    pub raid: Option<RaidView>,
+    /// Can outlive its `expires_at_ms`.
+    pub train: Option<HypeTrainView>,
+    pub recent: Vec<ChatRow>,
 }
 
 /// Everything the UI needs for one frame. Built on demand from app state.
@@ -1025,6 +1805,57 @@ pub struct Snapshot {
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
     pub chat_rooms: Vec<ChatRoomView>,
+    /// The account's Bits, once read.
+    pub bits: Option<u64>,
+    /// The account's unclaimed drops, or `None` before they were first read.
+    pub drops: Option<Vec<DropView>>,
+}
+
+/// One drop the account has not claimed yet.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DropView {
+    pub id: u128,
+    /// What the drop gives.
+    pub name: String,
+    pub campaign: String,
+    pub game: Option<String>,
+    /// The picture's content id, fetched with [`Request::GetAvatar`].
+    pub picture: Option<u128>,
+    /// How much of `goal` is done.
+    pub progress: u32,
+    pub goal: DropGoal,
+    pub state: DropState,
+    pub ends_at_ms: Option<i64>,
+    /// Where to link the game account this drop needs, while it is not linked.
+    pub link_url: Option<String>,
+}
+
+/// What a drop asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DropGoal {
+    Minutes(u32),
+    Subs(u32),
+}
+
+impl DropGoal {
+    #[must_use]
+    pub const fn amount(self) -> u32 {
+        match self {
+            Self::Minutes(amount) | Self::Subs(amount) => amount,
+        }
+    }
+}
+
+/// Where a drop stands.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DropState {
+    /// Another drop of the campaign has to be claimed first.
+    Locked,
+    InProgress,
+    Claimable,
+    Claiming,
+    /// Twitch turned the claim down, for this reason. It can be tried again.
+    Refused(String),
 }
 
 /// One entity-level change after a snapshot. Values are complete entities,
@@ -1060,10 +1891,16 @@ pub enum Update {
     /// until its config has arrived. `lane` is the number the objects'
     /// headers carry, which is also the binding from `lane` to `key` — no
     /// other message names it.
+    ///
+    /// `seamless` says that a stream goes on in another quality: `lane` is a
+    /// new number, its objects continue the timeline of the old one's, and
+    /// nothing is flushed. They can start before the old lane's last ones, so
+    /// the client skips what it has already shown.
     StreamConfig {
         key: StreamKey,
         lane: u16,
         config: StreamConfig,
+        seamless: bool,
     },
     /// Append-only: never coalesced, because the transition is the value.
     StreamEvent(Box<StreamEvent>),
@@ -1073,9 +1910,11 @@ pub enum Update {
     /// The login state moved: enrollment started/progressed/finished, or
     /// the credential stopped working.
     Auth(AuthView),
-    /// One chat message in one room, upserted by `(channel, id)`: an enrich
-    /// republish or a deletion replaces the row in place.
-    ChatMessage(Box<ChatMessageView>),
+    /// The account's unclaimed drops, whole (see [`Snapshot::drops`]).
+    Drops(Option<Vec<DropView>>),
+    /// One row of one room, upserted by its channel and [`ChatRow::id`]: an
+    /// enrich republish or a deletion replaces the row in place.
+    ChatRow(Box<ChatRow>),
     /// A room's pinned message moved (`None` = unpinned).
     ChatPin {
         channel: u64,
@@ -1091,6 +1930,16 @@ pub enum Update {
         channel: u64,
         poll: Option<PollView>,
     },
+    /// A room's raid moved (`None` = called off).
+    ChatRaid {
+        channel: u64,
+        raid: Option<RaidView>,
+    },
+    /// A room's hype train moved (`None` = over).
+    ChatHypeTrain {
+        channel: u64,
+        train: Option<HypeTrainView>,
+    },
     /// A room's join status or `ROOMSTATE` modes moved.
     ChatRoomState {
         channel: u64,
@@ -1098,7 +1947,15 @@ pub enum Update {
         room_state: RoomModes,
         own_mod: bool,
         own_vip: bool,
+        own_ban: Option<OwnBan>,
+        shared_with: Vec<String>,
+        followed: Vec<MessageId>,
         points_icon: Option<u128>,
+    },
+    /// A room's emotes changed, or more of their pictures arrived: what
+    /// [`Request::GetChatEmotes`] answered is out of date.
+    ChatEmotesChanged {
+        channel: u64,
     },
     /// A refused chat send (`NOTICE` `msg-id`): the composer's status line.
     /// Append-only, like a log line.
@@ -1106,17 +1963,67 @@ pub enum Update {
         channel: u64,
         message: String,
     },
+    /// The account's Bits (`None` = signed out).
+    Bits(Option<u64>),
+    /// The rewards of a channel somebody asked for with
+    /// [`Request::GetRewards`], or why they could not be read.
+    Rewards {
+        channel: u64,
+        rewards: Result<RewardsView, String>,
+    },
+    /// A [`Request::RedeemReward`] is over. The error is for the person to
+    /// read.
+    RewardRedeemed {
+        channel: u64,
+        reward: RewardId,
+        /// The name of the emote it unlocked, when Twitch chose one.
+        result: Result<Option<String>, String>,
+    },
+    /// How the account looks in a channel somebody asked for with
+    /// [`Request::GetIdentity`], or why it could not be read.
+    Identity {
+        channel: u64,
+        identity: Result<Box<IdentityView>, String>,
+    },
+    /// A [`Request::ChangeIdentity`] is over. The error is for the person to
+    /// read.
+    IdentityChanged {
+        channel: u64,
+        result: Result<(), String>,
+    },
+    /// The cheermotes of a channel somebody asked for with
+    /// [`Request::GetCheers`], or why they could not be read.
+    Cheers {
+        channel: u64,
+        cheers: Result<CheersView, String>,
+    },
+    /// A [`Request::SendCheer`] is over. The error is for the person to read.
+    CheerSent {
+        channel: u64,
+        result: Result<(), String>,
+    },
+    /// The Twitch emotes the account can use in a channel somebody asked for
+    /// with [`Request::GetOwnEmotes`], or why they could not be read.
+    OwnEmotes {
+        channel: u64,
+        sets: Result<Vec<EmoteSetView>, String>,
+    },
+    /// The pictures of these Twitch emotes landed: id and content id.
+    EmotePictures(Vec<(String, u128)>),
 }
 
 /// A UI request. Intents return an ack; the resulting state arrives as an
 /// `Update`. Queries return their result in the `Response`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Request {
-    /// Follow a login. The client's per-channel switches live in its own
-    /// settings, so an undone removal restores them without the daemon knowing.
+    /// Follow the channel somebody typed the name of. Every other request names
+    /// a channel by its id.
     AddLogin {
         login: String,
     },
+    /// Follow a channel again. The client's per-channel switches live in its own
+    /// settings, so an undone removal restores them without the daemon knowing.
+    AddChannel(u64),
     RemoveChannel(u64),
     /// Keep a channel that is [`Presence::Missing`].
     KeepChannel(u64),
@@ -1130,6 +2037,12 @@ pub enum Request {
         channel: u64,
         record: bool,
     },
+    SetRecordingRules(RecordingRules),
+    SetChannelRules {
+        channel: u64,
+        rules: ChannelRules,
+    },
+    SetPriorities(Priorities),
     ClearError,
     /// Start a TV device-flow login. Progress arrives as `Update::Auth`;
     /// starting one while another runs is a no-op in the daemon.
@@ -1144,6 +2057,57 @@ pub enum Request {
     ClaimPoints {
         channel: u64,
     },
+    /// Claim one finished drop. The outcome arrives as [`Update::Drops`].
+    ClaimDrop {
+        id: u128,
+    },
+    /// Read a channel's rewards. They arrive as [`Update::Rewards`], again
+    /// whenever the streamer changes one.
+    GetRewards {
+        channel: u64,
+    },
+    /// Spend channel points on a reward. The outcome is
+    /// [`Update::RewardRedeemed`], also when it is refused here.
+    RedeemReward {
+        channel: u64,
+        reward: RewardId,
+        /// The price the person agreed to. Another one refuses the request.
+        cost: u64,
+        input: Option<RewardInput>,
+    },
+    /// Read how the account looks in a channel's chat. It arrives as
+    /// [`Update::Identity`].
+    GetIdentity {
+        channel: u64,
+    },
+    /// Change how the account looks. The outcome is
+    /// [`Update::IdentityChanged`], after a new [`Update::Identity`].
+    ChangeIdentity {
+        channel: u64,
+        change: IdentityChange,
+    },
+    /// Read a channel's cheermotes. They arrive as [`Update::Cheers`].
+    GetCheers {
+        channel: u64,
+    },
+    /// Spend Bits on a message with cheermotes. The outcome is
+    /// [`Update::CheerSent`], also when it is refused here.
+    SendCheer {
+        channel: u64,
+        text: String,
+        /// The price the person agreed to. Another one refuses the request.
+        bits: u32,
+    },
+    /// Read the Twitch emotes the account can use in a channel. They arrive
+    /// as [`Update::OwnEmotes`].
+    GetOwnEmotes {
+        channel: u64,
+    },
+    /// Download the pictures of these Twitch emotes. They arrive as
+    /// [`Update::EmotePictures`].
+    GetEmotePictures {
+        ids: Vec<String>,
+    },
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording
     /// monitor (if any) stays desired.
@@ -1154,7 +2118,7 @@ pub enum Request {
     /// Record this stream only; nothing is persisted and it ends at
     /// `stream-down`.
     RecordOnce {
-        login: String,
+        channel: u64,
         quality: Option<QualityRef>,
     },
     /// Attach a lane on this connection and set its initial position, rate and
@@ -1197,12 +2161,12 @@ pub enum Request {
     ChatSend {
         channel: u64,
         text: String,
-        reply_to: Option<String>,
+        reply_to: Option<MessageId>,
     },
     /// Pin one message in a room (moderator/broadcaster, server-enforced).
     ChatPin {
         channel: u64,
-        message_id: String,
+        message_id: MessageId,
         duration_secs: Option<u32>,
     },
     /// Re-time the room's current pin.
@@ -1227,10 +2191,29 @@ pub enum Request {
     /// Send watch heartbeats and claim bonus chests (see
     /// [`Config::watchpoints_active`]).
     SetWatchpointsActive(bool),
+    /// Claim finished drops without being asked (see [`Config::claim_drops`]).
+    SetClaimDrops(bool),
+    /// The third-party emotes that can be typed in a room, for
+    /// [`Response::ChatEmotes`].
+    GetChatEmotes {
+        channel: u64,
+    },
+    /// Count new replies in a thread as mentions, or stop. `root` is the
+    /// thread's first message. Answering in a thread follows it too.
+    ChatFollowThread {
+        channel: u64,
+        root: MessageId,
+        follow: bool,
+    },
     /// Fetch one emote's bytes by content id (see
     /// [`ChatSegment::Emote`]); at most [`MAX_EMOTE_IMAGE`].
     GetEmoteImage {
         id: u128,
+    },
+    /// Fetch the picture of what a live channel shows right now. Twitch takes a
+    /// new one about every five minutes; [`RpcError::NotFound`] while it has none.
+    GetPreview {
+        channel: u64,
     },
 }
 
@@ -1247,6 +2230,9 @@ pub enum Response {
     /// The image bytes for a [`Request::GetEmoteImage`], at most
     /// [`MAX_EMOTE_IMAGE`].
     EmoteImage(Vec<u8>),
+    ChatEmotes(Vec<EmoteGroup>),
+    /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
+    Preview(Vec<u8>),
 }
 
 /// Typed failure. The UI renders the message; the daemon never sends a raw
@@ -1397,18 +2383,36 @@ mod tests {
     }
 
     #[test]
+    fn a_message_id_is_spelled_back_as_twitch_spelled_it() {
+        for text in [
+            "033d267c-203a-4345-8c31-2f14271814a4",
+            "033D267C-203A-4345-8C31-2F14271814A4",
+            "033d267c203a43458c312f14271814a4",
+            "033d267c-203a-4345-8c31-2f14271814a+",
+            "root",
+        ] {
+            assert_eq!(MessageId::from_twitch(text).to_string(), text);
+        }
+        assert_eq!(
+            MessageId::from_twitch("00000000-0000-0000-0000-0000000000ff"),
+            MessageId::Twitch(255)
+        );
+    }
+
+    #[test]
     fn chat_views_round_trip_through_postcard() {
         let message = ChatMessageView {
             channel: 7,
-            id: "m1".to_owned(),
+            id: MessageId::from_twitch("033d267c-203a-4345-8c31-2f14271814a4"),
             sender: ChatUserView {
                 seven_tv: None,
-                id: 42,
+                id: NonZeroU64::new(42),
                 login: "alice".to_owned(),
                 display_name: "Alice".to_owned(),
                 color: Some(ChatColor::Twitch(0xff_0000)),
                 badges: vec![ChatBadge {
                     image: None,
+                    title: Some("Moderator".to_owned()),
                     set: "moderator".to_owned(),
                     version: "1".to_owned(),
                 }],
@@ -1422,8 +2426,7 @@ mod tests {
                     picture: EmotePicture {
                         image: 9,
                         code: "Kappa".to_owned(),
-                        width: 56,
-                        height: 56,
+                        size: NonZeroU16::new(56).map(|side| (side, side)),
                     },
                     zero_width: false,
                 },
@@ -1438,13 +2441,13 @@ mod tests {
                     display_name: "Bob".to_owned(),
                 },
                 ChatSegment::Link {
-                    host: "example.com".to_owned(),
+                    address: "example.com/a".to_owned(),
                 },
             ],
             reply: Some(ReplyRef {
-                parent_id: "p1".to_owned(),
-                thread_root_id: Some("root".to_owned()),
-                sender_login: "bob".to_owned(),
+                parent_id: MessageId::Local(5),
+                thread_root_id: Some(MessageId::from_twitch("root")),
+                sender: NonZeroU64::new(43),
                 sender_display_name: "Bob".to_owned(),
                 body: "parent".to_owned(),
             }),
@@ -1454,6 +2457,7 @@ mod tests {
             source: Some(SharedSource {
                 channel_login: "other".to_owned(),
             }),
+            mention: true,
         };
         let bytes = postcard::to_allocvec(&message).expect("encode");
         let back: ChatMessageView = postcard::from_bytes(&bytes).expect("decode");
@@ -1465,12 +2469,15 @@ mod tests {
             room_state: RoomModes {
                 slow_seconds: Some(30),
                 emote_only: true,
-                followers_only: None,
+                followers_only: FollowersOnly::Any,
                 subs_only: false,
                 r9k: false,
             },
             own_mod: true,
             own_vip: false,
+            own_ban: Some(OwnBan::Timeout { until_ms: 5 }),
+            shared_with: vec!["Other".to_owned()],
+            followed: vec![MessageId::from_twitch("root")],
             points_icon: None,
             pinned: Some(PinnedChatView {
                 pin_id: "pin".to_owned(),
@@ -1500,13 +2507,13 @@ mod tests {
                     outcome_id: "o1".to_owned(),
                     points: 10,
                     points_won: None,
-                    result: Some("REFUND".to_owned()),
+                    result: Some(BetResult::Refunded),
                 }),
             }),
             poll: Some(PollView {
                 id: "poll".to_owned(),
                 title: "Q".to_owned(),
-                status: "ACTIVE".to_owned(),
+                active: true,
                 choices: vec![PollChoiceView {
                     id: "c1".to_owned(),
                     title: "A".to_owned(),
@@ -1514,7 +2521,35 @@ mod tests {
                 }],
                 total_votes: 1,
             }),
-            recent: vec![message],
+            raid: Some(RaidView {
+                target: 8,
+                target_login: "other".to_owned(),
+                target_display_name: "Other".to_owned(),
+                viewers: 3,
+                goes_at_ms: 4,
+                gone: false,
+            }),
+            train: Some(HypeTrainView {
+                level: 2,
+                progress: 10,
+                goal: 20,
+                expires_at_ms: 6,
+                golden_kappa: false,
+            }),
+            recent: vec![
+                ChatRow::Message(message),
+                ChatRow::Moderation(ModerationView {
+                    channel: 7,
+                    at_ms: 1,
+                    action: ModerationAction::Timeout {
+                        user: ModeratedUser {
+                            id: NonZeroU64::MIN,
+                            display_name: "Bob".to_owned(),
+                        },
+                        seconds: NonZeroU32::MIN,
+                    },
+                }),
+            ],
         };
         let snapshot = Snapshot {
             chat_rooms: vec![room],

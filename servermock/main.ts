@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
-import { startChat } from "./chat.ts";
+import { say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
 import { notifyPointsEarned, startHermes } from "./hermes.ts";
 
@@ -784,6 +784,178 @@ function creditSendEvents(variables: any): void {
   }
 }
 
+let mockBits = 1250;
+
+/** The Twitch emotes the mock account can use. */
+const MOCK_EMOTES = [
+  ["25", "Kappa"],
+  ["354", "4Head"],
+  ["425618", "LUL"],
+  ["86", "BibleThump"],
+  ["41", "Kreygasm"],
+  ["58765", "NotLikeThis"],
+  ["30259", "HeyGuys"],
+  ["81274", "VoHiYo"],
+  ["28087", "WutFace"],
+  ["64138", "SeemsGood"],
+];
+
+/** What a channel offers for its points, in the shape of Twitch's answer: a
+ * reward of every kind, and one in every state that stops a redemption. */
+function mockRewards(channelId: string) {
+  const image = (name: string) => ({
+    url: `https://static-cdn.jtvnw.net/${name}-1.png`,
+    url2x: `https://static-cdn.jtvnw.net/${name}-2.png`,
+    url4x: `https://static-cdn.jtvnw.net/${name}-4.png`,
+  });
+  const automatic = (type: string, defaultCost: number, defaultBackgroundColor: string, picture: string) => ({
+    id: `${channelId}:${type}`,
+    type,
+    cost: null,
+    defaultCost,
+    backgroundColor: null,
+    defaultBackgroundColor,
+    image: null,
+    defaultImage: image(`automatic-reward-images/${picture}`),
+    isEnabled: true,
+    isHiddenForSubs: false,
+    isInStock: true,
+    cooldownExpiresAt: null,
+    pricingType: "POINTS",
+  });
+  const inBits = (defaultBitsCost: number) => ({ pricingType: "BITS", bitsCost: 0, defaultBitsCost });
+  const custom = (index: number, title: string, cost: number, extra: object = {}) => ({
+    id: `00000000-0000-4000-8000-${String(index).padStart(12, "0")}`,
+    title,
+    cost,
+    prompt: null,
+    backgroundColor: ["#00C7AC", "#FA1ED2", "#1E69FF", "#BD0078", "#FF6905"][index % 5],
+    image: null,
+    defaultImage: image("custom-reward-images/default"),
+    isEnabled: true,
+    isPaused: false,
+    isInStock: true,
+    isSubOnly: false,
+    isUserInputRequired: false,
+    cooldownExpiresAt: null,
+    pricingType: "POINTS",
+    ...extra,
+  });
+  const emote = (id: string, token: string) => ({
+    id,
+    isUnlockable: true,
+    emote: { id, token },
+    modifications: ["BW", "HF", "SG", "SQ", "TK"].map((modifier) => ({
+      id: `${id}_${modifier}`,
+      emote: { id: `${id}_${modifier}`, token: `${token}_${modifier}` },
+      modifier: { id: `MOD_${modifier}` },
+    })),
+  });
+  return {
+    isEnabled: true,
+    automaticRewards: [
+      automatic("SEND_HIGHLIGHTED_MESSAGE", 20, "#FF6905", "highlight"),
+      automatic("SINGLE_MESSAGE_BYPASS_SUB_MODE", 30, "#9146FF", "comments"),
+      automatic("RANDOM_SUB_EMOTE_UNLOCK", 40, "#8205B4", "random-emote"),
+      automatic("CHOSEN_SUB_EMOTE_UNLOCK", 60, "#00C8AF", "choose-emote"),
+      automatic("CHOSEN_MODIFIED_SUB_EMOTE_UNLOCK", 70, "#00FA05", "modify-emote"),
+      { ...automatic("SEND_GIGANTIFIED_EMOTE", 0, "#69B6FF", "emote_add"), ...inBits(25) },
+      { ...automatic("SEND_ANIMATED_MESSAGE", 0, "#BD0078", "highlight"), ...inBits(10) },
+    ],
+    customRewards: [
+      custom(1, "Hydrate!", 25, { prompt: "Makes me take a sip of water." }),
+      custom(2, "Text to speech", 50, {
+        prompt: "Read out on stream. Keep it friendly.",
+        isUserInputRequired: true,
+      }),
+      custom(3, "Pick the next game", 100_000),
+      custom(4, "Emote-only chat", 80, { isPaused: true }),
+      custom(5, "Sub choice", 90, { isSubOnly: true }),
+      custom(6, "Jumpscare", 95, {
+        globalCooldownSetting: { isEnabled: true, globalCooldownSeconds: 300 },
+        cooldownExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+      }),
+    ],
+    emoteVariants: [emote("25", "Kappa"), emote("88", "PogChamp"), emote("354", "4Head")],
+  };
+}
+
+/** Takes the price off the mock balance, or answers why not. */
+function mockRedeem(input: any, tooExpensive: string): { code: string } | null {
+  console.log(`points: redeem ${JSON.stringify(input)}`);
+  const cost = Number(input?.cost);
+  if (!(cost <= mockBalance)) {
+    return { code: tooExpensive };
+  }
+  mockBalance -= cost;
+  return null;
+}
+
+/** Takes Bits off the mock balance and puts the message in the chat, or answers
+ * why not. */
+function mockPaidMessage(
+  channelId: unknown,
+  bits: number,
+  text: string,
+  tags: string,
+): { code: string } | null {
+  if (!(bits > 0 && bits <= mockBits)) {
+    return { code: "INSUFFICIENT_BALANCE" };
+  }
+  mockBits -= bits;
+  const channel = MOCK_USERS.find((c) => c.id === String(channelId));
+  if (channel) {
+    say(channel.login, "mockuser", text, tags);
+  }
+  return null;
+}
+
+/** The badges the mock account can wear, by set. */
+const MOCK_BADGES = Object.fromEntries(
+  [
+    ["turbo", "Turbo", "bd444ec6-8f34-4bf9-91f4-af1e3428d80f"],
+    ["premium", "Prime Gaming", "bbbe0db0-a598-423e-86d0-f9fb98ca1933"],
+    ["glhf-pledge", "GLHF Pledge", "3158e758-3cb4-43c5-94b3-7639810451c5"],
+    ["subscriber", "Subscriber", "5d9f2208-5dd8-11e7-8513-2ff4adfae661"],
+    ["bits", "cheer 1", "73b5c3fb-24f9-4a82-a852-2f475b59411c"],
+  ].map(([setID, title, uuid]) => {
+    const image = `https://static-cdn.jtvnw.net/badges/v1/${uuid}`;
+    return [setID, { setID, version: "1", title, image1x: `${image}/1`, image2x: `${image}/2` }];
+  }),
+);
+
+const mockLook: { color: string; global: string | null; channel: string | null } = {
+  color: "#FF69B4",
+  global: "premium",
+  channel: null,
+};
+
+function mockBadges(sets: (string | null)[]) {
+  return sets.filter((set) => set !== null).map((set) => MOCK_BADGES[set]);
+}
+
+/** Cheermotes in the shape of Twitch's answer. */
+function mockCheerGroup(prefixes: string[], type: string) {
+  return {
+    templateURL:
+      "https://d3aqoihi2n8ty8.cloudfront.net/actions/PREFIX/BACKGROUND/ANIMATION/TIER/SCALE.EXTENSION",
+    nodes: prefixes.map((prefix) => ({
+      id: prefix,
+      prefix,
+      type,
+      tiers: [1, 100, 1000, 5000, 10_000, 100_000].map((bits) => ({
+        bits,
+        canShowInBitsCard: bits <= 10_000,
+      })),
+    })),
+  };
+}
+
+function mockSpend(input: any) {
+  const error = mockRedeem(input, "INSUFFICIENT_POINTS");
+  return { balance: mockBalance, error };
+}
+
 function gqlResponse(operation: string | undefined, variables: any, origin: string) {
   switch (operation) {
     case "UserByLogin": {
@@ -832,12 +1004,159 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
           community: {
             id: channel.id,
             channel: {
-              self: { communityPoints: { balance: mockBalance, availableClaim } },
+              self: {
+                communityPoints: { balance: mockBalance, availableClaim, userRedemptions: [] },
+              },
+              communityPointsSettings: mockRewards(channel.id),
             },
           },
         },
       };
     }
+    case "CommunityPointsRewardRedemptionContext":
+      return {
+        data: {
+          community: { self: { subscriptionBenefit: null, isModerator: false } },
+          currentUser: { id: "424242", bitsBalance: mockBits },
+        },
+      };
+    case "RewardCenter_BitsBalance":
+      return { data: { currentUser: { id: "424242", bitsBalance: mockBits } } };
+    case "RedeemCustomReward":
+      return {
+        data: {
+          redeemCommunityPointsCustomReward: {
+            error: mockRedeem(variables?.input, "NOT_ENOUGH_POINTS"),
+          },
+        },
+      };
+    case "SendHighlightedChatMessage":
+      return { data: { sendHighlightedChatMessage: mockSpend(variables?.input) } };
+    case "SendSubsOnlyMessage":
+      return { data: { sendChatMessageThroughSubscriberMode: mockSpend(variables?.input) } };
+    case "UnlockRandomSubscriberEmote":
+      return {
+        data: {
+          unlockRandomSubscriberEmote: {
+            ...mockSpend(variables?.input),
+            emote: { id: "25", token: "Kappa" },
+          },
+        },
+      };
+    case "UnlockChosenSubscriberEmote":
+      return { data: { unlockChosenSubscriberEmote: mockSpend(variables?.input) } };
+    case "UnlockModifiedEmote":
+      return { data: { unlockChosenModifiedSubscriberEmote: mockSpend(variables?.input) } };
+    case "SendGigantifiedChatEmote": {
+      const input = variables?.input;
+      const tags = "msg-id=gigantified-emote-message";
+      const text = String(input?.message ?? "");
+      const token = MOCK_EMOTES.find(([id]) => id === input?.emoteID)?.[1] ?? "Kappa";
+      const start = text ? text.length + 1 : 0;
+      const emotes = `emotes=${input?.emoteID}:${start}-${start + token.length - 1}`;
+      const error = mockPaidMessage(
+        input?.channelID,
+        Number(input?.bitsCost),
+        `${text} ${token}`.trim(),
+        `${tags};${emotes}`,
+      );
+      return { data: { sendGigantifiedChatEmote: { error } } };
+    }
+    case "SendAnimatedChatMessage": {
+      const input = variables?.input;
+      const error = mockPaidMessage(
+        input?.channelID,
+        Number(input?.bitsCost),
+        String(input?.message),
+        `msg-id=animated-message;animation-id=${input?.animationID};emotes=`,
+      );
+      return { data: { sendAnimatedChatMessage: { error } } };
+    }
+    case "ChatInput_SendCheer": {
+      const input = variables?.input;
+      const bits = Number(input?.bits);
+      const tags = `bits=${bits};emotes=`;
+      const validationError = mockPaidMessage(input?.targetID, bits, String(input?.content), tags);
+      return {
+        data: {
+          sendCheer: { currentUser: { id: "424242", bitsBalance: mockBits }, validationError },
+        },
+      };
+    }
+    case "BitsConfigContext_Global": {
+      const prefixes = ["Cheer", "Kappa", "PogChamp", "Kreygasm", "TriHard", "HeyGuys", "4Head"];
+      return {
+        data: {
+          cheerConfig: {
+            groups: [mockCheerGroup(prefixes, "DEFAULT"), mockCheerGroup(["Anon"], "DISPLAY_ONLY")],
+          },
+        },
+      };
+    }
+    case "BitsConfigContext_Channel":
+      return {
+        data: {
+          channel: {
+            cheer: {
+              isBitsEnabled: String(variables?.login) !== MOCK_USERS[1]?.login,
+              settings: { cheerMinimumBits: 1, emoteMinimumBits: 1 },
+              cheerGroups: [],
+            },
+          },
+        },
+      };
+    case "AvailableEmotesForChannelPaginated": {
+      const emotes = MOCK_EMOTES.map(([id, token]) => ({ id, token }));
+      return {
+        data: {
+          channel: {
+            self: {
+              availableEmoteSetsPaginated: {
+                edges: [{ cursor: "end", node: { id: "0", owner: null, emotes } }],
+                pageInfo: { hasNextPage: false },
+              },
+            },
+          },
+        },
+      };
+    }
+    case "ChatSettings_Badges":
+      return {
+        data: {
+          currentUser: {
+            selectedBadge: mockBadges([mockLook.global])[0] ?? null,
+            availableBadges: mockBadges(["turbo", "premium", "glhf-pledge"]),
+          },
+          user: {
+            self: {
+              selectedBadge: mockBadges([mockLook.channel])[0] ?? null,
+              availableBadges: mockBadges(["subscriber", "bits"]),
+            },
+          },
+        },
+      };
+    case "ChatSettings_CurrentUser":
+      return {
+        data: {
+          currentUser: { login: "mockuser", displayName: "MockUser", chatColor: mockLook.color },
+          user: { self: { displayBadges: mockBadges([mockLook.channel ?? mockLook.global]) } },
+        },
+      };
+    case "Chat_UpdateChatColorV2":
+      mockLook.color = String(variables?.input?.color);
+      return { data: { updateChatColorV2: { user: { id: "424242" }, error: null } } };
+    case "ChatSettings_SelectGlobalBadge":
+      mockLook.global = String(variables?.input?.badgeSetID);
+      return { data: { selectGlobalBadge: { user: { id: "424242" }, isSuccessful: true } } };
+    case "ChatSettings_DeselectGlobalBadge":
+      mockLook.global = null;
+      return { data: { deselectGlobalBadge: { user: { id: "424242" } } } };
+    case "ChatSettings_SelectChannelBadge":
+      mockLook.channel = String(variables?.input?.badgeSetID);
+      return { data: { selectChannelBadge: { user: { id: "424242" }, isSuccessful: true } } };
+    case "ChatSettings_DeselectChannelBadge":
+      mockLook.channel = null;
+      return { data: { deselectChannelBadge: { user: { id: "424242" } } } };
     case "ClaimCommunityPoints": {
       if (mockClaimed) {
         return {

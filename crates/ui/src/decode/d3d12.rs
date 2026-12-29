@@ -505,6 +505,18 @@ impl VideoDecoder {
         Ok(pictures)
     }
 
+    /// The last frames, which wait for later packets otherwise.
+    pub fn finish(&mut self) -> eros::Result<Vec<Picture>> {
+        self.copier.wait_idle()?;
+        let mut pictures = Vec::new();
+        let copier = &mut self.copier;
+        self.context.finish(|frame| {
+            pictures.push(copier.copy(frame)?);
+            Ok(())
+        })?;
+        Ok(pictures)
+    }
+
     pub fn flush(&mut self) {
         let _ = self.copier.wait_idle();
         self.context.flush();
@@ -817,7 +829,7 @@ mod tests {
                 width: WIDTH,
                 height: HEIGHT,
                 timescale: 90_000,
-                origin_ms: 0,
+                origin_ms: None,
             },
             device,
         )

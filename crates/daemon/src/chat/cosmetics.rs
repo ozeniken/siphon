@@ -3,11 +3,13 @@
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
-use siphon_shared::riffle::ChatMessageView;
+use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::SevenTvStyle;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
@@ -23,12 +25,13 @@ const BATCH: usize = 25;
 const CAP: usize = 4096;
 /// The pause after a request failed.
 const COOLDOWN: Duration = Duration::from_secs(60);
-const SELECTION: &str = "style { activePaint { data { layers { ty { __typename ... on PaintLayerTypeLinearGradient { angle repeating stops { at color { hex } } } ... on PaintLayerTypeRadialGradient { repeating shape stops { at color { hex } } } ... on PaintLayerTypeImage { images { url mime scale frameCount } } } } shadows { color { hex } offsetX offsetY blur } } } activeBadge { images { url mime scale } } }";
+const SELECTION: &str = "style { activePaint { data { layers { ty { __typename ... on PaintLayerTypeLinearGradient { angle repeating stops { at color { hex } } } ... on PaintLayerTypeRadialGradient { repeating shape stops { at color { hex } } } ... on PaintLayerTypeImage { images { url mime scale frameCount } } } } shadows { color { hex } offsetX offsetY blur } } } activeBadge { name description images { url mime scale } } }";
 
 /// What one chatter wears.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Cosmetic {
     badge: Option<ImageKey>,
+    badge_title: Option<String>,
     /// A gradient name paint, as CSS.
     paint: Option<String>,
     /// An image name paint's picture, animated where the paint is.
@@ -153,8 +156,17 @@ fn parse(user: &Value) -> Option<Cosmetic> {
                 .and_then(|image| image["url"].as_str())
         })
         .map(ImageKey::from);
+    let badge_title = ["description", "name"]
+        .into_iter()
+        .find_map(|key| {
+            style["activeBadge"][key]
+                .as_str()
+                .filter(|title| !title.is_empty())
+        })
+        .map(str::to_owned);
     (badge.is_some() || paint.is_some() || picture.is_some()).then_some(Cosmetic {
         badge,
+        badge_title,
         paint,
         picture,
         shadow,
@@ -185,11 +197,9 @@ async fn fetch(
 
 impl App {
     /// Notes a chatter to look up, unless already known.
-    pub(super) fn want_cosmetic(&mut self, user: u64) {
-        if user == 0
-            || !self.config.chat_third_party_emotes
-            || self.chat.cosmetics.known.contains_key(&user)
-        {
+    pub(super) fn want_cosmetic(&mut self, user: NonZeroU64) {
+        let user = user.get();
+        if !self.config.chat_third_party_emotes || self.chat.cosmetics.known.contains_key(&user) {
             return;
         }
         self.chat.cosmetics.queue.insert(user);
@@ -240,17 +250,14 @@ impl App {
         for picture in &pictures {
             self.kick_emote_image(picture);
         }
-        let mut redraw: Vec<(u64, String)> = Vec::new();
+        let of = |user: NonZeroU64| dressed.contains(&user.get());
+        self.republish_redemptions(of);
+        let mut redraw: Vec<(u64, MessageId)> = Vec::new();
         for (&channel, room) in &self.chat.rooms {
             redraw.extend(
-                room.ring
-                    .iter()
-                    .filter(|id| {
-                        room.messages
-                            .get(*id)
-                            .is_some_and(|msg| dressed.contains(&msg.sender.id))
-                    })
-                    .map(|id| (channel, id.clone())),
+                room.ring_messages()
+                    .filter(|msg| msg.sender.id.is_some_and(of))
+                    .map(|msg| (channel, msg.id.clone())),
             );
         }
         for (channel, id) in redraw {
@@ -259,9 +266,9 @@ impl App {
         self.start_cosmetics();
     }
 
-    /// Puts the sender's paint and badge on an outgoing view.
-    pub(super) fn dress(&self, view: &mut ChatMessageView) {
-        let Some(cosmetic) = self.chat.cosmetics.get(view.sender.id) else {
+    /// Puts a chatter's paint and badge on an outgoing view.
+    pub(super) fn dress(&self, chatter: &mut ChatUserView) {
+        let Some(cosmetic) = chatter.id.and_then(|id| self.chat.cosmetics.get(id.get())) else {
             return;
         };
         let landed = |picture: &Option<ImageKey>| {
@@ -270,8 +277,9 @@ impl App {
                 .and_then(|picture| self.chat.images.get(picture))
                 .map(|image| image.id)
         };
-        view.sender.seven_tv = Some(Box::new(SevenTvStyle {
+        chatter.seven_tv = Some(Box::new(SevenTvStyle {
             badge: landed(&cosmetic.badge),
+            badge_title: cosmetic.badge_title.clone(),
             image: landed(&cosmetic.picture),
             paint: cosmetic.paint.clone(),
             shadow: cosmetic.shadow.clone(),
@@ -290,13 +298,14 @@ mod tests {
                 "__typename":"PaintLayerTypeLinearGradient","angle":90,"repeating":false,
                 "stops":[{"at":0,"color":{"hex":"#ff0000"}},{"at":1,"color":{"hex":"#0000ff"}}]}}],
                 "shadows":[{"color":{"hex":"#000000"},"offsetX":1,"offsetY":2,"blur":3}]}},
-                "activeBadge":{"images":[{"url":"b","mime":"image/webp","scale":2}]}}}"##,
+                "activeBadge":{"name":"Sub","description":"7TV Subscriber","images":[{"url":"b","mime":"image/webp","scale":2}]}}}"##,
         )
         .expect("the fixture is JSON");
         assert_eq!(
             parse(&user),
             Some(Cosmetic {
                 badge: Some("b".into()),
+                badge_title: Some("7TV Subscriber".to_owned()),
                 picture: None,
                 paint: Some("linear-gradient(90deg, #ff0000 0.00%, #0000ff 100.00%)".to_owned()),
                 shadow: Some("1px 2px 3px #000000".to_owned()),

@@ -19,14 +19,27 @@ composer. Deviations from the plan as written:
   optimization). On join a set's disk copy is shown first and then fetched
   again; a fetch that fails is retried with backoff (`chat/sets.rs`).
 - Polls are display-only.
+- A link carries its whole address and opens in the browser. Only `http(s)`
+  addresses, `www.` ones and bare names with a common ending count, and an
+  address that could read as another one (a user name before an `@`, text
+  direction characters) stays text (`chat/address.rs`).
+- Twitch refuses a message that repeats the last one for 30 seconds. The
+  daemon sends a repeat with its first space doubled, or an invisible mark at
+  its end, as Chatterino does, and shows it as typed. The mark is cut from
+  messages that come in.
+- The badge names come with the badge pictures (`title` in both queries), the
+  7TV badge's from its style.
+- Up and Down in the composer walk the last 50 messages sent from the window;
+  Ctrl+Enter sends and keeps the text (`ui/src/app/composer.rs`).
 - Sending needs `chat:edit`: tokens enrolled before it was added get a
   "needs a fresh sign-in" composer notice, never a silent no-op. The
   composer is disabled when `AuthView.chat_edit` is false.
-- Signed out, IRC messages stay disconnected, but the visible public
-  surfaces work: pins/predictions/polls come from the public Hermes topics
-  and unauthenticated GQL snapshots (web client id), so the cards still
-  render while signed out; betting/sending are gated (UI shows "Sign in to
-  bet" and disables the actions; the daemon rejects the requests too).
+- Signed out, the daemon reads chat under Twitch's anonymous login
+  (`NICK justinfan<number>`, no `PASS`; tried live 2026-12-27). There is no
+  history then. Pins/predictions/polls come from the public Hermes topics
+  and unauthenticated GQL snapshots (web client id). Betting/sending are
+  gated (UI shows "Sign in to bet" and disables the actions; the daemon
+  rejects the requests too).
   Logout keeps the public cards and clears only the own bet.
 - Live smoke test: `crates/daemon/tests/live_chat.rs` (ignored) joins
   yugi2x's real chat through a spawned daemon and asserts messages with
@@ -84,8 +97,7 @@ no EventSub socket in v1.
   says chat sending needs a fresh sign-in (the existing login-again
   surfacing), never a silent no-op. Reading needs `chat:read`, which the
   current token already has.
-- Signed out, chat does not connect in v1: the dock shows the sign-in prompt.
-  (Anonymous `justinf` reads are a possible later stretch, not v1.)
+- Signed out, chat is read under an anonymous login and cannot be written.
 
 ## Daemon design
 
@@ -158,6 +170,9 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
   registered/unregistered through the existing `sub_ids` /
   `pending_unsubscribes` machinery. `Topic::PredictionsUser(account_id)` is
   OAuth-gated like the points topics and registers on login.
+- `Topic::Raid`, `Topic::HypeTrain` and `Topic::SharedChat` register the same
+  way, and `Topic::ChatUser(account_id)` like `PredictionsUser`
+  (`chat/live.rs`).
 - `drop_channel` (Hermes) and logout both call into chat teardown: part the
   room, drop topics, or full teardown on logout (socket closes, rooms
   clear, statuses publish `SignedOut`).
@@ -166,7 +181,7 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
 
 ```rust
 struct Room {
-    status: ChatRoomStatus,        // Joining | Joined | Failed(String) | SignedOut
+    status: ChatRoomStatus,        // Joining | Joined | Failed(String)
     ring: VecDeque<String>,        // message ids, oldest first, cap 200
     messages: HashMap<String, ChatMsg>,  // by message id
     room_state: RoomStateView,     // slow/emote-only/followers/sub-only/r9k from ROOMSTATE
@@ -197,7 +212,7 @@ Commands handled:
 
 - `PING` → `PONG` with the same argument, immediately. Twitch sends one only
   every few minutes, so we ping it ourselves in a quiet room.
-- `PRIVMSG` → build `ChatMsg`; publish `Update::ChatMessage`. `/me` arrives
+- `PRIVMSG` → build `ChatMsg`; publish `Update::ChatRow`. `/me` arrives
   as `\x01ACTION …\x01`: strip the wrapper, `kind = Action`, and emote
   ranges are relative to the text after it ("emote positions should be
   considered to begin after `\001ACTION `", Twitch's IRC guide).
@@ -207,7 +222,8 @@ Commands handled:
   map. Shared-chat copies carry `source-*` tags.
 - `CLEARMSG` (`target-msg-id`) → mark that ring message deleted, republish.
 - `CLEARCHAT` (optional trailing user + `target-user-id`, `ban-duration`) →
-  room clear, or tombstone that user's messages; republish the room state.
+  room clear, or tombstone that user's messages; either way the room gets a
+  `ChatRow::Moderation` of its own, whose words the window writes.
 - `ROOMSTATE` → modes into `RoomStateView`, republish room status.
 - `USERSTATE` → own role flags for the room (enables the pin menu);
   `GLOBALUSERSTATE` → own emote-set ids (informational in v1).
@@ -378,6 +394,26 @@ exactly like a channel row:
   has not been seen live). Voting is the GQL `voteInPoll` mutation;
   display-only in v1, voting rides the same probe as betting.
 
+### Raids, hype trains, shared chat and own bans
+
+`chat/live.rs` reads four Hermes topics. Raid and hype train payloads were
+recorded live on 2026-12-27; shared chat and own
+moderation payloads are known only from Twitch's own script.
+
+- Raids (`raid.<channel>`): `raid_update_v2` every second or so while it
+  gathers, then `raid_go_v2` or `raid_cancel_v2`. It leaves by itself 90 s
+  after it was made, or earlier if the streamer says so. A raid already under
+  way when the room is joined shows with its next update.
+- Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
+  end. The UI hides a train when its time is up, whether or not an end came.
+- Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels
+  by ID only, so each one makes the daemon ask GQL for the names.
+- Own timeouts and bans (`chatrooms-user-v1.<account>`): the composer is off
+  and says how long is left. A `CLEARCHAT` naming the account says the same, in
+  case Hermes is down. Only the topic tells of an unban.
+
+The join query reads the hype train, the shared chat and the ban.
+
 ### Emotes
 
 Resolution happens in the daemon (one provider implementation serves local
@@ -499,6 +535,16 @@ each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
 the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
 `user.cheer`) become `Cheer` segments in messages that carried bits.
 
+Every emote is fetched before anybody uses it (`chat/preload.rs`): the
+channel's and the global sets as they load, and the account's own Twitch
+emotes. The pictures are on disk under their content, so all chats share them.
+A few are fetched at a time, and one that a message on screen waits for goes
+ahead of the queue. `GetChatEmotes` lists what a channel's third-party
+providers offer; `ChatEmotesChanged` says to ask again.
+
+When a set changes while we run, the chat gets a row that names what was added
+or removed (`ChatKind::EmoteChange`). The first load of a set says nothing.
+
 ### 7TV paints and badges
 
 `chat/cosmetics.rs` asks v4 GQL what each chatter wears, 25 to a request, one
@@ -523,6 +569,25 @@ attached. `CLEARCHAT` grays the messages and adds a row saying what happened.
 A shared chat's mirrored notices are dropped, except announcements. One
 highlight per row, in this order: mention, announcement, event, channel
 points, first message.
+
+The daemon marks a message as a mention (`ChatMessageView.mention`) when it
+names the account, answers it, or is written in a followed thread. A thread is
+followed with the button on its panel, or by answering in it. Followed threads
+last until the daemon stops. The window puts each mention in its notification
+list, and shows a toast on Windows when another window is in front.
+
+AutoMod's answer to an own message (`msg_rejected`)
+is a row in the chat, not a refusal: the message may still be let through.
+
+`ui/src/app/chat_rows.rs` decides which rows are shown; the daemon always sends
+all of them. Timeouts of one person within a minute fold into one line with a
+count. A message that is nine tenths the same as one of its sender's last three
+from the past five seconds is left out, except mentions, own messages and those
+of moderators. Both have a switch in Settings, like the emote rows.
+
+Gifted subs are `ChatKind::Gift`. A gift to the community arrives as one
+`submysterygift` with the total, then one `subgift` for each person, and each
+gets its own row: the first with a large gift, the others with a small one.
 
 #### What a paint is (investigated 2026-12-15)
 
@@ -561,27 +626,31 @@ unauthenticated):
 
 ## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 16 for emote shape)
 
-New types in `protocol.rs`, all ids typed (channel `u64`, message UUID
-`String`, image ids `u128`):
+New types in `protocol.rs`, all ids typed (channel `u64`, message ids
+`MessageId`, which holds Twitch's UUID as a number, image ids `u128`):
 
 ```rust
 pub struct ChatBadge { pub set: String, pub version: String }
-pub struct ChatUserView { id, login, display_name, color: Option<ChatColor>,
+pub struct ChatUserView { id: Option<NonZeroU64>, login, display_name, color: Option<ChatColor>,
                           badges: Vec<ChatBadge>, is_mod/vip/subscriber derived }
 pub enum ChatSegment { Text(String),
                        Emote { picture: EmotePicture, zero_width: bool },
                        Modifier { code: String, effects: u32,
                                   picture: Option<EmotePicture> },
-                       // EmotePicture { image, code, width, height, animated }
+                       // EmotePicture { image, code, size: Option<_> }
                        Mention { login: String, display_name: String },
-                       Link { host: String } }   // link/mention detection from text runs
-pub struct ReplyRef { parent_id: String, thread_root_id: Option<String>,
-                      sender_login, sender_display_name, body: String }
+                       Link { address: String } }  // as typed; see chat/address.rs
+pub struct ReplyRef { parent_id: MessageId, thread_root_id: Option<MessageId>,
+                      sender: Option<NonZeroU64>, sender_display_name, body: String }
 pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind
                              (Normal|Action|Announcement|Notice{..}), text: String (raw, for search/copy),
                              segments, reply: Option<ReplyRef>, bits: Option<u32>,
                              first_msg: bool, deleted: bool,
                              source: Option<SharedSource{channel_login}> }
+pub enum ModerationAction { Clear, Timeout { user, seconds: NonZeroU32 }, Ban(user) }
+pub struct ModerationView { channel, at_ms, action }
+pub struct RedemptionView { channel, id: u128, at_ms, user, reward, title, cost }
+pub enum ChatRow { Message, Moderation, Redemption }   // one row of the chat
 pub struct PinnedChatView { message: ChatMessageView, pin_id,
                             pinned_by_display_name, ends_at_ms: Option<i64> }
 pub enum PredictionStatus { Active, Locked, ResolvePending, Resolved, CancelPending, Canceled }
@@ -590,16 +659,16 @@ pub struct PredictionOutcomeView { id, title, color: OutcomeColor, points: u64, 
 pub struct PredictionView { id, title, status, outcomes, winning_outcome_id: Option<String>,
                             locks_at_ms: Option<i64>,
                             your_bet: Option<YourBet{outcome_id, points, won}> }
-pub struct PollView { id, title, status, choices: Vec<PollChoiceView{id,title,
+pub struct PollView { id, title, active: bool, choices: Vec<PollChoiceView{id,title,
                              votes_total}>,
                       total_votes }
 pub enum ChatRoomStatus { Joining, Joined, Failed(String), SignedOut }
 pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll,
-                          recent: Vec<ChatMessageView> }   // snapshot only
+                          recent: Vec<ChatRow> }   // snapshot only
 ```
 
-Updates (entity-level, coalescing keys in `bus.rs`): `ChatMessage` keyed by
-`(channel, id)` so enrich/delete republishes replace in place;
+Updates (entity-level, coalescing keys in `bus.rs`): `ChatRow` keyed by
+`(channel, ChatRowId)` so enrich/delete republishes replace in place;
 `ChatPin(channel, Option<PinnedChatView>)`, `ChatPrediction(channel,
 Option<PredictionView>)`, `ChatPoll(channel, Option<PollView>)`,
 `ChatRoomState(channel, ChatRoomStatus + modes)` — all keyed by channel.
@@ -608,7 +677,7 @@ broadcasts composite frames to all; per-connection filtering is a later
 optimization if fast chats ever make it matter — the wall is ≤9 rooms).
 
 Requests: `ChatSetRooms(Vec<u64>)`, `ChatSend { channel, text,
-reply_to: Option<String> }`, `ChatPin { channel, message_id,
+reply_to: Option<MessageId> }`, `ChatPin { channel, message_id,
 duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 `ChatPinSetDuration { channel, duration_secs: Option<u32> }`,
 `PredictionPlaceBet { channel, prediction_id, outcome_id, points }`
@@ -624,7 +693,7 @@ in the UI.
 State in `crates/ui/src/riffle.rs` (`UiState`): one
 `chat_rooms: Rows<ChatRoomView>` keyed by channel (the channels/pipelines
 pattern), plus `emote_images` + in-flight set mirroring `avatars`
-(`ensure_emote(id)` called whenever a `ChatMessage` upsert lands; the
+(`ensure_emote(id)` called whenever a `ChatRow` upsert lands; the
 existing avatar self-heal semantics — forget failed ids, retry on next
 publish — apply verbatim). Wall-local state stays on `Wall` in `app.rs`:
 `reply_draft`, `open_thread`, per-channel unread counts, hidden pin id.
@@ -647,19 +716,31 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   the reply target (sender + truncated body) with a clear button. Failure
   notices (`Update::ChatNotice`) render as a status line in the input row
   for a few seconds. `/me ` prefix sends an action; `/pin <text>` uses the
-  send-and-pin path when available. Room-mode hints (slow/emote-only) show
-  in the dock header from `RoomModes`.
+  send-and-pin path when available. A line
+  above the box names the room modes (`RoomModes`), and the Chat button counts
+  down while slow mode makes the account wait. Followers-only with zero
+  minutes is on, for any follower.
+- **Completion and picker** (`app/emotes.rs`): typing `:` and a word, or `@`,
+  opens a list over the box. Tab or Enter takes the marked entry, the arrows
+  move, Escape closes it. The smiley button in the box opens the picker: a
+  search and one virtual list, this channel's emotes first, then other
+  channels', then global ones. It draws files that are already on disk.
 - **Replies/threads**: right-click (or hover action) on a message →
   ContextMenu: Reply, View thread (when the message has replies or is a
   reply), Pin/Unpin (when allowed). Thread view is an overlay panel in the
   dock listing root + replies (ring-filtered by thread root id), live
   appending while open, composer replies into the thread.
-- **Pin card**: fixed block under the points bar: "Pinned by X", sender +
-  text (segments, clamped), expiry countdown, hide button (client-local,
+- **Bar above the chat** (`highlights.rs`, `ChatHighlights`): the pin,
+  prediction, poll, raid, hype train and shared chat share one bar and show one
+  at a time. A chevron on each side goes through them, and a third hides all
+  but the bar's one line, which `ui.json` remembers. What has just started comes to the front, except
+  while a bet is being typed.
+- **Pin card**: "Pinned by X", sender +
+  text (segments, clamped), expiry countdown, dismiss button (client-local,
   keyed by pin message id; a new pin un-hides), and for moderators the
   Unpin / Unpin-after menu. The pinned message also stays in the scrollback
   where it was sent.
-- **Prediction/poll card**: block under the pin card: title, countdown to
+- **Prediction/poll card**: title, countdown to
   lock, outcome rows (name, % bar from points, users/points counts, your
   pick marked), top predictors after lock, winner highlight + points won
   when resolved. Resolved/cancelled cards stay until dismissed or the next
@@ -703,8 +784,7 @@ in the same panel.
 6. **Predictions**: GQL snapshot on join + Hermes topic → card, own-bet
    topic, countdowns; betting when the TOS probe passes; polls display
    riding the same card code.
-7. **Polish**: badge images, cheermote rendering, emote picker, room-mode
-   composer hints, shared-chat source labels in the sender line. (BTTV
+7. **Polish**: badge images, cheermote rendering, shared-chat source labels in the sender line. (BTTV
    live updates landed early with the emote-live-updates work.) Whispers and moderation actions (delete/timeout) are
    explicitly *not* in this plan — separate notes if wanted.
 
@@ -715,7 +795,7 @@ in the same panel.
   pin/prediction/poll payloads, segment resolution priority and zero-width
   stacking, send-gate spacing, protocol round-trips, bus coalescing keys.
 - Loop integration over the existing loopback `WsStream` test helper and
-  servermock: join → `PRIVMSG` in → `ChatMessage` update out; `ChatSend`
+  servermock: join → `PRIVMSG` in → `ChatRow` update out; `ChatSend`
   → captured `PRIVMSG`; Hermes pin event → `ChatPin` update.
 - UI state tests in `riffle.rs` style: message upsert/dedupe, deleted
   tombstone, pin replace/clear, snapshot ring reset, emote ensure-once.

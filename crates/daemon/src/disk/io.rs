@@ -94,7 +94,7 @@ pub(super) async fn append_live_segment(
     );
     pair.write_record(&Record::Segment(record.clone())).await?;
     pair.segs_end += written;
-    metrics.note_written(segment.meta.start_ms.get(), written);
+    metrics.note_written(&segment.meta, written);
     Ok(Some(record))
 }
 
