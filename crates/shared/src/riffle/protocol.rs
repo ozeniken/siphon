@@ -1374,6 +1374,7 @@ pub struct EmotePicture {
     /// The picture's width and height in pixels, when the daemon could read
     /// them.
     pub size: Option<(NonZeroU16, NonZeroU16)>,
+    pub source: EmoteSource,
 }
 
 /// One inline piece of a chat message, in display order.
@@ -1726,6 +1727,49 @@ pub enum FollowersOnly {
     Minutes(NonZeroU32),
 }
 
+impl FollowersOnly {
+    #[must_use]
+    pub const fn is_on(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Whether the signed-in account follows a channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Followed {
+    #[default]
+    Unknown,
+    No,
+    /// Since this time, in milliseconds.
+    Since(i64),
+}
+
+/// What the signed-in account is to a room's channel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnStanding {
+    pub followed: Followed,
+    /// `None` until Twitch has said.
+    pub subscribed: Option<bool>,
+}
+
+impl OwnStanding {
+    /// Whether a followers-only mode keeps the account out. Not while it is
+    /// unknown whether it follows: Twitch says why it refuses a message.
+    #[must_use]
+    pub fn too_new_for(self, mode: FollowersOnly, now_ms: i64) -> bool {
+        let minutes = match mode {
+            FollowersOnly::Off => return false,
+            FollowersOnly::Any => 0,
+            FollowersOnly::Minutes(minutes) => minutes.get(),
+        };
+        match self.followed {
+            Followed::Unknown => false,
+            Followed::No => true,
+            Followed::Since(at_ms) => now_ms < at_ms + i64::from(minutes) * 60_000,
+        }
+    }
+}
+
 /// A room's `ROOMSTATE` modes, as the composer hints read them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomModes {
@@ -1736,7 +1780,14 @@ pub struct RoomModes {
     pub r9k: bool,
 }
 
-/// Where an emote comes from.
+/// Whose emote it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteSource {
+    Twitch,
+    ThirdParty(EmoteProvider),
+}
+
+/// A third party that has emotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EmoteProvider {
     SevenTv,
@@ -1804,6 +1855,7 @@ pub struct ChatRoomView {
     pub own_mod: bool,
     /// The signed-in account is a VIP here (`USERSTATE`).
     pub own_vip: bool,
+    pub own_standing: OwnStanding,
     /// A timeout stays here after it has run out.
     pub own_ban: Option<OwnBan>,
     /// The other channels in this room's shared chat, by name.
@@ -1983,6 +2035,7 @@ pub enum Update {
         room_state: RoomModes,
         own_mod: bool,
         own_vip: bool,
+        own_standing: OwnStanding,
         own_ban: Option<OwnBan>,
         shared_with: Vec<String>,
         followed: Vec<MessageId>,
@@ -2467,6 +2520,7 @@ mod tests {
                         image: 9,
                         code: "Kappa".to_owned(),
                         size: NonZeroU16::new(56).map(|side| (side, side)),
+                        source: EmoteSource::Twitch,
                     },
                     zero_width: false,
                 },
@@ -2515,6 +2569,7 @@ mod tests {
             },
             own_mod: true,
             own_vip: false,
+            own_standing: OwnStanding::default(),
             own_ban: Some(OwnBan::Timeout { until_ms: 5 }),
             shared_with: vec!["Other".to_owned()],
             followed: vec![MessageId::from_twitch("root")],
