@@ -440,6 +440,7 @@ mod tests {
     fn view(live: bool) -> Box<ChannelView> {
         Box::new(ChannelView {
             id: 7,
+            followed: true,
             login: "someone".to_owned(),
             display_name: "Someone".to_owned(),
             chat_color: siphon_shared::riffle::ChatColor::Twitch(0x00ff_ffff),

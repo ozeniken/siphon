@@ -21,6 +21,7 @@ use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use siphon_shared::riffle::AuthView;
+use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
@@ -183,6 +184,13 @@ pub struct AppInit {
 /// One message for the loop's queue.
 pub enum JobDone {
     AddResolved(String, Box<Result<gql::FetchedChannel, GqlError>>),
+    /// The channel a [`Request::VisitChannel`] named.
+    VisitFound {
+        conn: usize,
+        request: u64,
+        channel: ChannelRef,
+        result: Box<Result<gql::FetchedChannel, GqlError>>,
+    },
     /// The channel a [`Request::AddChannel`] named.
     ChannelFound(u64, Result<gql::FetchedChannels, GqlError>),
     LiveRefreshed(u64, Result<gql::FetchedChannels, GqlError>),
@@ -329,6 +337,15 @@ pub enum JobDone {
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// The other channels in a room's shared chat, `None` if asking failed.
     ChatSharedWith(u64, Option<Vec<String>>),
+    /// Twitch answered joining or leaving this channel's raid.
+    RaidAnswered(u64, Result<(), String>),
+    /// Twitch answered a vote in this channel's poll.
+    PollVoted(
+        Generation,
+        u64,
+        String,
+        Result<Vec<siphon_shared::riffle::PollVote>, crate::chat::poll::VoteRefused>,
+    ),
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
@@ -428,6 +445,8 @@ pub struct App {
     /// avatar downloads, baseline clock); its handlers live across
     /// `gql.rs` and `hermes.rs`.
     pub(crate) channels_state: gql::Channels,
+    /// The channels each connection has open without following them.
+    pub(crate) visits: crate::visits::Visits,
     pub(crate) conn: ConnHealth,
     pub(crate) error: Option<String>,
 
@@ -552,6 +571,7 @@ impl App {
                 unseen: HashSet::new(),
                 baseline: Baseline::Due { at: Instant::now() },
             },
+            visits: crate::visits::Visits::default(),
             conn,
             error: None,
             hermes_state: crate::hermes::HermesState {
@@ -795,9 +815,7 @@ impl App {
     fn reconnect_at(&self) -> Option<Instant> {
         match self.hermes_state.socket {
             crate::hermes::Hermes::Down { retry_at, .. }
-                if self.hermes_state.pending.is_none()
-                    && !self.config.channels.is_empty()
-                    && !self.channels_state.by_id.is_empty() =>
+                if self.hermes_state.pending.is_none() && !self.channels_state.by_id.is_empty() =>
             {
                 Some(retry_at)
             }
@@ -990,6 +1008,7 @@ impl App {
         conn.hang_up();
         // The connection's desired chat rooms go with it.
         self.chat_conn_closed(id);
+        self.visits_closed(id);
         // The pair of `rpc: client connected`: without it a log cannot say
         // whether a UI that stopped updating went away or was dropped here.
         info!("rpc: client disconnected");
@@ -1311,6 +1330,24 @@ impl App {
             JobDone::ChannelFound(id, result) => {
                 self.complete_add_channel(id, result).await;
             }
+            JobDone::VisitFound {
+                conn,
+                request,
+                channel,
+                result,
+            } => {
+                // Nobody is left to open it for.
+                if !conns.contains_key(&conn) {
+                    return;
+                }
+                let answer = ServerMessage::Response {
+                    id: request,
+                    result: self.complete_visit(conn, &channel, *result).await,
+                };
+                if conns.get_mut(&conn).is_some_and(|conn| !conn.push(&answer)) {
+                    self.close_conn(conns, conn);
+                }
+            }
             JobDone::LiveRefreshed(id, result) => {
                 self.complete_live_refresh(id, result);
             }
@@ -1462,6 +1499,14 @@ impl App {
                     self.set_shared_with(channel, names);
                 }
             }
+            JobDone::RaidAnswered(channel, result) => {
+                if let Err(error) = result {
+                    self.chat_notice(channel, "raid", error);
+                }
+            }
+            JobDone::PollVoted(epoch, channel, poll_id, result) => {
+                self.on_poll_voted(epoch, channel, &poll_id, result);
+            }
             JobDone::ChatPredictionBetDone(channel, result) => match result {
                 Ok(()) => {
                     // Refresh the snapshot so the card shows the own bet
@@ -1489,7 +1534,7 @@ impl App {
         }
     }
 
-    fn chat_notice(&self, channel: u64, what: &str, error: String) {
+    pub(crate) fn chat_notice(&self, channel: u64, what: &str, error: String) {
         tracing::info!(target: "chat", "{what} in {channel}: {error}");
         self.bus.publish(Update::ChatNotice {
             channel,
@@ -1515,6 +1560,13 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::RemoveChannel(channel) => self.apply_remove_channel(channel),
+            Request::VisitChannel(channel) => {
+                return Ok(self.visit_channel(asker.conn, asker.request, channel));
+            }
+            Request::LeaveChannel(channel) => {
+                self.leave_channel(asker.conn, channel);
+                Ok(Response::Ack)
+            }
             Request::KeepChannel(channel) => self.apply_keep_channel(channel),
             Request::SetRecordDir(dir) => {
                 // An empty path is how a settings field clears itself.
@@ -1671,6 +1723,17 @@ impl App {
                 outcome_id,
                 points,
             } => self.handle_prediction_bet(channel, &prediction_id, &outcome_id, points),
+            Request::PollVote {
+                channel,
+                poll_id,
+                choice_id,
+                points,
+            } => self.vote_in_poll(channel, &poll_id, &choice_id, points),
+            Request::RaidJoin {
+                channel,
+                raid_id,
+                join,
+            } => self.join_raid(channel, &raid_id, join),
             Request::SetThirdPartyEmotes(on) => {
                 self.config.chat_third_party_emotes = on;
                 self.publish_config();
@@ -2325,6 +2388,7 @@ impl App {
         }
         ChannelView {
             id: channel.id,
+            followed: true,
             login: channel.login.clone(),
             display_name: channel
                 .display_name
@@ -2352,6 +2416,7 @@ impl App {
         for channel in &self.config.channels {
             channels.push(self.channel_view(channel));
         }
+        channels.extend(self.visited().map(|detail| detail.view(None)));
         Snapshot {
             config: self.config.clone(),
             conn: self.conn,
@@ -2525,6 +2590,10 @@ impl App {
         previous: Option<String>,
         view: ChannelView,
     ) {
+        // Nobody asked to hear about a channel that is only open.
+        if !view.followed {
+            return;
+        }
         self.bus.publish(Update::StreamEvent(Box::new(StreamEvent {
             kind,
             at_ms: now_ms(),
@@ -2687,6 +2756,7 @@ impl App {
         };
         let removed = self.config.channels.remove(index);
         self.registry.set_record(removed.id, false);
+        self.visits.forget(channel);
         self.sync_channels();
         self.bus.log(
             LogLevel::Info,
@@ -2745,9 +2815,16 @@ impl App {
         Ok(Response::Ack)
     }
 
-    /// Mirrors the persisted follow list onto the registry's channel table.
+    /// Mirrors the followed and the visited channels onto the registry's table.
     pub(crate) fn sync_channels(&self) {
-        self.registry.sync_channels(&self.config.channels);
+        let mut channels = self.config.channels.clone();
+        channels.extend(self.visited().map(|detail| siphon_shared::riffle::Channel {
+            login: detail.login.clone(),
+            id: detail.id,
+            display_name: Some(detail.display_name.clone()),
+            ..Default::default()
+        }));
+        self.registry.sync_channels(&channels);
     }
 
     fn apply_set_record(&mut self, channel: u64, record: bool) -> Result<Response, RpcError> {
@@ -2912,7 +2989,7 @@ pub mod tests {
         })
     }
 
-    fn channel(id: u64, login: &str) -> ChannelDetail {
+    pub fn channel(id: u64, login: &str) -> ChannelDetail {
         ChannelDetail {
             id,
             login: login.to_owned(),
@@ -3026,7 +3103,7 @@ pub mod tests {
     }
 
     /// An app that follows one channel, with its row resolved.
-    fn following(login: &str, record: bool) -> App {
+    pub fn following(login: &str, record: bool) -> App {
         let mut app = app();
         app.config.channels.push(siphon_shared::riffle::Channel {
             rules: ChannelRules::default(),
@@ -3060,6 +3137,12 @@ pub mod tests {
             app.config.watchpoints_active = false;
             assert_eq!(app.pick_credited(&[], 0), [0; 0]);
             assert_eq!(app.pick_credited(&[1], 0), [1]);
+
+            let mut open = channel(2, "two");
+            open.live = true;
+            open.stream_id = broadcast(8);
+            app.channels_state.by_id.insert(2, open);
+            assert_eq!(app.pick_credited(&[2, 1], 0), [1, 2], "one not followed");
 
             app.channels_state.by_id.get_mut(&1).expect("the row").live = false;
             assert_eq!(app.pick_credited(&[1], 0), [0; 0], "nothing is on air");

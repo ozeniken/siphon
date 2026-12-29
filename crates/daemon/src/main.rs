@@ -46,6 +46,7 @@ mod time;
 mod update;
 mod utils;
 mod variant;
+mod visits;
 mod watch;
 mod watchpoints;
 

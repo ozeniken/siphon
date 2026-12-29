@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 39; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 42; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -110,6 +110,15 @@ impl StreamKey {
             ..self
         }
     }
+}
+
+/// How a request names a channel the daemon may not know yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(variant_size_differences, reason = "a login is text")]
+pub enum ChannelRef {
+    Id(u64),
+    /// What somebody typed.
+    Login(String),
 }
 
 /// Where a lane is playing.
@@ -666,8 +675,15 @@ impl std::fmt::Display for ChatColor {
 
 /// One channel row, as the UI renders it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each one is a fact of its own about the channel"
+)]
 pub struct ChannelView {
     pub id: u64,
+    /// Whether it is one of the user's channels. A channel somebody only opened
+    /// with [`Request::VisitChannel`] is not.
+    pub followed: bool,
     pub login: String,
     pub display_name: String,
     /// Twitch's chat color for the channel's switches, with a generated
@@ -1634,7 +1650,14 @@ pub struct PollChoiceView {
     pub votes_total: u64,
 }
 
-/// The channel's live (or last) poll, display-only in v1.
+/// How often the signed-in account has voted for one choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollVote {
+    pub choice_id: String,
+    pub votes: u64,
+}
+
+/// The channel's live (or last) poll.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollView {
     pub id: String,
@@ -1643,11 +1666,35 @@ pub struct PollView {
     pub active: bool,
     pub choices: Vec<PollChoiceView>,
     pub total_votes: u64,
+    /// When it stops taking votes, or stopped.
+    pub ends_at_ms: Option<i64>,
+    /// Votes after the first may go to another choice.
+    pub multi_choice: bool,
+    /// The channel points each vote after the first costs, where the streamer
+    /// allows more than one.
+    pub extra_vote_cost: Option<u64>,
+    pub your_votes: Vec<PollVote>,
+}
+
+impl PollView {
+    /// Whether the signed-in account's next vote may be for this choice.
+    #[must_use]
+    pub fn can_vote_for(&self, choice_id: &str) -> bool {
+        self.active
+            && (self.your_votes.is_empty()
+                || self.extra_vote_cost.is_some()
+                    && (self.multi_choice
+                        || self
+                            .your_votes
+                            .iter()
+                            .any(|vote| vote.choice_id == choice_id)))
+    }
 }
 
 /// A raid leaving the channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaidView {
+    pub id: String,
     /// The channel being raided.
     pub target: u64,
     pub target_login: String,
@@ -2075,6 +2122,11 @@ pub enum Request {
     /// settings, so an undone removal restores them without the daemon knowing.
     AddChannel(u64),
     RemoveChannel(u64),
+    /// Open a channel to watch or chat, without following it. Answered with
+    /// [`Response::Channel`]. It stays open for this connection until
+    /// [`Self::LeaveChannel`], or until the connection ends.
+    VisitChannel(ChannelRef),
+    LeaveChannel(u64),
     /// Keep a channel that is [`Presence::Missing`].
     KeepChannel(u64),
     /// Point new recordings at this directory; `None` disables recording.
@@ -2235,6 +2287,21 @@ pub enum Request {
         outcome_id: String,
         points: u64,
     },
+    /// Vote in a room's poll. The first vote is free; `points` is what the
+    /// person was shown for another one, and the daemon spends nothing else.
+    PollVote {
+        channel: u64,
+        poll_id: String,
+        choice_id: String,
+        points: Option<u64>,
+    },
+    /// Tell Twitch that the account goes along with a room's raid, or no longer
+    /// does. Opening the raided channel is the window's own doing.
+    RaidJoin {
+        channel: u64,
+        raid_id: String,
+        join: bool,
+    },
     /// Resolve third-party emotes in chat (see
     /// [`Config::chat_third_party_emotes`]).
     SetThirdPartyEmotes(bool),
@@ -2281,6 +2348,8 @@ pub enum Response {
     /// [`MAX_EMOTE_IMAGE`].
     EmoteImage(Vec<u8>),
     ChatEmotes(Vec<EmoteGroup>),
+    /// The channel a [`Request::VisitChannel`] opened.
+    Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
     Preview(Vec<u8>),
 }
@@ -2574,8 +2643,16 @@ mod tests {
                     votes_total: 1,
                 }],
                 total_votes: 1,
+                ends_at_ms: Some(5),
+                multi_choice: true,
+                extra_vote_cost: Some(500),
+                your_votes: vec![PollVote {
+                    choice_id: "c1".to_owned(),
+                    votes: 1,
+                }],
             }),
             raid: Some(RaidView {
+                id: "raid".to_owned(),
                 target: 8,
                 target_login: "other".to_owned(),
                 target_display_name: "Other".to_owned(),

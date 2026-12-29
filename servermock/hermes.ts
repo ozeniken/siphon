@@ -8,6 +8,10 @@
  */
 import { type Connection, serveWebSocket } from "./ws.ts";
 
+/** The channel every other one raids: `MOCK_RAID=login:id`. */
+const [RAID_LOGIN, RAID_ID] = (process.env.MOCK_RAID ?? "mocktarget:1").split(":");
+const RAID_SECONDS = 90;
+
 interface Subscription {
   id: string;
   topic: string;
@@ -135,23 +139,13 @@ function handleSubscribe(
       });
     });
   } else if (topic.startsWith("polls.")) {
+    const channel = topic.split(".")[1];
+    const poll: MockPoll = polls.get(channel) ?? { channel, startedAt: Date.now(), votes: [5, 3], yours: [0, 0] };
+    polls.set(channel, poll);
     later(client, 800, () => {
       notifyPayload(client, sub, {
-        type: "poll-created",
-        poll: {
-          id: "mock-poll-1",
-          title: "mock poll",
-          status: "ACTIVE",
-          duration_seconds: 60,
-          multi_choice: false,
-          started_at: new Date().toISOString(),
-          ended_at: null,
-          total_votes: 0,
-          choices: [
-            { id: "mock-choice-a", title: "A", total_votes: 0, votes_bits: 0, votes_channel_points: 0, voters: 0 },
-            { id: "mock-choice-b", title: "B", total_votes: 0, votes_bits: 0, votes_channel_points: 0, voters: 0 },
-          ],
-        },
+        type: "POLL_CREATE",
+        data: { poll: pollPayload(poll) },
       });
     });
   } else if (topic.startsWith("community-points-channel-v1.")) {
@@ -169,21 +163,20 @@ function handleSubscribe(
       });
     });
   } else if (topic.startsWith("raid.")) {
-    later(client, 800, () => {
-      notifyPayload(client, sub, {
-        type: "raid_update_v2",
-        raid: {
-          id: "mock-raid-1",
-          source_id: sub.topic.split(".")[1],
-          target_id: "1",
-          target_login: "mocktarget",
-          target_display_name: "MockTarget",
-          viewer_count: 22,
-          force_raid_now_seconds: 90,
-          raid_created_at: Math.floor(Date.now() / 1000),
-        },
-      });
-    });
+    const source = topic.split(".")[1];
+    if (source === RAID_ID) return;
+    const raid = {
+      id: `mock-raid-${source}`,
+      source_id: source,
+      target_id: RAID_ID,
+      target_login: RAID_LOGIN,
+      target_display_name: RAID_LOGIN,
+      viewer_count: 22,
+      force_raid_now_seconds: RAID_SECONDS,
+      raid_created_at: Math.floor(Date.now() / 1000),
+    };
+    later(client, 800, () => notifyPayload(client, sub, { type: "raid_update_v2", raid }));
+    later(client, RAID_SECONDS * 1000, () => notifyPayload(client, sub, { type: "raid_go_v2", raid }));
   } else if (topic.startsWith("hype-train-events-v2.")) {
     later(client, 800, () => {
       notifyPayload(client, sub, {
@@ -251,6 +244,73 @@ export function notifyPoints(userId: string, payload: object): void {
 /** Pushes one `user-emote-entitlements-v1` notification. */
 export function notifyEmotes(userId: string, payload: object): void {
   pushToTopic(`user-emote-entitlements-v1.${userId}`, payload);
+}
+
+interface MockPoll {
+  channel: string;
+  startedAt: number;
+  votes: [number, number];
+  yours: [number, number];
+}
+
+const POLL_TITLES = ["Pancakes", "Waffles"];
+const POLL_SECONDS = 180;
+/** What another vote costs once the free one is spent. */
+export const POLL_POINTS = 50;
+const polls = new Map<string, MockPoll>();
+
+/** One poll as the `polls` topic spells it. */
+function pollPayload(poll: MockPoll) {
+  const count = (total: number) => ({ total, base: total, channel_points: 0 });
+  const left = poll.startedAt + POLL_SECONDS * 1000 - Date.now();
+  return {
+    poll_id: `mock-poll-${poll.channel}`,
+    poll_type: "STANDARD",
+    owned_by: poll.channel,
+    created_by: poll.channel,
+    title: "What's for breakfast?",
+    started_at: new Date(poll.startedAt).toISOString(),
+    ended_at: null,
+    ended_by: null,
+    duration_seconds: POLL_SECONDS,
+    remaining_duration_milliseconds: Math.max(left, 0),
+    status: left > 0 ? "ACTIVE" : "COMPLETED",
+    settings: {
+      multi_choice: { is_enabled: true },
+      channel_points_votes: { is_enabled: true, cost: POLL_POINTS },
+    },
+    choices: POLL_TITLES.map((title, i) => ({
+      choice_id: `mock-choice-${i}`,
+      title,
+      votes: count(poll.votes[i]),
+      tokens: { channel_points: 0 },
+      total_voters: poll.votes[i],
+    })),
+    votes: count(poll.votes[0] + poll.votes[1]),
+    tokens: { channel_points: 0 },
+    total_voters: poll.votes[0] + poll.votes[1],
+    top_channel_points_contributor: null,
+  };
+}
+
+/** Answers `voteInPoll`: takes `points` for a vote after the free one. */
+export function votePoll(input: any, pay: (points: number) => boolean) {
+  const refuse = (code: string) => ({ voter: null, error: { code } });
+  const poll = [...polls.values()].find((poll) => `mock-poll-${poll.channel}` === input?.pollID);
+  if (!poll || pollPayload(poll).status !== "ACTIVE") return refuse("POLL_NOT_ACTIVE");
+  const choice = [0, 1].find((i) => `mock-choice-${i}` === input.choiceID);
+  if (choice === undefined) return refuse("INVALID_CHOICE_ID");
+  if (poll.yours[0] + poll.yours[1] > 0) {
+    if (input.tokens?.channelPoints !== POLL_POINTS) return refuse("TOKENS_REQUIRED");
+    if (!pay(POLL_POINTS)) return refuse("INSUFFICIENT_COMMUNITY_POINTS_BALANCE");
+  }
+  poll.votes[choice] += 1;
+  poll.yours[choice] += 1;
+  pushToTopic(`polls.${poll.channel}`, { type: "POLL_UPDATE", data: { poll: pollPayload(poll) } });
+  const choices = poll.yours
+    .map((total, i) => ({ pollChoice: { id: `mock-choice-${i}` }, votes: { total } }))
+    .filter((entry) => entry.votes.total > 0);
+  return { voter: { id: "mock-voter", choices }, error: null };
 }
 
 function pushToTopic(topic: string, payload: object): void {

@@ -90,6 +90,7 @@ mod join;
 pub use join::Joined;
 mod link;
 mod live;
+pub mod poll;
 mod preload;
 mod sets;
 mod standing;
@@ -282,6 +283,8 @@ pub struct Room {
     redeemed: HashMap<u128, (String, u64)>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
+    /// A vote in the poll is on its way.
+    voting: bool,
     raid: Option<RaidView>,
     train: Option<HypeTrainView>,
     moved: Moved,
@@ -342,6 +345,7 @@ impl Room {
             redeemed: HashMap::new(),
             prediction: None,
             poll: None,
+            voting: false,
             raid: None,
             train: None,
             moved: Moved::default(),
@@ -1268,8 +1272,8 @@ impl App {
                 room.messages.clear();
                 // Pins, predictions and polls come from public Hermes topics
                 // and unauthenticated snapshots, so they stay visible while
-                // signed out; only the own bet belongs to the signed-out
-                // session.
+                // signed out; only the own bet and votes belong to the
+                // signed-out session.
                 if let Some(prediction) = room.prediction.as_mut()
                     && prediction.your_bet.take().is_some()
                 {
@@ -1283,6 +1287,7 @@ impl App {
                 room.followed.clear();
             }
             self.publish_room_state(channel);
+            self.forget_poll_votes(channel);
             if bet_cleared {
                 self.publish_prediction(channel);
             }
@@ -1995,15 +2000,6 @@ impl App {
         });
     }
 
-    fn publish_poll(&self, channel: u64) {
-        let poll = self
-            .chat
-            .rooms
-            .get(&channel)
-            .and_then(|room| room.poll.clone());
-        self.bus.publish(Update::ChatPoll { channel, poll });
-    }
-
     /// One Hermes prediction-channel payload: whole-object upsert, keeping
     /// the own bet the user topic merged in.
     pub(crate) fn on_prediction_event(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
@@ -2109,32 +2105,6 @@ impl App {
             .collect();
         for id in redeemed {
             self.publish_chat_message(channel, &id);
-        }
-    }
-
-    /// One Hermes poll payload: whole-object upsert (display-only in v1).
-    pub(crate) fn on_poll_event(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
-        let view = poll_from_value(&pubsub["poll"])
-            .or_else(|| poll_from_value(&pubsub["data"]["poll"]))
-            .or_else(|| poll_from_value(pubsub));
-        let Some(view) = view else {
-            return;
-        };
-        if let Some(room) = self.chat.rooms.get_mut(&channel) {
-            room.poll = Some(view);
-            room.moved.poll = true;
-        }
-        self.publish_poll(channel);
-    }
-
-    /// The poll as the join query found it.
-    fn on_chat_poll_snapshot(&mut self, channel: u64, poll: Option<PollView>) {
-        if let Some(room) = self.chat.rooms.get_mut(&channel)
-            && !room.moved.poll
-            && room.poll != poll
-        {
-            room.poll = poll;
-            self.publish_poll(channel);
         }
     }
 
@@ -3657,40 +3627,6 @@ fn redemption_from_hermes(channel: u64, pubsub: &sonic_rs::Value) -> Option<Rede
     })
 }
 
-/// Builds a poll view from any of the spellings the polls topic and GQL use.
-fn poll_from_value(value: &sonic_rs::Value) -> Option<PollView> {
-    use siphon_shared::riffle::PollChoiceView;
-
-    let choices = value["choices"].as_array()?;
-    let choices: Vec<PollChoiceView> = choices
-        .iter()
-        .filter_map(|choice| {
-            let id = choice["id"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| choice["id"].as_i64().map(|n| n.to_string()))?;
-            // GQL nests the counts under `votes`.
-            let votes = &choice["votes"];
-            Some(PollChoiceView {
-                id,
-                title: choice["title"].as_str().unwrap_or_default().to_owned(),
-                votes_total: num_any(choice, &["total_votes", "totalVotes", "votes"])
-                    .max(num_any(votes, &["total"])),
-            })
-        })
-        .collect();
-    let summed: u64 = choices.iter().map(|choice| choice.votes_total).sum();
-    let total =
-        num_any(value, &["total_votes", "totalVotes"]).max(num_any(&value["votes"], &["total"]));
-    Some(PollView {
-        id: value["id"].as_str()?.to_owned(),
-        title: value["title"].as_str().unwrap_or_default().to_owned(),
-        active: value["status"].as_str().or_else(|| value["state"].as_str()) == Some("ACTIVE"),
-        choices,
-        total_votes: if total > 0 { total } else { summed },
-    })
-}
-
 /// The prediction snapshot fields, asked for both lists.
 const PREDICTION_FIELDS: &str = "id title status predictionWindowSeconds createdAt lockedAt endedAt winningOutcome { id } outcomes { id title color totalPoints totalUsers topPredictors { points pointsWon predictedAt user { id displayName } outcome { id } } } self { prediction { id points pointsWon result predictedAt outcome { id } isResultAcknowledged } }";
 
@@ -4407,20 +4343,6 @@ mod tests {
     }
 
     #[test]
-    fn a_gql_poll_reads_its_nested_counts() {
-        let value: sonic_rs::Value = sonic_rs::from_str(
-            r#"{"id":"p","title":"t","status":"ACTIVE","durationSeconds":60,
-                "choices":[{"id":"a","title":"x","totalVoters":2,
-                            "votes":{"total":5,"communityPoints":3}}],
-                "votes":{"total":5},"settings":{"multichoice":{"isEnabled":true}}}"#,
-        )
-        .expect("the fixture is JSON");
-        let poll = poll_from_value(&value).expect("the poll parses");
-        assert_eq!(poll.total_votes, 5);
-        assert_eq!(poll.choices[0].votes_total, 5);
-    }
-
-    #[test]
     fn snapshot_badges_decode_their_base64_set() {
         let value: sonic_rs::Value =
             sonic_rs::from_str(r#"[{"id":"cGFydG5lcjsxOw==","version":"1"}]"#).expect("fixture");
@@ -4501,19 +4423,6 @@ mod tests {
         );
         let bet = view.your_bet.expect("our bet");
         assert_eq!((bet.outcome_id.as_str(), bet.points), ("a", 5));
-    }
-
-    #[test]
-    fn a_poll_payload_builds_display_only() {
-        let poll: sonic_rs::Value = sonic_rs::from_str(
-            r#"{"id":"p1","title":"this or that","status":"ACTIVE","duration_seconds":60,"multi_choice":false,
-              "choices":[{"id":"c1","title":"this","total_votes":7,"votes_bits":2,"votes_channel_points":5,"voters":4},
-                          {"id":"c2","title":"that","total_votes":3,"votes_bits":0,"votes_channel_points":3,"voters":3}]}"#,
-        )
-        .expect("fixture");
-        let view = poll_from_value(&poll).expect("poll");
-        assert_eq!(view.choices.len(), 2);
-        assert_eq!(view.total_votes, 10);
     }
 
     #[test]

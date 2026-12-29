@@ -869,6 +869,10 @@ pub const SHEET: &str = css!(
     background-color: var(--ink-2);
     border-color: var(--ink-2);
 }
+.row-chat-btn {
+    flex: none;
+    min-width: 86px;
+}
 .row-status-word {
     flex: none;
     min-width: 86px;
@@ -2162,29 +2166,54 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
 }
 
+/* The field that opens a channel by its name. */
+.open-channel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 420px;
+}
+.add-list .open-channel {
+    padding: 6px 8px 8px;
+}
+.open-channel__form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.app .open-channel__input {
+    flex: 1;
+    min-width: 90px;
+    width: auto;
+}
+.open-channel__status {
+    font-size: 13px;
+    color: var(--ink-3);
+}
+
 /* The live channels, while nothing is being watched. */
-.picker {
+.streams {
     flex: 1;
     min-height: 0;
     background-color: var(--paper);
 }
-.picker-body {
+.streams-body {
     display: flex;
     flex-direction: column;
     gap: 14px;
     padding: 22px 24px;
 }
-.picker-title {
+.streams-title {
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
     font-size: 20px;
 }
-.picker-empty {
+.streams-empty {
     font-size: 13.5px;
     color: var(--ink-3);
 }
-.picker-grid {
+.streams-grid {
     display: flex;
     flex-wrap: wrap;
     gap: 18px 14px;
@@ -2341,6 +2370,37 @@ pub const SHEET: &str = css!(
 }
 .chat-pill.on {
     color: var(--ink);
+}
+/* Over the pill that marks the open chat. */
+.chat-tab {
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+.chat-pill.offline .pill-dot {
+    border: 1px solid var(--ink-3);
+}
+.chat-pill__close {
+    width: 20px;
+    height: 20px;
+    margin-left: -4px;
+    margin-right: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background-color: transparent;
+    color: var(--ink-3);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.chat-pill__close:hover {
+    background-color: oklch(1 0 0 / 0.12);
+    color: var(--ink);
+}
+.chat-pill__close .icon {
+    width: 10px;
+    height: 10px;
 }
 .pill-dot {
     width: 8px;
@@ -3897,6 +3957,42 @@ pub const SHEET: &str = css!(
     font-size: 12px;
     color: var(--ink-2);
     white-space: nowrap;
+}
+.raid-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.poll-choice {
+    border: 1px solid transparent;
+    padding: 0;
+    color: var(--ink);
+    align-items: stretch;
+}
+.poll-choice.open:hover {
+    border-color: var(--line);
+}
+.poll-choice.picked {
+    border-color: oklch(0.70 0.18 295);
+}
+.poll-title {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.poll-choice.winner .poll-title {
+    color: var(--warn-fg);
+}
+.poll-yours {
+    font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: oklch(0.82 0.12 300);
+    white-space: nowrap;
+}
+.poll-actions {
+    display: flex;
+    justify-content: flex-end;
 }
 .hype-track {
     height: 5px;
