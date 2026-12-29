@@ -265,6 +265,16 @@ while signed in. A push for a reward that took a message adds no row of its own.
 - `identity.rs`: `ChatSettings_Badges` and `ChatSettings_CurrentUser` read the
   account's look in one channel, and five mutations change its name color and
   badges. Everything is read again after a change.
+- `follows.rs`: `FollowButton_User` reads whether the account follows a channel
+  on Twitch, `FollowButton_FollowUser` and `FollowButton_UnfollowUser` change
+  it. The button is on the bar under the video, for the focused stream, and is
+  left out while Twitch has not said whether the account can follow. One click
+  is one request for one channel, never sent again: nothing follows by itself,
+  and there is no request for several channels, on purpose. Unfollowing asks
+  first, because the follow date is lost. A follow leaves Twitch's own
+  notifications on, as its page does. Siphon's list of channels is separate and
+  is not touched. Signed out, Twitch knows the hashes; whether it takes a follow
+  from the TV login is not known.
 - `own_emotes.rs`: `AvailableEmotesForChannelPaginated` lists the Twitch emotes
   the account can use in a channel, by id and name. The window asks for the
   pictures it is about to draw (`Request::GetEmotePictures`). A modified emote
@@ -275,7 +285,7 @@ while signed in. A push for a reward that took a message adds no row of its own.
   on `user-emote-entitlements-v1.<account>` names the emotes, and is added to
   the lists at once; other actions are ignored.
 
-Not checked against real Twitch: a cheer, a power-up, and a change of color or
+Not checked against real Twitch: a cheer, a power-up, a follow or unfollow, and a change of color or
 badge. The payloads follow Twitch's own page.
 
 Known gap: the emote pickers also list emotes the account already has.

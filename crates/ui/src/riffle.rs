@@ -1196,6 +1196,11 @@ pub struct UiState {
     pub identities: RwSignal<Rc<PerChannel<Box<IdentityView>>>, LocalStorage>,
     /// How the last change to that went.
     pub identity_change: RwSignal<Option<Redemption>, LocalStorage>,
+    /// Whether the account follows each channel on Twitch. `None` when that is
+    /// not known, or when it cannot follow the channel.
+    pub follows: RwSignal<Rc<HashMap<u64, Option<bool>>>, LocalStorage>,
+    /// How the last follow or unfollow of each channel went.
+    pub follow_changes: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
     /// Each channel's cheermotes, or why they could not be read.
     pub cheers: RwSignal<Rc<PerChannel<CheersView>>, LocalStorage>,
     /// How the last cheer in each channel went.
@@ -1630,6 +1635,8 @@ impl UiState {
             redemptions: RwSignal::new_local(Rc::new(HashMap::new())),
             identities: RwSignal::new_local(Rc::new(HashMap::new())),
             identity_change: RwSignal::new_local(None),
+            follows: RwSignal::new_local(Rc::new(HashMap::new())),
+            follow_changes: RwSignal::new_local(Rc::new(HashMap::new())),
             cheers: RwSignal::new_local(Rc::new(HashMap::new())),
             sent_cheers: RwSignal::new_local(Rc::new(HashMap::new())),
             own_emotes: RwSignal::new_local(Rc::new(HashMap::new())),
@@ -1666,6 +1673,8 @@ impl UiState {
         update_map(self.sent_cheers, |all| lose(all.values_mut()));
         self.identities.set(Rc::new(HashMap::new()));
         self.identity_change.set(None);
+        self.follows.set(Rc::new(HashMap::new()));
+        self.follow_changes.set(Rc::new(HashMap::new()));
         self.cheers.set(Rc::new(HashMap::new()));
         self.own_emotes.set(Rc::new(HashMap::new()));
         self.emote_pictures.set(Rc::new(HashMap::new()));
@@ -1676,6 +1685,19 @@ impl UiState {
     pub fn forget_redemption(&self, channel: u64, reward: RewardId) {
         update_map(self.redemptions, |all| {
             all.retain(|key, how| *key != (channel, reward) || *how == Redemption::Waiting);
+        });
+    }
+
+    /// As [`Self::forget_redemption`], for a follow or an unfollow.
+    pub fn forget_follow_change(&self, channel: u64) {
+        update_map(self.follow_changes, |all| {
+            all.retain(|id, how| *id != channel || *how == Redemption::Waiting);
+        });
+    }
+
+    pub fn set_follow_change(&self, channel: u64, how: Redemption) {
+        update_map(self.follow_changes, |all| {
+            all.insert(channel, how);
         });
     }
 
@@ -2512,6 +2534,15 @@ impl UiState {
             Update::IdentityChanged { result, .. } => {
                 self.identity_change
                     .set(result.err().map(Redemption::Refused));
+            }
+            Update::Follow { channel, following } => {
+                update_map(self.follows, |all| {
+                    all.insert(channel, following);
+                });
+            }
+            Update::FollowChanged { channel, result } => {
+                let how = result.map_or_else(Redemption::Refused, |()| Redemption::Done(None));
+                self.set_follow_change(channel, how);
             }
             Update::Cheers { channel, cheers } => {
                 if let Ok(view) = &cheers {

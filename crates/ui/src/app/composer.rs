@@ -253,8 +253,7 @@ pub(super) fn ChatComposer(
             let nonce = rand::random();
             let reply_to = reply.as_ref().map(|reply| reply.parent_id.clone());
             state.show_sent(channel, nonce, text, reply_to.as_ref());
-            wall.chat_jump
-                .update(|jumps| *jumps = jumps.wrapping_add(1));
+            wall.chat_following.set(true);
             let queued = intents.send(Request::ChatSend {
                 channel,
                 nonce,

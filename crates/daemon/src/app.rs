@@ -270,6 +270,11 @@ pub enum JobDone {
         Result<(), String>,
         Result<crate::identity::Identity, String>,
     ),
+    /// Whether the account follows a channel was read, as things were at the
+    /// second generation.
+    FollowRead(Generation, Generation, u64, Result<Option<bool>, String>),
+    /// Twitch answered to a follow (`true`) or an unfollow, or did not.
+    FollowChanged(Generation, u64, bool, Result<(), String>),
     /// One channel's cheermotes were read.
     CheersRead(Generation, u64, Result<crate::cheers::CheerList, String>),
     /// Twitch answered to a cheer: the Bits that are left, when it says so.
@@ -468,6 +473,7 @@ pub struct App {
     /// `rewards.rs`.
     pub(crate) rewards: crate::rewards::Rewards,
     pub(crate) identities: crate::identity::Identities,
+    pub(crate) follows: crate::follows::Follows,
     pub(crate) cheers: crate::cheers::Cheers,
     pub(crate) own_emotes: crate::own_emotes::OwnEmotes,
 
@@ -612,6 +618,7 @@ impl App {
             drops: crate::drops::Drops::default(),
             rewards: crate::rewards::Rewards::default(),
             identities: crate::identity::Identities::default(),
+            follows: crate::follows::Follows::default(),
             cheers: crate::cheers::Cheers::default(),
             own_emotes: crate::own_emotes::OwnEmotes::default(),
             updates: update::Updates::default(),
@@ -1405,6 +1412,12 @@ impl App {
             JobDone::IdentityChanged(epoch, channel, result, identity) => {
                 self.on_identity_changed(epoch, channel, result, identity);
             }
+            JobDone::FollowRead(epoch, changes, channel, result) => {
+                self.on_follow_read(epoch, changes, channel, result);
+            }
+            JobDone::FollowChanged(epoch, channel, follow, result) => {
+                self.on_follow_changed(epoch, channel, follow, result);
+            }
             JobDone::CheersRead(epoch, channel, result) => {
                 self.on_cheers_read(epoch, channel, result);
             }
@@ -1640,6 +1653,14 @@ impl App {
             }
             Request::ChangeIdentity { channel, change } => {
                 self.change_identity(channel, &change);
+                Ok(Response::Ack)
+            }
+            Request::GetFollow { channel } => {
+                self.read_follow(channel);
+                Ok(Response::Ack)
+            }
+            Request::SetFollow { channel, follow } => {
+                self.set_follow(channel, follow);
                 Ok(Response::Ack)
             }
             Request::GetCheers { channel } => {
