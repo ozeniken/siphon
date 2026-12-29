@@ -8,6 +8,10 @@
  */
 import { type Connection, serveWebSocket } from "./ws.ts";
 
+/** The channel every other one raids: `MOCK_RAID=login:id`. */
+const [RAID_LOGIN, RAID_ID] = (process.env.MOCK_RAID ?? "mocktarget:1").split(":");
+const RAID_SECONDS = 90;
+
 interface Subscription {
   id: string;
   topic: string;
@@ -159,21 +163,20 @@ function handleSubscribe(
       });
     });
   } else if (topic.startsWith("raid.")) {
-    later(client, 800, () => {
-      notifyPayload(client, sub, {
-        type: "raid_update_v2",
-        raid: {
-          id: "mock-raid-1",
-          source_id: sub.topic.split(".")[1],
-          target_id: "1",
-          target_login: "mocktarget",
-          target_display_name: "MockTarget",
-          viewer_count: 22,
-          force_raid_now_seconds: 90,
-          raid_created_at: Math.floor(Date.now() / 1000),
-        },
-      });
-    });
+    const source = topic.split(".")[1];
+    if (source === RAID_ID) return;
+    const raid = {
+      id: `mock-raid-${source}`,
+      source_id: source,
+      target_id: RAID_ID,
+      target_login: RAID_LOGIN,
+      target_display_name: RAID_LOGIN,
+      viewer_count: 22,
+      force_raid_now_seconds: RAID_SECONDS,
+      raid_created_at: Math.floor(Date.now() / 1000),
+    };
+    later(client, 800, () => notifyPayload(client, sub, { type: "raid_update_v2", raid }));
+    later(client, RAID_SECONDS * 1000, () => notifyPayload(client, sub, { type: "raid_go_v2", raid }));
   } else if (topic.startsWith("hype-train-events-v2.")) {
     later(client, 800, () => {
       notifyPayload(client, sub, {

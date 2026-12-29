@@ -337,6 +337,8 @@ pub enum JobDone {
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// The other channels in a room's shared chat, `None` if asking failed.
     ChatSharedWith(u64, Option<Vec<String>>),
+    /// Twitch answered joining or leaving this channel's raid.
+    RaidAnswered(u64, Result<(), String>),
     /// Twitch answered a vote in this channel's poll.
     PollVoted(
         Generation,
@@ -1497,6 +1499,11 @@ impl App {
                     self.set_shared_with(channel, names);
                 }
             }
+            JobDone::RaidAnswered(channel, result) => {
+                if let Err(error) = result {
+                    self.chat_notice(channel, "raid", error);
+                }
+            }
             JobDone::PollVoted(epoch, channel, poll_id, result) => {
                 self.on_poll_voted(epoch, channel, &poll_id, result);
             }
@@ -1722,6 +1729,11 @@ impl App {
                 choice_id,
                 points,
             } => self.vote_in_poll(channel, &poll_id, &choice_id, points),
+            Request::RaidJoin {
+                channel,
+                raid_id,
+                join,
+            } => self.join_raid(channel, &raid_id, join),
             Request::SetThirdPartyEmotes(on) => {
                 self.config.chat_third_party_emotes = on;
                 self.publish_config();

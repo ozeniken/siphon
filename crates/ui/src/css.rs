@@ -3942,6 +3942,12 @@ pub const SHEET: &str = css!(
     color: var(--ink-2);
     white-space: nowrap;
 }
+.raid-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
 .poll-choice {
     border: 1px solid transparent;
     padding: 0;

@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 41; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 42; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1694,6 +1694,7 @@ impl PollView {
 /// A raid leaving the channel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaidView {
+    pub id: String,
     /// The channel being raided.
     pub target: u64,
     pub target_login: String,
@@ -2294,6 +2295,13 @@ pub enum Request {
         choice_id: String,
         points: Option<u64>,
     },
+    /// Tell Twitch that the account goes along with a room's raid, or no longer
+    /// does. Opening the raided channel is the window's own doing.
+    RaidJoin {
+        channel: u64,
+        raid_id: String,
+        join: bool,
+    },
     /// Resolve third-party emotes in chat (see
     /// [`Config::chat_third_party_emotes`]).
     SetThirdPartyEmotes(bool),
@@ -2644,6 +2652,7 @@ mod tests {
                 }],
             }),
             raid: Some(RaidView {
+                id: "raid".to_owned(),
                 target: 8,
                 target_login: "other".to_owned(),
                 target_display_name: "Other".to_owned(),

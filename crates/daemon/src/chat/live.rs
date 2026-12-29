@@ -8,6 +8,8 @@ use std::rc::Rc;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::RaidView;
+use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
@@ -18,6 +20,18 @@ use super::irc;
 use super::iso_ms;
 use crate::app::App;
 use crate::app::JobDone;
+use crate::http::Replay;
+use crate::persisted::Operation;
+use crate::watchpoints::answer_data;
+
+const JOIN_RAID: Operation = Operation::new(
+    "JoinRaid",
+    "c6a332a86d1087fbbb1a8623aa01bd1313d2386e7c63be60fdb2d1901f01a4ae",
+);
+const LEAVE_RAID: Operation = Operation::new(
+    "LeaveRaid",
+    "b422736f8f5b41b2eb7156f5fe86fd21d1d983467a4b23382b1697f0edf39f96",
+);
 
 /// The names behind a shared chat. Hermes gives only channel IDs.
 pub(super) const SHARED_FIELDS: &str =
@@ -49,6 +63,7 @@ fn raid_change(pubsub: &sonic_rs::Value, now_ms: i64) -> Option<Change<RaidView>
     let planned = epoch_ms(&raid["raid_created_at"])?
         + raid["force_raid_now_seconds"].as_i64().unwrap_or(0) * 1000;
     Some(Change::Set(RaidView {
+        id: raid["id"].as_str()?.to_owned(),
         target: id(&raid["target_id"])?,
         target_login: raid["target_login"].as_str()?.to_owned(),
         target_display_name: raid["target_display_name"].as_str()?.to_owned(),
@@ -186,6 +201,45 @@ impl App {
             room.raid.clone_from(&raid);
             self.bus.publish(Update::ChatRaid { channel, raid });
         }
+    }
+
+    /// Counts the account in a room's raid, or out of it.
+    pub(crate) fn join_raid(
+        &mut self,
+        channel: u64,
+        raid_id: &str,
+        join: bool,
+    ) -> Result<Response, RpcError> {
+        let refuse = |why: &str| RpcError::BadRequest(why.to_owned());
+        let Some(auth) = self.auth() else {
+            return Err(refuse("Twitch counts you in a raid only when signed in."));
+        };
+        let room = self.chat.rooms.get(&channel);
+        let raid = room.and_then(|room| room.raid.as_ref());
+        if raid.is_none_or(|raid| raid.id != raid_id || raid.gone) {
+            return Err(refuse("That raid has left."));
+        }
+        let (operation, field) = if join {
+            (&JOIN_RAID, "joinRaid")
+        } else {
+            (&LEAVE_RAID, "leaveRaid")
+        };
+        let body = operation.body(&sonic_rs::json!({ "input": { "raidID": raid_id } }));
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = match auth.post(&client, &body, Replay::Never).await {
+                Ok((status, value)) => answer_data("The raid", status, &value).and_then(|data| {
+                    if data[field].is_null() {
+                        Err("Twitch did not count you in or out of the raid.".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(error) => Err(error),
+            };
+            JobDone::RaidAnswered(channel, result)
+        });
+        Ok(Response::Ack)
     }
 
     /// One Hermes hype train payload.
@@ -339,6 +393,7 @@ mod tests {
     fn a_raid_counts_down_goes_and_can_be_called_off() {
         let created = 1_798_405_967_000;
         let view = RaidView {
+            id: "8648afea-1d2e-45c9-925a-69d3e5e53baf".to_owned(),
             target: 137,
             target_login: "target".to_owned(),
             target_display_name: "Target".to_owned(),
