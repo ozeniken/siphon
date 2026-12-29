@@ -59,6 +59,9 @@ impl Chain {
         display: &Rc<crate::settings::Display>,
     ) -> eros::Result<Self> {
         let window = window(gpu_surface);
+        if let Some(window) = window {
+            crate::tray::set_window_icon(window.0);
+        }
         let mut this = Self {
             backend: Backend::None,
             gpu: Arc::clone(gpu),

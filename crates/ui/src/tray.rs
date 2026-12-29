@@ -58,8 +58,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use windows_sys::Win32::UI::WindowsAndMessaging::GetMessageW;
+use windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics;
 use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
+use windows_sys::Win32::UI::WindowsAndMessaging::ICON_BIG;
+use windows_sys::Win32::UI::WindowsAndMessaging::ICON_SMALL;
 use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::LR_DEFAULTCOLOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::MF_STRING;
@@ -68,6 +71,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::PostQuitMessage;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterClassW;
 use windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN;
@@ -80,6 +88,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_DESTROY;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+use windows_sys::Win32::UI::WindowsAndMessaging::WM_SETICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER;
 use windows_sys::Win32::UI::WindowsAndMessaging::WNDCLASSW;
 use windows_sys::Win32::UI::WindowsAndMessaging::WS_EX_TOOLWINDOW;
@@ -445,6 +454,33 @@ pub fn load_icon() -> eros::Result<HICON> {
     let icon = icon_at(TRAY_ICON, TRAY_ICON);
     eros::ensure!(!icon.is_null(), "bundled icon.ico could not be loaded");
     Ok(icon)
+}
+
+/// Gives the window its own icon, on the window's thread.
+///
+/// The taskbar button shows the executable's icon without this, but the
+/// taskbar's window preview asks the window, and shows the generic icon when it
+/// has none.
+pub fn set_window_icon(hwnd: HWND) {
+    /// The small and the large icon. The window keeps the handles without owning
+    /// them, so they stay for the life of the program.
+    static ICONS: OnceLock<[isize; 2]> = OnceLock::new();
+    let icons = ICONS.get_or_init(|| {
+        [(SM_CXSMICON, SM_CYSMICON), (SM_CXICON, SM_CYICON)].map(|(cx, cy)| {
+            // SAFETY: both calls only read a system metric.
+            let (cx, cy) = unsafe { (GetSystemMetrics(cx), GetSystemMetrics(cy)) };
+            icon_at(cx, cy) as isize
+        })
+    });
+    for (kind, &icon) in [ICON_SMALL, ICON_BIG].into_iter().zip(icons) {
+        if icon == 0 {
+            tracing::warn!(target: "tray", "bundled icon.ico could not be loaded for the window");
+            continue;
+        }
+        // SAFETY: a live window of the calling thread, and an icon that is never
+        // destroyed.
+        unsafe { SendMessageW(hwnd, WM_SETICON, kind as WPARAM, icon) };
+    }
 }
 
 /// Creates an `HICON` from the bundled `.ico`, at the size closest to `cx` by

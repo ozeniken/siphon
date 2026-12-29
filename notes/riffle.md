@@ -1270,7 +1270,11 @@ the link line). Explorer, the installer's shortcuts, a pinned taskbar button, th
 Apps & features entry and Task Manager read the image's resources rather than the
 running window's.
 
-The tray picks an image from the file's own directory (16-byte entries naming
+The window sets its own with `WM_SETICON` (`tray::set_window_icon`), a small and a
+large one: the taskbar's window preview shows the window's icon, never the
+executable's.
+
+The tray and the window pick an image from the file's own directory (16-byte entries naming
 width, height, length and offset), not with `LookupIconIdFromDirectoryEx`, which
 parses a resource *group* directory (14-byte entries) and answers an id that
 indexes nothing in the file. The bits are copied to a heap buffer first:
