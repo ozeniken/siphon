@@ -7,11 +7,13 @@ use std::rc::Rc;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
+use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::OwnStanding;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::RpcError;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -166,9 +168,13 @@ fn slow_until(room: &ChatRoomView, account: u64) -> Option<i64> {
         .iter()
         .rev()
         .filter_map(ChatRow::message)
+        .filter(|msg| !matches!(msg.delivery, Delivery::Refused))
         .find(|msg| msg.sender.id.is_some_and(|id| id.get() == account))?;
     Some(last.sent_at_ms + i64::from(seconds) * 1000)
 }
+
+/// Why a message does not even leave the window.
+const BUSY: &str = "Siphon is too busy to send it right now.";
 
 /// The message box of the room in the dock, with the lines above it that say
 /// what it is about to do or why it cannot.
@@ -244,23 +250,31 @@ pub(super) fn ChatComposer(
             }
             let reply = wall.reply_draft.get_untracked();
             state.clear_chat_notice(channel);
-            intents.send(Request::ChatSend {
+            let nonce = rand::random();
+            let reply_to = reply.as_ref().map(|reply| reply.parent_id.clone());
+            state.show_sent(channel, nonce, text, reply_to.as_ref());
+            wall.chat_following.set(true);
+            let queued = intents.send(Request::ChatSend {
                 channel,
+                nonce,
                 text: text.to_owned(),
-                reply_to: reply.as_ref().map(|reply| reply.parent_id.clone()),
+                reply_to,
             });
             wall.sent_history.borrow_mut().push(text);
-            if keep {
-                return;
+            if !keep {
+                *wall.sent_chat.borrow_mut() = Some(SentChat {
+                    channel,
+                    text: text.to_owned(),
+                    reply,
+                    at: std::time::Instant::now(),
+                });
+                wall.chat_draft.set(String::new());
+                wall.reply_draft.set(None);
             }
-            *wall.sent_chat.borrow_mut() = Some(SentChat {
-                channel,
-                text: text.to_owned(),
-                reply,
-                at: std::time::Instant::now(),
-            });
-            wall.chat_draft.set(String::new());
-            wall.reply_draft.set(None);
+            // Last, so that the text goes back into the empty box.
+            if !queued {
+                state.refuse_sent(channel, nonce, &RpcError::Failed(BUSY.to_owned()));
+            }
         })
     };
     // What was paid for is out, so the box is for plain messages again. A
@@ -528,7 +542,8 @@ pub(super) fn ChatComposer(
                     }
                 }
             }
-            if move || !modes.with(String::is_empty) {
+            // A notice may name the same mode, with the time left.
+            if move || notice.get().is_none() && !modes.with(String::is_empty) {
                 text(class = "room-modes") {{move || modes.get()}}
             }
             row(class = "message-box", class:disabled = disabled) {
