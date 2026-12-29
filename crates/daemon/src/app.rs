@@ -3102,6 +3102,7 @@ pub mod tests {
 
             let mut open = channel(2, "two");
             open.live = true;
+            open.stream_id = broadcast(8);
             app.channels_state.by_id.insert(2, open);
             assert_eq!(app.pick_credited(&[2, 1], 0), [1, 2], "one not followed");
 
