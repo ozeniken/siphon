@@ -274,6 +274,9 @@ pub enum JobDone {
     /// The emotes the account can use in one channel were read.
     OwnEmotesRead(Generation, u64, Result<Vec<EmoteSetView>, String>),
     OwnEmotesReread(Generation, u64, Result<Vec<EmoteSetView>, String>),
+    BlocksRead(Generation, Result<HashSet<NonZeroU64>, String>),
+    /// The list of blocked people is due to be asked for again.
+    BlocksDue(Generation),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -1413,6 +1416,8 @@ impl App {
             JobDone::OwnEmotesReread(epoch, channel, result) => {
                 self.on_own_emotes_reread(epoch, channel, result);
             }
+            JobDone::BlocksRead(read, result) => self.on_blocks_read(read, result),
+            JobDone::BlocksDue(read) => self.on_blocks_due(read),
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {

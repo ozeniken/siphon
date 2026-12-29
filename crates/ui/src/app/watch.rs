@@ -443,14 +443,16 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let unread_effect = RenderEffect::new({
         let wall = wall.clone();
         let rooms = state.chat_rooms;
+        let settings = state.settings;
         move |_previous: Option<()>| {
             let active = active_chat.get();
             let mut unread = (*wall.unread.get_untracked()).clone();
             let mut changed = false;
+            let hide_blocked = settings.with_untracked(|settings| settings.chat.hide_blocked);
             let mut seen = wall.seen_messages.borrow_mut();
             for row in rooms.get().iter() {
                 row.with(|room| {
-                    let new = unread_since(&room.recent, seen.get(&room.channel));
+                    let new = unread_since(&room.recent, seen.get(&room.channel), hide_blocked);
                     if active == Some(room.channel) {
                         changed |= unread.remove(&room.channel).is_some();
                     } else if new > 0 {
