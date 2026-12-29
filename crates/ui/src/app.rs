@@ -136,6 +136,7 @@ use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::sync::SYNC_COLORS;
 use self::sync::SyncGroup;
+use self::sync::in_sync_group;
 use self::tabs::Tab;
 use self::tabs::TabBarProps;
 use self::tabs::TabPill;
@@ -384,14 +385,17 @@ struct Wish {
     focused: bool,
 }
 
-/// The MPV prototype's catch-up controller: keep the moving average of
-/// remaining time-to-live-edge near a small target by steering playback
-/// tempo (exponential response, hysteresis deadzone and sample window). It
-/// decides again with every tick.
+/// The catch-up controller, grown from the MPV prototype's: keep the moving
+/// average of remaining time-to-live-edge near a small target by steering
+/// playback tempo ([`catch_up_speed`], a hysteresis deadzone and a sample
+/// window). It decides again with every tick.
 struct CatchUp {
     enabled: bool,
     correction_active: bool,
     current_speed: f32,
+    /// The speed before the 0.01 step, which climbs too little in one tick to
+    /// pass it.
+    ramp: f64,
     samples: std::collections::VecDeque<(std::time::Instant, f64)>,
     /// The streaming target in seconds behind the newest media.
     floor: f64,
@@ -399,6 +403,8 @@ struct CatchUp {
     underruns: Option<u64>,
     /// When the floor last moved.
     floor_moved: Option<std::time::Instant>,
+    /// Since when it has been too far behind to start by itself.
+    far_since: Option<std::time::Instant>,
 }
 
 // The prototype's 0.5 s target assumes a continuously available edge.
@@ -415,13 +421,35 @@ const CATCH_UP_FLOOR_MAX: f64 = 1.5;
 /// A floor raised by a network hiccup comes back down after this long without
 /// another.
 const CATCH_UP_FLOOR_DECAY: Duration = Duration::from_secs(20);
-const CATCH_UP_STREAMING_RESPONSE_K: f64 = 0.3;
-const CATCH_UP_MIN_SPEED: f32 = 0.9;
-const CATCH_UP_MAX_SPEED: f32 = 2.0;
+const CATCH_UP_MIN_SPEED: f64 = 0.9;
+/// What the speed nears, and never reaches, far behind live.
+const CATCH_UP_MAX_SPEED: f64 = 1.5;
+/// How far behind the target, in seconds, half of that extra speed is used.
+/// With the maximum, it makes ten seconds take about thirty to catch up.
+const CATCH_UP_HALF_SPEED_AT: f64 = 2.0;
+/// The most the speed may climb in a second, so that it does not jump when
+/// catch-up starts. It may fall at once: the media could be running out.
+const CATCH_UP_RISE_PER_SECOND: f64 = 0.25;
 const CATCH_UP_DEADZONE_OUTER: f64 = 0.03;
 const CATCH_UP_DEADZONE_INNER: f64 = 0.015;
 const CATCH_UP_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
-const CATCH_UP_RESPONSE_K: f64 = 0.17;
+/// The window while the edge moves in steps: about one segment, so that the
+/// speed does not swing with each listing.
+const CATCH_UP_LISTED_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
+
+/// The tempo for playing `error` seconds further behind live than wanted. It
+/// eases off towards the target and levels out far from it.
+fn catch_up_speed(error: f64) -> f64 {
+    let most = CATCH_UP_MAX_SPEED - 1.0;
+    if error > 0.0 {
+        most.mul_add(error / (error + CATCH_UP_HALF_SPEED_AT), 1.0)
+    } else {
+        // As steep below the target as just above it.
+        (most / CATCH_UP_HALF_SPEED_AT)
+            .mul_add(error, 1.0)
+            .max(CATCH_UP_MIN_SPEED)
+    }
+}
 
 impl Default for CatchUp {
     fn default() -> Self {
@@ -429,13 +457,63 @@ impl Default for CatchUp {
             enabled: false,
             correction_active: true,
             current_speed: 1.0,
+            ramp: 1.0,
             samples: std::collections::VecDeque::new(),
             floor: CATCH_UP_FLOOR_START,
             underruns: None,
             floor_moved: None,
+            far_since: None,
         }
     }
 }
+
+/// Whether a stream is kept at the live edge by playing it faster.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum CatchUpWish {
+    /// By itself, unless it is in a sync group: what keeps those together is
+    /// that they all play at normal speed.
+    #[default]
+    Auto,
+    /// The user turned it on, and it runs from however far behind. That lasts
+    /// until it is there.
+    On,
+    /// The stream is where the user went back to, or too far behind to play
+    /// all of it fast.
+    Held,
+    /// The user turned it off.
+    Off,
+}
+
+impl CatchUpWish {
+    const fn runs(self, grouped: bool) -> bool {
+        match self {
+            Self::Auto => !grouped,
+            Self::On => true,
+            Self::Held | Self::Off => false,
+        }
+    }
+
+    const fn toggled(self, grouped: bool) -> Self {
+        if self.runs(grouped) {
+            Self::Off
+        } else {
+            Self::On
+        }
+    }
+
+    /// After the user went to a place in the stream.
+    const fn sought(self, target: PendingSeek) -> Self {
+        match (self, target) {
+            (Self::Off, _) => Self::Off,
+            (_, PendingSeek::LiveEdge) => Self::Auto,
+            (_, PendingSeek::Precise(_)) => Self::Held,
+        }
+    }
+}
+
+/// Further behind the target than this, in seconds, catch-up does not start by
+/// itself.
+const CATCH_UP_AUTO_WITHIN: f64 = 30.0;
 
 impl CatchUp {
     /// Enables the servo: starts looking for an outer-deadzone error.
@@ -466,12 +544,29 @@ impl CatchUp {
         self.floor
     }
 
+    /// Whether it has been too far behind for a whole sample window. One look
+    /// is not enough: a seek's answer takes a moment to move the playhead.
+    fn stays_far(&mut self, now: std::time::Instant, far: bool) -> bool {
+        if !far {
+            self.far_since = None;
+            return false;
+        }
+        let since = *self.far_since.get_or_insert(now);
+        now.saturating_duration_since(since) >= CATCH_UP_SAMPLE_WINDOW
+    }
+
+    /// Whether it is where it should be and plays at normal speed.
+    fn is_there(&self) -> bool {
+        self.enabled && !self.correction_active && !self.samples.is_empty()
+    }
+
     /// Disables the servo; returns `true` when the caller must send 1.0x.
     fn disable(&mut self) -> bool {
         let reset = self.enabled || (self.current_speed - 1.0).abs() > 1e-3;
         self.enabled = false;
         self.correction_active = false;
         self.current_speed = 1.0;
+        self.ramp = 1.0;
         self.samples.clear();
         reset
     }
@@ -488,16 +583,20 @@ impl CatchUp {
         if !self.enabled {
             return None;
         }
-        let (target, response) = if streaming {
-            (self.floor(now, underruns), CATCH_UP_STREAMING_RESPONSE_K)
+        let (target, window) = if streaming {
+            (self.floor(now, underruns), CATCH_UP_SAMPLE_WINDOW)
         } else {
-            (CATCH_UP_TARGET_REMAINING, CATCH_UP_RESPONSE_K)
+            (CATCH_UP_TARGET_REMAINING, CATCH_UP_LISTED_SAMPLE_WINDOW)
         };
+        let since_last = self
+            .samples
+            .back()
+            .map_or(Duration::ZERO, |(at, _)| now.saturating_duration_since(*at));
         self.samples.push_back((now, remaining));
         while self
             .samples
             .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > CATCH_UP_SAMPLE_WINDOW)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window)
         {
             self.samples.pop_front();
         }
@@ -508,6 +607,7 @@ impl CatchUp {
         let abs_error = error.abs();
         if self.correction_active && abs_error <= CATCH_UP_DEADZONE_INNER {
             self.correction_active = false;
+            self.ramp = 1.0;
             if (self.current_speed - 1.0).abs() > 1e-3 {
                 self.current_speed = 1.0;
                 return Some(1.0);
@@ -515,14 +615,15 @@ impl CatchUp {
             return None;
         }
         self.correction_active |= abs_error >= CATCH_UP_DEADZONE_OUTER;
-        let speed = if self.correction_active {
-            (response * error)
-                .exp()
-                .clamp(f64::from(CATCH_UP_MIN_SPEED), f64::from(CATCH_UP_MAX_SPEED))
+        let wanted = if self.correction_active {
+            catch_up_speed(error)
         } else {
             1.0
         };
-        let speed = speed as f32;
+        let highest =
+            CATCH_UP_RISE_PER_SECOND.mul_add(since_last.as_secs_f64(), self.ramp.max(1.0));
+        self.ramp = wanted.min(highest);
+        let speed = self.ramp as f32;
         if (self.current_speed - speed).abs() <= 0.01 {
             return None;
         }
@@ -721,6 +822,8 @@ impl WatchContext {
                 target,
                 due: std::time::Instant::now() + SEEK_SETTLE,
             });
+            let wish = self.wall.catch_up_wish(id);
+            self.wall.set_catch_up(id, wish.sought(target));
         }
     }
 
@@ -943,15 +1046,15 @@ impl WatchContext {
     }
 
     /// Tracks the daemon's live edge and one stream's playhead, and steers its
-    /// tempo with the MPV prototype's controller.
+    /// tempo with [`CatchUp`].
     fn steer_catch_up(&self, key: &StreamKey, tile: &mut Tile) {
-        let enabled = self
+        let wish = self.wall.catch_up_wish(key.channel);
+        let grouped = self
             .wall
-            .catch_up
-            .with_untracked(|on| on.contains(&key.channel));
+            .groups
+            .with_untracked(|groups| in_sync_group(groups, key.channel));
         let player = &tile.player;
-        let speed = if enabled {
-            tile.catch_up.enable();
+        let speed = if wish.runs(grouped) {
             // The pipeline's reported edge as it is: extrapolating it at 1x
             // between playlist updates overstates the available media and runs
             // the ring dry.
@@ -972,12 +1075,26 @@ impl WatchContext {
             };
             let newest_ms = player.newest_pts().unwrap_or(0);
             let remaining = (edge_ms.max(newest_ms) as f64 - position_ms as f64) / 1000.0;
-            let speed = tile.catch_up.update(
-                std::time::Instant::now(),
-                remaining,
-                newest_ms > edge_ms,
-                player.stats().underruns,
-            );
+            let now = std::time::Instant::now();
+            let far = wish == CatchUpWish::Auto && remaining > CATCH_UP_AUTO_WITHIN;
+            let seeking = tile.wanted_seek.is_some() || tile.pending_seek.is_some();
+            if tile.catch_up.stays_far(now, far && !seeking) {
+                self.wall.set_catch_up(key.channel, CatchUpWish::Held);
+            }
+            let speed = if far {
+                tile.catch_up.disable().then_some(1.0)
+            } else {
+                tile.catch_up.enable();
+                tile.catch_up.update(
+                    now,
+                    remaining,
+                    newest_ms > edge_ms,
+                    player.stats().underruns,
+                )
+            };
+            if wish == CatchUpWish::On && !grouped && tile.catch_up.is_there() {
+                self.wall.set_catch_up(key.channel, CatchUpWish::Auto);
+            }
             if let Some(speed) = speed {
                 tracing::debug!(
                     target: "media",
@@ -1348,8 +1465,8 @@ struct Wall {
     keys_used: RwSignal<bool, LocalStorage>,
     /// Per-tile surface nodes, by channel id (created at tile mount).
     tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
-    /// The streams kept at the live edge by playing them faster.
-    catch_up: RwSignal<HashSet<u64>, LocalStorage>,
+    /// The streams whose catch-up is not [`CatchUpWish::Auto`].
+    catch_up: RwSignal<HashMap<u64, CatchUpWish>, LocalStorage>,
     /// The quality picked for each stream, by its id at Twitch. One without an
     /// entry is on Auto: the default watch quality, or a lower one while the
     /// connection to the daemon is too slow.
@@ -1403,7 +1520,7 @@ impl Wall {
             controls_idle: RwSignal::new_local(false),
             keys_used: RwSignal::new_local(false),
             tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
-            catch_up: RwSignal::new_local(HashSet::new()),
+            catch_up: RwSignal::new_local(HashMap::new()),
             quality: RwSignal::new_local(HashMap::new()),
             playback: RwSignal::new_local(Rc::new(HashMap::new())),
             readouts: RwSignal::new_local(HashMap::new()),
@@ -1484,9 +1601,7 @@ impl Wall {
         self.pan.update(|map| {
             map.remove(&id);
         });
-        self.catch_up.update(|on| {
-            on.remove(&id);
-        });
+        self.set_catch_up(id, CatchUpWish::Auto);
         self.set_sync_color(id, None);
         if self.active_chat.get_untracked() == Some(id) {
             self.active_chat.set(anchor);
@@ -1554,11 +1669,37 @@ impl Wall {
     }
 
     fn toggle_catch_up(&self, id: u64) {
-        self.catch_up.update(|on| {
-            if !on.remove(&id) {
-                on.insert(id);
+        let grouped = self
+            .groups
+            .with_untracked(|groups| in_sync_group(groups, id));
+        self.set_catch_up(id, self.catch_up_wish(id).toggled(grouped));
+    }
+
+    fn catch_up_wish(&self, id: u64) -> CatchUpWish {
+        self.catch_up
+            .with_untracked(|wishes| wishes.get(&id).copied().unwrap_or_default())
+    }
+
+    fn set_catch_up(&self, id: u64, wish: CatchUpWish) {
+        if self.catch_up_wish(id) == wish {
+            return;
+        }
+        self.catch_up.update(|wishes| {
+            if wish == CatchUpWish::Auto {
+                wishes.remove(&id);
+            } else {
+                wishes.insert(id, wish);
             }
         });
+    }
+
+    /// Whether a stream is being kept at the live edge, for its controls.
+    fn catching_up(&self, id: u64) -> Signal<bool, LocalStorage> {
+        let (wishes, groups) = (self.catch_up, self.groups);
+        Signal::derive_local(move || {
+            let wish = wishes.with(|wishes| wishes.get(&id).copied().unwrap_or_default());
+            wish.runs(groups.with(|groups| in_sync_group(groups, id)))
+        })
     }
 
     fn toggle_solo(&self, id: u64) {
@@ -6197,6 +6338,95 @@ mod tests {
         assert!(raised > first, "a dry spell raises it");
         assert!((catch_up.floor(at(3), 4) - raised).abs() < 1e-9);
         assert!(catch_up.floor(at(30), 4) < raised, "and quiet lowers it");
+    }
+
+    #[test]
+    fn catch_up_runs_by_itself_until_the_user_goes_back() {
+        use CatchUpWish::{Auto, Held, Off, On};
+        let back = PendingSeek::Precise(1);
+        assert!(Auto.runs(false));
+        assert!(!Auto.runs(true), "a sync group plays at normal speed");
+        assert_eq!(Auto.sought(back), Held);
+        assert_eq!(Held.sought(PendingSeek::LiveEdge), Auto);
+        assert_eq!(Held.toggled(false), On);
+        assert_eq!(On.sought(back), Held);
+        assert_eq!(Auto.toggled(false), Off);
+        assert_eq!(Off.sought(PendingSeek::LiveEdge), Off, "off stays off");
+    }
+
+    #[test]
+    fn catch_up_holds_only_when_far_behind_for_a_while() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut catch_up = CatchUp::default();
+        assert!(!catch_up.stays_far(at(0), true));
+        assert!(!catch_up.stays_far(at(500), false));
+        assert!(!catch_up.stays_far(at(1_200), true), "it starts over");
+        assert!(catch_up.stays_far(at(2_300), true));
+    }
+
+    /// Plays from `behind` seconds behind the catch-up target, and returns
+    /// the distance left and the speed at each tick.
+    fn play_catch_up(behind: f64, streaming: bool, seconds: u64) -> Vec<(f64, f64)> {
+        const TICK: Duration = Duration::from_millis(16);
+        const SEGMENT: f64 = 2.0;
+        let start = std::time::Instant::now();
+        let mut catch_up = CatchUp::default();
+        catch_up.enable();
+        let target = if streaming {
+            CATCH_UP_FLOOR_START
+        } else {
+            CATCH_UP_TARGET_REMAINING
+        };
+        let mut position = 0.0;
+        let mut ticks = Vec::new();
+        let mut elapsed = Duration::ZERO;
+        while elapsed < Duration::from_secs(seconds) {
+            let live = behind + target + elapsed.as_secs_f64();
+            // A listed edge moves a segment at a time, and is on average where
+            // the smooth one is.
+            let edge = if streaming {
+                live
+            } else {
+                (live / SEGMENT).floor().mul_add(SEGMENT, SEGMENT / 2.0)
+            };
+            catch_up.update(start + elapsed, edge - position, streaming, 0);
+            let speed = f64::from(catch_up.current_speed);
+            position = speed.mul_add(TICK.as_secs_f64(), position);
+            elapsed += TICK;
+            ticks.push((live - position - target, speed));
+        }
+        ticks
+    }
+
+    #[test]
+    fn catch_up_takes_about_half_a_minute_from_ten_seconds_behind() {
+        for streaming in [true, false] {
+            for (behind, fastest) in [(5.0, 1.4), (10.0, 1.45)] {
+                let ticks = play_catch_up(behind, streaming, 60);
+                let (left, _) = ticks[33 * 1000 / 16];
+                assert!(left < 0.3, "{left} s left from {behind}");
+                let top = ticks.iter().map(|(_, speed)| *speed).fold(1.0, f64::max);
+                assert!(top < fastest, "{top}x from {behind} s behind");
+            }
+            let far = play_catch_up(600.0, streaming, 60);
+            assert!(far.iter().all(|(_, speed)| *speed < CATCH_UP_MAX_SPEED));
+        }
+    }
+
+    #[test]
+    fn catch_up_changes_speed_without_a_jump_and_settles() {
+        for streaming in [true, false] {
+            let ticks = play_catch_up(10.0, streaming, 90);
+            for pair in ticks.windows(2) {
+                let change = (pair[1].1 - pair[0].1).abs();
+                assert!(change < 0.03, "a step of {change}");
+            }
+            // Once there it plays at normal speed, also while a listed edge
+            // moves in steps.
+            let settled = &ticks[60 * 1000 / 16..];
+            assert!(settled.iter().all(|(_, speed)| (speed - 1.0).abs() < 0.02));
+        }
     }
 
     use std::num::NonZeroU64;

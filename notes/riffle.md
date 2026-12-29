@@ -313,10 +313,23 @@ playback. While speeding up, video frames are kept near the audio clock (stale
 pending frames dropped and slot frames trimmed) so the display does not build a
 backlog it would have to play through at 1× afterwards.
 
-The speed controller adapts the MPV prototype (`mpv.ts`): a 1 s moving average
-of remaining time-to-live-edge steered by `exp(0.17 * error)` with 0.9–2.0×
-clamp, a decision with every 16 ms tick, 0.03 s outer / 0.015 s inner hysteresis
-deadzones, and 0.01 step deadband. Two adaptations for this daemon: the edge is
+The speed controller started as the MPV prototype (`mpv.ts`): a moving average
+of remaining time-to-live-edge, a decision with every 16 ms tick, 0.03 s outer /
+0.015 s inner hysteresis deadzones, and 0.01 step deadband. The curve is its own:
+`1 + 0.5 * error / (error + 2)`, so 1.17× at 1 s too far behind, 1.36× at 5 s,
+1.42× at 10 s and never above 1.5×. It is tuned to take about 30 s from 10 s
+behind; 5 s takes about 20 s, 30 s about 75 s and a minute over 2 minutes (in
+simulation), and `Skip to live` is there for more. Too close to the edge it
+slows down, to 0.9× at most. The speed climbs by at most 0.25× a second but may
+fall at once.
+
+Every stream is caught up by itself (`CatchUpWish`). It holds at 1× after the
+user goes back, or when the stream stays more than 30 s behind, until
+`Skip to live` or `Catch up` is pressed; a stream whose catch-up was turned off
+stays off. A stream in a sync group with others also plays at 1×, because the
+group measures and delays its members at normal speed and catch-up would undo that.
+
+Two adaptations for this daemon: the edge is
 the daemon's reported segment edge with no wall-clock extrapolation between
 updates (extrapolating overstates available media and drains the ring), and the
 target is 1.5 s rather than 0.5 s because HLS lists ~1.5–2 s segments in steps
@@ -324,13 +337,14 @@ and a 0.5 s target runs past the newest segment and waits for the next listing
 (measured: 22 put/frame gaps and underruns climbing to 173 at 0.5 s; 0 gaps,
 underruns unchanged, 60 fps at 1.5 s).
 
-That is the fallback. While the player holds video newer than the listed edge,
-segments are arriving as they download (the lane producer sends prefetch
+The average is over 2 s there, about one segment: over 1 s the speed swung with
+each listing. That is the fallback. While the player holds video newer than the
+listed edge, segments are arriving as they download (the lane producer sends prefetch
 segments piece by piece), so "remaining" is measured to the newest video
 received and the target is a floor that starts at 0.15 s, rises 0.1 s each time
 the audio underruns (cap 1.5 s), and comes back 0.05 s after 20 s without one;
-the gain is 0.3. Measured on a co-located stream: ~0.65 s behind the OBS
-preview, no new underruns or late frames over four minutes, ahead of
+the average is over 1 s. Measured, with the earlier and steeper curve, on a
+co-located stream: ~0.65 s behind the OBS preview, no new underruns or late frames over four minutes, ahead of
 `twitch-hls-client` + mpv.
 
 ### Wall mixer and sync groups
@@ -448,6 +462,15 @@ As built:
   while backlog (recording) consumers still receive the retained tail. The
   producer anchors at the first access unit of that newest segment, and the
   fresh pipeline therefore joins at the live edge with no 30 s window replay.
+  When the segment after it, which is being broadcast, begins to arrive as a
+  prefetch within half a second, the lane only reads the newest listed one for its
+  clock and starts with that prefetch (`LaneProducer::joins_after`). Measured on
+  four live channels (2026-12-29): the newest listed segment began 3 s before the
+  playlist named it (5 s with 4 s segments), the prefetch one segment later, and
+  its first bytes came at most 0.2 s after the listed one was whole. MPEG-TS only,
+  as every prefetch. A viewer that joins a pipeline that already runs is handed
+  the newest segment and the prefetches at once, so it does not wait for the next
+  listing.
   Opening at an absolute position is treated as a seek with no reply and is
   GOP-aligned the same way.
 
