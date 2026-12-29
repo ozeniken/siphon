@@ -51,6 +51,8 @@ pub(super) fn FollowButton(
         (account, known)
     });
     let _read = StoredValue::new_local(read);
+    // An earlier refusal was shown already.
+    state.forget_follow_change(id);
     let refused = RenderEffect::new(move |_: Option<()>| {
         let how = changes.with(|all| all.get(&id).cloned());
         if let (Some(Redemption::Refused(why)), Some(toasts)) = (how, &toasts) {

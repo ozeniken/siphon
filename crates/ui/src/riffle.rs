@@ -1593,6 +1593,13 @@ impl UiState {
         });
     }
 
+    /// As [`Self::forget_redemption`], for a follow or an unfollow.
+    pub fn forget_follow_change(&self, channel: u64) {
+        update_map(self.follow_changes, |all| {
+            all.retain(|id, how| *id != channel || *how == Redemption::Waiting);
+        });
+    }
+
     pub fn set_follow_change(&self, channel: u64, how: Redemption) {
         update_map(self.follow_changes, |all| {
             all.insert(channel, how);
