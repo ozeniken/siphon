@@ -3148,6 +3148,31 @@ pub mod tests {
         app
     }
 
+    /// Turning earning off stops the channels nobody watches, not the one on screen.
+    #[test]
+    fn a_watched_channel_sends_minutes_with_earning_off() {
+        run(async {
+            let mut app = following("one", false);
+            app.login_state.access = Some("token".to_owned());
+            app.config.account = Some(siphon_shared::riffle::Account {
+                login: "me".to_owned(),
+                user_id: 9,
+                avatar: None,
+            });
+            let row = app.channels_state.by_id.get_mut(&1).expect("the row");
+            row.live = true;
+            row.stream_id = broadcast(7);
+            assert_eq!(app.pick_credited(&[], 0), [1]);
+
+            app.config.watchpoints_active = false;
+            assert_eq!(app.pick_credited(&[], 0), [0; 0]);
+            assert_eq!(app.pick_credited(&[1], 0), [1]);
+
+            app.channels_state.by_id.get_mut(&1).expect("the row").live = false;
+            assert_eq!(app.pick_credited(&[1], 0), [0; 0], "nothing is on air");
+        });
+    }
+
     const fn broadcast(id: u64) -> Option<NonZeroU64> {
         NonZeroU64::new(id)
     }
