@@ -93,6 +93,9 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+zgui-platform-headless = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
+
 [build-dependencies]
 # Same bindgen the libplacebo bindings use, for the libav bindings the
 # `video` feature generates (see `libav()` in build.rs).
