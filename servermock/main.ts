@@ -1016,6 +1016,11 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         },
       };
     }
+    case "SiphonChatStanding": {
+      // A follower for a day who does not subscribe.
+      const followedAt = new Date(Date.now() - 86_400_000).toISOString();
+      return { data: { user: { self: { follower: { followedAt }, subscriptionBenefit: null } } } };
+    }
     case "SendEvents": {
       creditSendEvents(variables);
       return { data: { sendSpadeEvents: { statusCode: 204 } } };

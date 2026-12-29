@@ -45,6 +45,7 @@ use siphon_shared::riffle::ModeratedUser;
 use siphon_shared::riffle::ModerationAction;
 use siphon_shared::riffle::ModerationView;
 use siphon_shared::riffle::OwnBan;
+use siphon_shared::riffle::OwnStanding;
 use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionStatus;
@@ -89,6 +90,7 @@ mod link;
 mod live;
 mod preload;
 mod sets;
+mod standing;
 pub use sets::SetAnswer;
 pub use sets::SetKey;
 pub mod image;
@@ -257,6 +259,9 @@ pub struct Room {
     /// Own role in this room, from `USERSTATE` (pin-menu gating).
     pub own_mod: bool,
     pub own_vip: bool,
+    standing: OwnStanding,
+    /// When Twitch was last asked for it.
+    standing_asked: Instant,
     /// The text last sent here, as Twitch got it.
     last_sent: String,
     /// How our own messages look here, from `USERSTATE`: Twitch never sends
@@ -322,6 +327,8 @@ impl Room {
             modes: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            standing: OwnStanding::default(),
+            standing_asked: Instant::now(),
             last_sent: String::new(),
             own_look: None,
             own_ban: None,
@@ -556,6 +563,7 @@ impl App {
                 room_state: room.modes,
                 own_mod: room.own_mod,
                 own_vip: room.own_vip,
+                own_standing: room.standing,
                 own_ban: room.own_ban,
                 shared_with: room.shared_with.clone(),
                 followed: room.followed_list(),
@@ -795,6 +803,7 @@ impl App {
             room_state: room.modes,
             own_mod: room.own_mod,
             own_vip: room.own_vip,
+            own_standing: room.standing,
             own_ban: room.own_ban,
             shared_with: room.shared_with.clone(),
             followed: room.followed_list(),
@@ -896,6 +905,7 @@ impl App {
         self.chat_irc_maintain().await;
         self.chat_events_maintain().await;
         self.chat_bttv_maintain().await;
+        self.ask_standings(Instant::now());
         if self.third_party_wanted() {
             self.retry_set_loads(Instant::now());
         }
@@ -940,6 +950,7 @@ impl App {
             .into_iter()
             .flatten()
             .flatten()
+            .chain(self.standing_deadline())
             .min()
     }
 
@@ -1249,6 +1260,7 @@ impl App {
                 }
                 room.own_mod = false;
                 room.own_vip = false;
+                room.standing = OwnStanding::default();
                 room.own_look = None;
                 room.own_ban = None;
                 room.followed.clear();
