@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 36; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 37; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1338,6 +1338,7 @@ pub struct EmotePicture {
     /// The picture's width and height in pixels, when the daemon could read
     /// them.
     pub size: Option<(NonZeroU16, NonZeroU16)>,
+    pub source: EmoteSource,
 }
 
 /// One inline piece of a chat message, in display order.
@@ -1743,7 +1744,14 @@ pub struct RoomModes {
     pub r9k: bool,
 }
 
-/// Where an emote comes from.
+/// Whose emote it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EmoteSource {
+    Twitch,
+    ThirdParty(EmoteProvider),
+}
+
+/// A third party that has emotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EmoteProvider {
     SevenTv,
@@ -2472,6 +2480,7 @@ mod tests {
                         image: 9,
                         code: "Kappa".to_owned(),
                         size: NonZeroU16::new(56).map(|side| (side, side)),
+                        source: EmoteSource::Twitch,
                     },
                     zero_width: false,
                 },

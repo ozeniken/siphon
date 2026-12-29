@@ -2768,6 +2768,7 @@ mod tests {
                     image: 9,
                     code: "Kappa".to_owned(),
                     size: None,
+                    source: siphon_shared::riffle::EmoteSource::Twitch,
                 },
                 zero_width: false,
             }];

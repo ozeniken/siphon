@@ -82,6 +82,7 @@ pub use protocol::EmotePicture;
 pub use protocol::EmoteProvider;
 pub use protocol::EmoteScope;
 pub use protocol::EmoteSetView;
+pub use protocol::EmoteSource;
 pub use protocol::Followed;
 pub use protocol::FollowersOnly;
 pub use protocol::HypeTrainView;

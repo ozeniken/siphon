@@ -36,6 +36,7 @@ use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::EmoteSource;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::IdentityView;
@@ -3047,7 +3048,10 @@ fn enlarge(segments: &mut [ChatSegment], code: &str, big: Option<&emote::CachedI
         if let ChatSegment::Emote { picture, .. } = segment
             && picture.code == code
         {
-            let picture = big.map_or_else(|| picture.clone(), |big| big.picture(code));
+            let picture = big.map_or_else(
+                || picture.clone(),
+                |big| big.picture(code, EmoteSource::Twitch),
+            );
             *segment = ChatSegment::GiantEmote(picture);
             return;
         }
@@ -4211,7 +4215,7 @@ mod tests {
             size: NonZeroU16::new(112).zip(NonZeroU16::new(112)),
         };
         let emote = |code: &str| ChatSegment::Emote {
-            picture: small.picture(code),
+            picture: small.picture(code, EmoteSource::Twitch),
             zero_width: false,
         };
         let mut segments = [emote("Kappa"), emote("Kappa"), emote("Other")];
@@ -4220,12 +4224,15 @@ mod tests {
             segments,
             [
                 emote("Kappa"),
-                ChatSegment::GiantEmote(big.picture("Kappa")),
+                ChatSegment::GiantEmote(big.picture("Kappa", EmoteSource::Twitch)),
                 emote("Other"),
             ]
         );
         enlarge(&mut segments, "Other", None);
-        assert_eq!(segments[2], ChatSegment::GiantEmote(small.picture("Other")));
+        assert_eq!(
+            segments[2],
+            ChatSegment::GiantEmote(small.picture("Other", EmoteSource::Twitch))
+        );
     }
 
     #[test]
