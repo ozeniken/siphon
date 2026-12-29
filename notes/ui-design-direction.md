@@ -126,8 +126,8 @@ plain tool labels, no explanatory narration.
   Priorities, Channels, then Recording, Notifications, Video, Chat, then
   Connections (Twitch account and remote daemon pairing).
 - A setting that is not built yet has no row.
-- **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that hold
-  the two credited places, the `Earn points and streaks` and `Claim finished
+- **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that send
+  minutes watched, streams on screen included, the `Earn points and streaks` and `Claim finished
   drops` switches, then two lists, Watch streaks and Channel points. Each holds every channel, in the
   order they were added until rows are dragged. A new channel goes last. The
   whole row drags, and the Up and Down keys move a focused one. Below 1020px

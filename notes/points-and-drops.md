@@ -297,11 +297,12 @@ the loop tick. One 20 s cycle:
    this state, and answers to jobs started before it.
 2. Compute due streak channels (list-driven; local credit-age fallback only
    when the list read fails). Reserve their slots.
-3. Pick credited channels (≤2) from the two lists in `Config.priorities`:
-   first the live channels with a due streak, in the order of `streaks`, then
-   the live channels in the order of `points`. While `watchedFirst` is on, the
-   channels a window plays go before the rest of `points`; recording is not
-   watching. A followed channel that a list lacks comes after the ones it has,
+3. Pick the channels to send for. Every live channel a window plays is one,
+   whatever the settings say and however many there are, as Twitch's own player
+   reports each stream it plays; recording is not watching. The places those
+   leave of the two go to the lists in `Config.priorities`: first the live
+   channels with a due streak, in the order of `streaks`, then the live channels
+   in the order of `points`. A followed channel that a list lacks comes after the ones it has,
    in the order channels were added. A changed list starts a cycle at once.
 4. Per credited channel: claim a slot and send the Spade heartbeat ≤1/min. No
    segment is requested for it. If the channel is streak-due, record the event
@@ -398,9 +399,10 @@ watchpoints module.
 ## Config, settings, UI
 
 `Config::watchpoints_active` (`watchpointsActive`, default on) is the active
-earning/claim switch: off stops minute-watched heartbeats, streak attempts and
-bonus claims (`SendEvents`, `ClaimCommunityPoints`) while still reading the
-streak list and points balance for display.
+earning/claim switch: off stops minute-watched heartbeats for channels nobody
+watches, streak attempts and bonus claims (`ClaimCommunityPoints`). The streak
+list and points balance are still read for display, and the channels a window
+plays still send their minutes.
 
 Login is the TV device flow (`login.rs`): the daemon gets the code and the address,
 the UI shows them, and the refresh token ends up in `auth.json`. If that token stops
