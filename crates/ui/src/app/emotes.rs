@@ -178,7 +178,12 @@ impl Suggestion {
 }
 
 /// What a query may become, the best first.
-pub(super) fn suggestions(query: &Query, groups: &[Group], room: &ChatRoomView) -> Vec<Suggestion> {
+pub(super) fn suggestions(
+    query: &Query,
+    groups: &[Group],
+    room: &ChatRoomView,
+    hide_blocked: bool,
+) -> Vec<Suggestion> {
     match query.wanted {
         Wanted::Emote => find_emotes(groups, &query.text)
             .into_iter()
@@ -197,6 +202,7 @@ pub(super) fn suggestions(query: &Query, groups: &[Group], room: &ChatRoomView) 
                 .filter_map(|row| Some(&row.message()?.sender))
                 .filter(|sender| {
                     sender.id.is_some()
+                        && !(hide_blocked && sender.blocked)
                         && (sender.login.starts_with(&wanted)
                             || sender.display_name.to_lowercase().starts_with(&wanted))
                         && seen.insert(sender.id)

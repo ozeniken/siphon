@@ -315,6 +315,7 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 color: Some(ChatColor::Twitch(0)),
                 badges: Vec::new(),
+                blocked: false,
             },
             sent_at_ms: 0,
             kind: ChatKind::Normal,

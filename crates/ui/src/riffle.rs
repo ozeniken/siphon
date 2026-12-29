@@ -2644,6 +2644,7 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 color: None,
                 badges: Vec::new(),
+                blocked: false,
             },
             sent_at_ms: 0,
             kind: ChatKind::Normal,

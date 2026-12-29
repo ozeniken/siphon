@@ -583,6 +583,15 @@ count. A message that is nine tenths the same as one of its sender's last three
 from the past five seconds is left out, except mentions, own messages and those
 of moderators. Both have a switch in Settings, like the emote rows.
 
+People the account has blocked on Twitch are left out: their messages, notices,
+redemptions, mentions, timeouts and bans, and their names in the completion. A reply to one
+of them says so in place of the quote. The pinned message always shows. The daemon only marks them
+(`ChatUserView.blocked`, `chat/blocks.rs`) and `hide_blocked` in Settings decides,
+so turning it off brings them back at once. As on Twitch, nobody is
+hidden where the account moderates. No Hermes topic tells of a block, so the
+list (`BlockedUsers`, Twitch's own hashed query) is read at sign-in, whenever a
+chat is opened, and after Hermes lost events.
+
 Gifted subs are `ChatKind::Gift`. A gift to the community arrives as one
 `submysterygift` with the total, then one `subgift` for each person, and each
 gets its own row: the first with a large gift, the others with a small one.

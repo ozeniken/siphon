@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 37; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 39; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1172,6 +1172,8 @@ pub struct ChatUserView {
     pub badges: Vec<ChatBadge>,
     /// The sender's 7TV cosmetics.
     pub seven_tv: Option<Box<SevenTvStyle>>,
+    /// The signed-in account has blocked them, and does not moderate this chat.
+    pub blocked: bool,
 }
 
 /// What kind of row a chat message is.
@@ -1382,6 +1384,8 @@ pub struct ReplyRef {
     /// Who wrote the parent.
     pub sender: Option<NonZeroU64>,
     pub sender_display_name: String,
+    /// As [`ChatUserView::blocked`].
+    pub sender_blocked: bool,
     pub body: String,
 }
 
@@ -1441,6 +1445,8 @@ pub enum ModerationAction {
 pub struct ModeratedUser {
     pub id: NonZeroU64,
     pub display_name: String,
+    /// As [`ChatUserView::blocked`].
+    pub blocked: bool,
 }
 
 /// A timeout, a ban or a cleared chat, as a row of the chat.
@@ -2460,6 +2466,7 @@ mod tests {
                     set: "moderator".to_owned(),
                     version: "1".to_owned(),
                 }],
+                blocked: false,
             },
             sent_at_ms: 1_797_000_000_000,
             kind: ChatKind::Action,
@@ -2495,6 +2502,7 @@ mod tests {
                 sender: NonZeroU64::new(43),
                 sender_display_name: "Bob".to_owned(),
                 body: "parent".to_owned(),
+                sender_blocked: false,
             }),
             bits: Some(100),
             first_msg: true,
@@ -2591,6 +2599,7 @@ mod tests {
                         user: ModeratedUser {
                             id: NonZeroU64::MIN,
                             display_name: "Bob".to_owned(),
+                            blocked: false,
                         },
                         seconds: NonZeroU32::MIN,
                     },
