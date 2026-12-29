@@ -199,19 +199,6 @@ that says nothing while the container says BT.2020/PQ). Audio decode plus
 `cpal` output lives in the same module (`AudioDecoder`, the ring and the
 audio-master clock in `player.rs`).
 
-## Milestones
-
-1. `libplacebo-sys` Linux branch and the version shim, then a local libplacebo
-   prefix (system 7.360.1 is below the hardcoded symbol; the shim removes the
-   floor). libav support in libplacebo is unconditional when the headers are
-   present, so nothing extra to enable.
-2. The RPM Fusion hint when the VA-API device does not open. A codec the driver
-   refuses shows up at its first packets, as the player's error.
-3. Linux zero-copy path end to end: a captured TS file first, then a live channel
-   off Riffle's media lane (`notes/riffle.md`).
-4. Windows D3D12 Video. (Done, a live channel plays.)
-5. Delete `crates/video`. (Done; the crate is gone.)
-
 ## Measured live (2026-12-14)
 
 End to end on this box (ADL-N iGPU): a real Twitch 60 fps stream at 720p60

@@ -1,6 +1,6 @@
 # Linux port
 
-The port is done except video. Linux is where the UI is iterated on away from the
+The port is done. Linux is where the UI is iterated on away from the
 Windows desktop: same ZGUI view, same daemon, same RPC. Linux presents through a
 Vulkan WSI chain; Windows has its own (`windows-present.md`) and falls back to
 this one. The tray, single-instance handover and the Win32 shell are also
@@ -140,12 +140,7 @@ pinned FFmpeg in `FFMPEG_DIR`, which `libav` needs.
 
 ## Video
 
-Deferred. Linux is settled on **VA-API**; Windows is unsettled now that the
-D3D12 device/import path went away with DXGI (`notes/video-decode.md` has the
-measurements). The goal is still libplacebo importing decoded frames without a
-copy. Transport is Riffle's media lane
-over the admin connection (`notes/riffle.md`): the UI reassembles whole access
-units, but nothing decodes them yet.
+VA-API, imported by libplacebo without a copy: `notes/video-decode.md`.
 
 ## Environment
 

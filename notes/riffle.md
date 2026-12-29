@@ -8,11 +8,9 @@ into objects and hands them to one datagram sender per connection, which drains
 audio and edge-lane traffic first. The UI's receive half reassembles those
 datagrams into whole access units and counts what it loses. Seek and an absolute
 join are GOP-aligned from the retained window (a live open starts at the next
-published segment). What is *not* built yet: the best-effort live join that
-starts a GOP back and runs above 1× (the daemon does not pace above 1×), the UI's
-decoder and player, and the zero-copy pipe path. RTSP
-is gone — `play`, the RTSP listener and the RTP packetizers were removed — so the
-only viewer path is this one. Parts II and III are implemented, and so is the
+published segment). The UI decodes and plays them (`video-decode.md`). What is
+*not* built yet: the best-effort live join that starts a GOP back and runs above
+1× (the daemon does not pace above 1×), and the zero-copy pipe path. Parts II and III are implemented, and so is the
 **QUIC carrier for the control plane**: self-signed certificates on both sides, a
 pin per key, mutual authentication against `peers.json` and the typed-code
 pairing that fills it. The ALPN is `riffle/1`.
@@ -22,19 +20,12 @@ the same framing with media classes, over a carrier that can lose datagrams.
 Part I is the transport and the media model. Part II is the control plane the
 daemon and UI already speak. Part III is the UI's presentation path.
 
-## Why RTSP goes
+## Why not RTSP
 
-RTSP/RTP is built for a client across a network. It costs SDP negotiation, a
-session state machine, RTP 90 kHz timestamps mapped to NTP, RTCP sender reports
-once a second, `Range` signaling for the live position, TCP interleaving, and a
-jitter/reorder buffer on the far side. The UI wants one thing: the next access
-unit, or an older one when it is behind.
-
-The daemon already holds exactly that. `rtsp/h264.rs` splits Annex-B NALs and
-knows keyframes; `rtsp/ts.rs` demuxes and splits at AUD boundaries (PES is *not*
-an AU boundary — `notes/ts-demux.md`). RTSP then shatters each AU into
-STAP-A/FU-A datagrams under a 1450-byte budget and the UI puts them back
-together. That round trip exists only to satisfy RTSP.
+RTSP/RTP is built for a client across a network: SDP negotiation, a session state
+machine, RTP timestamps mapped to NTP, sender reports and a jitter buffer. It also
+splits each access unit into datagrams that the UI has to put back together. The
+UI wants one thing: the next access unit, or an older one when it is behind.
 
 ## Two carriers, one transport
 
@@ -598,13 +589,6 @@ LaneView { key, state, position_ms, playhead_ms, buffered_ahead_ms,
 
 The snapshot carries `lanes: Vec<LaneView>` for this connection's lanes only.
 
-## What stays
-
-`play` keeps its RTSP server: it is the external harness (`ffplay`, `ffprobe`) and
-the only way to check the packetizers against a real client. Removing the UI's use
-of RTSP does not delete `crates/daemon/src/rtsp/`; the packetizers just stop being
-on the critical path.
-
 ## Open
 
 - **AV1** — the same fMP4 path, a different config record and OBU framing.
@@ -673,22 +657,18 @@ compiler catches drift; no field layout is duplicated between client and server.
 Siphon UI (ZGUI)  ── typed RPC ──  Siphon backend (compio)
                                       ├─ app state (config, channels, transitions)
                                       ├─ GQL + Hermes
-                                      ├─ channels (record flags) → pipelines
-                                      └─ RTSP listener
+                                      └─ channels (record flags) → pipelines
 ```
-
-`play` is gone: it existed only to serve RTSP. `record` and `daemon` remain.
 
 ## Transport
 
 - A Windows named pipe (`\\.\pipe\siphon-<app id>-<user hash>`) or a Unix domain
-  socket (`$XDG_RUNTIME_DIR/siphon-<app id>.sock`, 0600), separate from RTSP.
+  socket (`$XDG_RUNTIME_DIR/siphon-<app id>.sock`, 0600).
   Holding it is what makes a process the daemon: the first pipe instance on
   Windows, a lock on `<socket>.lock` on Unix. A second daemon exits with an
   error instead of recording into the first one's files.
-  `daemon --admin <endpoint>` overrides it; `--no-admin` disables it. RTSP
-  `--bind` may be `0.0.0.0`; the admin surface cannot follow it, and OS access
-  control is the process user's.
+  `daemon --admin <endpoint>` overrides it; `--no-admin` disables it.
+  OS access control is the process user's.
 - No HTTP, WebSocket or gRPC: the client and server are both compio in this
   workspace, and the only missing part is an envelope. No auth beyond the
   pipe/socket permissions.
@@ -902,9 +882,7 @@ backend remains authoritative.
 
 ## Backend app
 
-The registry stops being the top-level owner. A new app/backend struct owns the
-Siphon `Worker` logic and the registry as a subsystem; the RPC and RTSP
-listeners are tasks around it.
+`App` (`app.rs`) owns everything except the pipelines, which are the registry's.
 
 ### Config
 
@@ -978,8 +956,6 @@ listeners are tasks around it.
   owns a thread (its window, pump and modal menu), posting actions to the UI
   thread; the fork's reactive wake flushes even a tray-hidden window, so
   posted work there does not wait for a paint.
-- Until Hermes lands in the daemon, the same API works with an external bridge:
-  a monitor is desired state, and activation is an explicit request/event.
 
 ### Record state and pipelines
 
@@ -994,8 +970,6 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
 - Stop writes the current broadcast id into `stopped`. A restream has a new id,
   so it is not suppressed; `stream-down` clears the latch and the fetched
   variant data.
-- On DESCRIBE, a new runtime attaches the media engine immediately (a DESCRIBE
-  is a viewer); `Runtime::upgrade()` is idempotent through `media_spawned`.
 - No capacity check and no eviction: a runtime goes away when the last viewer
   leaves and nothing is recording. A scheduler with no consumers parks, so an
   idle stream costs neither polls nor fetches.
@@ -1003,16 +977,11 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
 
 ### Lifecycle
 
-- `MonitorRemove` unpins. If nobody is watching and nothing is recording, stop
-  the runtime; otherwise leave it and let the last viewer/recording release it.
-- `force` is the only thing that disconnects viewers. Add a per-session close
-  signal and a cancel-safe `select` in the RTSP read loop; `Session::kill()`
-  closes the outbound channel and wakes both halves.
-- `PipelineStop` stops the pipeline but keeps the monitor.
-- Per-monitor `record` starts/stops the disk output on a live runtime. Disk
-  introspection (runs, canonical progress, release) is phase 2: `DiskOutput`
-  currently exposes only `stop`/`wait`, so it needs a shared metrics handle and
-  a control channel.
+- `PipelineStop` stops the pipeline and remembers the broadcast in `stopped`; the
+  channel keeps its `record` switch. `force` is the only thing that disconnects
+  viewers.
+- Turning `record` off stops the recording. A pipeline somebody watches goes on,
+  and the last viewer releases it.
 
 ## Telemetry
 
@@ -1046,20 +1015,15 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
   slow-client disconnect.
 - State projection: apply a snapshot plus a sequence of updates and compare
   against a freshly built snapshot (debug hash).
-- Monitor lifecycle in `--debug`: add, activate, DESCRIBE upgrade, remove,
-  restart; no network.
 - `cargo clippy -p daemon --all-targets`, `cargo +nightly fmt`.
   No new unsafe in the RPC path, so no Miri requirement.
 
 ## Remote clients
 
-Status: the carrier and its trust are implemented; the UI does not use them yet.
-`config.json`'s `network.listen` binds QUIC listeners when non-empty, and a
-client is admitted only after pairing (see "Identity and pinning").
-`ui.json`'s `connections` and `activeConnection` exist and
-`ClientSettings::remember_remote` writes them; nothing chooses a connection
-from them yet, and the pairing screen does not exist. This is what the control
-plane becomes when the UI is pointed at another machine.
+Status: implemented. `config.json`'s `network.listen` binds QUIC listeners when
+non-empty, and a client is admitted only after pairing (see "Identity and
+pinning"). `ui.json`'s `connections` and `activeConnection` name the daemon the UI
+talks to.
 
 ### Local
 
@@ -1073,9 +1037,7 @@ loopback would let any local process impersonate a daemon.
 
 One QUIC connection per UI carries both planes: the control plane on a
 bidirectional stream, media as datagrams on the same connection. No second
-credential, no second listener. The datagram channel already works
-(`Session::send_datagram` / `read_datagram` / `max_datagram_size`); the lane
-that fills it does not.
+credential, no second listener.
 
 The carrier is built in `siphon_shared::riffle::quic`. The daemon's identity is
 one self-signed certificate and one key in the state directory
@@ -1223,8 +1185,6 @@ renderers genuinely differ.
   installer's Run value and `--minimized` are in `notes/windows-installer.md`.
 - Multiple UI clients: the protocol supports it, but only one tray/window is
   expected; decide whether to enforce single-instance at the RPC layer.
-- Disk API shape: run listing, release semantics and canonical progress.
-- Video/HDR: separate note; see below.
 
 ## Gotchas
 
@@ -1235,12 +1195,8 @@ renderers genuinely differ.
   Coalesce by entity, never drop a revision silently.
 - Do not put `Rc<Stream>` or `Reader` in events or snapshots; copy scalars and
   use `Weak` subscribers.
-- `pinned` must be checked in every eviction path, or the first DESCRIBE drops
-  every monitor-only runtime.
-- `StreamKey` is `{ channel, quality }`: the channel id is the identity the
-  daemon already holds in `config.channels[].id`. A login appears only where a
-  user or an RTSP URI names one, and the UI resolves it for display from its
-  channel list.
+- `StreamKey` is `{ channel, stream_id, quality }` and names no login: the UI
+  resolves that for display from its channel list.
 - Quality is part of `StreamKey`; a quality change is remove + add, with
   `force` if the old viewer must go.
 - The UI never writes config; the daemon acks an intent and publishes the
@@ -1253,160 +1209,78 @@ renderers genuinely differ.
 
 ## UI and video context
 
-The window has two modes selected from the top bar: **Home** is a two-column
-desk — the channels panel (per-row status ball, Record, Settings, Watch,
-pin/remove) with a tabbed right rail (**Recordings** with live `PipelineView`
-rows and the one-off `RecordOnce` form, **Notifications** with the client
-notices and the daemon log ring, **Settings** with the word filter, display,
-notification and recording-directory controls, remote-daemon pairing and the
-read-only account row). **Watch** is the fullscreen-first wall: up to nine live
-channels as equal 16:9 placeholder tiles (no decoder yet), sync groups and
-candidates in the bottom strip, and an in-flow chat dock with honest
-not-connected states for chat and points. zgui-ui controls are themed through
-one `ThemeProvider` token block in `css.rs`'s `THEME_CSS`, so switches, inputs,
-selects, menus and toasts share the hand-written palette.
-The top bar and window controls are client-side decorations; the palette and
-component contract are in `notes/ui-design-direction.md`.
+What the pages look like is in `ui-design-direction.md`, how frames reach the
+screen in `windows-present.md` and `linux-port.md`, and where they come from in
+`video-decode.md`.
 
-The UI is ZGUI (fine-grained `reactive_graph` signals); `Snapshot`/`Update` map
-onto the reactive state, and the protocol stays free of ZGUI types.
-**The DXGI description below is historical.** Windows
-now presents through a composition swapchain (`windows-present.md`). The renderer
-is the video spike's path without the video: ZGUI renders into a `Bgra8Unorm`
-texture, libplacebo composites it into a DXGI `FLIP_DISCARD` backbuffer
-(three buffers, frame-latency waitable object, interval 1), and DXGI presents.
-The swapchain is imported into Vulkan with `pl_vulkan_import`, so there is no
-`VkSurfaceKHR`/`VkSwapchainKHR`. A drag emits an extent per resize event, so
-the presentation is rebuilt on the per-frame path and has to be cheap. The ZGUI
-texture and the inner renderer are rebuilt for the exact window extent every
-time, which is what makes the content reflow at the display's rate. The chain's
-backbuffers are the expensive part (`ResizeBuffers` costs ~3-6 ms), so the chain
-is sized in two steps rather than one:
+The UI is ZGUI (fine-grained `reactive_graph` signals), and the protocol stays
+free of ZGUI types. An `Update` names one entity and carries it whole, so the
+signals *are* the state: `riffle::UiState` holds one per thing the view draws and
+applies an update to the signal it names. A snapshot exists only for the first
+connect and a reconnect. That is what makes ZGUI's reactivity pay: a viewer count
+touches `channels` alone.
 
-- **At rest** it is the window's own extent (`dxgi::idle_canvas`), presented 1:1
-  at its top-left. 1000x760 costs 9 MB of backbuffers where a virtual-screen
-  canvas cost 77 MB, and nothing is scaled or cropped.
-- **While the size is moving** it covers the monitor the window is on
-  (`dxgi::resize_canvas`, from `MonitorFromWindow`), grown when an event first
-  outgrows it. `ResizeBuffers` is paid once at the start of a drag; every event
-  after that is a repaint of the interface texture alone. `DXGI_SCALING_NONE`
-  makes DWM show the chain's top-left corner cropped to the window, and the
-  overlay stretches the UI's edge texels over the rest, so the area a growing
-  window uncovers is the page background rather than black for the frame before
-  the new extent is drawn.
-- **`SETTLE` (400 ms) after the last event** the chain shrinks back to the window
-  in `UiRenderer::draw`. The interface texture is kept and composed whole, so
-  the new backbuffers need nothing painted into them first; measured, the shrink
-  is ~3 ms. It waits while the desktop has the mouse captured — a live drag or
-  border resize — and re-arms the deadline instead, so it happens once the drag
-  is over. `ResizeBuffers` in the middle of a drag is the one moment this drawing
-  was seen to lose the device (below).
+ZGUI renders the interface into a `Bgra8Unorm` texture, and libplacebo draws the
+video and that texture into the chain's buffer. Both use one Vulkan device
+(`pl_vulkan_import`).
 
-So a drag costs two chain resizes: the monitor one (~5 ms) when it starts and the
-window one (~3 ms) after it stops. A pause in the middle of a drag looks like the
-end of one and pays the same two.
+### Resizing
 
-`DXGI_SCALING_NONE` fills whatever part of the client area the chain does not
-cover with the chain's *background color*, which defaults to opaque black —
-not with the window's background brush, and not with the page color. An
-occasional one-frame black bar across the client area during a live resize was
-tracked down to that fill and nothing else in the path can produce pure black:
-a flip-model `Present` is atomic, the canvas is drawn whole before it, and the
-UI texture is rebuilt and fully damaged on the resize frame. `SetBackgroundColor`
-puts the page color (`#12141a`) in that slot, so whatever the compositor fills
-is the page rather than a black bar. A window-class background brush is set to
-the page color as well, for `WM_ERASEBKGND` paths. (The chain-size and
-background knobs that made those two fills visible on demand were removed once
-the causes were known.)
+The interface texture and the inner renderer are rebuilt for the exact window
+extent at every resize event. A rebuild replaces nothing until its replacement
+exists. It used to free the interface view first; when the renderer for the new
+extent could not be built, the next frame composited through the freed texture
+and libplacebo took the process down. A lost device reaches that failure.
 
-The D3D12 device, command queue and DXGI factory are created once per window by
-`dxgi::D3d12` and shared by every swapchain. Recreating them per resize cost
-~280 ms, almost all of it `D3D12CreateDevice`, which is what made a drag crawl.
-The dev profile optimizes the dependencies (ZGUI's layout and paint, wgpu, the
-Win32 bindings) and `siphon-ui`, because a drag is a CPU-bound frame loop.
+The inner renderer's atlas textures are moved onto the replacement: the atlas
+*policy* (which tile holds which glyph) lives in the window's content cache, above
+the renderer, and it believes every tile it placed is resident. A fresh empty
+atlas would draw the rectangles and nothing else.
 
-A rebuild replaces nothing until its replacement exists. It used to free the
-interface view first; when the renderer for the new extent could not be built,
-the frame that followed composited through the freed texture, and libplacebo
-took the process down with it. `renderer_supplied` asking `SharedGraphics` for
-a device that has been lost is the way that happens, so the failure is reachable
-from a real state and not only from a bug in this file.
+The dev profile optimizes the dependencies and `siphon-ui`, because a drag is a
+CPU-bound frame loop.
+
+### The tray and a hidden window
 
 Closing the window puts it away in the tray: ZGUI's close request is vetoed and
 the surface hidden, and the tray's Open (or a second launch of the program, which
-posts the same message) shows it again. Two facts about this platform decide how
-the hidden state is handled:
+posts the same message) shows it again. Two facts about Windows decide how the
+hidden state is handled:
 
-- ZGUI's `occluded` signal never comes true on Windows, because winit's Windows
-  backend emits no `Occluded` event.
-- A hidden window is handed no frames at all: winit paints visible windows only,
-  and "a window that is hidden later waits for the paint that shows it again".
-  Nothing that runs in a frame — the 100 ms interval included — runs while the
-  window is in the tray.
+- ZGUI's `occluded` signal never comes true, because winit's Windows backend emits
+  no `Occluded` event.
+- A hidden window is handed no frames at all, so nothing that runs in a frame runs
+  while the window is in the tray.
 
-Hiding therefore ends with `SetProcessWorkingSetSize(-1, -1)`, not with a chain
-park. What a window makes resident is mostly driver code and first-frame work it
-never touches again: the measured private working set goes from 134 MB to about
-1 MB while hidden, and only ~2-5 MB faults back when the tray shows the window.
-From inside, the window never sees the difference; from Task Manager it is the
-difference between a tray app and a browser tab. Only a hidden window asks:
-on a visible one the same call would turn the next pointer move into faults.
-
-The swapchain is deliberately *not* released on hide, and the reason is a
-measurement that corrected an earlier one. `ResizeBuffers(1, 1)` does give the
-chain back, and every re-import of the three backbuffers raises the process's own
-GPU accounting by about three times the chain — 9 MB of chain at rest, so ~27 MB;
-a drag's monitor chain is 25-44 MB, so ~75-130 MB — and none of it comes down.
-It looked like a leak and was written up as one. It is not: over 40 chain resizes
-the *process* counter went 89 MB -> 1,207 MB while the adapter's dedicated usage
-stayed flat (7,086 MB -> 7,070 MB), and `VK_EXT_memory_budget` reports each
-import and its free balancing to the byte. What grows is per-process attribution
-for imported resources; after a day of dragging, Task Manager would show
-gigabytes this process does not hold. The chain stays, and the working set — the
-number the tray is judged on — is handled by the trim instead.
-
-Worth knowing: a drag re-imports the chain twice (monitor at the start, the
-window at the end), so its accounting climbs ~100-160 MB per drag while device
-memory does not move.
-
-One `DXGI_ERROR_DEVICE_REMOVED` was seen in a scripted stress of the two-step
-sizing: the settle shrink's `ResizeBuffers` succeeded, the `Present1` after it
-came back with the device gone, and every frame after that retried the same
-failing `ResizeBuffers` — which reads as a frozen window. Two things came out of
-it. The shrink no longer runs while the window holds the mouse capture; and
-`DxgiSwapchain` latches a removed device (`is_removed`), logs one error and stops
-asking, so a removal degrades to a window that stops updating instead of one that
-freezes. It has not been seen again in repeated stress, so the capture guard is a
-precaution rather than a proven fix.
+Hiding therefore ends with `SetProcessWorkingSetSize(-1, -1)`. What a window makes
+resident is mostly driver code and first-frame work it never touches again: the
+measured private working set goes from 134 MB to about 1 MB while hidden, and only
+~2-5 MB faults back when the tray shows the window. Only a hidden window asks: on
+a visible one the same call would turn the next pointer move into faults.
 
 Tray actions run in the tray's window procedure, not through a channel, for the
 same no-frames reason: an action queued for a frame would wait for the window it
-was meant to open. The procedure calls the handler the window installs, so Show,
-Restart and Quit all work while hidden — Quit wakes the loop through ZGUI's own
-command waker.
+was meant to open.
 
-The window icon is set from the bundled `icon.ico` with `WM_SETICON` (a small
-image for the title bar, a large one for Alt-Tab and the taskbar, each the size
-the desktop asks for). The `.ico` rather than `icon.png` because the window wants
-an `HICON` and the file already holds the images Windows asks for; the PNG would
-need a decoder to become the RGBA rows `Surface::set_icon` takes.
+### The icon
 
-The executable carries that icon as an `RT_GROUP_ICON` resource, linked in by
+The executable carries `icon.ico` as an `RT_GROUP_ICON` resource, linked in by
 `crates/ui/build.rs` (`llvm-rc` writes a `.res`, `rustc-link-arg-bins` puts it on
-the link line). Explorer's file icon, the shortcuts the installer writes, a
-pinned task-bar button, the Apps & features entry and Task Manager read the
-image's resources rather than the running window's, so without it the file is the
-generic application and a pinned button has no logo. Which image to make is the
-file's own directory — 16-byte entries naming width, height, length and offset —
-not `LookupIconIdFromDirectoryEx`, which parses a resource *group* directory
-(14-byte entries, resource ids where file entries hold offsets) and answers an id
-that indexes nothing in the file. The bits are copied to a heap buffer first:
-`CreateIconFromResourceEx` wants them DWORD-aligned and an entry begins wherever
-the directory says. The bundle's images are PNG-compressed, which Vista and later
-accept.
+the link line). Explorer, the installer's shortcuts, a pinned taskbar button, the
+Apps & features entry and Task Manager read the image's resources rather than the
+running window's.
 
-What the window costs, measured rather than guessed (debug build, private
-working set as Task Manager's Memory column reports it):
+The tray picks an image from the file's own directory (16-byte entries naming
+width, height, length and offset), not with `LookupIconIdFromDirectoryEx`, which
+parses a resource *group* directory (14-byte entries) and answers an id that
+indexes nothing in the file. The bits are copied to a heap buffer first:
+`CreateIconFromResourceEx` wants them DWORD-aligned and an entry begins wherever
+the directory says.
+
+### Memory
+
+Measured on a debug build before the composition swapchain; private working set is
+what Task Manager's Memory column reports:
 
 | what | private working set | commit | VRAM |
 | --- | --- | --- | --- |
@@ -1416,47 +1290,6 @@ working set as Task Manager's Memory column reports it):
 | this window, `MemoryHints::Manual { 4..8 MiB }` | 134 MB | 228 MB | 247 MB |
 | the same window hidden in the tray | ~1 MB | 228 MB | 247 MB |
 
-So the presentation layer (`dxgi.rs`, `placebo.rs`) is about 5 MB of the working
-set, and everything else is what a GPU UI is: the Vulkan instance and device the
-driver sets up for any client, and ZGUI's renderer, text engine and scene, whose
-own textures are 12 MB (composed target 3.1 MB, atlases 5.2 MB, buffers 0.6 MB,
-interface 3.0 MB). The daemon has none of it: 4 MB, because it is sockets and
-buffers.
-
-`MemoryHints::Manual` with 4-8 MiB suballocation blocks is the allocator's own
-half of that: `Performance`, the default, has gpu-allocator carve 128 MiB device
-and 64 MiB host blocks, which is where the 190 MB of commit and 111 MB of VRAM
-above came from. wgpu's `MemoryUsage` scores the same here; `Manual` states the
-block size this UI actually wants.
-
-The inner renderer's atlas textures are moved onto the replacement: the atlas*policy* (which tile holds which glyph) lives in the window's content cache,
-above the renderer, and it believes every tile it placed is resident. A fresh
-empty atlas would therefore draw the rectangles and nothing else — the scene
-still names glyph tiles no texture backs. The color space, HDR metadata and SDR
-white point are decisions about the display and survive a resize; only a window
-that moved to another output changes them, which is the next feature's problem.
-There are no external textures to lose: RPC events are drained by a 100 ms
-`set_interval` in the view, not by a surface pump. That interval checks the
-channel before touching the state, so an idle tick costs nothing. The protocol is incremental — an `Update` names one
-entity and carries it whole — so the signals *are* the state: `riffle::UiState`
-holds one per thing the view draws and applies an update to the signal it names.
-A snapshot exists only for the first connect and a reconnect. That is what makes
-ZGUI's reactivity pay: a viewer count touches `channels` alone, and no closure
-clones the login list to read the connection label.
-HDR is off for
-now (`HdrMode::Off`), but the SDR white point comes from WinRT's
-`AdvancedColorInfo`;
-the video pass and HDR transfer functions are the later work.
-
-ZGUI's `surface` element is the video seam: a producer with its own cadence gets
-the shared `wgpu::Device`/`Queue`, creates textures on that device and
-`present`s them; ZGUI composites them as external textures. The SDR player can
-use that directly. For HDR/DXGI, the UI is rendered offscreen and libplacebo
-composites video + UI into an imported DXGI backbuffer. That path has no CPU
-copies: ZGUI's normal full-frame GPU blit is the only copy, and it can be
-removed by exposing the composed `SceneTexture`; the UI overlay is one
-libplacebo pass. libplacebo imports the same Vulkan device via
-`pl_vulkan_import`; it requires `hostQueryReset` and `timelineSemaphore`, which
-wgpu 29.0.4 does not enable by default. ZGUI pins wgpu 29.0.4/ash 0.38, so the
-existing video plan's wgpu 30.0.1 patch must be rebased. Write this up in a
-separate `notes/video-decode.md` when the player work starts.
+Almost all of it is what a GPU UI is: the Vulkan instance and device, and ZGUI's
+renderer, text engine and scene. `Performance` has gpu-allocator carve 128 MiB
+device and 64 MiB host blocks, which is the difference between the two rows.

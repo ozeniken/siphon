@@ -2,7 +2,7 @@
 
 Status: implemented in `crates/daemon/src/disk/` (v4 index).  The daemon's
 directory is `recordDir` in the config (`--output` is a dev override, and the
-only setting `play` has); `recordDualFormat` asks for the second orientation.
+only setting `record` has); `recordDualFormat` asks for the second orientation.
 `index.hexpat` mirrors the format.  `mod.rs` is the
 state machine, `index.rs` the format, `plan.rs` the clock and hole arithmetic,
 `io.rs` the writers and copies, `resume.rs` the open and repair path.
@@ -290,7 +290,7 @@ hash-verified (there are few), so a torn map is detected rather than played.
 - `notify()` is for anything that contradicts the assumptions about Twitch:
   skipped 403s, a PDT/elapsed mismatch, a DVR that stops making progress, a DVR gone on resume, and the disk subsystem stopping.  It must
   not block the reactor: hand it to a channel/task.  `--notify <url>` is a flag
-  on both `play` and `daemon`, not a config field, and the recorder notifies
+  on both `record` and `daemon`, not a config field, and the recorder notifies
   whenever it stops for any reason other than being finished.
 
 ## Muted segments
@@ -352,8 +352,7 @@ variant rather than grow a second path.
   the toggle cannot cause a portrait-only channel to be skipped.  The second
   pipeline is started when the primary recording starts and stopped with it,
   unless a viewer asked for that quality directly.
-- A recording keeps the stream entry alive (its URLs stored), and counts toward
-  the `--max-streams` accounting, but it does **not** keep the live manifest
+- A recording keeps the stream entry alive (its URLs stored), but it does **not** keep the live manifest
   poller alive by itself: the poller may pause once the pre-fill is finished and
   nobody is watching.  It may **not** pause while the pre-fill is incomplete, so a
   no-DVR recording keeps the poller alive for its whole life (and that is the
@@ -398,15 +397,12 @@ variant rather than grow a second path.
 - **Disk-backed Riffle seeking**: read the index/`segs` instead of fetching from
   Twitch; then the DVR timeline refresh can stop when disk output is on.  The
   format is designed for it (timestamp-ordered records, exact byte ranges, stop
-  at a pending `Run`).  **Blocked on the video/player implementation** — wait
-  for that work before starting.
+  at a pending `Run`).
 - **Non-live (VOD/ended) recording**: the recorder follows live broadcasts only;
   this is the prerequisite for the muted-segment path above, since DVR
   playlists only go muted once the broadcast has ended.
 - **Muted-segment detection**: set `flags` bit 0 via the unmute ladder in
   "Muted segments" above.  After the current round of work.
-- fMP4/HEVC/AV1 archives: recording is container-agnostic and init segments
-  are inserted by hash, including map changes; the RTSP sink is still TS-only.
 - DVR → live automatic fallback (deliberately manual).
 
 ## Rejected alternatives

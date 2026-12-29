@@ -1,10 +1,10 @@
 # Chat
 
-Status: implemented 2026-12-15 (phases 1–7 below), driven over the daemon's
+Status: implemented 2026-12-15, driven over the daemon's
 IRC socket, Hermes pin/prediction/poll topics, and GQL snapshots/actions.
 The Watch dock renders live messages with badges/emotes, replies and
 thread view, the pin card, prediction/poll cards with betting, and the
-composer. Deviations from the plan as written:
+composer. Worth knowing:
 
 - Twitch emote ranges count Unicode code points (an emoji before an emote
   counts one) and, for a `/me` message, start after the `ACTION` wrapper.
@@ -68,7 +68,7 @@ no EventSub socket in v1.
 
 | What | Transport | Why |
 |---|---|---|
-| Chat messages, replies, deletions, room state | Twitch IRC over WebSocket (`irc-ws.chat.twitch.tv:443`), reusing `http/ws.rs` | One socket joins up to 100 rooms; `PRIVMSG` tags already carry badges, emote ranges, reply/thread parents, shared-chat source and bits. EventSub would mean a REST subscription lifecycle per channel (welcome-window subscribes, revocations, cost accounting) for the same data, and needs the `user:read:chat` scope the TV client may not issue (Phase 0 probe). The normalized message model below keeps an EventSub swap cheap later. |
+| Chat messages, replies, deletions, room state | Twitch IRC over WebSocket (`irc-ws.chat.twitch.tv:443`), reusing `http/ws.rs` | One socket joins up to 100 rooms; `PRIVMSG` tags already carry badges, emote ranges, reply/thread parents, shared-chat source and bits. EventSub would mean a REST subscription lifecycle per channel (welcome-window subscribes, revocations, cost accounting) for the same data, and needs the `user:read:chat` scope the TV client may not issue. The normalized message model below keeps an EventSub swap cheap later. |
 | Pinned-message and prediction/poll events | Hermes topics on the existing socket | `pinned-chat-updates-v1.<channel>`, `predictions-channel-v1.<channel>` and `polls.<channel>` are public Hermes topics carrying the full pin/prediction/poll objects — no broadcaster token needed to *watch* them. Hermes owns the socket and subscription registry; chat owns interpretation (the established split). |
 | Pin/prediction/poll actions and join snapshots | Twitch GQL (`gql.twitch.tv/gql`), the web client's own surface, on the existing `post_authed` shape | Everything viewer/moderator-side in the web client is GQL: `makePrediction`, the pin mutations, poll voting, and the `GetPinnedChat` / `activePredictionEvents` snapshot queries (all verified live 2026-12-15, below). Helix is not used anywhere in this design: its pin/prediction endpoints are broadcaster-token-shaped and the web client never calls them for these features. |
 
@@ -78,8 +78,7 @@ no EventSub socket in v1.
 - Twitch never echoes your own `PRIVMSG` back (you get `USERSTATE`
   instead), so an IRC-sent own message has no real id: the daemon publishes
   it under a synthetic `local:<nonce>` id and the UI must not offer Reply on
-  it. (If a Phase 0 probe shows `USERSTATE` carries our `client-nonce` back
-  with a server id attached, revisit; the docs say it does not.)
+  it.
 - Send-and-pin for `/pin <text>` is the GQL `sendPinnedChatMessage`
   mutation (below), not an IRC form.
 
@@ -321,8 +320,7 @@ validation probing, 2026-12-15:
   `/pin <text>` send-and-pin form. Unauthenticated it fails an integrity
   check before anything else; under the TV identity that gate was not hit
   (bogus channel still only earned a generic service error), but a real
-  success proof needs a moderator/broadcaster channel — Phase 0 with user
-  consent (see Open questions). Server-side role checks (broadcaster, or
+  success proof needs a moderator/broadcaster channel (see Open questions). Server-side role checks (broadcaster, or
   moderator where the channel allows mod pins) are the web client's
   enforcement too; the UI mirrors eligibility from `USERSTATE` and surfaces
   typed errors when the server refuses.
@@ -624,9 +622,9 @@ unauthenticated):
 - v3 flat fields use signed int32 RGBA colors and are deprecated in favor
   of `layers`; the v3 docs' `paints` query no longer exists (use v4).
 
-## Protocol (`crates/shared`, `PROTOCOL_VERSION` 11 → 13; 16 for emote shape)
+## Protocol (`crates/shared`)
 
-New types in `protocol.rs`, all ids typed (channel `u64`, message ids
+Types in `protocol.rs`, all ids typed (channel `u64`, message ids
 `MessageId`, which holds Twitch's UUID as a number, image ids `u128`):
 
 ```rust
@@ -680,8 +678,8 @@ Requests: `ChatSetRooms(Vec<u64>)`, `ChatSend { channel, text,
 reply_to: Option<MessageId> }`, `ChatPin { channel, message_id,
 duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 `ChatPinSetDuration { channel, duration_secs: Option<u32> }`,
-`PredictionPlaceBet { channel, prediction_id, outcome_id, points }`
-(ships once the TOS-confirmation probe passes), `GetEmoteImage { id: u128 }` →
+`PredictionPlaceBet { channel, prediction_id, outcome_id, points }`,
+`GetEmoteImage { id: u128 }` →
 `Response::EmoteImage(Vec<u8>)`.
 
 Snapshot gains `chat_rooms: Vec<ChatRoomView>`: recent = last 100 ring messages, so a reconnected UI resyncs
@@ -744,7 +742,7 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   lock, outcome rows (name, % bar from points, users/points counts, your
   pick marked), top predictors after lock, winner highlight + points won
   when resolved. Resolved/cancelled cards stay until dismissed or the next
-  event. Bet placement (once the TOS probe passes): outcome click opens an inline
+  event. Bet placement: outcome click opens an inline
   amount field with quick amounts, validated against the channel points
   balance the daemon already tracks.
 - **Pills**: unread count dot when messages land in a non-active channel.
@@ -757,37 +755,6 @@ Timestamps are purely presentational and stay client-local:
 `ClientSettings.chat.show_timestamps: bool = true` in `ui.json`, switched
 in the same panel.
 
-## Phases (each lands as its own commit stack, pushed)
-
-0. **Probes** (no shipped code; outcomes appended to this note). Done
-   2026-12-15: GQL snapshot + mutation shapes above (pin snapshot, prediction
-   snapshot, `makePrediction` reachability). Still open: device-flow grant
-   with `chat:edit` added; IRC handshake + own-send echo behaviour;
-   emote-range indexing on astral text; Hermes pin/prediction/poll payload
-   captures; the remaining consent-gated live confirmation (pin/unpin on
-   pooshy1k, where the user moderates — the bet probe completed
-   2026-12-15, see Predictions); ZGUI inline-flow + scroll-stickiness probe.
-1. **Protocol**: types above, `PROTOCOL_VERSION` 13, bus keys, snapshot
-   field, codec round-trip tests. No behaviour change.
-2. **IRC read path**: `chat.rs` + `irc.rs` parser with recorded-line unit
-   tests, socket lifecycle, rooms from `ChatSetRooms`, snapshot seeding,
-   delete/clear/roomstate handling, servermock IRC replay
-   (`SIPHON_CHAT_URL`). Composer still disabled.
-3. **Emotes**: picture-cache extraction, Twitch ranges + images, 7TV/BTTV/
-   FFZ set loading with disk cache, priority resolution, zero-width,
-   enrich-republish, `GetEmoteImage` end to end. 7TV EventAPI live updates
-   and personal emotes landed after the phases.
-4. **Sending + replies**: send path per Phase 0, send gate, `NOTICE`
-   surfacing, composer, reply strip + thread view, highlights.
-5. **Pins**: GQL snapshot on join + Hermes topic → card, GQL
-   pin/unpin/re-time actions, `/pin`, hide-for-self.
-6. **Predictions**: GQL snapshot on join + Hermes topic → card, own-bet
-   topic, countdowns; betting when the TOS probe passes; polls display
-   riding the same card code.
-7. **Polish**: badge images, cheermote rendering, shared-chat source labels in the sender line. (BTTV
-   live updates landed early with the emote-live-updates work.) Whispers and moderation actions (delete/timeout) are
-   explicitly *not* in this plan — separate notes if wanted.
-
 ## Testing
 
 - Pure unit tests with recorded fixtures: IRC lines (tags, replies,
@@ -799,20 +766,17 @@ in the same panel.
   → captured `PRIVMSG`; Hermes pin event → `ChatPin` update.
 - UI state tests in `riffle.rs` style: message upsert/dedupe, deleted
   tombstone, pin replace/clear, snapshot ring reset, emote ensure-once.
-- Live probes (Phase 0 and per-phase): real channel with replies, a reply
+- Live probes: real channel with replies, a reply
   thread, a moderator pin/unpin, a running prediction, each provider's
   emotes incl. a zero-width stack. Log lines are the evidence, as with the
   points work.
 
 ## Open questions
 
-- ~~`makePrediction` end-to-end~~ **Resolved 2026-12-15**: after TOS
-  acceptance on web, a 10-point TV-identity bet on a live test prediction
-  succeeded (`error: null`, verified in snapshot `self.prediction`).
 - Pin actions end-to-end: shapes recovered and auth/integrity gates pass
   under the TV identity, but bogus ids only earn generic service errors.
   Confirming pin/unpin/re-time needs a channel the user moderates (or
-  their own) — same Phase 0 consent probe.
+  their own).
 - EventSub migration trigger: if Twitch deprecates IRC login for
   third-party clients, the message model swaps transport behind
   `chat/irc.rs`'s seam — the protocol and UI do not change.
