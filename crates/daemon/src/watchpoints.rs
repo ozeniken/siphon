@@ -824,10 +824,15 @@ impl App {
         // From the list, because two pipelines can play one channel.
         let mut points = ranked(&priorities.points, &followed);
         points.retain(|id| self.is_live(*id));
+        // One that is open without being followed has no place in the list.
+        let visited = watched
+            .iter()
+            .filter(|id| !followed.contains(id) && self.is_live(**id));
         let watched: Vec<u64> = points
             .iter()
-            .copied()
             .filter(|id| watched.contains(id))
+            .chain(visited)
+            .copied()
             .collect();
         if !self.watchpoints_active() {
             return watched;

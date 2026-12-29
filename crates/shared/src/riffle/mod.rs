@@ -53,6 +53,7 @@ pub use protocol::BadgeChoices;
 pub use protocol::BadgeId;
 pub use protocol::BetResult;
 pub use protocol::Channel;
+pub use protocol::ChannelRef;
 pub use protocol::ChannelRules;
 pub use protocol::ChannelView;
 pub use protocol::ChatBadge;

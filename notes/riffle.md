@@ -838,10 +838,19 @@ Requests:
   `SetRecordingRules(RecordingRules)`, `SetChannelRules { channel, rules }`,
   `SetPriorities(Priorities)`, `ClearError`,
   `ApplyUpdate`, `PipelineStop { key, force }`,
-  `RecordOnce { channel, quality }`. The
+  `RecordOnce { channel, quality }`, `VisitChannel(ChannelRef)` and
+  `LeaveChannel(id)`. The
   notification switches and the word filter are not here: they are client
   settings, written to the client's own `ui.json`;
 - queries: `GetSnapshot`, `GetAvatar { id }`, `GetEmoteImage { id }`.
+
+`VisitChannel` opens a channel without following it, by id or by login, and is
+answered with its row (`Response::Channel`). The row has `followed` off. It gets
+updates like any other, and `StreamOpen` and `ChatSetRooms` take its id. It
+belongs to the connection that asked: `LeaveChannel` or the end of the connection
+closes it, and with the last one the row goes. A window opens its visited
+channels again after a reconnect. Visiting a followed channel only returns its
+row.
 
 An intent returns an ack or a typed `RpcError`; the resulting state change
 arrives as an `Update`. The UI may optimistically render a toggle, but the

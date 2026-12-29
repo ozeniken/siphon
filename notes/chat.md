@@ -151,7 +151,9 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
 
 - The UI owns the wall; the daemon owns the joins. The UI sends
   `Request::ChatSetRooms { channels }` with **that connection's** desired
-  set (its wall members) whenever membership or the snapshot changes.
+  set (its wall members) whenever membership or the snapshot changes. A
+  member stays when its stream ends, and an offline channel can be put on the
+  wall for its chat alone.
   Idempotent and self-healing on reconnect.
 - The daemon unions `conn_rooms` into the desired set. A room joins on
   0→1 watchers and parts on 1→0. `close_conn` (which becomes `&mut self`)

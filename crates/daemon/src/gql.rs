@@ -183,13 +183,13 @@ impl ChannelDetail {
     /// The UI entity for this channel.
     ///
     /// `channel` is the persisted follow entry, when there is one: it carries
-    /// the record switch. A resolve with no entry is a pending add, which the
-    /// row does not show yet. The notification switches are the client's and
+    /// the record switch. A channel without one is only being visited. The notification switches are the client's and
     /// never cross this boundary.
     #[must_use]
     pub fn view(&self, channel: Option<&siphon_shared::riffle::Channel>) -> ChannelView {
         ChannelView {
             id: self.id,
+            followed: channel.is_some(),
             login: self.login.clone(),
             display_name: self.display_name.clone(),
             chat_color: self.chat_color,

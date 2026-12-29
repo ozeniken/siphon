@@ -194,7 +194,7 @@ pub struct Registry {
     recording: RefCell<Recording>,
     bus: Rc<Bus>,
     /// Every channel the registry serves: the followed ones from config, plus
-    /// any a stream request pulled in on demand.
+    /// any that is only open in a window.
     channels: RefCell<Vec<Channel>>,
     /// The running pipelines, oldest first. At most a handful, so a scan is
     /// cheaper than hashing. Two can share a channel and quality while the
@@ -244,9 +244,9 @@ struct Channel {
     /// The broadcast whose playlist ended last, and when. The edge can go on
     /// naming it for a while, and it must not be mistaken for a new one.
     ended: Option<(NonZeroU64, Instant)>,
-    /// False for a channel a stream request pulled in, so it can be dropped
+    /// Whether the user follows it or has it open. Without that it is dropped
     /// when its last pipeline goes away.
-    followed: bool,
+    known: bool,
     data: Option<Rc<ChannelData>>,
 }
 
@@ -260,7 +260,7 @@ impl Channel {
             rules: ChannelRules::default(),
             stopped: None,
             ended: None,
-            followed: false,
+            known: false,
             data: None,
         }
     }
@@ -727,20 +727,20 @@ impl Registry {
         (tx, Rc::clone(&self.fixture_consumers))
     }
 
-    /// Mirrors the persisted follow list onto the channel table. Called at
-    /// startup, whenever the UI adds, removes or toggles a channel, and when one
-    /// was renamed on Twitch.
+    /// Mirrors the followed and the visited channels onto the channel table.
+    /// Called at startup, whenever the UI adds, removes, toggles, opens or leaves
+    /// a channel, and when one was renamed on Twitch.
     pub fn sync_channels(&self, channels: &[siphon_shared::riffle::Channel]) {
         for channel in channels {
             self.ensure_row(channel.id, &channel.login);
         }
         for row in &mut *self.channels.borrow_mut() {
             let Some(channel) = channels.iter().find(|c| c.id == row.id) else {
-                row.followed = false;
+                row.known = false;
                 row.record = false;
                 continue;
             };
-            row.followed = true;
+            row.known = true;
             row.record = channel.record;
             row.rules.clone_from(&channel.rules);
             row.login.clone_from(&channel.login);
@@ -770,7 +770,7 @@ impl Registry {
         self.update_row(id, |row| {
             row.title = Some(login.to_owned());
             row.record = record;
-            row.followed = true;
+            row.known = true;
             row.data = Some(Rc::new(ChannelData {
                 id,
                 login: login.to_owned(),
@@ -787,7 +787,7 @@ impl Registry {
     #[cfg(test)]
     pub fn seed_unresolved(&self, login: &str, id: u64) {
         self.ensure_row(id, login);
-        self.update_row(id, |row| row.followed = true);
+        self.update_row(id, |row| row.known = true);
     }
 
     /// The answer to a resolve of a channel that [`Self::seed_channel`] seeded.
@@ -1790,7 +1790,7 @@ impl Registry {
 
     /// The channel's last pipeline is gone. What it was broadcasting may change
     /// from here on without anyone telling the registry, so it is asked again
-    /// next time; a channel nobody follows goes altogether.
+    /// next time; one that is neither followed nor open goes altogether.
     fn prune_channel(&self, channel: u64) {
         if !self.runtimes_of(channel).is_empty() {
             return;
@@ -1799,7 +1799,7 @@ impl Registry {
             if row.id == channel {
                 row.data = None;
             }
-            row.followed || row.id != channel
+            row.known || row.id != channel
         });
     }
 

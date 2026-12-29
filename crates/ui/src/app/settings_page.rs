@@ -50,6 +50,7 @@ use crate::presets::Library;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
 use crate::riffle::UiState;
+use crate::riffle::followed_rows;
 
 /// One section of the Settings page.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -464,7 +465,7 @@ fn ChannelsPage(state: UiState, view: ViewState) -> impl IntoView {
     let chosen = view.settings.channel;
     // The channel on the right: the one picked, or the first one.
     let shown = Signal::derive_local(move || {
-        let channels = channels.get();
+        let channels = followed_rows(channels);
         let picked = chosen.get();
         channels
             .iter()
@@ -485,12 +486,9 @@ fn ChannelsPage(state: UiState, view: ViewState) -> impl IntoView {
                     column(class = "list") {
                         for channel in move || {
                             let needle = filter.get().trim().to_lowercase();
-                            channels
-                                .get()
-                                .iter()
-                                .filter(|row| row.with_untracked(|c| matches_filter(c, &needle)))
-                                .copied()
-                                .collect::<Vec<_>>()
+                            let mut rows = followed_rows(channels);
+                            rows.retain(|row| row.with_untracked(|c| matches_filter(c, &needle)));
+                            rows
                         }, key = |channel: &RwSignal<ChannelView, LocalStorage>| channel.with_untracked(|c| c.id) {
                             ChannelPick(
                                 state = list_state.clone(),

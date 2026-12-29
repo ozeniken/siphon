@@ -75,6 +75,9 @@ A pipeline (`StreamRuntime`) serves one `(channel id, quality)` of one broadcast
    other.
 8. A followed channel keeps its row. An entry created by an ad-hoc request for an
    unfollowed channel is dropped with its last pipeline. There is no expiry timer.
+   A channel that is open without being followed (`visits.rs`) has a row, its
+   Hermes topics and an entry until the last connection that opened it leaves. It
+   is never in the config and raises no notifications.
 
 ## Sharing
 

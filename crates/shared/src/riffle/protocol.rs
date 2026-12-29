@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 36; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 37; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -110,6 +110,15 @@ impl StreamKey {
             ..self
         }
     }
+}
+
+/// How a request names a channel the daemon may not know yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(variant_size_differences, reason = "a login is text")]
+pub enum ChannelRef {
+    Id(u64),
+    /// What somebody typed.
+    Login(String),
 }
 
 /// Where a lane is playing.
@@ -666,8 +675,15 @@ impl std::fmt::Display for ChatColor {
 
 /// One channel row, as the UI renders it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each one is a fact of its own about the channel"
+)]
 pub struct ChannelView {
     pub id: u64,
+    /// Whether it is one of the user's channels. A channel somebody only opened
+    /// with [`Request::VisitChannel`] is not.
+    pub followed: bool,
     pub login: String,
     pub display_name: String,
     /// Twitch's chat color for the channel's switches, with a generated
@@ -2016,6 +2032,11 @@ pub enum Request {
     /// settings, so an undone removal restores them without the daemon knowing.
     AddChannel(u64),
     RemoveChannel(u64),
+    /// Open a channel to watch or chat, without following it. Answered with
+    /// [`Response::Channel`]. It stays open for this connection until
+    /// [`Self::LeaveChannel`], or until the connection ends.
+    VisitChannel(ChannelRef),
+    LeaveChannel(u64),
     /// Keep a channel that is [`Presence::Missing`].
     KeepChannel(u64),
     /// Point new recordings at this directory; `None` disables recording.
@@ -2222,6 +2243,8 @@ pub enum Response {
     /// [`MAX_EMOTE_IMAGE`].
     EmoteImage(Vec<u8>),
     ChatEmotes(Vec<EmoteGroup>),
+    /// The channel a [`Request::VisitChannel`] opened.
+    Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
     Preview(Vec<u8>),
 }

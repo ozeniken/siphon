@@ -87,6 +87,8 @@ plain tool labels, no explanatory narration.
   - live rows show a `Record` button that records only the current stream
     (`Request::RecordOnce`, at the Record once quality) and is `Stop` while it
     records;
+  - live rows end in `Watch`, offline ones in `Chat`, which opens the channel's
+    chat on the Watch page;
   - a `Settings` button opens the channel under Settings, where recording every
     stream (`Request::SetRecord`) and its notification switches are;
   - live rows show `▶ Watch` (promotes the stream to the Watch anchor and
@@ -165,6 +167,16 @@ in `app.rs`.
   flow, never an overlay). With nothing being watched, the page is a picker: a
   card for each live channel with Twitch's preview of it, refreshed every five
   minutes, and no dock.
+- Any channel can be watched without adding it: the picker and `Add stream` have a
+  field that takes a name or a twitch.tv link. Such a channel is in no list, and
+  closing its tile forgets it. The stream bar offers `Add to channels` for it.
+  There is no search and no browsing. In code, `ViewState::open_channel` opens any
+  channel by id or login.
+- A channel stays on the wall when its stream ends. Its chat goes on, as a pill
+  with a hollow dot and a × that closes it. The grid shows live channels only;
+  while none is live it shows the focused one with a note that it is offline. The
+  stream starts again by itself. A tenth channel takes the place of an offline
+  one.
 - The interface is drawn over the video. The renderer draws every tile's frame,
   then blends the interface on top, so `.app.over-video` and everything between
   it and a playing tile paint no background. `:root` paints none either. A new
@@ -213,7 +225,7 @@ in `app.rs`.
 - The stream bar names the focused stream and holds `Add stream`, the live
   channels that are not on the wall.
 - Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected
-  live channels; the four sync groups with their members; per-stream mute, solo, gain, pan and catch up; the
+  channels; the four sync groups with their members; per-stream mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
   background under the pointer with Reply, Thread and Pin floating at the right.

@@ -869,6 +869,10 @@ pub const SHEET: &str = css!(
     background-color: var(--ink-2);
     border-color: var(--ink-2);
 }
+.row-chat-btn {
+    flex: none;
+    min-width: 86px;
+}
 .row-status-word {
     flex: none;
     min-width: 86px;
@@ -2162,6 +2166,31 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
 }
 
+/* The field that opens a channel by its name. */
+.open-channel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 420px;
+}
+.add-list .open-channel {
+    padding: 6px 8px 8px;
+}
+.open-channel__form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.app .open-channel__input {
+    flex: 1;
+    min-width: 90px;
+    width: auto;
+}
+.open-channel__status {
+    font-size: 13px;
+    color: var(--ink-3);
+}
+
 /* The live channels, while nothing is being watched. */
 .picker {
     flex: 1;
@@ -2341,6 +2370,35 @@ pub const SHEET: &str = css!(
 }
 .chat-pill.on {
     color: var(--ink);
+}
+.chat-tab {
+    display: flex;
+    align-items: center;
+}
+.chat-pill.offline .pill-dot {
+    border: 1px solid var(--ink-3);
+}
+.chat-pill__close {
+    width: 20px;
+    height: 20px;
+    margin-left: -4px;
+    margin-right: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background-color: transparent;
+    color: var(--ink-3);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.chat-pill__close:hover {
+    background-color: oklch(1 0 0 / 0.12);
+    color: var(--ink);
+}
+.chat-pill__close .icon {
+    width: 10px;
+    height: 10px;
 }
 .pill-dot {
     width: 8px;

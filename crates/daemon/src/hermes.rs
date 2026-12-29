@@ -558,6 +558,7 @@ impl App {
                     .channels
                     .iter()
                     .map(|channel| channel.id)
+                    .chain(self.visits.ids())
                     .collect();
                 let fresh: Vec<ChannelDetail> = channels
                     .into_iter()
@@ -813,6 +814,9 @@ impl App {
             row.display_name.clone_from(&user.display_name);
             let view = row.view(config.as_ref());
             self.bus.publish(Update::ChannelUpsert(Box::new(view)));
+        }
+        if self.visits.contains(user.id) {
+            self.sync_channels();
         }
     }
 
