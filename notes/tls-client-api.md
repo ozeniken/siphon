@@ -134,30 +134,16 @@ Wrappers (`compio-tls`, `tokio-rustls`, `futures-rustls`) each reimplement "flus
 `sendable_tls`, loop while handshaking, respect `wants_read`" with their own
 buffers, and none exposes `unbuffered`.
 
-## Alternatives
+## Rejected
 
-| option | copies | socket model | read sizing | our code | verdict |
-|---|---|---|---|---|---|
-| compio-tls + `AsyncStream(64K)` | 3 | completion | ours, then rustls 4 KiB | ~0 | works; fallback if the driver stalls the port |
-| compio-tls + `PollFd` | 2 | readiness | rustls 4 KiB | ~0 | no: readiness in the hot path, ~450–750 ops/segment |
-| **rustls `unbuffered` + driver** | 2 | completion | ours | ~250 lines | **chosen** |
-| schannel in place | 0 | completion | ours | ~350 lines unsafe FFI | the only 0-copy option today; rejected for portability |
-| plaintext segments | 0 | completion | ours | ~0 | cheapest; trades payload integrity |
-| kTLS | 0 | completion | ours | ~0 | Linux only |
-
-- **Plaintext segments** (TLS for the control plane only) would make the hot path
-  pure compio with zero rustls and zero copies, and shrink TLS to three startup
-  requests. Cost: the signed URL authenticates the URL, not the bytes, so a path
-  attacker can rewrite the TS stream; it also relies on Twitch continuing to serve
-  plaintext segment URLs.
-- **schannel** is the only in-place option: `DecryptMessage` works in the buffer we
-  hand it, which maps 1:1 onto the arena, and the handshake is already a token
-  state machine. Windows-only, ~350 lines of unsafe FFI, and record straddling at
-  slot boundaries becomes ours.
+- **`compio-tls`** works, with a readiness step or an extra copy in the hot path
+  and rustls's 4 KiB reads. It is the fallback if the driver gets in the way.
+- **Plaintext segments** cost nothing, but the signed URL authenticates the URL and
+  not the bytes, so an attacker on the path could rewrite the stream.
+- **schannel** decrypts in place, with no copy, but is Windows-only and ~350 lines
+  of unsafe FFI. **kTLS** does the same on Linux only.
 - **BoringSSL/OpenSSL** still copy out of an internal buffer. **Hand-rolled TLS
-  1.3** is not worth owning certificate validation for. **Waiting for upstream
-  in-place decryption** would make `unbuffered` the 0-copy answer and retire this
-  note.
+  1.3** is not worth owning certificate validation for.
 
 ## Decision
 

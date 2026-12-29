@@ -46,7 +46,7 @@ authoritative: Hermes `points-earned` pushes, `BatchGetWatchStreaks`, and
 
 ## Credit model (the constants)
 
-From the measurements, all in `constants.rs` when implemented:
+From the measurements:
 
 - **Two credited channels at most.** Twitch credits watch events on two
   channels at once; a third silently earns nothing (all requests still 204).
@@ -77,23 +77,18 @@ From the measurements, all in `constants.rs` when implemented:
 Decision (2026-12-14, superseding the earlier web-first draft): the
 traditional web session token is **not needed at all** — not for this
 subsystem, and not as a fallback. Every login goes through the TV
-device-flow path, initiated from the UI (login button, below). One
+device-flow path, initiated from the UI. One
 credential to store and refresh, no Kasada anywhere, and every operation
 below has now been exercised under the TV credential live. The web token
 field remains in `auth.json` v2 only as legacy carry-over for installs that
 already have one (see the migrated-schema paragraph); nothing new should
 mint, prompt for, or depend on it.
 
-- **Legacy web session token** (existing `auth.rs` `token` field, no refresh
-  path): **not required by anything in this note.** It stays loadable only so
-  installs that already stored one keep today's behaviour (Hermes OAuth
-  topics, authed playback) until TV enrollment replaces it; the UI never
-  prompts for one again. (It was measured accepted by Hermes,
-  `BatchGetWatchStreaks`, `SendEvents`/Spade telemetry and
-  `PlaybackAccessToken` with no `Client-Integrity` token — now superseded:
-  the TV credential below has been probed live against the same surfaces.)
-- **TV device-flow credential** (new; refresh token stored alongside the web
-  token in the one `auth.json` — schema v2, see below): the primary credential
+- **Legacy web session token** (`auth.rs`'s `token` field, no refresh path): not
+  required by anything in this note. It is loaded only for installs that already
+  stored one, and the UI never prompts for one.
+- **TV device-flow credential** (`login.rs`; stored in `auth.json`, schema v2, see
+  below): the primary credential
   for Hermes `authenticate`, all points/streak GQL (`BatchGetWatchStreaks`,
   `RewardList`, `ChannelPointsContext`, `SendEvents`), `PlaybackAccessToken`
   minting, and the claim mutations, under the Nintendo Switch client id
@@ -143,9 +138,7 @@ only so v1 files load, and new saves write it empty). Each value keeps its
 own DPAPI wrapping (0600 fallback) under the file-wide `protection` flag,
 so one unreadable blob loses only its own credential (if DPAPI refuses to wrap
 one value, the save wraps none, because the flag covers them all), and saving the TV
-token preserves whatever legacy web token an old file carried. This
-storage half is implemented; the device-flow enrollment behind the UI
-login button (below) is phase-1 work.
+token preserves whatever legacy web token an old file carried.
 
 No TV credential, no account (`config.account` unset): every feature in this
 note stays off and the daemon behaves exactly as today. That degradation
@@ -304,11 +297,8 @@ the loop tick. One 20 s cycle:
    channels a window plays go before the rest of `points`; recording is not
    watching. A followed channel that a list lacks comes after the ones it has,
    in the order channels were added. A changed list starts a cycle at once.
-4. Per credited channel: HLS `poll_if_due` is deferred with Drops (below);
-   phase 1 sends the heartbeat alone (skipped segment evidence is moot —
-   the scheduler's segment dispatch counts as stronger evidence where a
-   pipeline exists, but no farm HEADs run). Claim a slot and send the
-   Spade heartbeat ≤1/min. If the channel is streak-due, record the event
+4. Per credited channel: claim a slot and send the Spade heartbeat ≤1/min. No
+   segment is requested for it. If the channel is streak-due, record the event
    on its attempt and persist.
 
 A channel whose `rules.claimChests` is off keeps its bonus chests unclaimed,
@@ -330,7 +320,7 @@ There is no `points.json`.
 ## The HLS farm watcher (`hlsWatch` equivalent, inside `watchpoints.rs`) — deferred
 
 Deferred with Drops (unscheduled): retained design for when Drops are picked
-back up. Phase 1 ships no farm watcher — points and streaks need none, and
+back up. No farm watcher is built: points and streaks need none, and
 genuine pipeline watching already produces the segment traffic.
 
 For credited channels with no pipeline:
@@ -391,54 +381,25 @@ the Claim button works either way. All of it runs under the TV credential.
 Not yet seen live: a push, a reward-group campaign, and a claim under the TV
 credential.
 
-## Drops collector (deferred)
+## Farming Drops (deferred)
 
-Drops are **deferred, unscheduled** (2026-12-14): the designs above are
-retained for reference, with no phase committed.
-
-- **Phase 1 (this note's core):** points + streaks + bonus claims. No segment
-  traffic except genuine pipeline watching.
-- **Deferred:** the HLS farm watcher above + `CurrentDrop` progress reads +
-  `ClaimDropRewards` for a config-selected channel/game. Switch away when
-  the channel goes offline or progress stays flat while polls succeed
-  (the reference miners' "not crediting" fast-switch): rotate channel
-  before rotating transport.
-- **Deferred:** campaign discovery/selection (`Inventory`), priority rules,
-  and the points/Drops UI (streaks, balance, next-claim). This is a product
-  feature, not a transport one; keep it out of the watchpoints module's
-  first cut. (The login button is phase 1, above — it is the prerequisite
-  for the credential, not part of this UI.)
+Unscheduled. The HLS farm watcher above with `CurrentDrop` progress reads for a
+chosen channel or game would switch away when the channel goes offline or progress
+stays flat while polls succeed: rotate the channel before the transport. Choosing
+campaigns and priority rules is a product feature of its own; keep it out of the
+watchpoints module.
 
 ## Config, settings, UI
 
-Daemon-side toggles live with the other persisted state; per-channel opt-out
-belongs in the daemon config attempt state, not new wire `Channel` fields.
 `Config::watchpoints_active` (`watchpointsActive`, default on) is the active
 earning/claim switch: off stops minute-watched heartbeats, streak attempts and
 bonus claims (`SendEvents`, `ClaimCommunityPoints`) while still reading the
-streak list and points balance for display. UI exposure
-(streak count/due, balance, next-claim) is phase 2: new `ChannelView` fields
-in `siphon-shared`'s riffle protocol, both sides together, plus settings
-switches. Phase 1 surfaces only channel log lines through the existing bus,
-like every other per-channel event.
+streak list and points balance for display.
 
-**Login button (phase 1 — it is the prerequisite, not phase-2 UI).** Top
-right of the header. Signed out it reads "Log in" and starts TV device-flow
-enrollment: a daemon intent returns the device code and verification URL,
-the button/panel displays the code and polls status over the existing
-update bus, and completion caches `config.account` (validate under the new
-access token) and stores the refresh token in `auth.json`. Signed in it
-shows the account's display name and avatar (`Account` gains an avatar
-content-id field in `siphon-shared`, resolved daemon-side at enrollment
-and served through the existing avatar cache path); clicking opens a
-small account menu: who is logged in, credential presence/refresh state,
-and Log out, which clears `tvRefresh` and `config.account`. If the refresh
-token stops working (revoked or rotated elsewhere), the button flips to
-"Log in again", every feature stays off, and exactly one notification
-(bus log + webhook) fires per transition into that state — not per cycle.
-Login start/status/logout intents are new Riffle protocol surface, landed
-both-sides-together in `siphon-shared` when implemented. No web-token
-prompt exists anywhere in the UI.
+Login is the TV device flow (`login.rs`): the daemon gets the code and the address,
+the UI shows them, and the refresh token ends up in `auth.json`. If that token stops
+working, the UI says to log in again and every feature here stays off. There is no
+web-token prompt anywhere.
 
 ## Testing
 
@@ -472,8 +433,7 @@ prompt exists anywhere in the UI.
   authoritative reads and treats transport success as a hint, never proof.
 - `BatchGetWatchStreaks.expiresAt` semantics for an at-risk streak are
   unknown; due-ness from the filter is the only reliable signal today.
-- The TV-credential claim path is live-verified (Auth, above); phase 1 is
-  not done until checklist items 1–2 pass against the daemon implementation.
+- The TV-credential claim path is live-verified (Auth, above).
 - Streak recovery is deferred: a `SUSPENDED` streak settles dead in v1.
   Whatever Twitch allows to revive one is future attempt-lifecycle work.
 - Multi-view genuine watching: if the UI pulls 3+ channels, only two can be
