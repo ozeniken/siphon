@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 36; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 37; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1982,6 +1982,18 @@ pub enum Update {
         channel: u64,
         result: Result<(), String>,
     },
+    /// Whether the account follows a channel on Twitch, for a
+    /// [`Request::GetFollow`] and after every change. `None` when that is not
+    /// known, or when the account cannot follow the channel.
+    Follow {
+        channel: u64,
+        following: Option<bool>,
+    },
+    /// A [`Request::SetFollow`] is over. The error is for the person to read.
+    FollowChanged {
+        channel: u64,
+        result: Result<(), String>,
+    },
     /// The cheermotes of a channel somebody asked for with
     /// [`Request::GetCheers`], or why they could not be read.
     Cheers {
@@ -2076,6 +2088,17 @@ pub enum Request {
     ChangeIdentity {
         channel: u64,
         change: IdentityChange,
+    },
+    /// Read whether the account follows a channel on Twitch. It arrives as
+    /// [`Update::Follow`].
+    GetFollow {
+        channel: u64,
+    },
+    /// Follow one channel on Twitch, or unfollow it. Only ever sent for a click
+    /// on that channel's button. The outcome is [`Update::FollowChanged`].
+    SetFollow {
+        channel: u64,
+        follow: bool,
     },
     /// Read a channel's cheermotes. They arrive as [`Update::Cheers`].
     GetCheers {

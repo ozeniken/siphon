@@ -43,6 +43,7 @@ use super::chat_hue;
 use super::compute_wall_members;
 use super::find_channel;
 use super::focused;
+use super::follow::FollowButtonProps;
 use super::grid_dims;
 use super::hue_signal;
 use super::name_signal;
@@ -939,6 +940,7 @@ fn StreamBar(
     let channels = state.channels;
     let now = view.now;
     let info_state = StoredValue::new_local(state.clone());
+    let info_view = StoredValue::new_local(view.clone());
     let list_state = state.clone();
     let list_view = view.clone();
 
@@ -961,6 +963,14 @@ fn StreamBar(
                 }
             }
             spacer()
+            for id in move || focus.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
+                FollowButton(
+                    id = id,
+                    state = info_state.get_value(),
+                    view = info_view.get_value(),
+                    name = name_signal(channels, id)
+                )
+            }
             Popover {
                 PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
                 PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {

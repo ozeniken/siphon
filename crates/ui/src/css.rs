@@ -1988,6 +1988,9 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     font-size: 13px;
 }
+.follow-btn {
+    flex: none;
+}
 .tile-menu-btn.tile-menu-btn {
     width: 32px;
     height: 32px;

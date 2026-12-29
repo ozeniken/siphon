@@ -105,6 +105,7 @@ mod cheer;
 mod composer;
 mod drops;
 mod emotes;
+mod follow;
 mod hover;
 mod identity;
 mod player_menu;

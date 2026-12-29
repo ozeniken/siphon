@@ -952,6 +952,22 @@ const MOCK_BADGES = Object.fromEntries(
   }),
 );
 
+/** The channels the mock account follows. */
+const mockFollows = new Set<string>([MOCK_PRIMARY.id]);
+
+function mockFollowed(id: string) {
+  const channel = MOCK_USERS.find((c) => c.id === id);
+  const follower = mockFollows.has(id)
+    ? { disableNotifications: false, followedAt: "2026-01-01T00:00:00Z" }
+    : null;
+  return {
+    id,
+    login: channel?.login,
+    displayName: channel?.login,
+    self: { canFollow: true, follower },
+  };
+}
+
 const mockLook: { color: string; global: string | null; channel: string | null } = {
   color: "#FF69B4",
   global: "premium",
@@ -1221,6 +1237,27 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "ChatSettings_DeselectChannelBadge":
       mockLook.channel = null;
       return { data: { deselectChannelBadge: { user: { id: "424242" } } } };
+    case "FollowButton_User": {
+      const login = String(variables?.login ?? "").toLowerCase();
+      const channel = MOCK_USERS.find((c) => c.login === login);
+      return { data: { user: channel ? mockFollowed(channel.id) : null } };
+    }
+    case "FollowButton_FollowUser": {
+      const id = String(variables?.input?.targetID);
+      // The last channel refuses, to see what the window says.
+      if (MOCK_USERS.length > 1 && id === MOCK_USERS.at(-1)?.id) {
+        return { data: { followUser: { follow: null, error: { code: "MOCK_REFUSED" } } } };
+      }
+      mockFollows.add(id);
+      const follow = { disableNotifications: false, user: mockFollowed(id) };
+      return { data: { followUser: { follow, error: null } } };
+    }
+    case "FollowButton_UnfollowUser": {
+      const id = String(variables?.input?.targetID);
+      mockFollows.delete(id);
+      const follow = { disableNotifications: false, user: mockFollowed(id) };
+      return { data: { unfollowUser: { follow } } };
+    }
     case "ClaimCommunityPoints": {
       if (mockClaimed) {
         return {
