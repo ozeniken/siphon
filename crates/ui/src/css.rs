@@ -3942,6 +3942,36 @@ pub const SHEET: &str = css!(
     color: var(--ink-2);
     white-space: nowrap;
 }
+.poll-choice {
+    border: 1px solid transparent;
+    padding: 0;
+    color: var(--ink);
+    align-items: stretch;
+}
+.poll-choice.open:hover {
+    border-color: var(--line);
+}
+.poll-choice.picked {
+    border-color: oklch(0.70 0.18 295);
+}
+.poll-title {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.poll-choice.winner .poll-title {
+    color: var(--warn-fg);
+}
+.poll-yours {
+    font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: oklch(0.82 0.12 300);
+    white-space: nowrap;
+}
+.poll-actions {
+    display: flex;
+    justify-content: flex-end;
+}
 .hype-track {
     height: 5px;
     border-radius: 3px;

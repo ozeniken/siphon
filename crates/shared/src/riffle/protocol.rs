@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 40; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 41; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1650,7 +1650,14 @@ pub struct PollChoiceView {
     pub votes_total: u64,
 }
 
-/// The channel's live (or last) poll, display-only in v1.
+/// How often the signed-in account has voted for one choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PollVote {
+    pub choice_id: String,
+    pub votes: u64,
+}
+
+/// The channel's live (or last) poll.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PollView {
     pub id: String,
@@ -1659,6 +1666,29 @@ pub struct PollView {
     pub active: bool,
     pub choices: Vec<PollChoiceView>,
     pub total_votes: u64,
+    /// When it stops taking votes, or stopped.
+    pub ends_at_ms: Option<i64>,
+    /// Votes after the first may go to another choice.
+    pub multi_choice: bool,
+    /// The channel points each vote after the first costs, where the streamer
+    /// allows more than one.
+    pub extra_vote_cost: Option<u64>,
+    pub your_votes: Vec<PollVote>,
+}
+
+impl PollView {
+    /// Whether the signed-in account's next vote may be for this choice.
+    #[must_use]
+    pub fn can_vote_for(&self, choice_id: &str) -> bool {
+        self.active
+            && (self.your_votes.is_empty()
+                || self.extra_vote_cost.is_some()
+                    && (self.multi_choice
+                        || self
+                            .your_votes
+                            .iter()
+                            .any(|vote| vote.choice_id == choice_id)))
+    }
 }
 
 /// A raid leaving the channel.
@@ -2256,6 +2286,14 @@ pub enum Request {
         outcome_id: String,
         points: u64,
     },
+    /// Vote in a room's poll. The first vote is free; `points` is what the
+    /// person was shown for another one, and the daemon spends nothing else.
+    PollVote {
+        channel: u64,
+        poll_id: String,
+        choice_id: String,
+        points: Option<u64>,
+    },
     /// Resolve third-party emotes in chat (see
     /// [`Config::chat_third_party_emotes`]).
     SetThirdPartyEmotes(bool),
@@ -2597,6 +2635,13 @@ mod tests {
                     votes_total: 1,
                 }],
                 total_votes: 1,
+                ends_at_ms: Some(5),
+                multi_choice: true,
+                extra_vote_cost: Some(500),
+                your_votes: vec![PollVote {
+                    choice_id: "c1".to_owned(),
+                    votes: 1,
+                }],
             }),
             raid: Some(RaidView {
                 target: 8,

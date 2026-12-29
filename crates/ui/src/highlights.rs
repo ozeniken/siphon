@@ -105,8 +105,11 @@ impl Card {
                 .as_ref()
                 .map(|found| prediction_status(found, now)),
             Self::Poll => room.poll.as_ref().map(|poll| {
-                let status = if poll.active { "Live" } else { "Ended" };
-                status.to_owned()
+                if !poll.active {
+                    return "Ended".to_owned();
+                }
+                poll.ends_at_ms
+                    .map_or_else(|| "Live".to_owned(), |ends| countdown(ends, now()))
             }),
             Self::HypeTrain => room
                 .train
@@ -221,6 +224,10 @@ mod tests {
                 active: true,
                 choices: Vec::new(),
                 total_votes: 0,
+                ends_at_ms: Some(30_000),
+                multi_choice: false,
+                extra_vote_cost: None,
+                your_votes: Vec::new(),
             }),
             raid: Some(RaidView {
                 target: 8,
@@ -259,7 +266,7 @@ mod tests {
         assert_eq!(Card::Raid.title(&room), "Raiding Other");
         assert_eq!(Card::Raid.status(&room, || 29_000), "01:01");
         assert_eq!(Card::HypeTrain.title(&room), "Hype Train, level 2");
-        assert_eq!(Card::Poll.status(&room, || 0), "Live");
+        assert_eq!(Card::Poll.status(&room, || 0), "00:30");
         assert_eq!(Card::Raid.note(&room).as_deref(), Some("With 3 viewers"));
         assert_eq!(Card::SharedChat.note(&room).as_deref(), Some("With There"));
         assert_eq!(Card::Pin.title(&room), "", "there is none");

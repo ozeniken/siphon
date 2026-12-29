@@ -337,6 +337,13 @@ pub enum JobDone {
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// The other channels in a room's shared chat, `None` if asking failed.
     ChatSharedWith(u64, Option<Vec<String>>),
+    /// Twitch answered a vote in this channel's poll.
+    PollVoted(
+        Generation,
+        u64,
+        String,
+        Result<Vec<siphon_shared::riffle::PollVote>, crate::chat::poll::VoteRefused>,
+    ),
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
@@ -1490,6 +1497,9 @@ impl App {
                     self.set_shared_with(channel, names);
                 }
             }
+            JobDone::PollVoted(epoch, channel, poll_id, result) => {
+                self.on_poll_voted(epoch, channel, &poll_id, result);
+            }
             JobDone::ChatPredictionBetDone(channel, result) => match result {
                 Ok(()) => {
                     // Refresh the snapshot so the card shows the own bet
@@ -1517,7 +1527,7 @@ impl App {
         }
     }
 
-    fn chat_notice(&self, channel: u64, what: &str, error: String) {
+    pub(crate) fn chat_notice(&self, channel: u64, what: &str, error: String) {
         tracing::info!(target: "chat", "{what} in {channel}: {error}");
         self.bus.publish(Update::ChatNotice {
             channel,
@@ -1706,6 +1716,12 @@ impl App {
                 outcome_id,
                 points,
             } => self.handle_prediction_bet(channel, &prediction_id, &outcome_id, points),
+            Request::PollVote {
+                channel,
+                poll_id,
+                choice_id,
+                points,
+            } => self.vote_in_poll(channel, &poll_id, &choice_id, points),
             Request::SetThirdPartyEmotes(on) => {
                 self.config.chat_third_party_emotes = on;
                 self.publish_config();

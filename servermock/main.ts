@@ -6,7 +6,7 @@ import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
 import { say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
-import { notifyEmotes, notifyPoints, startHermes } from "./hermes.ts";
+import { notifyEmotes, notifyPoints, startHermes, votePoll } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
@@ -1085,6 +1085,12 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
           },
         },
       };
+    case "ChannelPollContext_VoteInPoll": {
+      const input = variables?.input;
+      const channelID = String(input?.pollID).replace("mock-poll-", "");
+      const pay = (cost: number) => mockRedeem({ cost, channelID }, "NO") === null;
+      return { data: { voteInPoll: votePoll(input, pay) } };
+    }
     case "SendHighlightedChatMessage":
       return { data: { sendHighlightedChatMessage: mockSpend(variables?.input) } };
     case "SendSubsOnlyMessage":

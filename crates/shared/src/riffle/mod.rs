@@ -121,6 +121,7 @@ pub use protocol::PlaybackPosition;
 pub use protocol::PointsChannelView;
 pub use protocol::PollChoiceView;
 pub use protocol::PollView;
+pub use protocol::PollVote;
 pub use protocol::PredictionOutcomeView;
 pub use protocol::PredictionStatus;
 pub use protocol::PredictionView;

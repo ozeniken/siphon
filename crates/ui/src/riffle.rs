@@ -290,6 +290,7 @@ const fn chat_request_channel(request: &Request) -> Option<u64> {
         | Request::ChatPinSetDuration { channel, .. }
         | Request::ChatUnpin { channel }
         | Request::ChatFollowThread { channel, .. }
+        | Request::PollVote { channel, .. }
         | Request::PredictionPlaceBet { channel, .. } => Some(*channel),
         _ => None,
     }

@@ -18,7 +18,7 @@ composer. Worth knowing:
   republish the ring (incremental ChangeMap application is a later
   optimization). On join a set's disk copy is shown first and then fetched
   again; a fetch that fails is retried with backoff (`chat/sets.rs`).
-- Polls are display-only.
+- In a poll, the free vote and votes for channel points; no Bits.
 - A link carries its whole address and opens in the browser. Only `http(s)`
   addresses, `www.` ones and bare names with a common ending count, and an
   address that could read as another one (a user name before an `@`, text
@@ -388,11 +388,22 @@ exactly like a channel row:
   (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
   `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
   scope; the card reserves the action area but renders no create form.
-- Polls: same card treatment from the Hermes `polls` topic. A poll already
-  running at join comes from `user(id) { viewablePoll }`, which answers
-  anonymously (probed 2026-12-22 with no poll running, so the populated shape
-  has not been seen live). Voting is the GQL `voteInPoll` mutation;
-  display-only in v1, voting rides the same probe as betting.
+- Polls (`chat/poll.rs`): the Hermes `polls` topic carries the whole poll under
+  `data.poll`, in snake case with `poll_id` and `choice_id`, and the counts and
+  settings nested (`votes.total`, `settings.multi_choice.is_enabled`,
+  `settings.channel_points_votes.cost`). That shape is from the reducer in
+  Twitch's own script (2026-12-29); none has been recorded live. `ARCHIVED` and
+  `MODERATED` take the card down, `COMPLETED` and `TERMINATED` leave the result
+  up. A push says nothing about our own votes, and one with fewer votes than the
+  last was overtaken on its way and is dropped, as on Twitch's page.
+- The join query's `viewablePoll` finds a poll already under way and, signed in,
+  our votes in it (`self.voter`).
+- Voting is the page's own `ChannelPollContext_VoteInPoll`, input `{pollID,
+  choiceID, userID, voteID (a new UUID), tokens}`. The first vote is free with
+  `tokens: null`; where the streamer allows more, each costs
+  `tokens.channelPoints`, and goes to another choice only in a multiple choice
+  poll. The request carries the price the button showed, so the daemon never
+  spends another amount. Not tried on real Twitch.
 
 ### Raids, hype trains, shared chat and own bans
 
@@ -747,7 +758,7 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   prediction, poll, raid, hype train and shared chat share one bar and show one
   at a time. A chevron on each side goes through them, and a third hides all
   but the bar's one line, which `ui.json` remembers. What has just started comes to the front, except
-  while a bet is being typed.
+  while a bet is being typed or a poll choice is picked.
 - **Pin card**: "Pinned by X", sender +
   text (segments, clamped), expiry countdown, dismiss button (client-local,
   keyed by pin message id; a new pin un-hides), and for moderators the
@@ -760,6 +771,9 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   event. Bet placement: outcome click opens an inline
   amount field with quick amounts, validated against the channel points
   balance the daemon already tracks.
+- **Poll card** (`app/poll.rs`): choosing a row marks it, and the button under
+  the rows votes, because a vote can't be taken back. The button names the price
+  of a vote after the free one. The account's own votes are marked on their row.
 - **Pills**: unread count dot when messages land in a non-active channel.
 
 Settings split by who acts on the preference: third-party emotes are the

@@ -112,6 +112,7 @@ mod emotes;
 mod hover;
 mod identity;
 mod player_menu;
+mod poll;
 mod preset_menu;
 mod priorities;
 mod recording;
@@ -131,6 +132,7 @@ use self::drops::DropsPanelProps;
 use self::hover::Hover;
 use self::hover::HoverCardProps;
 use self::hover::Named;
+use self::poll::ChatPollProps;
 use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::rewards::RewardsPanelProps;
@@ -1342,6 +1344,8 @@ struct Wall {
     seen_messages: Rc<RefCell<HashMap<u64, (ChatRowId, i64)>>>,
     /// The outcome a bet is being placed on: `(prediction_id, outcome_id)`.
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
+    /// The choice a vote is about to go to: `(poll_id, choice_id)`.
+    poll_pick: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
     /// What the composer sends instead of a plain message.
@@ -1410,6 +1414,7 @@ impl Wall {
             unread: RwSignal::new_local(Rc::new(HashMap::new())),
             seen_messages: Rc::new(RefCell::new(HashMap::new())),
             bet_outcome: RwSignal::new_local(None),
+            poll_pick: RwSignal::new_local(None),
             bet_amount: RwSignal::new_local(String::new()),
             chat_closed: RwSignal::new_local(false),
             chat_scrolled: RwSignal::new_local(false),
@@ -4030,7 +4035,7 @@ fn ChatDockBody(
         now.set(crate::format::now_ms());
     });
     let _clock = StoredValue::new_local(clock);
-    // A reply, an open thread and a chosen outcome each name something in one
+    // A reply, an open thread, a chosen outcome and a poll choice each name something in one
     // room.
     let room_effect = RenderEffect::new({
         let wall = wall.clone();
@@ -4040,6 +4045,7 @@ fn ChatDockBody(
                 wall.reply_draft.set(None);
                 wall.open_thread.set(None);
                 wall.bet_outcome.set(None);
+                wall.poll_pick.set(None);
                 wall.rewards.close();
                 wall.emote_picker.set(false);
                 wall.tray.leave();
@@ -4645,6 +4651,19 @@ fn ChatHighlights(
         Signal::derive_local(move || settings.with(|settings| settings.chat.bar_collapsed));
     let hidden_pin = wall.hidden_pin;
     let bet_outcome = wall.bet_outcome;
+    let poll_pick = wall.poll_pick;
+    let voting = move || {
+        poll_pick.with_untracked(|pick| {
+            pick.as_ref().is_some_and(|(picked, _)| {
+                room.with_untracked(|room| {
+                    room.poll
+                        .as_ref()
+                        .is_some_and(|poll| poll.active && poll.id == *picked)
+                })
+                .unwrap_or_default()
+            })
+        })
+    };
     let chosen = RwSignal::new_local(None::<Card>);
     let cards = Signal::derive_local(move || {
         room.with(|room| hidden_pin.with(|pin| Card::of_room(room, pin.as_ref(), || now.get())))
@@ -4652,14 +4671,15 @@ fn ChatHighlights(
     });
     let card = Signal::derive_local(move || cards.with(|cards| current(cards, chosen.get())));
     let open = Signal::derive_local(move || card.get().filter(|_| !hidden.get()));
-    // What has just started comes to the front, but not over a bet being
-    // placed.
+    // What has just started comes to the front, but not over a bet or a
+    // vote being placed.
     let arrivals = RenderEffect::new(move |previous: Option<(Option<u64>, Vec<Card>)>| {
         let channel = room.active.get();
         let cards = cards.get();
         match previous {
             Some((before, had)) if before == channel => {
                 if bet_outcome.with_untracked(Option::is_none)
+                    && !voting()
                     && let Some(new) = cards.iter().find(|card| !had.contains(card))
                 {
                     chosen.set(Some(*new));
@@ -4738,15 +4758,8 @@ fn ChatCardBody(
 ) -> impl IntoView {
     let pin_state = state.clone();
     let pin_view = view.clone();
-    let poll = Signal::derive_local(move || room.with(|room| room.poll.clone()).flatten());
-    let choice_ids = Signal::derive_local(move || {
-        poll.get().map_or_else(Vec::new, |poll| {
-            poll.choices
-                .iter()
-                .map(|choice| choice.id.clone())
-                .collect()
-        })
-    });
+    let poll_state = state.clone();
+    let poll_view = view.clone();
     let note = Signal::derive_local(move || {
         let card = open.get()?;
         room.with(|room| card.note(room)).flatten()
@@ -4764,11 +4777,7 @@ fn ChatCardBody(
                 ChatPredictionCard(state = state.clone(), view = view.clone(), room = room)
             }
             if move || open.get() == Some(Card::Poll) {
-                column(class = "chat-poll") {
-                    for choice_id in move || choice_ids.get(), key = |id: &String| id.clone() {
-                        ChatPollRow(poll = poll, choice_id = choice_id.clone())
-                    }
-                }
+                ChatPoll(state = poll_state.clone(), view = poll_view.clone(), room = room)
             }
             if move || open.get() == Some(Card::HypeTrain) {
                 box(class = "hype-track") {
@@ -4780,50 +4789,6 @@ fn ChatCardBody(
                         }).flatten()
                     ) {}
                 }
-            }
-        }
-    }
-}
-
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatPollRow(
-    poll: Signal<Option<siphon_shared::riffle::PollView>, LocalStorage>,
-    choice_id: String,
-) -> impl IntoView {
-    let choice = Signal::derive_local({
-        let choice_id = choice_id.clone();
-        move || {
-            poll.get().and_then(|poll| {
-                poll.choices
-                    .into_iter()
-                    .find(|choice| choice.id == choice_id)
-            })
-        }
-    });
-    let pct = Signal::derive_local({
-        let choice_id = choice_id.clone();
-        move || {
-            let poll = poll.get()?;
-            let choice = poll.choices.iter().find(|choice| choice.id == choice_id)?;
-            Some(percent(choice.votes_total, poll.total_votes))
-        }
-    });
-
-    view! {
-        column(class = "chat-outcome") {
-            row(class = "outcome-head") {
-                text {{move || choice.get().map_or_else(String::new, |choice| choice.title)}}
-                spacer()
-                text(class = "outcome-stats") {{move || choice.get().map_or_else(String::new, |choice| {
-                    format!("{} votes", choice.votes_total)
-                })}}
-            }
-            box(class = "outcome-track") {
-                box(
-                    class = "outcome-fill",
-                    style:width = move || Some(format!("{}%", pct.get().unwrap_or(0)))
-                ) {}
             }
         }
     }
