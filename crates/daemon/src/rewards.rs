@@ -870,7 +870,11 @@ impl App {
                 format!("redeemed {title} on {}", self.channel_name(channel)),
             );
         }
+        let redeemed = result.is_ok();
         self.finish_redeeming(channel, reward, result.map(|redeemed| redeemed.emote));
+        if redeemed {
+            self.reread_own_emotes(channel);
+        }
         // The balances, and whether it can be redeemed again, are Twitch's to say.
         self.read_rewards(channel);
     }

@@ -268,6 +268,7 @@ pub enum JobDone {
     CheerSent(Generation, u64, Result<Option<u64>, String>),
     /// The emotes the account can use in one channel were read.
     OwnEmotesRead(Generation, u64, Result<Vec<EmoteSetView>, String>),
+    OwnEmotesReread(Generation, u64, Result<Vec<EmoteSetView>, String>),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -1370,6 +1371,9 @@ impl App {
             }
             JobDone::OwnEmotesRead(epoch, channel, result) => {
                 self.on_own_emotes_read(epoch, channel, result);
+            }
+            JobDone::OwnEmotesReread(epoch, channel, result) => {
+                self.on_own_emotes_reread(epoch, channel, result);
             }
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),

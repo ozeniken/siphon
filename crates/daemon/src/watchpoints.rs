@@ -1165,8 +1165,8 @@ impl App {
 
     /// A `community-points-user-v1` push: points-earned is ledger and
     /// slot evidence (a `WATCH_STREAK` reason confirms the attempt at
-    /// once), points-spent moves the balance, and
-    /// claim-available enqueues the claim.
+    /// once), points-spent moves the balance and may have unlocked an
+    /// emote, and claim-available enqueues the claim.
     pub(crate) fn on_points_notification(&mut self, pubsub: &Value) {
         let PointsPush {
             kind,
@@ -1182,6 +1182,9 @@ impl App {
                 };
                 if let Some(balance) = balance {
                     self.set_balance(channel_id, balance);
+                }
+                if kind == "points-spent" {
+                    self.reread_own_emotes(channel_id);
                 }
                 if reason.contains("WATCH_STREAK") {
                     self.confirm_attempt(channel_id, "points-earned push");

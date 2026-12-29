@@ -6,7 +6,7 @@ import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
 import { say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
-import { notifyPointsEarned, startHermes } from "./hermes.ts";
+import { notifyPoints, startHermes } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
@@ -772,7 +772,7 @@ function creditSendEvents(variables: any): void {
       minuteWatchedByChannel.set(channelId, (minuteWatchedByChannel.get(channelId) ?? 0) + 1);
       mockBalance += 10;
       console.log(`points: minute-watched ${props.channel} (+10 -> ${mockBalance})`);
-      notifyPointsEarned("424242", {
+      notifyPoints("424242", {
         type: "points-earned",
         reason: "WATCH",
         channel_id: Number(channelId) || channelId,
@@ -799,6 +799,29 @@ const MOCK_EMOTES = [
   ["28087", "WutFace"],
   ["64138", "SeemsGood"],
 ];
+
+/** The emotes that points can unlock, or unlock a change of. */
+const MOCK_UNLOCKABLE = [
+  ["25", "Kappa"],
+  ["88", "PogChamp"],
+  ["354", "4Head"],
+];
+
+/** The ids of the emotes unlocked so far: `88`, or `25_BW` for a changed one. */
+const mockUnlocked = new Set<string>();
+
+/** The account's emotes in Twitch's shape: an unlocked change is a modifier of
+ * the emote it changes. */
+function mockOwnEmotes() {
+  const unlocked = MOCK_UNLOCKABLE.filter(
+    ([id]) => mockUnlocked.has(id) && !MOCK_EMOTES.some(([own]) => own === id),
+  );
+  return [...MOCK_EMOTES, ...unlocked].map(([id, token]) => {
+    const codes = [...mockUnlocked].filter((key) => key.startsWith(`${id}_`));
+    const modifiers = codes.map((key) => ({ code: key.slice(id.length + 1), name: key }));
+    return { id, token, modifiers: modifiers.length > 0 ? modifiers : null };
+  });
+}
 
 /** What a channel offers for its points, in the shape of Twitch's answer: a
  * reward of every kind, and one in every state that stops a redemption. */
@@ -876,7 +899,7 @@ function mockRewards(channelId: string) {
         cooldownExpiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
       }),
     ],
-    emoteVariants: [emote("25", "Kappa"), emote("88", "PogChamp"), emote("354", "4Head")],
+    emoteVariants: MOCK_UNLOCKABLE.map(([id, token]) => emote(id, token)),
   };
 }
 
@@ -888,6 +911,11 @@ function mockRedeem(input: any, tooExpensive: string): { code: string } | null {
     return { code: tooExpensive };
   }
   mockBalance -= cost;
+  notifyPoints("424242", {
+    type: "points-spent",
+    channel_id: input?.channelID,
+    balance: mockBalance,
+  });
   return null;
 }
 
@@ -954,6 +982,12 @@ function mockCheerGroup(prefixes: string[], type: string) {
 function mockSpend(input: any) {
   const error = mockRedeem(input, "INSUFFICIENT_POINTS");
   return { balance: mockBalance, error };
+}
+
+function mockUnlock(input: any, emoteId: string) {
+  const answer = mockSpend(input);
+  if (!answer.error) mockUnlocked.add(emoteId);
+  return answer;
 }
 
 function gqlResponse(operation: string | undefined, variables: any, origin: string) {
@@ -1038,15 +1072,29 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
       return {
         data: {
           unlockRandomSubscriberEmote: {
-            ...mockSpend(variables?.input),
-            emote: { id: "25", token: "Kappa" },
+            ...mockUnlock(variables?.input, "88"),
+            emote: { id: "88", token: "PogChamp" },
           },
         },
       };
     case "UnlockChosenSubscriberEmote":
-      return { data: { unlockChosenSubscriberEmote: mockSpend(variables?.input) } };
+      return {
+        data: {
+          unlockChosenSubscriberEmote: mockUnlock(
+            variables?.input,
+            String(variables?.input?.emoteID),
+          ),
+        },
+      };
     case "UnlockModifiedEmote":
-      return { data: { unlockChosenModifiedSubscriberEmote: mockSpend(variables?.input) } };
+      return {
+        data: {
+          unlockChosenModifiedSubscriberEmote: mockUnlock(
+            variables?.input,
+            String(variables?.input?.emoteID),
+          ),
+        },
+      };
     case "SendGigantifiedChatEmote": {
       const input = variables?.input;
       const tags = "msg-id=gigantified-emote-message";
@@ -1106,7 +1154,7 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         },
       };
     case "AvailableEmotesForChannelPaginated": {
-      const emotes = MOCK_EMOTES.map(([id, token]) => ({ id, token }));
+      const emotes = mockOwnEmotes();
       return {
         data: {
           channel: {
