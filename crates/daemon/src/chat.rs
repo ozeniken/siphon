@@ -36,6 +36,7 @@ use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::IdentityView;
@@ -85,6 +86,7 @@ pub mod events;
 pub mod irc;
 mod join;
 pub use join::Joined;
+mod answers;
 mod link;
 mod live;
 mod preload;
@@ -147,6 +149,7 @@ pub struct ChatState {
 /// One queued outbound `PRIVMSG` line.
 pub struct PendingSend {
     channel: u64,
+    nonce: u128,
     line: String,
 }
 
@@ -259,6 +262,7 @@ pub struct Room {
     pub own_vip: bool,
     /// The text last sent here, as Twitch got it.
     last_sent: String,
+    unanswered: answers::Unanswered,
     /// How our own messages look here, from `USERSTATE`: Twitch never sends
     /// them back to us.
     own_look: Option<OwnLook>,
@@ -323,6 +327,7 @@ impl Room {
             own_mod: false,
             own_vip: false,
             last_sent: String::new(),
+            unanswered: answers::Unanswered::default(),
             own_look: None,
             own_ban: None,
             shared_with: Vec::new(),
@@ -427,6 +432,7 @@ pub struct ChatMsg {
     pub bits: Option<u32>,
     pub first_msg: bool,
     pub deleted: bool,
+    pub delivery: Delivery,
     pub source: Option<SharedSource>,
 }
 
@@ -489,6 +495,7 @@ impl ChatMsg {
             bits: None,
             first_msg: false,
             deleted: false,
+            delivery: Delivery::Sent,
             source: None,
         }
     }
@@ -684,6 +691,7 @@ impl App {
             bits: msg.bits,
             first_msg: msg.first_msg,
             deleted: msg.deleted,
+            delivery: msg.delivery.clone(),
             source: msg.source.clone(),
             mention: self.is_mention(room, msg),
         }
@@ -915,6 +923,7 @@ impl App {
             // Only a live socket can flush queued sends.
             Some(open) => iter::once(open.check_at())
                 .chain(self.chat.send_gate.next_due())
+                .chain(self.answer_deadline())
                 .chain(self.unanswered_joins(open).map(|(_, join)| join.retry_at))
                 .min(),
             None => self.chat.socket.retry_at(),
@@ -968,6 +977,10 @@ impl App {
             self.chat_disconnect("chat-idle").await;
             return;
         }
+        self.expire_answers(now);
+        let Some(open) = self.chat.socket.open_mut() else {
+            return;
+        };
         // Twitch pings only every few minutes, so a quiet room looks like a
         // dead connection until something asks for an answer.
         if open.take_ping(now) && !self.chat_send_line("PING :siphon").await {
@@ -1140,6 +1153,7 @@ impl App {
     pub(crate) async fn chat_disconnect(&mut self, cause: &'static str) {
         tracing::info!(target: "chat", cause, "chat disconnect");
         self.chat.socket.drop_and_retry().await;
+        self.lose_answers();
         for channel in self.room_ids() {
             if let Some(room) = self.chat.rooms.get_mut(&channel)
                 && room.status == ChatRoomStatus::Joined
@@ -1173,6 +1187,7 @@ impl App {
             .and_then(|account| NonZeroU64::new(account.user_id));
         self.chat.personal.own = self.chat.account_id;
         self.chat.socket.shut().await;
+        self.lose_answers();
         let rooms: Vec<u64> = self
             .chat
             .rooms
@@ -1238,6 +1253,7 @@ impl App {
                 }
                 room.ring.clear();
                 room.messages.clear();
+                room.unanswered.clear();
                 // Pins, predictions and polls come from public Hermes topics
                 // and unauthenticated snapshots, so they stay visible while
                 // signed out; only the own bet belongs to the signed-out
@@ -1564,11 +1580,13 @@ impl App {
     /// Sends one chat message (or queues it behind the gate). Synchronous
     /// validation failures are `BadRequest`; rate-limit queueing is
     /// internal. The own message is published under a synthetic
-    /// [`MessageId::Local`] — Twitch never echoes our own `PRIVMSG`, so
-    /// there is no server id to reply to.
-    pub(crate) async fn handle_chat_send(
+    /// [`MessageId::Local`] with the window's nonce — Twitch never echoes our
+    /// own `PRIVMSG`, so there is no server id to reply to. What Twitch says to
+    /// it changes its [`Delivery`] (`chat/answers.rs`).
+    pub(crate) fn handle_chat_send(
         &mut self,
         channel: u64,
+        nonce: u128,
         text: &str,
         reply_to: Option<&MessageId>,
     ) -> Result<Response, RpcError> {
@@ -1658,23 +1676,22 @@ impl App {
         let Some(login) = self.room_login(channel).map(str::to_owned) else {
             return Err(RpcError::BadRequest("not in that chat room".to_owned()));
         };
-        let (kind, msg_text) = match text.strip_prefix("/me ") {
-            Some(rest) if !rest.trim().is_empty() => (ChatKind::Action, rest),
-            _ => (ChatKind::Normal, text),
-        };
+        let (kind, msg_text) = ChatKind::of_typed(text);
         let outgoing = unrepeated(msg_text, &room.last_sent);
         let body = if kind == ChatKind::Action {
             format!("\u{1}ACTION {outgoing}\u{1}")
         } else {
             outgoing.clone().into_owned()
         };
-        let nonce: u128 = rand::random();
         let line = build_send_line(NanoId::new(nonce), &login, &body, reply_to);
         let account = self.chat.account_login.clone().unwrap_or_default();
         let (display_name, color, badges) = room.own_look.clone().map_or_else(
             || (None, None, Vec::new()),
             |look| (look.display_name, look.color, look.badges),
         );
+        // Under everything that is here already, also when Twitch's clock is
+        // ahead of this one.
+        let newest = room.ring.back().map_or(0, |row| room.row_at_ms(row));
         let own = ChatMsg {
             reply,
             twitch: self.own_emotes.ranges(channel, msg_text),
@@ -1688,35 +1705,23 @@ impl App {
                     color,
                     badges,
                 },
-                crate::time::now_ms(),
+                crate::time::now_ms().max(newest),
                 kind,
                 msg_text.to_owned(),
             )
         };
         let outgoing = outgoing.into_owned();
-        let welcomed = self
-            .chat
-            .socket
-            .open()
-            .is_some_and(|open| open.state.welcomed);
-        let now = Instant::now();
-        // A queued message goes first, so that they arrive in the order typed.
-        if welcomed && self.chat.send_gate.queue.is_empty() && self.chat.send_gate.due(now) {
-            if !self.chat_send_line(&line).await {
-                return Err(RpcError::Failed("chat socket send failed".to_owned()));
-            }
-            self.chat.send_gate.last = Some(now);
-        } else {
-            if self.chat.send_gate.queue.len() >= crate::constants::CHAT_SEND_QUEUE_CAP {
-                return Err(RpcError::BadRequest(
-                    "too many messages queued; wait a moment".to_owned(),
-                ));
-            }
-            self.chat
-                .send_gate
-                .queue
-                .push_back(PendingSend { channel, line });
+        if self.chat.send_gate.queue.len() >= crate::constants::CHAT_SEND_QUEUE_CAP {
+            return Err(RpcError::BadRequest(
+                "too many messages queued; wait a moment".to_owned(),
+            ));
         }
+        // It goes out on this pass of the loop, after the ones before it.
+        self.chat.send_gate.queue.push_back(PendingSend {
+            channel,
+            nonce,
+            line,
+        });
         if self.config.chat_third_party_emotes
             && let Some(account_id) = self.chat.account_id
         {
@@ -1746,17 +1751,13 @@ impl App {
         let Some(send) = self.chat.send_gate.queue.pop_front() else {
             return;
         };
-        if self.chat_send_line(&send.line).await {
-            self.chat.send_gate.last = Some(now);
-        } else {
-            // Part of it may have gone out, so it is not sent again. The room
-            // already shows it as sent.
-            self.bus.publish(Update::ChatNotice {
-                channel: send.channel,
-                message: "Your last message may not have been sent: the chat connection dropped."
-                    .to_owned(),
-            });
+        self.chat.send_gate.last = Some(now);
+        if let Some(room) = self.chat.rooms.get_mut(&send.channel) {
+            room.unanswered.sent(send.nonce, now);
         }
+        // Part of a line that fails may have gone out, so it is not sent again:
+        // the disconnect marks the message.
+        self.chat_send_line(&send.line).await;
     }
 
     fn publish_pinned(&self, channel: u64) {
@@ -2842,6 +2843,7 @@ impl App {
             bits: line.tag("bits").and_then(|raw| raw.parse().ok()),
             first_msg: line.tag("first-msg") == Some("1"),
             deleted: false,
+            delivery: Delivery::Sent,
             source,
         };
         self.kick_message_images(channel, &msg);
@@ -2982,6 +2984,7 @@ impl App {
         }
         self.publish_room_state(channel);
         self.mark_joined(channel);
+        self.on_message_taken(channel, line);
     }
 
     /// Twitch says how our own messages look in a room, after one of them or
@@ -3010,6 +3013,7 @@ impl App {
         let Some(channel) = self.irc_channel(line) else {
             return;
         };
+        self.on_message_refused(channel, msg_id, &text);
         // AutoMod holds the message: it was not refused, and may still appear.
         // The row stays under it in the chat.
         if msg_id == "msg_rejected" {
@@ -3793,6 +3797,7 @@ mod tests {
         gate.last = Some(now);
         gate.queue.push_back(PendingSend {
             channel: 1,
+            nonce: 1,
             line: "PRIVMSG #x :hi".to_owned(),
         });
         let due = now + crate::constants::CHAT_SEND_SPACING;
@@ -3910,9 +3915,7 @@ mod tests {
             )
             .await;
 
-            app.handle_chat_send(1, "hello", None)
-                .await
-                .expect("queued");
+            app.handle_chat_send(1, 5, "hello", None).expect("queued");
             let room = &app.chat.rooms[&1];
             let own = room.ring_messages().last().expect("message");
             assert_eq!(own.sender.display_name, "Me");
@@ -4040,6 +4043,95 @@ mod tests {
                     "{text}"
                 );
             }
+        });
+    }
+
+    /// Signs the account in, with the right to chat.
+    #[cfg(not(miri))]
+    fn may_send(app: &mut App) {
+        app.login_state.access = Some("token".to_owned());
+        app.login_state.scopes = vec!["chat:edit".to_owned()];
+        app.chat.account_login = Some("me".to_owned());
+    }
+
+    /// What became of the messages sent from here, oldest first.
+    #[cfg(not(miri))]
+    fn deliveries(app: &App) -> Vec<Delivery> {
+        app.chat.rooms[&1]
+            .ring_messages()
+            .filter(|msg| msg.id.is_local() && matches!(msg.kind, ChatKind::Normal))
+            .map(|msg| msg.delivery.clone())
+            .collect()
+    }
+
+    /// A refusal does not name the message, so it is the oldest unanswered one.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_refused_message_is_marked() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut app, _server) = chatting().await;
+            may_send(&mut app);
+            for (nonce, text) in [(1, "one"), (2, "two"), (3, "three"), (4, "four")] {
+                app.handle_chat_send(1, nonce, text, None).expect("queued");
+                app.chat.send_gate.last = None;
+                app.chat_maintain().await;
+            }
+            assert_eq!(deliveries(&app), vec![Delivery::Sent; 4], "shown at once");
+            let second = NanoId::new(2);
+            app.handle_chat_text(&format!(
+                "@id=x;client-nonce={second} :tmi.twitch.tv USERSTATE #nas\r\n\
+                 @msg-id=slow_on :tmi.twitch.tv NOTICE #nas :Slow mode.\r\n\
+                 @msg-id=msg_slowmode :tmi.twitch.tv NOTICE #nas :Slow down."
+            ))
+            .await;
+            let refused = Delivery::Refused("Slow down.".to_owned());
+            assert_eq!(
+                deliveries(&app),
+                [
+                    refused.clone(),
+                    Delivery::Sent,
+                    Delivery::Sent,
+                    Delivery::Sent
+                ]
+            );
+            // Held by AutoMod, which may still let it through.
+            app.handle_chat_text("@msg-id=msg_rejected :tmi.twitch.tv NOTICE #nas :Checking.")
+                .await;
+            let due = app.answer_deadline().expect("one is left");
+            app.expire_answers(due);
+            assert_eq!(
+                deliveries(&app),
+                [
+                    refused,
+                    Delivery::Sent,
+                    Delivery::Sent,
+                    Delivery::Unconfirmed
+                ]
+            );
+            assert_eq!(app.answer_deadline(), None);
+        });
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_message_without_an_answer_is_unconfirmed_after_a_disconnect() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut app, _server) = chatting().await;
+            may_send(&mut app);
+            app.handle_chat_text(&format!(
+                "@id=m1;user-id=7;tmi-sent-ts={} :a!a@a.tmi.twitch.tv PRIVMSG #nas :hi",
+                i64::MAX
+            ))
+            .await;
+            app.handle_chat_send(1, 1, "hello", None).expect("queued");
+            let newest = app.chat.rooms[&1]
+                .ring_messages()
+                .last()
+                .expect("a message");
+            assert_eq!(newest.sent_at_ms, i64::MAX, "never above what is there");
+            app.chat_maintain().await;
+            app.chat_disconnect("test").await;
+            assert_eq!(deliveries(&app), [Delivery::Unconfirmed]);
         });
     }
 

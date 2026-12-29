@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 35; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 38; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1223,6 +1223,17 @@ pub enum ChatKind {
     },
 }
 
+impl ChatKind {
+    /// What a typed message is sent as, and its text: `/me` makes an action.
+    #[must_use]
+    pub fn of_typed(text: &str) -> (Self, &str) {
+        match text.strip_prefix("/me ") {
+            Some(rest) if !rest.trim().is_empty() => (Self::Action, rest),
+            _ => (Self::Normal, text),
+        }
+    }
+}
+
 /// What names one chat message.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[allow(variant_size_differences, reason = "a UUID is 16 bytes")]
@@ -1407,6 +1418,18 @@ pub struct SharedSource {
     pub channel_login: String,
 }
 
+/// What became of a message sent from here. One from anybody else is `Sent`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Delivery {
+    /// Also while Twitch has not answered yet: it takes nearly every message.
+    #[default]
+    Sent,
+    /// Twitch, or the daemon, says why it did not go out.
+    Refused(String),
+    /// The answer never came, so nobody here can tell.
+    Unconfirmed,
+}
+
 /// One chat message as the UI renders it. `text` is the raw body (search and
 /// copy read it); `segments` is the display form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1426,6 +1449,7 @@ pub struct ChatMessageView {
     /// Deleted by a moderator (`CLEARMSG`/`CLEARCHAT`): rendered as a dimmed
     /// placeholder, never silently vanished.
     pub deleted: bool,
+    pub delivery: Delivery,
     pub source: Option<SharedSource>,
     /// It names the signed-in account, or answers it, or is new in a thread
     /// that is followed.
@@ -2158,8 +2182,10 @@ pub enum Request {
     ChatSetRooms(Vec<u64>),
     /// Send one chat message. `reply_to` is the direct parent's room-local
     /// message id when replying; a reply to a reply still names that reply.
+    /// The window already shows it, as [`MessageId::Local`] with this nonce.
     ChatSend {
         channel: u64,
+        nonce: u128,
         text: String,
         reply_to: Option<MessageId>,
     },
@@ -2454,6 +2480,7 @@ mod tests {
             bits: Some(100),
             first_msg: true,
             deleted: false,
+            delivery: Delivery::Refused("Slow down.".to_owned()),
             source: Some(SharedSource {
                 channel_login: "other".to_owned(),
             }),

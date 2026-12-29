@@ -33,6 +33,7 @@ libplacebo-sys = { path = "../libplacebo-sys" }
 # Preset files are reloaded when they are saved: inotify, ReadDirectoryChangesW.
 notify = { version = "9", default-features = false }
 pollster = "0.4"
+rand = "0.10.2"
 raw-window-handle = "0.6"
 realfft = "3.5"
 siphon-shared = { path = "../shared" }

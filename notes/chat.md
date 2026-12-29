@@ -267,9 +267,18 @@ Emote range indices count the Unicode code points of the message text;
   thread root server-side. The body is sent as typed — no `@Name` prefix
   added (the tag alone makes it a reply, per Twitch's own example; a
   prepended mention would double-notify). The own message is published
-  under id `local:<nonce>` with `own = true`; Reply stays disabled on it
+  under id `local:<nonce>`; Reply stays disabled on it
   (no server id exists to reply to). `NOTICE` `msg-id`s for refused sends
   become the composer notice.
+- The window makes the nonce and shows the message itself in the same moment
+  (`UiState::show_sent`), under the newest row, and scrolls the chat to it. The
+  daemon's copy has the same id and replaces it, with badges and emotes.
+- `Delivery` on the message says what became of it, and the row shows it.
+  Twitch answers in the order sent: `USERSTATE` with an `id` for a message it
+  took, `NOTICE` for a refused one, without saying which. `chat/answers.rs`
+  matches a refusal to the oldest unanswered message of that room. No answer
+  within 10 s, or a lost connection, makes it `Unconfirmed`. A `msg_rejected`
+  message is held by AutoMod and is not marked.
 - Replies render from the tag snapshot, enriched from the ring when the
   parent is present: protocol carries both `parent_id` and the resolved
   parent summary (sender + body), so a quote renders even when the parent

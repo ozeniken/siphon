@@ -4884,6 +4884,7 @@ dependencies = [
  "libplacebo-sys",
  "notify",
  "pollster",
+ "rand",
  "raw-window-handle",
  "realfft",
  "siphon-shared",

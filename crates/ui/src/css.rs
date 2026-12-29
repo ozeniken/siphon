@@ -3307,6 +3307,16 @@ pub const SHEET: &str = css!(
 .chat-msg.deleted {
     opacity: 0.45;
 }
+.chat-msg.undelivered .chat-msg-line,
+.chat-msg.undelivered .chat-reply-quote {
+    opacity: 0.55;
+}
+.chat-undelivered {
+    display: block;
+    font-size: 12px;
+    line-height: 18px;
+    color: #ff8280;
+}
 .chat-msg.action .chat-sender {
     font-style: italic;
 }

@@ -6,8 +6,10 @@
  * rooms, and sends `PRIVMSG`s. This server answers the greeting, echoes
  * joins with the `ROOMSTATE`/`USERSTATE` pair Twitch sends, replays a small
  * scripted exchange per room (an emote-ranged message, a reply, an action,
- * a sub notice, messages paid with Bits, then a deletion), and answers a client's own `PRIVMSG` with
- * a canned reply from a mock fan.
+ * a sub notice, messages paid with Bits, then a deletion), and answers a client's own `PRIVMSG` as
+ * Twitch does, after `CHAT_ANSWER_MS`: a `USERSTATE` and a canned reply from a
+ * mock fan, a slow-mode `NOTICE` when the text has "refuse" in it, or nothing
+ * when it has "ignore".
  */
 import { type Connection, serveWebSocket } from "./ws.ts";
 
@@ -19,6 +21,8 @@ interface Client {
 function sendLine(client: Client, line: string): void {
   client.connection.sendText(`${line}\r\n`);
 }
+
+const ANSWER_MS = Number(process.env.CHAT_ANSWER_MS ?? 0);
 
 let seq = 0;
 function msgId(): string {
@@ -173,7 +177,24 @@ function handleLine(client: Client, line: string): void {
   if (priv) {
     const [, channel, text] = priv;
     console.log(`chat: client said in #${channel}: ${text}`);
-    sendLine(client, privmsg(channel!, "mockfan", "MockFan", "mock hears you"));
+    const nonce = line.match(/client-nonce=([^; ]+)/)?.[1] ?? "";
+    setTimeout(() => {
+      if (text!.includes("ignore")) {
+        return;
+      }
+      if (text!.includes("refuse")) {
+        sendLine(
+          client,
+          `@msg-id=msg_slowmode :tmi.twitch.tv NOTICE #${channel} :This room is in slow mode and you are sending messages too quickly. You will be able to talk again in 9 seconds.`,
+        );
+        return;
+      }
+      sendLine(
+        client,
+        `@client-nonce=${nonce};color=#FFFFFF;display-name=${client.nick};id=${msgId()};mod=1;user-type= :tmi.twitch.tv USERSTATE #${channel}`,
+      );
+      sendLine(client, privmsg(channel!, "mockfan", "MockFan", "mock hears you"));
+    }, ANSWER_MS);
   }
 }
 
