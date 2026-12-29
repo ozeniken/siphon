@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
+use std::time::Instant;
 
 use siphon_shared::riffle::EmoteOwner;
 use siphon_shared::riffle::EmoteSetView;
@@ -27,6 +28,7 @@ use crate::persisted::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
 use crate::watchpoints::num_field;
+use crate::watchpoints::push_fields;
 use crate::watchpoints::str_field;
 
 const AVAILABLE: Operation = Operation::new(
@@ -45,6 +47,9 @@ const PICTURES_PER_UPDATE: usize = 32;
 /// How long a list waits to be read again after points were spent, so that
 /// Twitch has added the emote they bought.
 const REREAD_DELAY: Duration = Duration::from_secs(2);
+/// How long a granted emote is added to lists that are read after it. Twitch
+/// may still answer with one from before the grant.
+const GRANT_SETTLES: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct OwnEmotes {
@@ -56,6 +61,10 @@ pub struct OwnEmotes {
     /// What each emote's name stands for, by the channel it was asked for:
     /// Twitch does not send our own messages back with their emotes marked.
     names: HashMap<u64, HashMap<Box<str>, TwitchEmoteId>>,
+    /// The lists as the windows have them, by the same channels.
+    lists: HashMap<u64, Vec<EmoteSetView>>,
+    /// What Twitch granted lately, oldest first.
+    granted: Vec<(Instant, Vec<EmoteSetView>)>,
     /// The channels whose list has to be read again, one at a time.
     stale: VecDeque<u64>,
     rereading: bool,
@@ -76,13 +85,16 @@ impl OwnEmotes {
     }
 
     pub fn clear(&mut self) {
-        self.names.clear();
-        self.stale.clear();
+        *self = Self {
+            reading: std::mem::take(&mut self.reading),
+            rereading: self.rereading,
+            ..Self::default()
+        };
     }
 
     /// Marks every list as out of date, `first` before the others.
     fn mark_stale(&mut self, first: u64) {
-        self.stale = self.names.keys().copied().collect();
+        self.stale = self.lists.keys().copied().collect();
         self.stale
             .make_contiguous()
             .sort_unstable_by_key(|channel| *channel != first);
@@ -139,7 +151,6 @@ fn parse_page(data: &Value, sets: &mut Vec<EmoteSetView>) -> Result<Option<Strin
     for edge in array(&page["edges"]) {
         last = str_field(edge, &["cursor"]).or(last);
         let node = &edge["node"];
-        let owner = &node["owner"];
         let mut emotes = Vec::new();
         for emote in array(&node["emotes"]) {
             let (Some(id), Some(token)) = (str_field(emote, &["id"]), str_field(emote, &["token"]))
@@ -166,17 +177,71 @@ fn parse_page(data: &Value, sets: &mut Vec<EmoteSetView>) -> Result<Option<Strin
             continue;
         }
         sets.push(EmoteSetView {
-            owner: num_field(owner, &["id"]).map(|channel| EmoteOwner {
-                channel,
-                display_name: str_field(owner, &["displayName", "login"])
-                    .unwrap_or_default()
-                    .to_owned(),
-            }),
+            owner: parse_owner(&node["owner"]),
             emotes,
         });
     }
     let more = page["pageInfo"]["hasNextPage"].as_bool() == Some(true);
     Ok(last.filter(|_| more).map(str::to_owned))
+}
+
+fn parse_owner(owner: &Value) -> Option<EmoteOwner> {
+    num_field(owner, &["id"]).map(|channel| EmoteOwner {
+        channel,
+        display_name: str_field(owner, &["displayName", "login"])
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+
+/// The emotes that a `user-emote-entitlements-v1` push adds. Twitch's page
+/// knows no other action than a grant.
+fn parse_grant(pubsub: &Value) -> Vec<EmoteSetView> {
+    let fields = push_fields(pubsub);
+    if str_field(fields, &["action"]) != Some("GRANT") {
+        return Vec::new();
+    }
+    array(&fields["emoteSets"])
+        .map(|set| EmoteSetView {
+            owner: parse_owner(&set["owner"]),
+            emotes: array(&set["emotes"])
+                .filter_map(|emote| {
+                    Some(OwnEmoteView {
+                        id: str_field(emote, &["id"])?.to_owned(),
+                        name: typed(str_field(emote, &["token"])?).to_owned(),
+                    })
+                })
+                .collect(),
+        })
+        .filter(|set| !set.emotes.is_empty())
+        .collect()
+}
+
+/// Adds granted emotes to a list. One takes the place of an emote with the same
+/// name, and goes with its owner's others. Returns whether the list changed.
+fn add_granted(sets: &mut Vec<EmoteSetView>, granted: &[EmoteSetView]) -> bool {
+    let mut changed = false;
+    for grant in granted {
+        for emote in &grant.emotes {
+            if sets.iter().any(|set| set.emotes.contains(emote)) {
+                continue;
+            }
+            changed = true;
+            for set in sets.iter_mut() {
+                set.emotes.retain(|old| old.name != emote.name);
+            }
+            let owner = |set: &EmoteSetView| set.owner.as_ref().map(|owner| owner.channel);
+            if let Some(set) = sets.iter_mut().find(|set| owner(set) == owner(grant)) {
+                set.emotes.push(emote.clone());
+            } else {
+                sets.push(EmoteSetView {
+                    owner: grant.owner.clone(),
+                    emotes: vec![emote.clone()],
+                });
+            }
+        }
+    }
+    changed
 }
 
 /// Leaves out the emotes that would make the list too long to send.
@@ -227,24 +292,57 @@ impl App {
             return;
         }
         self.own_emotes.reading.remove(&channel);
-        if let Ok(sets) = &result {
-            self.keep_own_emotes(channel, sets);
-        }
-        self.bus.publish(Update::OwnEmotes {
-            channel,
-            sets: result.map_err(|error| {
+        match result {
+            Ok(sets) => self.keep_own_emotes(channel, sets),
+            Err(error) => {
                 tracing::info!(target: "chat", "no emotes for {channel}: {error}");
-                "Your emotes could not be loaded.".to_owned()
-            }),
-        });
+                self.bus.publish(Update::OwnEmotes {
+                    channel,
+                    sets: Err("Your emotes could not be loaded.".to_owned()),
+                });
+            }
+        }
     }
 
-    fn keep_own_emotes(&mut self, channel: u64, sets: &[EmoteSetView]) {
+    /// Keeps a channel's list, with what was granted while it was read, and
+    /// sends it to the windows.
+    fn keep_own_emotes(&mut self, channel: u64, mut sets: Vec<EmoteSetView>) {
+        self.own_emotes
+            .granted
+            .retain(|(at, _)| at.elapsed() < GRANT_SETTLES);
+        for (_, granted) in &self.own_emotes.granted {
+            add_granted(&mut sets, granted);
+        }
         let emotes = || sets.iter().flat_map(|set| &set.emotes);
         let id = |emote: &OwnEmoteView| TwitchEmoteId::from(emote.id.as_str());
         let names = emotes().map(|emote| (emote.name.as_str().into(), id(emote)));
         self.own_emotes.names.insert(channel, names.collect());
         self.preload(emotes().map(|emote| ImageKey::TwitchEmote(id(emote))));
+        self.own_emotes.lists.insert(channel, sets.clone());
+        self.bus.publish(Update::OwnEmotes {
+            channel,
+            sets: Ok(sets),
+        });
+    }
+
+    /// A `user-emote-entitlements-v1` push: Twitch gave the account emotes. It
+    /// can use them in every chat, so they go on every list.
+    pub(crate) fn on_emote_grant(&mut self, pubsub: &Value) {
+        let granted = parse_grant(pubsub);
+        if granted.is_empty() {
+            return;
+        }
+        let lists = self.own_emotes.lists.iter();
+        let changed: Vec<_> = lists
+            .filter_map(|(channel, sets)| {
+                let mut sets = sets.clone();
+                add_granted(&mut sets, &granted).then_some((*channel, sets))
+            })
+            .collect();
+        self.own_emotes.granted.push((Instant::now(), granted));
+        for (channel, sets) in changed {
+            self.keep_own_emotes(channel, sets);
+        }
     }
 
     /// Points were spent on `channel`, here or on Twitch's site. They may have
@@ -281,13 +379,7 @@ impl App {
             return;
         }
         match result {
-            Ok(sets) => {
-                self.keep_own_emotes(channel, &sets);
-                self.bus.publish(Update::OwnEmotes {
-                    channel,
-                    sets: Ok(sets),
-                });
-            }
+            Ok(sets) => self.keep_own_emotes(channel, sets),
             // The windows keep the list they have.
             Err(error) => {
                 tracing::info!(target: "chat", "no new emotes for {channel}: {error}");
@@ -397,7 +489,7 @@ mod tests {
         own.mark_stale(2);
         assert!(own.stale.is_empty());
         for channel in [1, 2, 3] {
-            own.names.insert(channel, HashMap::new());
+            own.lists.insert(channel, Vec::new());
         }
         own.mark_stale(2);
         assert_eq!(own.stale.len(), 3);
@@ -407,6 +499,70 @@ mod tests {
         assert_eq!(own.stale[0], 3);
     }
 
+    /// A grant of one emote, in the shape Twitch's page reads.
+    fn grant(action: &str, id: &str, token: &str) -> Value {
+        json!({
+            "type": "user-emote-entitlements",
+            "data": {
+                "action": action,
+                "emoteSets": [{
+                    "id": "300",
+                    "owner": { "id": "7", "login": "seven", "displayName": "Seven" },
+                    "emotes": [{ "id": id, "token": token, "assetType": "STATIC" }],
+                }],
+            },
+        })
+    }
+
+    fn set(channel: Option<u64>, emotes: &[(&str, &str)]) -> EmoteSetView {
+        EmoteSetView {
+            owner: channel.map(|channel| EmoteOwner {
+                channel,
+                display_name: "Seven".to_owned(),
+            }),
+            emotes: emotes
+                .iter()
+                .map(|(id, name)| OwnEmoteView {
+                    id: (*id).to_owned(),
+                    name: (*name).to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_granted_emote_joins_its_owners_and_replaces_its_namesake() {
+        let granted = parse_grant(&grant("GRANT", "2_BW", "sevenHi_BW"));
+        assert_eq!(granted, [set(Some(7), &[("2_BW", "sevenHi_BW")])]);
+        assert_eq!(parse_grant(&grant("REVOKE", "2", "sevenHi")), []);
+
+        let mut sets = vec![set(None, &[("25", "Kappa")])];
+        assert!(add_granted(&mut sets, &granted));
+        assert_eq!(sets[1], granted[0]);
+        assert!(!add_granted(&mut sets, &granted));
+
+        let newer = parse_grant(&grant("GRANT", "3_BW", "sevenHi_BW"));
+        assert!(add_granted(&mut sets, &newer));
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[1], newer[0]);
+    }
+
+    #[cfg(not(miri))]
+    #[compio::test]
+    async fn a_grant_reaches_every_list_and_outlasts_an_old_answer() {
+        let mut app = crate::app::tests::app();
+        let epoch = app.watchpoints.epoch();
+        for channel in [7, 8] {
+            app.on_own_emotes_read(epoch, channel, Ok(Vec::new()));
+        }
+        app.on_emote_grant(&grant("GRANT", "2_BW", "sevenHi_BW"));
+        for channel in [7, 8] {
+            assert_eq!(app.own_emotes.ranges(channel, "sevenHi_BW").len(), 1);
+        }
+        app.on_own_emotes_reread(epoch, 7, Ok(Vec::new()));
+        assert_eq!(app.own_emotes.ranges(7, "sevenHi_BW").len(), 1);
+    }
+
     #[cfg(not(miri))]
     #[test]
     fn a_failed_reread_keeps_the_list() {
@@ -414,7 +570,7 @@ mod tests {
         let epoch = app.watchpoints.epoch();
         app.on_own_emotes_reread(epoch, 7, Ok(Vec::new()));
         app.on_own_emotes_reread(epoch, 7, Err("offline".to_owned()));
-        assert!(app.own_emotes.names.contains_key(&7));
+        assert!(app.own_emotes.lists.contains_key(&7));
         let lists: Vec<_> = app
             .bus
             .take_pending()

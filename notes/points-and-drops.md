@@ -271,7 +271,9 @@ while signed in. A push for a reward that took a message adds no row of its own.
   is only named as a `modifiers` code of the emote it changes; its id and name
   are `<id>_BW` and `<name>_BW`. The lists are read again, two seconds later,
   whenever points are spent (a redemption here, or a `points-spent` push for one
-  on Twitch's site), because the push does not say what was bought.
+  on Twitch's site), because the push does not say what was bought. A `GRANT`
+  on `user-emote-entitlements-v1.<account>` names the emotes, and is added to
+  the lists at once; other actions are ignored.
 
 Not checked against real Twitch: a cheer, a power-up, and a change of color or
 badge. The payloads follow Twitch's own page.

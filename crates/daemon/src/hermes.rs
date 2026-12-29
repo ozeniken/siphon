@@ -297,6 +297,8 @@ pub enum Topic {
     UserDrops(u64),
     /// The signed-in account's Bits balance (`user-bits-updates-v1`).
     UserBits(u64),
+    /// Emotes given to the signed-in account (`user-emote-entitlements-v1`).
+    UserEmotes(u64),
     /// A channel's pinned-chat updates (`pinned-chat-updates-v1`).
     PinnedChatUpdates(u64),
     /// A channel's prediction events (`predictions-channel-v1`).
@@ -334,6 +336,7 @@ impl Topic {
                 | Self::ViewerMilestones(_)
                 | Self::UserDrops(_)
                 | Self::UserBits(_)
+                | Self::UserEmotes(_)
                 | Self::PredictionsUser(_)
                 | Self::ChatUser(_)
         )
@@ -349,6 +352,7 @@ impl core::fmt::Display for Topic {
             Self::ViewerMilestones(id) => write!(f, "viewer-milestones.{id}"),
             Self::UserDrops(id) => write!(f, "user-drop-events.{id}"),
             Self::UserBits(id) => write!(f, "user-bits-updates-v1.{id}"),
+            Self::UserEmotes(id) => write!(f, "user-emote-entitlements-v1.{id}"),
             Self::PinnedChatUpdates(id) => write!(f, "pinned-chat-updates-v1.{id}"),
             Self::PredictionsChannel(id) => write!(f, "predictions-channel-v1.{id}"),
             Self::Polls(id) => write!(f, "polls.{id}"),
@@ -1699,6 +1703,9 @@ impl App {
             }
             Topic::UserBits(_) => {
                 self.on_bits_push(&pubsub);
+            }
+            Topic::UserEmotes(_) => {
+                self.on_emote_grant(&pubsub);
             }
             Topic::PinnedChatUpdates(id) => {
                 self.on_pinned_chat(id, &pubsub);
