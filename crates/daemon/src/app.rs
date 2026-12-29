@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -1864,9 +1865,13 @@ impl App {
                 self.finish_open(conn, key, playback, true, Some(point))
                     .map(Some)
             }
-            LaneFound::Recording(_, Err(error)) => Err(RpcError::Failed(format!(
-                "couldn't open the recording: {error}"
-            ))),
+            LaneFound::Recording(_, Err(error)) => {
+                Err(RpcError::Failed(if error.kind() == io::ErrorKind::NotFound {
+                    "This recording's files are gone.".to_owned()
+                } else {
+                    format!("Couldn't open this recording: {error}")
+                }))
+            }
             LaneFound::Open(playback, point) => self
                 .finish_open(conn, key, playback, claimed, point)
                 .map(Some),

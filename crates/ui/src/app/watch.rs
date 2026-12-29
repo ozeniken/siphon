@@ -622,6 +622,9 @@ fn WallTile(
     });
     let playing = Signal::derive_local(move || playback.with(|playback| playback.playing));
     let failure = Signal::derive_local(move || playback.with(|playback| playback.failure.clone()));
+    // None too while a recording that can't be played is all there is to show.
+    let recorded_from =
+        Signal::derive_local(move || playback.with(|playback| playback.recorded_from_ms));
     let behind = Signal::derive_local(move || playback.with(Playback::behind_ms));
     let has_lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms.is_some()));
     let alone = Signal::derive_local(move || layout.get().cols == 1);
@@ -865,11 +868,11 @@ fn WallTile(
                             on:click = toggle_solo
                         ) {"Solo"}
                     }
-                    if move || recorded.get() {
+                    if move || recorded_from.get().is_some() {
                         text(class = "tile-behind") {
                             {move || {
-                                let start_ms = playback.with(|playback| playback.recorded_from_ms);
-                                readout.get().time_label(start_ms.unwrap_or(0))
+                                let start_ms = recorded_from.get().unwrap_or_default();
+                                readout.get().time_label(start_ms)
                             }}
                         }
                     }
@@ -1238,15 +1241,15 @@ fn StreamPicker(
     let state = StoredValue::new_local(state);
 
     view! {
-        ScrollArea(class = "picker") {
-            column(class = "picker-body") {
-                text(class = "picker-title") {
+        ScrollArea(class = "live-picker") {
+            column(class = "live-picker-body") {
+                text(class = "live-picker-title") {
                     {move || if live.get().is_empty() { "Nobody is live" } else { "Live now" }}
                 }
                 if move || live.get().is_empty() {
-                    text(class = "picker-empty") {"Channels you added under Home show up here when they go live."}
+                    text(class = "live-picker-empty") {"Channels you added under Home show up here when they go live."}
                 }
-                row(class = "picker-grid") {
+                row(class = "live-picker-grid") {
                     for id in move || live.get(), key = |id: &u64| *id {
                         for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
                             control(

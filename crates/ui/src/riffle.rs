@@ -850,6 +850,8 @@ impl Worker {
                                     let _ = events.try_send(UiEvent::Started { key, started });
                                 }
                                 Ok(_) => {}
+                                // It could not be opened, which its open says.
+                                Err(RpcError::NotFound) if key.recorded => {}
                                 Err(error) => {
                                     let _ = events.try_send(UiEvent::Update(Box::new(
                                         Update::Error(Some(error.to_string())),
