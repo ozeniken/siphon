@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 35; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 36; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -329,25 +329,16 @@ pub struct RecordingRules {
     pub min_free_gb: u32,
 }
 
-/// Which channels earn first, as channel ids. A followed channel that a list
-/// lacks comes after the ones it has, in the order the channels were added.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Which channels earn first, as channel ids.
+///
+/// Due streaks go first, then whatever is being watched, then points. A followed
+/// channel that a list lacks comes after the ones it has, in the order the
+/// channels were added.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Priorities {
     pub streaks: Vec<u64>,
     pub points: Vec<u64>,
-    /// Channels being watched earn points before the others.
-    pub watched_first: bool,
-}
-
-impl Default for Priorities {
-    fn default() -> Self {
-        Self {
-            streaks: Vec::new(),
-            points: Vec::new(),
-            watched_first: true,
-        }
-    }
 }
 
 /// `order`, with the followed channels it lacks at its end and without those no
@@ -591,10 +582,10 @@ pub struct Config {
     /// Watch-streak attempts and redeemed claim ids (see
     /// [`WatchpointsState`]).
     pub watchpoints: WatchpointsState,
-    /// Send minute-watched heartbeats, work streak attempts, and claim
-    /// bonus chests on the user's behalf. Off still reads the streak list
-    /// and points balance for display, but sends no earning or claim
-    /// mutations to Twitch. Drops have their own switch.
+    /// Send minute-watched heartbeats for channels nobody watches, work streak
+    /// attempts, and claim bonus chests on the user's behalf. Off still reads
+    /// the streak list and points balance for display, and still sends the
+    /// minutes of the streams a window plays. Drops have their own switch.
     pub watchpoints_active: bool,
     /// Claim each drop as soon as it is finished. Off leaves them to
     /// [`Request::ClaimDrop`].
