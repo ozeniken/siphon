@@ -391,6 +391,20 @@ mod tests {
         assert!((3_600_000..3_601_000).contains(&now), "got {now}");
     }
 
+    #[test]
+    fn a_paused_wall_clock_stands_still() {
+        let ring = Ring::with_capacity(16, 1);
+        let clock = Clock::new();
+        clock.set_video_anchor(1_000);
+        clock.set_speed(0.0, &ring);
+        let paused = clock.now_ms(&ring);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(clock.now_ms(&ring), paused);
+        clock.set_speed(1.0, &ring);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(clock.now_ms(&ring) > paused);
+    }
+
     fn packet() -> FeedMsg {
         FeedMsg::Packet(Packet {
             lane: 1,
@@ -638,9 +652,11 @@ impl Player {
             shown_ms: i64::MIN,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
+            deferred_audio: VecDeque::new(),
             held: VecDeque::new(),
             holding: None,
             awaiting_config: false,
+            flow: Flow::Playing,
             tap: Arc::clone(&tap),
             tempo: None,
             tempo_out: Vec::with_capacity(8192),
@@ -730,6 +746,13 @@ impl Player {
     /// with WSOLA audio stretching.
     pub fn set_speed(&self, speed: f32) {
         self.send(PlayerCmd::SetSpeed(sanitize_speed(speed)));
+    }
+
+    /// Pauses, or plays on from the same place. What arrives meanwhile is held,
+    /// up to a bound: whoever pauses for longer seeks when it goes on. A seek
+    /// sent while paused shows the picture it lands on.
+    pub fn set_paused(&self, paused: bool) {
+        self.send(PlayerCmd::Pause(paused));
     }
 
     /// Stops the decode thread, and drops the audio stream with it.
@@ -999,6 +1022,17 @@ struct Output {
     started: bool,
 }
 
+/// What becomes of the feed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Playing,
+    /// Nothing plays, and [`Runner::held`] takes it.
+    Paused,
+    /// Paused and sought since: it is decoded until it has given the one picture
+    /// that shows where the seek went.
+    Previewing,
+}
+
 /// The decode thread's state and loop. One lane, one thread.
 struct Runner {
     inbox: kanal::Receiver<InMsg>,
@@ -1048,12 +1082,18 @@ struct Runner {
     /// compressed packet pins no decoder surface, and holding it lets the
     /// audio packets behind it decode first.
     deferred: VecDeque<Packet>,
-    /// The feed since a seek was sent, while its answer is out.
+    /// Audio packets held back because the ring has [`AUDIO_AHEAD`] in it. The
+    /// daemon sends what it has at once, and that can be more than the ring
+    /// holds: half a minute, after a seek or a pause.
+    deferred_audio: VecDeque<Packet>,
+    /// The feed since a seek was sent, while its answer is out, or since a
+    /// pause.
     held: VecDeque<FeedMsg>,
     /// When that seek was sent.
     holding: Option<Instant>,
     /// Packets are dropped until the restarted lane's configuration.
     awaiting_config: bool,
+    flow: Flow,
     /// Real-time WSOLA tempo stretcher feeding the audio ring, and its
     /// reusable output scratch. `None` until an audio track is opened.
     tempo: Option<TempoStretcher>,
@@ -1065,6 +1105,9 @@ struct Runner {
 /// Held decoded frames at which new video packets stop decoding until
 /// `flush_pending` puts some.
 pub const DEFER_BOUND: usize = 24;
+
+/// How much decoded sound is enough, in seconds. The ring holds sixteen.
+const AUDIO_AHEAD: u64 = 10;
 
 /// How often a failing video decoder is replaced before giving up on it,
 /// until the next configuration or seek.
@@ -1092,10 +1135,19 @@ impl Runner {
                 self.on_packet(&packet, &mut output);
                 continue;
             }
+            if !self.audio_is_ahead()
+                && let Some(packet) = self.deferred_audio.pop_front()
+            {
+                self.on_packet(&packet, &mut output);
+                continue;
+            }
             let message = match self.inbox.try_recv() {
                 Ok(Some(message)) => message,
-                // Frames wait on the clock, which no message announces.
-                Ok(None) if !self.pending.is_empty() => {
+                // Frames and sound wait on the clock, which no message announces.
+                Ok(None)
+                    if self.flow == Flow::Playing
+                        && !(self.pending.is_empty() && self.deferred_audio.is_empty()) =>
+                {
                     std::thread::sleep(Duration::from_millis(4));
                     self.flush_pending();
                     continue;
@@ -1115,7 +1167,7 @@ impl Runner {
 
     /// Starts the output on the first samples produced.
     fn start_output(&self, output: &mut Output) {
-        if output.started {
+        if output.started || self.flow != Flow::Playing {
             return;
         }
         output.started = true;
@@ -1144,15 +1196,19 @@ impl Runner {
             InMsg::FeedClosed => return false,
             InMsg::Cmd(PlayerCmd::SetSpeed(speed)) => {
                 self.speed = speed;
-                self.clock.set_speed(speed, &self.ring);
+                self.set_clock_speed();
                 if let Some(now) = self.clock.now_ms(&self.ring) {
                     let keep = if speed > 1.001 { 40 } else { 20 };
                     self.slot.trim_before(now.saturating_sub(keep));
                 }
                 tracing::debug!(target: "media", channel = self.key.channel, speed, "playback speed");
             }
+            InMsg::Cmd(PlayerCmd::Pause(paused)) => self.set_paused(paused, output),
             InMsg::Cmd(PlayerCmd::SeekSent) => {
                 self.flush_for_seek();
+                if self.flow == Flow::Paused {
+                    self.flow = Flow::Previewing;
+                }
                 self.holding = Some(Instant::now());
                 self.pause_output(output);
             }
@@ -1179,10 +1235,53 @@ impl Runner {
                         self.release_held(output);
                     }
                 }
-                None => self.on_feed(message, output),
+                None => self.take_feed(message, output),
             },
         }
         true
+    }
+
+    /// Plays a message, or holds it while paused.
+    fn take_feed(&mut self, message: FeedMsg, output: &mut Output) {
+        if self.flow != Flow::Paused {
+            self.on_feed(message, output);
+        } else if self.held.len() < HELD_MAX {
+            self.held.push_back(message);
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, output: &mut Output) {
+        if paused != (self.flow == Flow::Playing) {
+            return;
+        }
+        self.flow = if paused { Flow::Paused } else { Flow::Playing };
+        self.set_clock_speed();
+        if paused {
+            self.pause_output(output);
+        } else if self.holding.is_none() {
+            if self.ring.pushed_total() > self.ring.popped_total() {
+                self.start_output(output);
+            }
+            self.release_held(output);
+        }
+    }
+
+    /// The clock of a stream without audio runs on wall time, also while
+    /// nothing plays.
+    fn set_clock_speed(&self) {
+        let speed = if self.flow == Flow::Playing {
+            self.speed
+        } else {
+            0.0
+        };
+        self.clock.set_speed(speed, &self.ring);
+    }
+
+    fn audio_is_ahead(&self) -> bool {
+        self.audio_spec.is_some_and(|spec| {
+            let second = u64::from(spec.sample_rate) * u64::from(spec.channels);
+            self.ring.pushed_total() - self.ring.popped_total() >= second * AUDIO_AHEAD
+        })
     }
 
     fn on_feed(&mut self, message: FeedMsg, output: &mut Output) {
@@ -1211,6 +1310,10 @@ impl Runner {
                     // Behind the packets already held: a later one decoded
                     // first loses its references.
                     self.deferred.push_back(packet);
+                } else if packet.class == Class::Audio
+                    && (self.audio_is_ahead() || !self.deferred_audio.is_empty())
+                {
+                    self.deferred_audio.push_back(packet);
                 } else {
                     self.on_packet(&packet, output);
                 }
@@ -1260,6 +1363,7 @@ impl Runner {
         self.slot.clear();
         self.pending.clear();
         self.deferred.clear();
+        self.deferred_audio.clear();
         self.video_reopens = 0;
         self.open_video();
         self.open_audio();
@@ -1402,6 +1506,7 @@ impl Runner {
         self.slot.clear();
         self.pending.clear();
         self.deferred.clear();
+        self.deferred_audio.clear();
         self.held.clear();
         self.awaiting_config = false;
         self.lanes.forget_next();
@@ -1434,19 +1539,23 @@ impl Runner {
         self.discard_before_ms = i64::try_from(target_ms).unwrap_or(i64::MAX);
         let start_ms = i64::try_from(start_pts_ms).unwrap_or(i64::MAX);
         self.pending_anchor_ms = Some(start_ms);
-        // Until the first new frame, the start is where playback is.
-        self.counters
-            .last_put_pts
-            .store(start_ms, Ordering::Relaxed);
+        // Until the first new frame, the start is where playback is. While paused
+        // that is the only frame, and it is the target.
+        let at_ms = if self.flow == Flow::Playing {
+            start_ms
+        } else {
+            self.discard_before_ms
+        };
+        self.counters.last_put_pts.store(at_ms, Ordering::Relaxed);
     }
 
-    /// Plays what a seek held back, in arrival order.
+    /// Plays what a seek or a pause held back, in arrival order.
     fn release_held(&mut self, output: &mut Output) {
         self.holding = None;
         // Also without an answer: the playhead is what plays now.
         self.counters.seeking_to.store(i64::MIN, Ordering::Relaxed);
         for message in std::mem::take(&mut self.held) {
-            self.on_feed(message, output);
+            self.take_feed(message, output);
         }
     }
 
@@ -1545,12 +1654,20 @@ impl Runner {
     /// whenever the frames are more than a second away from it: a stall it ran
     /// through, or a container that restarted. Never per frame, which would
     /// make every frame due at once.
+    ///
+    /// While paused no frame is due, except the one that shows where a seek went.
     fn flush_pending(&mut self) {
+        if self.flow == Flow::Paused {
+            return;
+        }
         while let Some(front_ms) = self.pending.front().map(|frame| frame.pts_ms) {
             let mut now_ms = self.clock.now_ms(&self.ring);
             if self.audio.is_none() && now_ms.is_none_or(|now_ms| front_ms.abs_diff(now_ms) > 1_000)
             {
                 self.clock.set_video_anchor(front_ms);
+                now_ms = Some(front_ms);
+            }
+            if self.flow == Flow::Previewing {
                 now_ms = Some(front_ms);
             }
             let Some(now_ms) = now_ms.filter(|now_ms| front_ms <= now_ms.saturating_add(50)) else {
@@ -1587,6 +1704,10 @@ impl Runner {
                 .store(frame.pts_ms.saturating_add(origin_ms), Ordering::Relaxed);
             self.slot.put(frame);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
+            if self.flow == Flow::Previewing {
+                self.flow = Flow::Paused;
+                break;
+            }
         }
     }
 

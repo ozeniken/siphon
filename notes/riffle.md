@@ -193,6 +193,10 @@ the daemon simply turns fetched segments into access units as they arrive. The
 and exists for clock drift between the two estimates, not for liveness — a stall
 at the edge is already known to the daemon, because it has nothing more to send.
 
+A paused stream goes on receiving for 5 s, which the player holds, so that a short
+pause ends at once. After that the UI reports `buffer_ms` 1 with the position it
+stopped at, which stops the producer, and playing on is a seek to that position.
+
 There is no credit protocol and no window on the wire. This rule *is* the flow
 control, which is also why "unlimited lanes" is cheap on the daemon side.
 
