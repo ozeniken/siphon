@@ -656,11 +656,10 @@ impl WatchContext {
         let mut tile = Tile::new(player, wish);
         let position = if key.recorded {
             let pts_ms = self.wall.recording_at.get();
-            // Only a seek's answer says where the media is in the broadcast.
-            tile.wanted_seek = Some(WantedSeek {
-                target: PendingSeek::Precise(pts_ms),
-                due: std::time::Instant::now(),
-            });
+            // Its open is answered as a seek is.
+            self.state.started.borrow_mut().remove(key);
+            tile.pending_seek = Some(PendingSeek::Precise(pts_ms));
+            tile.player.seek_sent(Some(pts_ms));
             PlaybackPosition::Absolute { pts_ms }
         } else {
             PlaybackPosition::Live

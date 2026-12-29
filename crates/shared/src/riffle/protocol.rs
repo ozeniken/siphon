@@ -2218,7 +2218,7 @@ pub enum Request {
     },
     /// Attach a lane on this connection and set its initial position, rate and
     /// buffer. Re-opening a key already attached here is idempotent: it only
-    /// updates the lane.
+    /// updates the lane. A recording's answer is [`Response::StreamStarted`].
     StreamOpen {
         key: StreamKey,
         playback: StreamPlayback,
@@ -2321,8 +2321,8 @@ pub enum Response {
     Snapshot(Box<Snapshot>),
     /// The recordings that can be played, the newest first.
     Recordings(Vec<RecordingView>),
-    /// The position the daemon will start serving a [`Request::StreamSeek`]
-    /// from; the client discards decoded frames before its own target.
+    /// The position the daemon will start serving a [`Request::StreamSeek`], or
+    /// a recording's [`Request::StreamOpen`], from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),
     /// The image bytes for a [`Request::GetAvatar`], at most [`MAX_AVATAR`].
     Avatar(Vec<u8>),

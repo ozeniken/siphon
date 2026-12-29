@@ -1873,7 +1873,7 @@ impl App {
             LaneFound::Recording(playback, Ok((recording, point))) => {
                 conn.recordings.insert(key.clone(), recording);
                 self.finish_open(conn, key, playback, true, Some(point))
-                    .map(Some)
+                    .map(|_| Some(Response::StreamStarted(point)))
             }
             LaneFound::Recording(_, Err(error)) => {
                 Err(RpcError::Failed(if error.kind() == io::ErrorKind::NotFound {

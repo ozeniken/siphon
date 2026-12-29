@@ -496,7 +496,8 @@ range — a received object names its lane directly.
 
 `StreamKey.recorded` names a finished recording instead of a pipeline.
 `GetRecordings` lists them. `StreamOpen`, `StreamSeek` and `StreamClose` work as for
-a live stream, but no pipeline exists: the connection holds the open `Recording`, and
+a live stream, except that the open is answered with `StreamStarted`, as a seek is, so
+the player knows its place without a seek of its own. No pipeline exists: the connection holds the open `Recording`, and
 its producer reads segments from disk into the same demuxer, packer and pacing.
 
 - Flow control is the live one: the playhead plus the buffer the client asked for.

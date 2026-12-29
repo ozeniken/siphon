@@ -825,12 +825,19 @@ impl Worker {
                                 Request::StreamOpen { key, .. } => Some(key.clone()),
                                 _ => None,
                             };
-                            if let (Err(error), Some(key)) = (client.request(request).await, opened)
-                                && !matches!(error, RpcError::Disconnected)
-                            {
-                                let reason = error.to_string();
-                                send_event(&events, UiEvent::Unplayable { key, reason }).await;
-                            }
+                            let answer = client.request(request).await;
+                            let Some(key) = opened else { return };
+                            let event = match answer {
+                                Ok(Response::StreamStarted(started)) => {
+                                    UiEvent::Started { key, started }
+                                }
+                                Ok(_) | Err(RpcError::Disconnected) => return,
+                                Err(error) => UiEvent::Unplayable {
+                                    key,
+                                    reason: error.to_string(),
+                                },
+                            };
+                            send_event(&events, event).await;
                         })
                         .detach();
                     }
@@ -850,8 +857,6 @@ impl Worker {
                                     let _ = events.try_send(UiEvent::Started { key, started });
                                 }
                                 Ok(_) => {}
-                                // It could not be opened, which its open says.
-                                Err(RpcError::NotFound) if key.recorded => {}
                                 Err(error) => {
                                     let _ = events.try_send(UiEvent::Update(Box::new(
                                         Update::Error(Some(error.to_string())),

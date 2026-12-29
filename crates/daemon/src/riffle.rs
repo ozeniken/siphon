@@ -1723,7 +1723,10 @@ mod tests {
 
             // Everything fits the buffer.
             let response = client.request(open(0)).await.expect("stream open");
-            assert!(matches!(response, Response::Ack));
+            let Response::StreamStarted(started) = response else {
+                panic!("where it starts");
+            };
+            assert_eq!(started.start_pts_ms, 5_000);
             let second = |from: i64| (0..10).map(move |frame| from + frame * 100);
             let all: Vec<i64> = [5_000, 6_000, 17_000].into_iter().flat_map(second).collect();
             assert_eq!(received().await, all);
