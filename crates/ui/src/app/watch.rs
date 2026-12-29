@@ -17,6 +17,7 @@ use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::runtime::use_window;
+use zgui::view::focused_node;
 use zgui::vocab::Key;
 use zgui::vocab::NamedKey;
 use zgui_ui::prelude::*;
@@ -31,6 +32,8 @@ use super::ICON_CHAT;
 use super::ICON_CLOSE;
 use super::ICON_FS_COMPRESS;
 use super::ICON_FS_EXPAND;
+use super::ICON_PAUSE;
+use super::ICON_PLAY;
 use super::ICON_SPEAKER;
 use super::ICON_SPEAKER_MUTED;
 use super::PendingSeek;
@@ -240,6 +243,12 @@ pub(super) fn player_key(
     };
     let volume = |by: f32| wall.set_volume(id, (wall.gain_for(id) + by).clamp(0.0, 1.0));
     match &ev.key {
+        // Space on a button presses it.
+        Key::Named(NamedKey::Space) if focused_node().get_untracked().is_none() => {
+            if !ev.repeat {
+                wall.toggle_paused(id);
+            }
+        }
         Key::Named(NamedKey::ArrowLeft) => view.seek_by.run((id, -ARROW_SEEK_MS)),
         Key::Named(NamedKey::ArrowRight) => view.seek_by.run((id, ARROW_SEEK_MS)),
         Key::Named(NamedKey::ArrowUp) => volume(VOLUME_STEP),
@@ -248,6 +257,8 @@ pub(super) fn player_key(
         Key::Character(key) if !modifiers.shift() => match key.to_lowercase().as_str() {
             "j" => view.seek_by.run((id, -LONG_SEEK_MS)),
             "l" => view.seek_by.run((id, LONG_SEEK_MS)),
+            "k" if ev.repeat => {}
+            "k" => wall.toggle_paused(id),
             "m" => wall.toggle_mute(id),
             "f" => toggle_fullscreen(window, wall),
             _ => return,
@@ -636,11 +647,14 @@ fn WallTile(
     let hovered = RwSignal::new_local(false);
     let menu_open = RwSignal::new_local(false);
     let tiny = Signal::derive_local(move || layout.get().tile_w < 380.0);
+    let paused_sig = wall.paused;
+    let paused = Signal::derive_local(move || paused_sig.with(|paused| paused.contains(&id)));
     let shown = Signal::derive_local({
         let idle = wall.controls_idle;
         let keys = wall.keys_used;
         move || {
             menu_open.get()
+                || paused.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
         }
     });
@@ -697,6 +711,24 @@ fn WallTile(
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| wall.toggle_mute(id)
     };
+    let toggle_paused = {
+        let wall = wall.clone();
+        move |_: &mut EventCx<'_, events::Click>| wall.toggle_paused(id)
+    };
+    // The picture has the focus after a click on it. Space there pauses, and
+    // Enter picks the stream like the click.
+    let body_key = {
+        let wall = wall.clone();
+        move |ev: &mut EventCx<'_, events::KeyDown>| {
+            if matches!(ev.key, Key::Named(NamedKey::Space)) {
+                if !ev.repeat {
+                    wall.toggle_paused(id);
+                }
+                ev.prevent_default();
+                ev.stop_propagation();
+            }
+        }
+    };
     let stored_wall = StoredValue::new_local(wall.clone());
     let toggle_solo = move |_: &mut EventCx<'_, events::Click>| {
         stored_wall.with_value(|wall| wall.toggle_solo(id));
@@ -748,6 +780,7 @@ fn WallTile(
                 tabindex = Focus::Sequential,
                 a11y:label = move || format!("Focus {}", display_name.get()),
                 on:click = move |_| start_watch.run(id),
+                on:key_down = body_key,
                 on:double_click = move |_| fullscreen()
             ) {
                 box(
@@ -794,6 +827,18 @@ fn WallTile(
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,
+                        a11y:label = move || if paused.get() { "Play" } else { "Pause" },
+                        on:click = toggle_paused
+                    ) {
+                        if move || paused.get() {
+                            vector(class = "icon", prop:svg = ICON_PLAY)
+                        } else {
+                            vector(class = "icon", prop:svg = ICON_PAUSE)
+                        }
+                    }
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
                         a11y:label = move || if muted.get() { "Unmute" } else { "Mute" },
                         on:click = toggle_mute
                     ) {
@@ -828,7 +873,7 @@ fn WallTile(
                             }}
                         }
                     }
-                    if move || playing.get() && !recorded.get() && behind.get().is_none() {
+                    if move || playing.get() && !recorded.get() && !paused.get() && behind.get().is_none() {
                         row(class = "tile-live") {
                             box(class = "tile-live__dot") {}
                             text(class = "tile-live__word") {"LIVE"}
@@ -839,7 +884,7 @@ fn WallTile(
                             {move || readout.get().lag_ms.map_or_else(String::new, lag_label)}
                         }
                     }
-                    if move || behind.get().is_some() {
+                    if move || !recorded.get() && (behind.get().is_some() || paused.get()) {
                         control(
                             class = "text-btn",
                             tabindex = Focus::Sequential,

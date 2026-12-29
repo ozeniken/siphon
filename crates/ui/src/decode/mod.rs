@@ -74,6 +74,8 @@ pub enum PlayerCmd {
     /// stretches audio without shifting pitch while video is paced off
     /// the same accelerated clock.
     SetSpeed(f32),
+    /// Stops where playback is, sound and picture, or goes on from there.
+    Pause(bool),
 }
 
 /// What a lane's decode thread has done, for the Watch tab (and for
@@ -174,6 +176,8 @@ mod stub {
         pub const fn set_audible(&self, _audible: bool) {}
 
         pub const fn set_speed(&self, _speed: f32) {}
+
+        pub const fn set_paused(&self, _paused: bool) {}
 
         pub const fn set_gain(&self, _gain: f32) {}
 

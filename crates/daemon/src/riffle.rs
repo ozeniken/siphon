@@ -1710,19 +1710,19 @@ mod tests {
             };
             assert_eq!(listed.len(), 1);
             let key = listed[0].key();
-            let open = |pts_ms, rate| Request::StreamOpen {
+            let open = |pts_ms| Request::StreamOpen {
                 key: key.clone(),
                 playback: StreamPlayback {
                     position: PlaybackPosition::Absolute { pts_ms },
-                    rate,
+                    rate: 1.0,
                     buffer_ms: 30_000,
                     adaptive: false,
                     focused: false,
                 },
             };
 
-            // Everything fits the buffer, also for a client that is paused.
-            let response = client.request(open(0, 0.0)).await.expect("stream open");
+            // Everything fits the buffer.
+            let response = client.request(open(0)).await.expect("stream open");
             assert!(matches!(response, Response::Ack));
             let second = |from: i64| (0..10).map(move |frame| from + frame * 100);
             let all: Vec<i64> = [5_000, 6_000, 17_000].into_iter().flat_map(second).collect();
@@ -1753,7 +1753,7 @@ mod tests {
 
             // One that is gone is an error, and not a channel to look up.
             std::fs::remove_dir_all(dir.join("recordings/99")).expect("removed");
-            assert!(client.request(open(0, 1.0)).await.is_err());
+            assert!(client.request(open(0)).await.is_err());
         });
         let _ = std::fs::remove_dir_all(dir);
     }

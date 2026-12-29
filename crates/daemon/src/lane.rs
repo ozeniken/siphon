@@ -51,8 +51,8 @@ pub const EDGE_MARGIN_MS: u64 = 2_000;
 pub const RECOVERY_MS: u64 = 4_000;
 
 /// The rate a lane may report. A modulator nudges 0.98–1.02; anything further
-/// is catch-up or a stall. Only a paused client reports zero, which freezes the
-/// estimate.
+/// is catch-up or a stall, and a zero or negative rate would freeze the
+/// estimate instead of advancing it.
 pub const MIN_RATE: f32 = 0.25;
 const MAX_RATE: f32 = 4.0;
 
@@ -718,12 +718,9 @@ impl Lanes {
     }
 }
 
-/// A rate from the wire, clamped to what the estimate can use. Zero is a client
-/// that is paused.
+/// A rate from the wire, clamped to what the estimate can use.
 const fn sanitize_rate(rate: f32) -> f32 {
-    if rate <= 0.0 {
-        0.0
-    } else if rate.is_finite() {
+    if rate.is_finite() {
         rate.clamp(MIN_RATE, MAX_RATE)
     } else {
         1.0
@@ -878,17 +875,15 @@ mod tests {
     }
 
     #[test]
-    fn a_paused_client_stays_where_it_is() {
+    fn a_lane_can_be_paced_from_elsewhere() {
         let start = Instant::now();
         let mut lanes = Lanes::default();
         let position = PlaybackPosition::Absolute { pts_ms: 10_000 };
-        lanes.open(key(7), playback(position, 0.0, 0), 10_000, None, start);
+        lanes.open(key(7), playback(position, 1.0, 0), 10_000, None, start);
         let handle = lanes.handle(&key(7)).unwrap();
-        let later = start + Duration::from_secs(60);
-        assert_eq!(handle.playhead_ms(later), 10_000);
-
         handle.pace_from(4_000);
-        assert_eq!(handle.playhead_ms(later), 4_000);
+        assert_eq!(handle.playhead_ms(start), 4_000);
+        assert_eq!(handle.playhead_ms(start + Duration::from_secs(1)), 5_000);
     }
 
     #[test]
