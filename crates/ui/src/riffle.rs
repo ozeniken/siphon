@@ -1527,6 +1527,28 @@ fn pinned_ids(document: &ClientSettings) -> Vec<u64> {
         .collect()
 }
 
+/// A room nothing is known about yet.
+pub fn empty_chat_room(channel: u64) -> ChatRoomView {
+    ChatRoomView {
+        channel,
+        status: ChatRoomStatus::Joining,
+        room_state: siphon_shared::riffle::RoomModes::default(),
+        own_mod: false,
+        own_vip: false,
+        own_standing: siphon_shared::riffle::OwnStanding::default(),
+        own_ban: None,
+        shared_with: Vec::new(),
+        followed: Vec::new(),
+        points_icon: None,
+        pinned: None,
+        prediction: None,
+        poll: None,
+        raid: None,
+        train: None,
+        recent: Vec::new(),
+    }
+}
+
 impl UiState {
     /// The state a window starts with, before the first snapshot arrives.
     #[must_use]
@@ -1963,23 +1985,7 @@ impl UiState {
             }
             return;
         }
-        let mut room = ChatRoomView {
-            channel,
-            status: ChatRoomStatus::Joining,
-            room_state: siphon_shared::riffle::RoomModes::default(),
-            own_mod: false,
-            own_vip: false,
-            own_ban: None,
-            shared_with: Vec::new(),
-            followed: Vec::new(),
-            points_icon: None,
-            pinned: None,
-            prediction: None,
-            poll: None,
-            raid: None,
-            train: None,
-            recent: Vec::new(),
-        };
+        let mut room = empty_chat_room(channel);
         change(&mut room);
         let mut next = (*rows).clone();
         next.push(RwSignal::new_local(room));
@@ -2291,6 +2297,7 @@ impl UiState {
                 room_state,
                 own_mod,
                 own_vip,
+                own_standing,
                 own_ban,
                 shared_with,
                 followed,
@@ -2304,6 +2311,7 @@ impl UiState {
                     room.room_state = room_state;
                     room.own_mod = own_mod;
                     room.own_vip = own_vip;
+                    room.own_standing = own_standing;
                     room.own_ban = own_ban;
                     room.shared_with = shared_with;
                     room.followed = followed;
@@ -2875,6 +2883,7 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 color: None,
                 badges: Vec::new(),
+                blocked: false,
             },
             sent_at_ms: 0,
             kind: ChatKind::Normal,
@@ -2960,6 +2969,7 @@ mod tests {
                     room_state: siphon_shared::riffle::RoomModes::default(),
                     own_mod: false,
                     own_vip: false,
+                    own_standing: siphon_shared::riffle::OwnStanding::default(),
                     own_ban: None,
                     shared_with: Vec::new(),
                     followed: Vec::new(),
@@ -2998,6 +3008,7 @@ mod tests {
                     image: 9,
                     code: "Kappa".to_owned(),
                     size: None,
+                    source: siphon_shared::riffle::EmoteSource::Twitch,
                 },
                 zero_width: false,
             }];

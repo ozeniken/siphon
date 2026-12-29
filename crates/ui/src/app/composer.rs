@@ -10,8 +10,8 @@ use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::OwnBan;
+use siphon_shared::riffle::OwnStanding;
 use siphon_shared::riffle::Request;
-use siphon_shared::riffle::RoomModes;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -114,9 +114,20 @@ fn short_time(seconds: u32) -> String {
     format!("{count}{unit}")
 }
 
-/// The room's modes in words, or nothing in an open chat.
-fn mode_names(modes: RoomModes) -> Vec<String> {
+/// The room's modes in words. Who may chat is only told to an account that may
+/// not; signed out, nobody can, so then it is left out too.
+fn mode_names(room: &ChatRoomView, account: Option<u64>, now_ms: i64) -> Vec<String> {
+    if account.is_some_and(|account| exempt(room, account)) {
+        return Vec::new();
+    }
+    let modes = room.room_state;
+    let own = if account.is_some() {
+        room.own_standing
+    } else {
+        OwnStanding::default()
+    };
     let followers = match modes.followers_only {
+        mode if !own.too_new_for(mode, now_ms) => None,
         FollowersOnly::Off => None,
         FollowersOnly::Any => Some("Followers only".to_owned()),
         FollowersOnly::Minutes(minutes) => Some(format!(
@@ -129,7 +140,7 @@ fn mode_names(modes: RoomModes) -> Vec<String> {
             .slow_seconds
             .map(|seconds| format!("Slow mode {}", short_time(seconds))),
         followers,
-        modes.subs_only.then(|| "Subscribers only".to_owned()),
+        (modes.subs_only && own.subscribed == Some(false)).then(|| "Subscribers only".to_owned()),
         modes.emote_only.then(|| "Emotes only".to_owned()),
         modes.r9k.then(|| "Unique messages only".to_owned()),
     ]
@@ -138,11 +149,16 @@ fn mode_names(modes: RoomModes) -> Vec<String> {
     .collect()
 }
 
+/// Whether no mode holds for the account: the streamer, moderators and VIPs.
+const fn exempt(room: &ChatRoomView, account: u64) -> bool {
+    room.own_mod || room.own_vip || room.channel == account
+}
+
 /// When slow mode lets the account send again. Moderators, VIPs and the
 /// streamer never wait.
 fn slow_until(room: &ChatRoomView, account: u64) -> Option<i64> {
     let seconds = room.room_state.slow_seconds?;
-    if room.own_mod || room.own_vip || room.channel == account {
+    if exempt(room, account) {
         return None;
     }
     let last = room
@@ -189,7 +205,8 @@ pub(super) fn ChatComposer(
         (until > now.get()).then_some(until)
     });
     let modes = Signal::derive_local(move || {
-        room.with(|room| mode_names(room.room_state).join(" · "))
+        let account = auth.with(|auth| auth.account.as_ref().map(|account| account.user_id));
+        room.with(|room| mode_names(room, account, now.get()).join(" · "))
             .unwrap_or_default()
     });
     let disabled = Signal::derive_local(move || {
@@ -375,11 +392,13 @@ pub(super) fn ChatComposer(
         query.set(found);
     });
     let _query_effect = StoredValue::new_local(query_effect);
+    let settings = state.settings;
     let offered = Signal::derive_local(move || {
         let Some(query) = query.get() else {
             return Vec::new();
         };
-        room.with(|room| groups.with(|groups| suggestions(&query, groups, room)))
+        let hide_blocked = settings.with(|settings| settings.chat.hide_blocked);
+        room.with(|room| groups.with(|groups| suggestions(&query, groups, room, hide_blocked)))
             .unwrap_or_default()
     });
     let complete = move |entry: &Suggestion| {
@@ -617,6 +636,9 @@ fn write(field: NodeRef, draft: RwSignal<String, LocalStorage>, text: String) {
 
 #[cfg(test)]
 mod tests {
+    use siphon_shared::riffle::Followed;
+    use siphon_shared::riffle::RoomModes;
+
     use super::*;
 
     #[test]
@@ -632,18 +654,48 @@ mod tests {
     }
 
     #[test]
-    fn room_modes_are_told_in_words() {
-        assert_eq!(mode_names(RoomModes::default()), Vec::<String>::new());
-        let modes = RoomModes {
-            slow_seconds: Some(90),
-            emote_only: true,
-            followers_only: FollowersOnly::Minutes(std::num::NonZeroU32::new(1440).expect("a day")),
-            subs_only: false,
-            r9k: false,
+    fn only_the_modes_that_stop_the_account_are_told() {
+        let room = |followed, subscribed| {
+            let mut room = crate::riffle::empty_chat_room(1);
+            room.room_state = RoomModes {
+                slow_seconds: Some(90),
+                emote_only: false,
+                followers_only: FollowersOnly::Minutes(std::num::NonZeroU32::new(10).expect("ten")),
+                subs_only: true,
+                r9k: false,
+            };
+            room.own_standing = OwnStanding {
+                followed,
+                subscribed,
+            };
+            room
         };
+        let new = room(Followed::Since(60_000), Some(false));
+        let slow = "Slow mode 90s";
         assert_eq!(
-            mode_names(modes),
-            ["Slow mode 90s", "Followers for 1d", "Emotes only"]
+            mode_names(&new, Some(2), 600_000),
+            [slow, "Followers for 10m", "Subscribers only"]
+        );
+        assert_eq!(
+            mode_names(&new, Some(2), 660_000),
+            [slow, "Subscribers only"],
+            "ten minutes after following"
+        );
+        let outside = room(Followed::No, Some(true));
+        assert_eq!(
+            mode_names(&outside, Some(2), 660_000),
+            [slow, "Followers for 10m"]
+        );
+        assert_eq!(mode_names(&outside, None, 660_000), [slow], "signed out");
+        assert_eq!(
+            mode_names(&room(Followed::Unknown, None), Some(2), 0),
+            [slow],
+            "not known"
+        );
+        assert_eq!(
+            mode_names(&outside, Some(1), 0),
+            Vec::<String>::new(),
+            "the streamer"
         );
     }
 

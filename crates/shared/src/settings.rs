@@ -404,6 +404,8 @@ pub struct ChatClientPrefs {
     pub collapse_timeouts: bool,
     /// Leave out a message that says nearly what its sender just said.
     pub hide_repeats: bool,
+    /// Leave out the people the account has blocked on Twitch.
+    pub hide_blocked: bool,
     /// Say which emotes a channel adds and removes.
     pub emote_changes: bool,
     /// The bar above the chat shows only its one line.
@@ -418,6 +420,7 @@ impl Default for ChatClientPrefs {
             seven_tv_paints: true,
             collapse_timeouts: true,
             hide_repeats: true,
+            hide_blocked: true,
             emote_changes: true,
             bar_collapsed: false,
         }
