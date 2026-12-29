@@ -158,8 +158,7 @@ fn MenuPages(
             wall.with_value(|wall| wall.set_quality(id, quality.clone()));
         })
     };
-    let catch_up_sig = view.wall.catch_up;
-    let catching_up = Signal::derive_local(move || catch_up_sig.with(|on| on.contains(&id)));
+    let catching_up = view.wall.catching_up(id);
 
     let color = Signal::derive_local(move || groups.with(|groups| sync_color_of(groups, id)));
     let status = Signal::derive_local(move || {

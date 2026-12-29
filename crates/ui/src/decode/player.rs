@@ -587,10 +587,9 @@ impl Player {
         let faults = Arc::new(Faults::default());
 
         // The output device's spec sizes the ring and gives the
-        // resampler its target. The ring holds sixteen seconds, because the
-        // daemon may burst a full buffer (10 s) at lane open and it is
-        // decoded faster than realtime. Depth adds no latency: the clock
-        // anchors per pushed frame.
+        // resampler its target. Only `RING_AHEAD` of it is used, except
+        // where the rest of a timeline has to go in at once: sixteen
+        // seconds cover the buffer (10 s) the daemon may burst.
         let (spec, ring) = match audio_spec() {
             Ok(spec) => {
                 let ring = Arc::new(Ring::with_capacity(
@@ -1102,6 +1101,11 @@ struct Runner {
     speed: f32,
 }
 
+/// How much stretched audio waits in the ring. The rest of a backlog waits
+/// before the stretcher, so that a new speed is heard this soon and not once the
+/// whole backlog has played at the old one.
+const RING_AHEAD: Duration = Duration::from_millis(300);
+
 /// Held decoded frames at which new video packets stop decoding until
 /// `flush_pending` puts some.
 pub const DEFER_BOUND: usize = 24;
@@ -1126,6 +1130,7 @@ impl Runner {
             }
         }
         while !self.stop.load(Ordering::Relaxed) {
+            self.fill_ring();
             // Deferred video goes ahead of the inbox: behind a never-empty
             // inbox it would starve, and age past the late window. That is one
             // decode ahead of the next audio packet, and only below the bound.
@@ -1143,10 +1148,13 @@ impl Runner {
             }
             let message = match self.inbox.try_recv() {
                 Ok(Some(message)) => message,
-                // Frames and sound wait on the clock, which no message announces.
+                // Frames wait on the clock and audio on the ring, which no
+                // message announces.
                 Ok(None)
                     if self.flow == Flow::Playing
-                        && !(self.pending.is_empty() && self.deferred_audio.is_empty()) =>
+                        && (!self.pending.is_empty()
+                            || !self.deferred_audio.is_empty()
+                            || self.has_audio_to_come()) =>
                 {
                     std::thread::sleep(Duration::from_millis(4));
                     self.flush_pending();
@@ -1163,6 +1171,53 @@ impl Runner {
             }
         }
         tracing::debug!(target: "media", channel = self.key.channel, "decode thread stopped");
+    }
+
+    fn has_audio_to_come(&self) -> bool {
+        self.tempo.as_ref().is_some_and(TempoStretcher::is_ready)
+    }
+
+    /// Stretches decoded audio into the ring, up to [`RING_AHEAD`].
+    fn fill_ring(&mut self) -> bool {
+        let ahead = self.audio_spec.map_or(0, |spec| {
+            let rate = u64::from(spec.sample_rate) * u64::from(spec.channels);
+            rate * RING_AHEAD.as_millis() as u64 / 1000
+        });
+        self.stretch(ahead)
+    }
+
+    /// Stretches decoded audio at the current speed until the ring holds
+    /// `ahead` samples. `true` when there was some.
+    fn stretch(&mut self, ahead: u64) -> bool {
+        let (Some(spec), Some(tempo)) = (self.audio_spec, self.tempo.as_mut()) else {
+            return false;
+        };
+        let rate = f64::from(spec.sample_rate) * f64::from(spec.channels);
+        let offset_ms = self.clock.offset_ms().unwrap_or(0);
+        let mut produced = false;
+        loop {
+            let before = self.ring.pushed_total();
+            if before.saturating_sub(self.ring.popped_total()) >= ahead {
+                break;
+            }
+            let Some(chunk_pts) = tempo.next_chunk(self.speed, &mut self.tempo_out) else {
+                break;
+            };
+            let written = self.ring.push(&self.tempo_out);
+            if written < self.tempo_out.len() {
+                self.counters.audio_samples_dropped.fetch_add(
+                    u64::try_from(self.tempo_out.len() - written).unwrap_or(0),
+                    Ordering::Relaxed,
+                );
+            }
+            if written > 0 {
+                produced = true;
+                let pts_ms = ticks_to_ms(chunk_pts, tempo.timescale()).saturating_add(offset_ms);
+                self.clock
+                    .push_audio_anchor(pts_ms, before, rate, self.speed);
+            }
+        }
+        produced
     }
 
     /// Starts the output on the first samples produced.
@@ -1346,6 +1401,10 @@ impl Runner {
         if same {
             if let Some(new) = origin_ms {
                 if let Some(old) = self.origin_ms {
+                    if old != new {
+                        // What is left of the old timeline goes by its origin.
+                        self.stretch(u64::MAX);
+                    }
                     self.clock.shift_offset(new.saturating_sub(old));
                 }
                 self.origin_ms = origin_ms;
@@ -1389,6 +1448,7 @@ impl Runner {
                 if let Some(config) = &mut self.config {
                     config.audio = new.audio;
                 }
+                self.stretch(u64::MAX);
                 self.open_audio();
             }
             return;
@@ -1714,40 +1774,27 @@ impl Runner {
     /// Decodes one audio packet into the ring; `true` when it produced
     /// samples (the loop starts the output stream on the first of those).
     fn on_audio(&mut self, packet: &Packet) -> bool {
-        let (Some(spec), Some(tempo), Some(decoder)) =
-            (self.audio_spec, self.tempo.as_mut(), self.audio.as_mut())
-        else {
+        if self.tempo.is_none() {
+            return false;
+        }
+        // Out of the way for the call, which needs the rest of the player.
+        let Some(mut decoder) = self.audio.take() else {
             return false;
         };
-        let (ring, clock, counters) = (&self.ring, &self.clock, &self.counters);
-        let tempo_out = &mut self.tempo_out;
-        let timescale = decoder.timescale;
-        let speed = self.speed;
-        let rate = f64::from(spec.sample_rate) * f64::from(spec.channels);
-        let offset_ms = clock.offset_ms().unwrap_or(0);
-        let mut produced = false;
-        let mut emit = |pts: i64, samples: &[f32]| {
+        let result = decoder.push(packet, &mut |pts, samples: &[f32]| {
             if samples.is_empty() {
                 return;
             }
-            tempo.push(pts, samples);
-            while let Some(chunk_pts) = tempo.next_chunk(speed, tempo_out) {
-                let before = ring.pushed_total();
-                let written = ring.push(tempo_out);
-                if written < tempo_out.len() {
-                    counters.audio_samples_dropped.fetch_add(
-                        u64::try_from(tempo_out.len() - written).unwrap_or(0),
-                        Ordering::Relaxed,
-                    );
-                }
-                if written > 0 {
-                    produced = true;
-                    let pts_ms = ticks_to_ms(chunk_pts, timescale).saturating_add(offset_ms);
-                    clock.push_audio_anchor(pts_ms, before, rate, speed);
-                }
+            if self.tempo.as_ref().is_some_and(|tempo| !tempo.follows(pts)) {
+                // The stretcher forgets what is before a gap: play it first.
+                self.stretch(u64::MAX);
             }
-        };
-        let result = decoder.push(packet, &mut emit);
+            if let Some(tempo) = &mut self.tempo {
+                tempo.push(pts, samples);
+            }
+        });
+        self.audio = Some(decoder);
+        let produced = self.fill_ring();
         match result {
             Ok(()) => {
                 self.counters.audio_packets.fetch_add(1, Ordering::Relaxed);

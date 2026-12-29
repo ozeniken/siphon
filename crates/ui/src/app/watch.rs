@@ -727,8 +727,7 @@ fn WallTile(
     });
     let solo_sig = wall.solo;
     let soloed = Signal::derive_local(move || solo_sig.with(|solo| solo.contains_key(&id)));
-    let catch_up_sig = wall.catch_up;
-    let catching_up = Signal::derive_local(move || catch_up_sig.with(|on| on.contains(&id)));
+    let catching_up = wall.catching_up(id);
     let chat_shown = Signal::derive_local({
         let open = wall.chat_open;
         let closed = wall.chat_closed;

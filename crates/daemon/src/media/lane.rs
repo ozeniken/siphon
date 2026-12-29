@@ -1123,6 +1123,11 @@ const VOD_SEAM_MS: u64 = 500;
 /// that asked for no buffer.
 const VOD_AHEAD_MS: u32 = 5_000;
 
+/// How long a new lane waits for the segment being broadcast to begin to arrive,
+/// before it starts with the one before. Measured on live channels: it began at
+/// most 200 ms after the one before was whole.
+const JOIN_WAIT: Duration = Duration::from_millis(500);
+
 /// Prefetches held for their turn; a playlist announces two at a time.
 const AHEAD_MAX: usize = 4;
 
@@ -2033,6 +2038,14 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 self.demux.offset(container, unit, start_ms);
             }
         }
+        if align.is_none() && self.joins_after(sequence, container).await {
+            debug!(
+                channel = self.key.channel,
+                sequence, "media: joining at the segment after this one"
+            );
+            self.demux.source = Some(source);
+            return Outcome::Done;
+        }
         if let Some(mut rejoin) = self.rejoin
             && let Some(sent) = rejoin.sent_ms[slot(Track::Video)]
         {
@@ -2063,6 +2076,36 @@ impl<S: Sink + 'static> LaneProducer<S> {
             self.rejoin = None;
         }
         outcome
+    }
+
+    /// Whether a lane that has sent nothing yet can start with the segment after
+    /// `sequence`, which is being broadcast now. That is a segment closer to
+    /// live, and `sequence` was only needed for its clock. Waits up to
+    /// [`JOIN_WAIT`] for it to begin to arrive.
+    async fn joins_after(&mut self, sequence: u64, container: Container) -> bool {
+        if container != Container::Ts
+            || self.live_anchored
+            || self.replaying
+            || self.rejoin.is_some()
+            || self.handle.has_sent()
+        {
+            return false;
+        }
+        self.stream.pull();
+        let held = self.stream.held.iter().filter_map(|message| match message {
+            SegmentMessage::Prefetch(segment) => Some(segment),
+            _ => None,
+        });
+        let next = self
+            .ahead
+            .iter()
+            .chain(held)
+            .find(|next| next.meta.sequence == sequence + 1 && !next.discontinuity);
+        let Some(mut reader) = next.map(|next| next.reader.clone()) else {
+            return false;
+        };
+        let arrives = compio::time::timeout(JOIN_WAIT, reader.next_view(&self.wake));
+        matches!(or_stop(&self.stop, arrives).await, Some(Ok(Some(_)))) && !reader.is_failed()
     }
 
     /// Sends the configuration ahead of the access units that need it, and
@@ -2928,6 +2971,36 @@ mod tests {
                 "its playlist entry repeats it"
             );
             harness.stop();
+        });
+    }
+
+    /// A new lane starts with the segment being broadcast, when some of it is
+    /// there, and with the last whole one otherwise.
+    #[test]
+    fn a_live_open_starts_with_the_segment_that_is_arriving() {
+        let Some(bytes) = ts_fixture() else {
+            return;
+        };
+        let following = fixture("servermock/live/000001.ts").expect("the fixture after it");
+        let following = std::fs::read(following).expect("fixture");
+        run(async {
+            for arriving in [true, false] {
+                let mut harness = Harness::new(0, 1.0, 30_000, 1_182);
+                let wakes = WakeSet::new();
+                let (mut writer, reader) = Spool::open(&harness.arena, &wakes).expect("spool");
+                if arriving {
+                    write(&mut writer, &following[..following.len() / 2]);
+                }
+                let mut next = spooled_at(&harness.arena, &[], 8, 62_000);
+                next.reader = reader;
+                harness.segment_at(&bytes, 7, 60_000);
+                let _ = harness.feed.try_send(SegmentMessage::Prefetch(next));
+                let handle = harness.handle();
+                until(|| harness.collector.count() > 0).await;
+                let first = handle.playback().expect("playback").position_ms();
+                assert_eq!(first >= 61_500, arriving, "started at {first}");
+                harness.stop();
+            }
         });
     }
 

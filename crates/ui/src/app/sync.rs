@@ -125,6 +125,13 @@ fn retry_after(failures: u32) -> Duration {
         .min(LAST_RETRY)
 }
 
+/// Whether a stream is in a group with others to keep it together with.
+pub(super) fn in_sync_group(groups: &[SyncGroup], id: u64) -> bool {
+    groups
+        .iter()
+        .any(|group| group.members.len() > 1 && group.members.contains(&id))
+}
+
 /// The group a stream is in.
 pub(super) fn sync_color_of(groups: &[SyncGroup], id: u64) -> Option<usize> {
     groups.iter().position(|group| group.members.contains(&id))
