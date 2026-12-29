@@ -715,7 +715,7 @@ impl App {
             bits: msg.bits,
             first_msg: msg.first_msg,
             deleted: msg.deleted,
-            delivery: msg.delivery.clone(),
+            delivery: msg.delivery,
             source: msg.source.clone(),
             mention: self.is_mention(room, msg),
         }
@@ -3018,15 +3018,12 @@ impl App {
 
     fn on_notice(&mut self, line: &irc::IrcLine<'_>) {
         let msg_id = line.tag("msg-id").unwrap_or_default();
-        let text = line
-            .trailing
-            .filter(|text| !text.is_empty())
-            .map_or_else(|| notice_text(msg_id), str::to_owned);
+        let text = notice_text(msg_id, line.trailing.unwrap_or_default());
         tracing::info!(target: "chat", "notice {msg_id}: {text}");
         let Some(channel) = self.irc_channel(line) else {
             return;
         };
-        self.on_message_refused(channel, msg_id, &text);
+        self.on_message_refused(channel, msg_id);
         // AutoMod holds the message: it was not refused, and may still appear.
         // The row stays under it in the chat.
         if msg_id == "msg_rejected" {
@@ -3723,26 +3720,53 @@ fn followers_only(raw: &str) -> FollowersOnly {
     })
 }
 
-/// A friendly line for a send-refusal `NOTICE` whose trailing text Twitch
-/// did not supply: keyed by `msg-id` only, never by message string.
-fn notice_text(msg_id: &str) -> String {
-    match msg_id {
-        "msg_ratelimit" => "Rate limited — wait a moment and retry.".to_owned(),
-        "msg_duplicate" => "That message was just sent.".to_owned(),
-        "msg_slowmode" => "Slow mode is on — wait before sending again.".to_owned(),
-        "msg_rejected" => "AutoMod is holding your message for the moderators.".to_owned(),
-        "msg_banned" => "You are banned from this room.".to_owned(),
-        "msg_emoteonly" => "This room is emote-only right now.".to_owned(),
-        "msg_followersonly" => "Followers-only chat is on here.".to_owned(),
-        "msg_subsonly" => "Subscribers-only chat is on here.".to_owned(),
-        "msg_requires_verified_phone_number" => {
-            "Your account needs a verified phone number to chat here.".to_owned()
+/// A few words for a `NOTICE`, by its `msg-id`. Twitch's own sentence only
+/// gives the seconds, or stands in for one that is not known here.
+fn notice_text(msg_id: &str, said: &str) -> String {
+    let seconds = || {
+        let mut digits = said.split(|c: char| !c.is_ascii_digit());
+        let count: u32 = digits.find_map(|word| word.parse().ok())?;
+        Some(format!(
+            "{count} second{}",
+            if count == 1 { "" } else { "s" }
+        ))
+    };
+    let words = match msg_id {
+        "msg_slowmode" => {
+            return seconds().map_or_else(
+                || "Slow mode".to_owned(),
+                |time| format!("Slow mode {time}"),
+            );
         }
-        "msg_verified_email" => "Your account needs a verified email to chat here.".to_owned(),
-        "msg_room_not_found" => "That room does not exist.".to_owned(),
-        "" => "Chat notice.".to_owned(),
-        other => format!("Chat notice ({other})."),
-    }
+        "msg_timedout" => {
+            return seconds().map_or_else(
+                || "Timed out".to_owned(),
+                |time| format!("Timed out for {time}"),
+            );
+        }
+        "msg_ratelimit" => "Sending too fast",
+        "msg_duplicate" => "Same as your last message",
+        "msg_r9k" => "Unique messages only",
+        "msg_emoteonly" => "Emotes only",
+        "msg_followersonly" | "msg_followersonly_followed" | "msg_followersonly_zero" => {
+            "Followers only"
+        }
+        "msg_subsonly" => "Subscribers only",
+        "msg_banned" => "You are banned here",
+        "msg_channel_blocked" => "Your account can't chat here",
+        "msg_channel_suspended" | "tos_ban" | "msg_room_not_found" => "Channel not available",
+        "msg_bad_characters" => "Too many special characters",
+        "msg_rejected" => "Your message is being checked by moderators",
+        "msg_rejected_mandatory" => "Blocked by the channel's moderation settings",
+        "msg_requires_verified_phone_number" => "Needs a verified phone number",
+        "msg_verified_email" => "Needs a verified email",
+        "msg_suspended" | "no_permission" => "You don't have permission",
+        "unrecognized_cmd" => "Unknown command",
+        _ if !said.is_empty() => said,
+        "" => "Chat notice",
+        other => return format!("Chat notice ({other})"),
+    };
+    words.to_owned()
 }
 
 /// Serves one emote image by content id, from the emote cache.
@@ -3767,9 +3791,21 @@ mod tests {
 
     #[test]
     fn notice_lines_are_keyed_by_msg_id() {
-        assert!(notice_text("msg_slowmode").contains("Slow mode"));
-        assert!(notice_text("msg_banned").contains("banned"));
-        assert_eq!(notice_text("something_new"), "Chat notice (something_new).");
+        let slow = "This room is in slow mode. You will be able to talk again in 9 seconds.";
+        assert_eq!(notice_text("msg_slowmode", slow), "Slow mode 9 seconds");
+        assert_eq!(notice_text("msg_slowmode", ""), "Slow mode");
+        assert_eq!(
+            notice_text("msg_timedout", "You are timed out for 1 more seconds."),
+            "Timed out for 1 second"
+        );
+        assert_eq!(
+            notice_text("slow_off", "Slow mode is off."),
+            "Slow mode is off."
+        );
+        assert_eq!(
+            notice_text("something_new", ""),
+            "Chat notice (something_new)"
+        );
     }
 
     #[test]
@@ -4045,7 +4081,7 @@ mod tests {
         app.chat.rooms[&1]
             .ring_messages()
             .filter(|msg| msg.id.is_local() && matches!(msg.kind, ChatKind::Normal))
-            .map(|msg| msg.delivery.clone())
+            .map(|msg| msg.delivery)
             .collect()
     }
 
@@ -4069,11 +4105,10 @@ mod tests {
                  @msg-id=msg_slowmode :tmi.twitch.tv NOTICE #nas :Slow down."
             ))
             .await;
-            let refused = Delivery::Refused("Slow down.".to_owned());
             assert_eq!(
                 deliveries(&app),
                 [
-                    refused.clone(),
+                    Delivery::Refused,
                     Delivery::Sent,
                     Delivery::Sent,
                     Delivery::Sent
@@ -4087,7 +4122,7 @@ mod tests {
             assert_eq!(
                 deliveries(&app),
                 [
-                    refused,
+                    Delivery::Refused,
                     Delivery::Sent,
                     Delivery::Sent,
                     Delivery::Unconfirmed
@@ -4141,8 +4176,8 @@ mod tests {
                 matches!(
                     updates.as_slice(),
                     [Update::ChatRow(held), Update::ChatNotice { message, .. }]
-                        if held.message().expect("a message").kind == ChatKind::Notice("Being checked.".to_owned())
-                            && message == "Slow down."
+                        if held.message().expect("a message").kind == ChatKind::Notice("Your message is being checked by moderators".to_owned())
+                            && message == "Slow mode"
                 ),
                 "{updates:?}"
             );

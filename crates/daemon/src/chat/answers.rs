@@ -76,7 +76,7 @@ impl App {
         }
     }
 
-    pub(super) fn on_message_refused(&mut self, channel: u64, msg_id: &str, reason: &str) {
+    pub(super) fn on_message_refused(&mut self, channel: u64, msg_id: &str) {
         if !refuses(msg_id) {
             return;
         }
@@ -86,7 +86,7 @@ impl App {
         };
         // AutoMod holds this one, and it may still appear.
         if msg_id != "msg_rejected" {
-            self.set_delivery(channel, nonce, Delivery::Refused(reason.to_owned()));
+            self.set_delivery(channel, nonce, Delivery::Refused);
         }
     }
 

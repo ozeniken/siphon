@@ -168,7 +168,7 @@ fn slow_until(room: &ChatRoomView, account: u64) -> Option<i64> {
         .iter()
         .rev()
         .filter_map(ChatRow::message)
-        .filter(|msg| !matches!(msg.delivery, Delivery::Refused(_)))
+        .filter(|msg| !matches!(msg.delivery, Delivery::Refused))
         .find(|msg| msg.sender.id.is_some_and(|id| id.get() == account))?;
     Some(last.sent_at_ms + i64::from(seconds) * 1000)
 }
@@ -542,7 +542,8 @@ pub(super) fn ChatComposer(
                     }
                 }
             }
-            if move || !modes.with(String::is_empty) {
+            // A notice may name the same mode, with the time left.
+            if move || notice.get().is_none() && !modes.with(String::is_empty) {
                 text(class = "room-modes") {{move || modes.get()}}
             }
             row(class = "message-box", class:disabled = disabled) {
