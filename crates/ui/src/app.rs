@@ -119,6 +119,7 @@ mod tray;
 mod watch;
 
 use self::chat_rows::Shown;
+use self::chat_rows::by_blocked;
 use self::chat_rows::shown;
 use self::composer::ChatComposerProps;
 use self::composer::SentHistory;
@@ -1268,7 +1269,7 @@ enum ChatItemKey {
     Event(ChatRowId, u64),
 }
 
-type MessageKey = (MessageId, u64, bool, bool, Option<Highlight>, bool);
+type MessageKey = (MessageId, u64, bool, bool, Option<Highlight>, bool, bool);
 
 /// One rendered message's precomputed facts. The key carries a content
 /// fingerprint so an enrich or deletion (same id, new segments) rebuilds
@@ -1276,7 +1277,7 @@ type MessageKey = (MessageId, u64, bool, bool, Option<Highlight>, bool);
 #[derive(Clone)]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "four independent row facts; each already travels in the key"
+    reason = "five independent row facts; each already travels in the key"
 )]
 struct ChatRowItem {
     key: MessageKey,
@@ -1285,6 +1286,8 @@ struct ChatRowItem {
     can_pin: bool,
     is_pinned: bool,
     highlight: Option<Highlight>,
+    /// It answers somebody whose words are hidden.
+    reply_blocked: bool,
 }
 
 /// The Watch wall's local state. It is client-side: nothing here changes
@@ -3785,6 +3788,8 @@ fn chat_row_items(
             let is_pinned = pinned_id.as_ref() == Some(&msg.id);
             let has_thread = msg.reply.is_some() || answered.contains(&msg.id);
             let highlight = highlight(msg);
+            let reply_blocked =
+                prefs.hide_blocked && msg.reply.as_ref().is_some_and(|reply| reply.sender_blocked);
             ChatItem::Message(ChatRowItem {
                 key: (
                     msg.id.clone(),
@@ -3793,12 +3798,14 @@ fn chat_row_items(
                     can_pin,
                     highlight,
                     is_pinned,
+                    reply_blocked,
                 ),
                 msg: msg.clone(),
                 has_thread,
                 can_pin,
                 is_pinned,
                 highlight,
+                reply_blocked,
             })
         })
         .collect()
@@ -5089,6 +5096,9 @@ fn ChatMessageRow(
         .as_ref()
         .map(|source| source.channel_login.clone());
     let reply_text = msg.reply.as_ref().map(|reply| {
+        if item.reply_blocked {
+            return "Replying to somebody you blocked".to_owned();
+        }
         format!(
             "Replying to @{}: {}",
             reply.sender_display_name,
@@ -5673,12 +5683,16 @@ fn wall_order(live: &[u64], anchor: Option<u64>, selected: &[u64]) -> Vec<u64> {
 
 /// How many rows in `recent` came after the newest one seen. The ring drops
 /// its oldest, so that one may be gone; then its time decides.
-fn unread_since(recent: &[ChatRow], seen: Option<&(ChatRowId, i64)>) -> u32 {
+fn unread_since(recent: &[ChatRow], seen: Option<&(ChatRowId, i64)>, hide_blocked: bool) -> u32 {
+    let counts = |row: &&ChatRow| !(hide_blocked && by_blocked(row));
     let new = match seen {
-        None => recent.len(),
+        None => recent.iter().filter(counts).count(),
         Some((id, at)) => recent.iter().rposition(|row| row.id() == *id).map_or_else(
-            || recent.iter().filter(|row| row.at_ms() > *at).count(),
-            |position| recent.len() - position - 1,
+            || {
+                let newer = recent.iter().filter(|row| row.at_ms() > *at);
+                newer.filter(counts).count()
+            },
+            |position| recent[position + 1..].iter().filter(counts).count(),
         ),
     };
     u32::try_from(new).unwrap_or(u32::MAX)
@@ -6219,14 +6233,14 @@ mod tests {
         let ring = |ids: std::ops::Range<i64>| -> Vec<ChatRow> {
             ids.map(|id| ChatRow::Message(message(id))).collect()
         };
-        assert_eq!(unread_since(&ring(0..3), None), 3);
+        assert_eq!(unread_since(&ring(0..3), None, true), 3);
         // Two more arrived and the two oldest left: the length did not change.
         let seen = (ChatRowId::Message(message(199).id), 199);
-        assert_eq!(unread_since(&ring(2..202), Some(&seen)), 2);
-        assert_eq!(unread_since(&ring(0..200), Some(&seen)), 0);
+        assert_eq!(unread_since(&ring(2..202), Some(&seen), true), 2);
+        assert_eq!(unread_since(&ring(0..200), Some(&seen), true), 0);
         // The message last seen has left the ring.
         let seen = (ChatRowId::Message(MessageId::Local(1)), 150);
-        assert_eq!(unread_since(&ring(0..200), Some(&seen)), 49);
+        assert_eq!(unread_since(&ring(0..200), Some(&seen), true), 49);
     }
 
     #[test]
@@ -6234,6 +6248,7 @@ mod tests {
         let bob = ModeratedUser {
             id: NonZeroU64::MIN,
             display_name: "x".to_owned(),
+            blocked: false,
         };
         let timeout = |seconds: u32| ModerationAction::Timeout {
             user: bob.clone(),
@@ -6264,6 +6279,7 @@ mod tests {
                 display_name: "Alice".to_owned(),
                 color: None,
                 badges: Vec::new(),
+                blocked: false,
             },
             sent_at_ms,
             kind: ChatKind::Normal,

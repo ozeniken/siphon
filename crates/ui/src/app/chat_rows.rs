@@ -1,5 +1,6 @@
 //! Which of a room's rows the chat shows: timeouts of one person fold
-//! into one line, and what somebody sends over and over is left out.
+//! into one line, and what somebody sends over and over is left out, like
+//! everything from the people the account has blocked.
 
 use std::num::NonZeroU64;
 
@@ -40,7 +41,7 @@ pub(super) fn shown(
         let changes_emotes = row
             .message()
             .is_some_and(|msg| matches!(msg.kind, ChatKind::EmoteChange { .. }));
-        if changes_emotes && !prefs.emote_changes {
+        if changes_emotes && !prefs.emote_changes || prefs.hide_blocked && by_blocked(row) {
             continue;
         }
         if prefs.collapse_timeouts
@@ -61,6 +62,18 @@ pub(super) fn shown(
         rows.push(Shown { at, times: 1 });
     }
     rows
+}
+
+/// Whether a row is of somebody the account has blocked.
+pub(super) const fn by_blocked(row: &ChatRow) -> bool {
+    match row {
+        ChatRow::Message(row) => row.sender.blocked,
+        ChatRow::Redemption(row) => row.user.blocked,
+        ChatRow::Moderation(row) => match &row.action {
+            ModerationAction::Timeout { user, .. } | ModerationAction::Ban(user) => user.blocked,
+            ModerationAction::Clear => false,
+        },
+    }
 }
 
 /// Whose timeout or ban a row tells of. A cleared chat has nobody.
@@ -139,6 +152,7 @@ mod tests {
                 display_name: user.to_string(),
                 color: None,
                 badges: Vec::new(),
+                blocked: false,
             },
             sent_at_ms,
             kind: ChatKind::Normal,
@@ -158,6 +172,7 @@ mod tests {
         let user = NonZeroU64::new(user).map(|id| ModeratedUser {
             id,
             display_name: String::new(),
+            blocked: false,
         });
         ChatRow::Moderation(ModerationView {
             channel: 1,
@@ -215,6 +230,28 @@ mod tests {
         let kept: Vec<usize> = places(&recent, prefs).iter().map(|row| row.0).collect();
         assert_eq!(kept, [0, 2, 3, 4, 5, 6, 7]);
         prefs.hide_repeats = false;
+        assert_eq!(places(&recent, prefs).len(), recent.len());
+    }
+
+    #[test]
+    fn blocked_people_are_left_out_with_their_bans() {
+        let ChatRow::Message(mut msg) = message(5, 0, "hi") else {
+            unreachable!("a message");
+        };
+        msg.sender.blocked = true;
+        let ban = ChatRow::Moderation(ModerationView {
+            channel: 1,
+            at_ms: 10,
+            action: ModerationAction::Ban(ModeratedUser {
+                id: NonZeroU64::MIN,
+                display_name: String::new(),
+                blocked: true,
+            }),
+        });
+        let recent = [ChatRow::Message(msg), ban, message(6, 20, "hi")];
+        let mut prefs = ChatClientPrefs::default();
+        assert_eq!(places(&recent, prefs), [(2, 1)]);
+        prefs.hide_blocked = false;
         assert_eq!(places(&recent, prefs).len(), recent.len());
     }
 

@@ -375,11 +375,13 @@ pub(super) fn ChatComposer(
         query.set(found);
     });
     let _query_effect = StoredValue::new_local(query_effect);
+    let settings = state.settings;
     let offered = Signal::derive_local(move || {
         let Some(query) = query.get() else {
             return Vec::new();
         };
-        room.with(|room| groups.with(|groups| suggestions(&query, groups, room)))
+        let hide_blocked = settings.with(|settings| settings.chat.hide_blocked);
+        room.with(|room| groups.with(|groups| suggestions(&query, groups, room, hide_blocked)))
             .unwrap_or_default()
     });
     let complete = move |entry: &Suggestion| {
