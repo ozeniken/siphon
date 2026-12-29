@@ -51,8 +51,8 @@ pub const EDGE_MARGIN_MS: u64 = 2_000;
 pub const RECOVERY_MS: u64 = 4_000;
 
 /// The rate a lane may report. A modulator nudges 0.98–1.02; anything further
-/// is catch-up or a stall, and a zero or negative rate would freeze the
-/// estimate instead of advancing it.
+/// is catch-up or a stall. Only a paused client reports zero, which freezes the
+/// estimate.
 pub const MIN_RATE: f32 = 0.25;
 const MAX_RATE: f32 = 4.0;
 
@@ -365,6 +365,16 @@ impl LaneHandle {
     fn write(&self, playback: Playback, live_edge_ms: Option<u64>) {
         self.0.playback.set(Some(playback));
         self.0.live_edge_ms.set(live_edge_ms);
+    }
+
+    /// Says where the client is, when that is not where its start is in the
+    /// broadcast: a recording is paced by the media it has.
+    pub fn pace_from(&self, position_ms: u64) {
+        let playback = self.0.playback.get();
+        self.0.playback.set(playback.map(|playback| Playback {
+            reported_ms: position_ms,
+            ..playback
+        }));
     }
 
     /// Where a producer that has not started yet must begin, taken once.
@@ -708,9 +718,12 @@ impl Lanes {
     }
 }
 
-/// A rate from the wire, clamped to what the estimate can use.
+/// A rate from the wire, clamped to what the estimate can use. Zero is a client
+/// that is paused.
 const fn sanitize_rate(rate: f32) -> f32 {
-    if rate.is_finite() {
+    if rate <= 0.0 {
+        0.0
+    } else if rate.is_finite() {
         rate.clamp(MIN_RATE, MAX_RATE)
     } else {
         1.0
@@ -862,6 +875,20 @@ mod tests {
             lanes.view(&key(7), start, Some(10_001)).unwrap().state,
             LaneState::Starved
         );
+    }
+
+    #[test]
+    fn a_paused_client_stays_where_it_is() {
+        let start = Instant::now();
+        let mut lanes = Lanes::default();
+        let position = PlaybackPosition::Absolute { pts_ms: 10_000 };
+        lanes.open(key(7), playback(position, 0.0, 0), 10_000, None, start);
+        let handle = lanes.handle(&key(7)).unwrap();
+        let later = start + Duration::from_secs(60);
+        assert_eq!(handle.playhead_ms(later), 10_000);
+
+        handle.pace_from(4_000);
+        assert_eq!(handle.playhead_ms(later), 4_000);
     }
 
     #[test]
