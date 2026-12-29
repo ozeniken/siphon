@@ -3222,6 +3222,22 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
 }
+/* The bar always has its place: lines must not wrap anew when it comes. */
+.chat-messages .zui-scroll-area__viewport {
+    overflow-y: scroll;
+}
+/* While the list follows its newest row, only the reader moves it up. */
+.chat-messages.following .zui-scroll-area__viewport {
+    overflow-anchor: none;
+}
+.chat-row {
+    display: block;
+    flex: none;
+}
+/* What is in a row can be built again, so the row itself is what anchors. */
+.chat-row-content {
+    overflow-anchor: none;
+}
 .chat-msg {
     position: relative;
     display: flex;

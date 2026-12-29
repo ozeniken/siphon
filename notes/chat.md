@@ -704,11 +704,23 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   `Twitch(u32)`; empty → dim grey), `:`, then segments. Mixed text/image
   flow is the main rendering probe (ZGUI inline flow vs flex-wrapping
   runs); the fallback is wrapping flex runs, accepting that a long text run
-  wraps as one block. Stick-to-bottom: track whether the scroll offset is
-  at the end (via the scrollport observation the wall already uses for
-  layout); only auto-scroll when stuck, else unread accumulates. Deleted
+  wraps as one block. The list is `app/chat_list.rs`, see below. Deleted
   messages render a dimmed placeholder, never vanish silently.
   Highlights (own mention, reply-to-you, first-message) get a tinted row.
+- **Scrolling** (`app/chat_list.rs`): the list follows its newest row until the
+  reader scrolls up. Only the reader ends that: the wheel, or the list moving up
+  while its size stays the same. Scroll anchoring is off while it follows,
+  because with a full ring every new row drops the oldest one, and the
+  anchoring then moves the list up exactly as a reader would. While the reader
+  is away, anchoring keeps what they see in place. Each row is a box of whole
+  device pixels around its measured content, 0 until it is measured in the same
+  frame: layout rounds edges from their distance to the top of the list, so
+  heights with fractions shift rows by a pixel whenever another one goes. The
+  row is keyed by its id and its content by what it shows, so a changed message
+  is built again without losing its place. The scrollbar's gutter is always
+  there; ZGUI at 05c18f38 fails a debug assertion (`rigid/walk.rs`) when the
+  width changes in the frame that builds the rows. The list is not virtualized:
+  the ring holds 200 rows. `chat_list/tests.rs` runs it in a headless window.
 - **Composer**: the existing `Input` becomes controlled (draft signal);
   Enter sends, button mirrors it. A reply strip above the composer shows
   the reply target (sender + truncated body) with a clear button. Failure
