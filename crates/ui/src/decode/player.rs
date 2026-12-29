@@ -391,6 +391,20 @@ mod tests {
         assert!((3_600_000..3_601_000).contains(&now), "got {now}");
     }
 
+    #[test]
+    fn a_paused_wall_clock_stands_still() {
+        let ring = Ring::with_capacity(16, 1);
+        let clock = Clock::new();
+        clock.set_video_anchor(1_000);
+        clock.set_speed(0.0, &ring);
+        let paused = clock.now_ms(&ring);
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(clock.now_ms(&ring), paused);
+        clock.set_speed(1.0, &ring);
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(clock.now_ms(&ring) > paused);
+    }
+
     fn packet() -> FeedMsg {
         FeedMsg::Packet(Packet {
             lane: 1,
@@ -638,6 +652,7 @@ impl Player {
             shown_ms: i64::MIN,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
+            deferred_audio: VecDeque::new(),
             held: VecDeque::new(),
             holding: None,
             awaiting_config: false,
@@ -1067,6 +1082,10 @@ struct Runner {
     /// compressed packet pins no decoder surface, and holding it lets the
     /// audio packets behind it decode first.
     deferred: VecDeque<Packet>,
+    /// Audio packets held back because the ring has [`AUDIO_AHEAD`] in it. The
+    /// daemon sends what it has at once, and that can be more than the ring
+    /// holds: half a minute, after a seek or a pause.
+    deferred_audio: VecDeque<Packet>,
     /// The feed since a seek was sent, while its answer is out, or since a
     /// pause.
     held: VecDeque<FeedMsg>,
@@ -1086,6 +1105,9 @@ struct Runner {
 /// Held decoded frames at which new video packets stop decoding until
 /// `flush_pending` puts some.
 pub const DEFER_BOUND: usize = 24;
+
+/// How much decoded sound is enough, in seconds. The ring holds sixteen.
+const AUDIO_AHEAD: u64 = 10;
 
 /// How often a failing video decoder is replaced before giving up on it,
 /// until the next configuration or seek.
@@ -1113,10 +1135,19 @@ impl Runner {
                 self.on_packet(&packet, &mut output);
                 continue;
             }
+            if !self.audio_is_ahead()
+                && let Some(packet) = self.deferred_audio.pop_front()
+            {
+                self.on_packet(&packet, &mut output);
+                continue;
+            }
             let message = match self.inbox.try_recv() {
                 Ok(Some(message)) => message,
-                // Frames wait on the clock, which no message announces.
-                Ok(None) if !self.pending.is_empty() && self.flow == Flow::Playing => {
+                // Frames and sound wait on the clock, which no message announces.
+                Ok(None)
+                    if self.flow == Flow::Playing
+                        && !(self.pending.is_empty() && self.deferred_audio.is_empty()) =>
+                {
                     std::thread::sleep(Duration::from_millis(4));
                     self.flush_pending();
                     continue;
@@ -1246,6 +1277,13 @@ impl Runner {
         self.clock.set_speed(speed, &self.ring);
     }
 
+    fn audio_is_ahead(&self) -> bool {
+        self.audio_spec.is_some_and(|spec| {
+            let second = u64::from(spec.sample_rate) * u64::from(spec.channels);
+            self.ring.pushed_total() - self.ring.popped_total() >= second * AUDIO_AHEAD
+        })
+    }
+
     fn on_feed(&mut self, message: FeedMsg, output: &mut Output) {
         match message {
             FeedMsg::Config {
@@ -1272,6 +1310,10 @@ impl Runner {
                     // Behind the packets already held: a later one decoded
                     // first loses its references.
                     self.deferred.push_back(packet);
+                } else if packet.class == Class::Audio
+                    && (self.audio_is_ahead() || !self.deferred_audio.is_empty())
+                {
+                    self.deferred_audio.push_back(packet);
                 } else {
                     self.on_packet(&packet, output);
                 }
@@ -1321,6 +1363,7 @@ impl Runner {
         self.slot.clear();
         self.pending.clear();
         self.deferred.clear();
+        self.deferred_audio.clear();
         self.video_reopens = 0;
         self.open_video();
         self.open_audio();
@@ -1463,6 +1506,7 @@ impl Runner {
         self.slot.clear();
         self.pending.clear();
         self.deferred.clear();
+        self.deferred_audio.clear();
         self.held.clear();
         self.awaiting_config = false;
         self.lanes.forget_next();

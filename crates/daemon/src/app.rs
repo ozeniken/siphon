@@ -1903,6 +1903,7 @@ impl App {
             && let Some(runtime) = self.registry.runtime(&conn.lanes.source(&key))
         {
             self.start_lane_work(conn, asker, key, opened, async move {
+                runtime.past_ready(pts_ms).await;
                 LaneFound::Open(playback, runtime.seek_point(pts_ms).await)
             });
             return Ok(None);
@@ -2122,6 +2123,9 @@ impl App {
         // A seek to live means the edge itself, not a buffer behind it.
         let target_ms = position_of(target, Some(runtime.place()), None, 0);
         self.start_lane_work(conn, asker, key, false, async move {
+            if matches!(target, PlaybackPosition::Absolute { .. }) {
+                runtime.past_ready(target_ms).await;
+            }
             LaneFound::Seek(target, runtime.seek_point(target_ms).await)
         });
         Ok(None)

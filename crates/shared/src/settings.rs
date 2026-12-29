@@ -785,6 +785,21 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_keeps_its_volume_and_others_start_at_the_last_one() {
+        let mut settings = ClientSettings::default();
+        assert_eq!(settings.volume(1), 100);
+        settings.remember_volume(1, 40);
+        settings.remember_volume(2, 150);
+        assert_eq!(settings.volume(1), 40);
+        assert_eq!(settings.volume(2), 150);
+        assert_eq!(settings.volume(3), 100, "a boost stays with its channel");
+        settings.remember_volume(2, 30);
+        settings.remember_volume(2, 0);
+        assert_eq!(settings.volume(2), 30, "silence is not remembered");
+        assert_eq!(settings.volume(3), 30);
+    }
+
+    #[test]
     fn a_sparse_channel_entry_takes_the_defaults() {
         let settings: ClientSettings =
             sonic_rs::from_slice(br#"{"channels":{"42":{"pinned":true}}}"#).expect("parse");

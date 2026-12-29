@@ -176,7 +176,7 @@ in `app.rs`.
   observation, max 9 streams, centered. A click on a tile focuses it: the keys,
   the stream bar and the chat follow it, and tiles keep their places.
 - Everything that belongs to one stream is on that stream's picture, shown while
-  the pointer is there: name and remove on top; seek bar, mute, volume, Solo,
+  the pointer is there: name and remove on top; seek bar, pause, mute, volume, Solo,
   time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
   at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
   the volume slider, then Solo, the word LIVE and `Catch up`, which the settings
@@ -189,6 +189,14 @@ in `app.rs`.
   but every change makes the renderer compose the window again, video included.
   So they never change without a frame to go with, apart from a look every 500 ms,
   and hidden controls do not follow them.
+- Pause stops one stream where it is, and its controls stay on screen. Playing on
+  goes on from the same place and never skips to live by itself. A seek while
+  paused shows the picture it lands on and stays paused; `Skip to live` plays. A
+  quality picked while paused is applied when it plays on. A pause ends with the
+  broadcast, or when the stream leaves the wall.
+- The volume of each channel is remembered (`ui.json`, in percent). A channel that
+  has none starts at the volume last set on any stream, at most 100%. Mute,
+  silence, Solo and balance are not remembered.
 - The settings menu (`app/player_menu.rs`) opens from the gear and works like
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
@@ -206,14 +214,14 @@ in `app.rs`.
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
   of the edge goes live.
-- Keys, for the focused stream: Left and Right 5 s, J and L 10 s, Up and Down
+- Keys, for the focused stream: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
   volume, End live, M mute, F full screen, Shift+P the next video
   preset, Escape out of it. Text fields keep
   their keys. Other letters with Shift are left free.
 - The stream bar names the focused stream and holds `Add stream`, the live
   channels that are not on the wall.
 - Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected
-  live channels; the four sync groups with their members; per-stream mute, solo, gain, pan and catch up; the
+  live channels; the four sync groups with their members; per-stream pause, mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
   background under the pointer. Copy, Reply, Thread and Pin stand on top of the

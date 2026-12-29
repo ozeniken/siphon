@@ -21,6 +21,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 use std::time::Instant;
 
 use compio::buf::IoBuf as _;
@@ -513,6 +514,35 @@ impl StreamRuntime {
             position_ms,
             window_start_ms,
             sequence,
+        }
+    }
+
+    /// Waits until a pipeline that has just started can be sought to
+    /// `target_ms`: until it has the segment there, or the archive where the
+    /// target is before the window. Without this, a stream whose quality is
+    /// changed while it is behind loses its place, because the new pipeline knows
+    /// only the live edge at first.
+    pub(crate) async fn past_ready(&self, target_ms: u64) {
+        /// Longer than this, the archive is not coming.
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
+            let ready = {
+                let window = self.live_window.borrow();
+                let after =
+                    window.partition_point(|segment| segment.meta.start_ms.get() <= target_ms);
+                match after.checked_sub(1).and_then(|at| window.get(at)) {
+                    // The newest segment is always still arriving, and a seek
+                    // there begins in the one before.
+                    Some(segment) => after == window.len() || segment.reader.is_closed(),
+                    None if window.is_empty() => false,
+                    None => self.dvr.snapshot().is_some() || self.dvr.is_absent(),
+                }
+            };
+            if ready {
+                return;
+            }
+            compio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1911,8 +1941,6 @@ fn quality_label(key: &StreamKey) -> String {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::media::SegmentMeta;
     use crate::testing::fixture;

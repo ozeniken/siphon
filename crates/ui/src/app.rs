@@ -217,6 +217,9 @@ struct Tile {
     pending_seek: Option<PendingSeek>,
     /// Whether the last seek went to a place behind the live edge.
     sought_back: bool,
+    /// Whether it opened to go on from a place, and its seek there is not sent
+    /// yet. It makes no sound until then.
+    arriving: bool,
     edge: LiveEdge,
     /// How far behind live it was when the controls last looked, and when.
     lag: Option<(std::time::Instant, u64)>,
@@ -242,6 +245,7 @@ impl Tile {
             wanted_seek: None,
             pending_seek: None,
             sought_back: false,
+            arriving: false,
             edge: LiveEdge::default(),
             lag: None,
             last_heartbeat: now,
@@ -313,18 +317,6 @@ struct Pause {
 /// How long a paused stream still receives.
 const PAUSE_HOLD: Duration = Duration::from_secs(5);
 
-/// The most media a player is trusted to have in hand when it plays on: its
-/// audio buffer holds sixteen seconds.
-const PAUSE_BUFFER_MS: u64 = 10_000;
-
-/// Whether playing on after a pause takes a seek: `ahead_ms` is what the player
-/// had received past where it stopped.
-fn resumes_by_seek(pause: Pause, now: std::time::Instant, ahead_ms: u64) -> bool {
-    let held = now.saturating_duration_since(pause.since).as_millis();
-    let held = u64::try_from(held).unwrap_or(u64::MAX);
-    pause.parked || ahead_ms.saturating_add(held) > PAUSE_BUFFER_MS
-}
-
 /// The live edge as it moves between the updates that report it. It comes a
 /// segment at a time, and a delay measured against that would swing by seconds.
 #[derive(Default)]
@@ -357,6 +349,8 @@ const LAG_REFRESH: Duration = Duration::from_millis(500);
 
 /// How long a stream may take to get its lane row.
 const OPEN_GRACE: Duration = Duration::from_secs(15);
+/// How long a seek waits for the first media of a stream that just opened.
+const FIRST_MEDIA: Duration = Duration::from_secs(5);
 /// How long a stream that failed waits before it is opened again.
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
 
@@ -758,15 +752,8 @@ impl WatchContext {
             Some(pause) if !paused => {
                 if let Some(wanted) = &mut tile.wanted_seek {
                     wanted.due = now;
-                } else if tile.pending_seek.is_none()
+                } else if pause.parked
                     && let Some(position_ms) = tile.position_ms()
-                    && resumes_by_seek(
-                        pause,
-                        now,
-                        tile.player
-                            .newest_pts()
-                            .map_or(0, |newest| newest.saturating_sub(position_ms)),
-                    )
                 {
                     tile.wanted_seek = Some(WantedSeek {
                         target: PendingSeek::Precise(position_ms),
@@ -854,11 +841,17 @@ impl WatchContext {
     }
 
     fn send_seek(&self, key: &StreamKey, tile: &mut Tile) {
+        // The answer to a seek is told from what came before it by the lane's
+        // configuration, so the first one must be here already.
+        if tile.player.newest_pts().is_none() && tile.opened_at.elapsed() < FIRST_MEDIA {
+            return;
+        }
         let due = |wanted: &mut WantedSeek| wanted.due <= std::time::Instant::now();
         let Some(WantedSeek { target: seek, .. }) = tile.wanted_seek.take_if(due) else {
             return;
         };
         tile.sought_back = seek != PendingSeek::LiveEdge;
+        tile.arriving = false;
         if let Some(pause) = &mut tile.pause {
             pause.since = std::time::Instant::now();
             if std::mem::take(&mut pause.parked) {
@@ -1034,20 +1027,22 @@ impl WatchContext {
                 && !current.retry_at.contains_key(key)
                 && !self.wall.is_paused(key.channel)
             {
-                match self.open_tile(key, audible) {
+                let resumed = replaced
+                    .iter()
+                    .find(|(old, _)| old.channel == key.channel)
+                    .and_then(|(_, old)| old.resume(now))
+                    .or_else(|| current.paused_at.remove(&key.channel));
+                match self.open_tile(key, audible && resumed.is_none()) {
                     Ok(mut tile) => {
-                        tile.wanted_seek = replaced
-                            .iter()
-                            .find(|(old, _)| old.channel == key.channel)
-                            .and_then(|(_, old)| old.resume(now))
-                            .or_else(|| current.paused_at.remove(&key.channel));
+                        tile.arriving = resumed.is_some();
+                        tile.wanted_seek = resumed;
                         current.tiles.insert(key.clone(), tile);
                     }
                     Err(failure) => current.fail(key, failure),
                 }
             }
             if let Some(tile) = current.tiles.get(key) {
-                tile.player.set_audible(audible);
+                tile.player.set_audible(audible && !tile.arriving);
                 tile.player.set_gain(self.wall.gain_for(key.channel));
                 tile.player.set_pan(self.wall.pan_for(key.channel));
             }
