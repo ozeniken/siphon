@@ -6,7 +6,7 @@ import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
 import { say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
-import { notifyPoints, startHermes } from "./hermes.ts";
+import { notifyEmotes, notifyPoints, startHermes } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
@@ -986,7 +986,23 @@ function mockSpend(input: any) {
 
 function mockUnlock(input: any, emoteId: string) {
   const answer = mockSpend(input);
-  if (!answer.error) mockUnlocked.add(emoteId);
+  if (!answer.error) {
+    mockUnlocked.add(emoteId);
+    const [id, code] = emoteId.split("_");
+    const name = MOCK_UNLOCKABLE.find(([own]) => own === id)?.[1] ?? id;
+    notifyEmotes("424242", {
+      type: "user-emote-entitlements",
+      data: {
+        action: "GRANT",
+        emoteSets: [
+          {
+            id: "0",
+            emotes: [{ id: emoteId, token: code ? `${name}_${code}` : name, assetType: "STATIC" }],
+          },
+        ],
+      },
+    });
+  }
   return answer;
 }
 
