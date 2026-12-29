@@ -305,6 +305,11 @@ frame's exact continuation and silently play at 1×. At unity speed the
 overlap-add reproduces the input; above 1× it consumes source faster without
 shifting pitch.
 
+A backlog waits decoded in front of the stretcher and only 300 ms of stretched
+audio waits in the ring (`RING_AHEAD`). With the whole backlog stretched on
+arrival, a new speed was heard only once all of it had played at the old one:
+12 s later when 12 s behind.
+
 The ring can hold chunks stretched at different speeds during a catch-up, so
 the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
 sample rate, channels, speed) and picks the anchor covering the consumed sample

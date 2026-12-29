@@ -91,6 +91,29 @@ impl TempoStretcher {
         self.source[index]
     }
 
+    pub const fn timescale(&self) -> u32 {
+        self.timescale
+    }
+
+    /// Whether there is enough source for another chunk.
+    pub fn is_ready(&self) -> bool {
+        let next = self.frame_pos.round() as i64;
+        let from = self.prev_chosen.map_or(next, |chosen| chosen.max(next));
+        self.base_pts.is_some() && self.end_frame() >= from + self.window as i64
+    }
+
+    /// Whether a chunk at `pts` goes on where the source ends.
+    pub fn follows(&self, pts: i64) -> bool {
+        self.base_pts.is_none_or(|base| {
+            let expected = base
+                + (self.end_frame() as f64 * f64::from(self.timescale)
+                    / f64::from(self.sample_rate))
+                .round() as i64;
+            let tolerance = (i64::from(self.timescale) / 20).max(1);
+            (pts - expected).abs() <= tolerance
+        })
+    }
+
     /// Appends one decoded chunk. `pts` is the track-tick timestamp of its
     /// first frame. A timestamp discontinuity (a gap or a replay) starts a
     /// fresh source timeline.
@@ -100,15 +123,8 @@ impl TempoStretcher {
             return;
         }
         let keep = frames * self.channels;
-        if let Some(base) = self.base_pts {
-            let expected = base
-                + (self.end_frame() as f64 * f64::from(self.timescale)
-                    / f64::from(self.sample_rate))
-                .round() as i64;
-            let tolerance = (i64::from(self.timescale) / 20).max(1);
-            if (pts - expected).abs() > tolerance {
-                self.clear();
-            }
+        if !self.follows(pts) {
+            self.clear();
         }
         if self.base_pts.is_none() {
             self.base_pts = Some(pts);
@@ -121,14 +137,9 @@ impl TempoStretcher {
     /// first output sample. `None` means more source is needed.
     pub fn next_chunk(&mut self, speed: f32, out: &mut Vec<f32>) -> Option<i64> {
         let base_pts = self.base_pts?;
-        let window = self.window as i64;
         let nominal = self.frame_pos.round() as i64;
         let end = self.end_frame();
-        let mut need_end = nominal + window;
-        if let Some(prev) = self.prev_chosen {
-            need_end = need_end.max(prev + window);
-        }
-        if end < need_end {
+        if !self.is_ready() {
             return None;
         }
 
@@ -256,15 +267,16 @@ impl TempoStretcher {
     }
 
     /// Drops source frames no future search can reach. Compaction is
-    /// deferred until a few thousand frames are behind the cursor so the
-    /// steady stream costs no per-chunk move.
+    /// deferred until a few thousand frames are behind the cursor, and as many
+    /// as are ahead of it, so that neither the steady stream nor a long backlog
+    /// costs a move per chunk.
     fn trim(&mut self, chosen: i64) {
         let keep = (self.frame_pos.round() as i64)
             .min(chosen)
             .saturating_sub(self.search_max)
             .saturating_sub(self.window as i64)
             .saturating_sub(8);
-        if keep <= self.head_frame + 4096 {
+        if keep <= self.head_frame + 4096 || keep - self.head_frame < self.end_frame() - keep {
             return;
         }
         let drop_frames = (keep - self.head_frame) as usize;
@@ -358,6 +370,29 @@ mod tests {
         }
         assert_eq!(first_pts, Some(90_000));
         assert!(out_frames > input_frames - tempo.window);
+    }
+
+    #[test]
+    fn a_backlog_is_kept_until_it_is_played() {
+        let rate = 48_000;
+        let mut tempo = TempoStretcher::new(1, rate, 90_000);
+        let pcm = sine(48_000, 1, rate);
+        for second in 0..10 {
+            assert!(tempo.follows(second * 90_000));
+            tempo.push(second * 90_000, &pcm);
+        }
+        assert!(!tempo.follows(20 * 90_000));
+        let mut out = Vec::new();
+        let mut frames = 0;
+        while tempo.is_ready() {
+            // The speed counts from the next chunk on.
+            let speed = if frames < 48_000 { 1.0 } else { 2.0 };
+            assert!(tempo.next_chunk(speed, &mut out).is_some());
+            frames += out.len();
+        }
+        assert!(tempo.next_chunk(1.0, &mut out).is_none());
+        let expected = 48_000 + 9 * 48_000 / 2;
+        assert!(frames.abs_diff(expected) < 2_000, "{frames} of {expected}");
     }
 
     #[test]
