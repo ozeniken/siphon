@@ -188,7 +188,7 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
                         text(class = "earning__title") {"Earning now"}
                         {Place::Daemon.tag()}
                     }
-                    text(class = "s-sub") {"Twitch counts two channels at a time. Streams you watch go first, even with earning off."}
+                    text(class = "s-sub") {"Twitch counts two channels at a time. Streams you watch count even with earning off."}
                 }
                 if move || credited.get().is_empty() {
                     text(class = "s-sub") {{move || if active.get() { "No channel" } else { "Off" }}}
@@ -248,11 +248,11 @@ fn PriorityList(state: UiState, intents: Rc<IntentSender>, earning: Earning) -> 
     let (title, sub) = match earning {
         Earning::Streaks => (
             "Watch streaks",
-            "These go after what you watch. A streak needs a few minutes per stream.",
+            "These go first. A streak needs a few minutes per stream.",
         ),
         Earning::Points => (
             "Channel points",
-            "These fill the places that streaks leave free.",
+            "These come after streaks and the streams you watch.",
         ),
     };
 

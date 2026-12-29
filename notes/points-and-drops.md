@@ -297,12 +297,14 @@ the loop tick. One 20 s cycle:
    this state, and answers to jobs started before it.
 2. Compute due streak channels (list-driven; local credit-age fallback only
    when the list read fails). Reserve their slots.
-3. Pick the channels to send for. Every live channel a window plays is one,
-   whatever the settings say and however many there are, as Twitch's own player
-   reports each stream it plays; recording is not watching. The places those
-   leave of the two go to the lists in `Config.priorities`: first the live
-   channels with a due streak, in the order of `streaks`, then the live channels
-   in the order of `points`. A followed channel that a list lacks comes after the ones it has,
+3. Pick the channels to send for: the live channels with a due streak, in the
+   order of `Config.priorities.streaks`, then the live channels a window plays
+   (recording is not watching), then the rest in the order of `points`. That is
+   two channels, with one exception: while no streak is due, every channel a
+   window plays is sent, as Twitch's own player reports each stream it plays. A
+   due streak keeps it at two, so that no third channel takes the streak's
+   place; it lasts a few minutes, and an attempt that does not count rests after
+   15 events. With `watchpointsActive` off only the played channels are sent. A followed channel that a list lacks comes after the ones it has,
    in the order channels were added. A changed list starts a cycle at once.
 4. Per credited channel: claim a slot and send the Spade heartbeat ≤1/min. No
    segment is requested for it. If the channel is streak-due, record the event

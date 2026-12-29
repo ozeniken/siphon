@@ -178,19 +178,20 @@ fn slot_gate_open(last_event_ms: Option<i64>, now_ms: i64) -> bool {
     last_event_ms.is_none_or(|last| now_ms.saturating_sub(last) >= SLOT_GATE_MS)
 }
 
-/// The channels to send minutes for: every watched one, and in the places left of
-/// Twitch's two the due streaks and then the channels that earn points, each list
-/// in its own order.
-fn pick_credited(watched: &[u64], due: &[u64], points: &[u64]) -> Vec<u64> {
-    let mut picked: Vec<u64> = Vec::with_capacity(2);
-    for id in watched {
-        // Two pipelines can play one channel.
-        if !picked.contains(id) {
-            picked.push(*id);
-        }
-    }
-    for candidate in due.iter().chain(points) {
-        if picked.len() >= 2 {
+/// The channels to send minutes for: due streaks first, then the watched channels,
+/// then the ones that earn points, each list in its own order.
+///
+/// Twitch credits two, so while a streak is due no third channel is sent that could
+/// take its place. Otherwise every watched channel is sent.
+fn pick_credited(due: &[u64], watched: &[u64], points: &[u64]) -> Vec<u64> {
+    let places = if due.is_empty() {
+        watched.len().max(2)
+    } else {
+        2
+    };
+    let mut picked: Vec<u64> = Vec::with_capacity(places);
+    for candidate in due.iter().chain(watched).chain(points) {
+        if picked.len() >= places {
             break;
         }
         if !picked.contains(candidate) {
@@ -675,7 +676,7 @@ impl App {
 
     /// The 20 s credit cycle, driven from the loop tick. Reads streaks
     /// on their cadence, recomputes credited slots by precedence
-    /// (watched, due streaks, then points), and heartbeats whatever holds a slot
+    /// (due streaks, watched, then points), and heartbeats whatever holds a slot
     /// whose gate is open, recording streak events as it goes.
     pub(crate) fn watchpoints_tick(&mut self) {
         if !self.watchpoints_ready() {
@@ -814,24 +815,28 @@ impl App {
     }
 
     /// The channels to send minutes for this cycle. What the user watches is
-    /// reported whatever the settings say, as Twitch's own player does. Channels
-    /// nobody watches are added only while earning is on and only up to two,
-    /// because Twitch credits two at most. Both lists are the user's order.
+    /// reported also with earning off, as Twitch's own player does. With it on, a
+    /// due streak goes before that for the few minutes it needs, and the channels
+    /// that earn points come last. Both lists are the user's order.
     pub(crate) fn pick_credited(&self, watched: &[u64], now_ms: i64) -> Vec<u64> {
-        let mut watched = watched.to_vec();
-        watched.retain(|id| self.is_live(*id));
-        if !self.watchpoints_active() {
-            return pick_credited(&watched, &[], &[]);
-        }
         let followed = self.followed();
         let priorities = &self.config.priorities;
+        // From the list, because two pipelines can play one channel.
+        let mut points = ranked(&priorities.points, &followed);
+        points.retain(|id| self.is_live(*id));
+        let watched: Vec<u64> = points
+            .iter()
+            .copied()
+            .filter(|id| watched.contains(id))
+            .collect();
+        if !self.watchpoints_active() {
+            return watched;
+        }
         let mut due = ranked(&priorities.streaks, &followed);
         due.retain(|id| {
             self.watchpoints.due.contains(id) && self.is_live(*id) && self.can_progress(*id, now_ms)
         });
-        let mut points = ranked(&priorities.points, &followed);
-        points.retain(|id| self.is_live(*id));
-        pick_credited(&watched, &due, &points)
+        pick_credited(&due, &watched, &points)
     }
 
     /// Stores a new order and lets the next cycle start with it.
@@ -1407,19 +1412,22 @@ mod tests {
 
     #[test]
     fn due_streaks_take_the_places_before_points() {
-        assert_eq!(pick_credited(&[], &[3], &[1, 2, 4]), [3, 1]);
+        assert_eq!(pick_credited(&[3], &[], &[1, 2, 4]), [3, 1]);
         assert_eq!(pick_credited(&[], &[], &[4, 5, 6]), [4, 5]);
-        assert_eq!(pick_credited(&[], &[5, 6, 7], &[1]), [5, 6]);
+        assert_eq!(pick_credited(&[5, 6, 7], &[], &[1]), [5, 6]);
         // A channel in both lists is credited once.
-        assert_eq!(pick_credited(&[], &[2], &[2, 1]), [2, 1]);
+        assert_eq!(pick_credited(&[2], &[], &[2, 1]), [2, 1]);
     }
 
     #[test]
-    fn every_watched_channel_is_sent_and_the_rest_fill_up_to_two() {
-        assert_eq!(pick_credited(&[4], &[3], &[1, 2]), [4, 3]);
-        assert_eq!(pick_credited(&[4], &[], &[4, 1]), [4, 1]);
-        assert_eq!(pick_credited(&[4, 5, 6], &[3], &[1]), [4, 5, 6]);
-        assert_eq!(pick_credited(&[4, 4], &[3], &[]), [4, 3]);
+    fn streaks_go_first_then_watched_channels_then_points() {
+        assert_eq!(pick_credited(&[3], &[4], &[1, 4]), [3, 4]);
+        assert_eq!(pick_credited(&[3, 5], &[4], &[1, 4]), [3, 5]);
+        assert_eq!(pick_credited(&[], &[4], &[1, 4]), [4, 1]);
+        // Every watched channel is sent, except while a streak needs its place.
+        assert_eq!(pick_credited(&[], &[4, 5, 6], &[1]), [4, 5, 6]);
+        assert_eq!(pick_credited(&[3], &[4, 5, 6], &[1]), [3, 4]);
+        assert_eq!(pick_credited(&[5], &[4, 5, 6], &[1]), [5, 4]);
     }
 
     #[test]

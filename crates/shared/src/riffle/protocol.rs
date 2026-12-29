@@ -329,9 +329,11 @@ pub struct RecordingRules {
     pub min_free_gb: u32,
 }
 
-/// Which channels earn first in the places that watched ones leave, as channel
-/// ids. A followed channel that a list lacks comes after the ones it has, in the
-/// order the channels were added.
+/// Which channels earn first, as channel ids.
+///
+/// Due streaks go first, then whatever is being watched, then points. A followed
+/// channel that a list lacks comes after the ones it has, in the order the
+/// channels were added.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Priorities {
