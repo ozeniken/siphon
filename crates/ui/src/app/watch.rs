@@ -864,7 +864,7 @@ fn WallTile(
             }
             column(class = "tile-bottom") {
                 if move || !offline.get() {
-                    SeekBar(id = id, view = bar_view.clone(), playback = playback, readout = readout)
+                    SeekBar(id = id, view = bar_view.clone(), playback = playback, readout = readout, paused = paused)
                 }
                 row(class = "tile-controls") {
                     if move || !offline.get() {
@@ -990,6 +990,7 @@ fn SeekBar(
     view: ViewState,
     playback: Signal<Playback, LocalStorage>,
     readout: Signal<Readout, LocalStorage>,
+    paused: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let track = NodeRef::new();
     // Where the pointer is on the bar, as a share of it.
@@ -1008,10 +1009,11 @@ fn SeekBar(
     };
     let shown = Signal::derive_local(move || {
         pointed.get().filter(|_| dragging.get()).unwrap_or_else(|| {
+            // A paused stream falls behind before it no longer reads as live.
             let start_ms = playback.with(|playback| {
                 playback
                     .recorded_from_ms
-                    .or_else(|| playback.behind_ms().map(|_| 0))
+                    .or_else(|| (paused.get() || playback.behind_ms().is_some()).then_some(0))
             });
             start_ms.map_or(1.0, |start_ms| readout.get().fraction(start_ms))
         })
