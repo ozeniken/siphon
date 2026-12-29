@@ -216,7 +216,9 @@ in `app.rs`.
   live channels; the four sync groups with their members; per-stream mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
-  background under the pointer with Reply, Thread and Pin floating at the right.
+  background under the pointer. Copy, Reply, Thread and Pin stand on top of the
+  message at the right, or hang under it where the list ends above it, so they
+  never cover it.
   Name colors are lightened to 4.5:1 against the dock, and a chatter without one
   gets one of Twitch's fifteen defaults by name. One bar above the list shows one
   card at a time (pin, poll, prediction, raid, hype train, shared chat; see

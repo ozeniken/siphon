@@ -309,13 +309,13 @@ impl App {
     }
 
     /// Changes a room, and publishes its state if that changed.
-    fn change_room_state(&mut self, channel: u64, change: impl FnOnce(&mut Room)) {
+    pub(super) fn change_room_state(&mut self, channel: u64, change: impl FnOnce(&mut Room)) {
         let Some(room) = self.chat.rooms.get_mut(&channel) else {
             return;
         };
-        let before = (room.shared_with.clone(), room.own_ban);
+        let before = (room.shared_with.clone(), room.own_ban, room.standing);
         change(room);
-        if before != (room.shared_with.clone(), room.own_ban) {
+        if before != (room.shared_with.clone(), room.own_ban, room.standing) {
             self.publish_room_state(channel);
         }
     }

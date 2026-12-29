@@ -36,6 +36,7 @@ use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::EmoteSource;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::IdentityView;
@@ -45,6 +46,7 @@ use siphon_shared::riffle::ModeratedUser;
 use siphon_shared::riffle::ModerationAction;
 use siphon_shared::riffle::ModerationView;
 use siphon_shared::riffle::OwnBan;
+use siphon_shared::riffle::OwnStanding;
 use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionStatus;
@@ -78,6 +80,7 @@ use crate::utils::Generation;
 use crate::utils::NanoId;
 
 mod address;
+mod blocks;
 pub mod bttv;
 pub mod cosmetics;
 pub mod emote;
@@ -89,6 +92,7 @@ mod link;
 mod live;
 mod preload;
 mod sets;
+mod standing;
 pub use sets::SetAnswer;
 pub use sets::SetKey;
 pub mod image;
@@ -108,6 +112,7 @@ pub fn url() -> String {
 pub struct ChatState {
     /// Whether the global badges and cheermotes are loaded or loading.
     art_requested: bool,
+    blocks: blocks::Blocks,
     cosmetics: cosmetics::Cosmetics,
     /// The pictures behind an Emote Party message.
     party: [ImageKey; 5],
@@ -180,6 +185,7 @@ impl ChatState {
     pub fn new(account_login: Option<String>, account_id: Option<NonZeroU64>) -> Self {
         Self {
             art_requested: false,
+            blocks: blocks::Blocks::default(),
             cosmetics: cosmetics::Cosmetics::default(),
             party: party_pictures(),
             socket: Link::new(Duration::from_secs(15)),
@@ -257,6 +263,9 @@ pub struct Room {
     /// Own role in this room, from `USERSTATE` (pin-menu gating).
     pub own_mod: bool,
     pub own_vip: bool,
+    standing: OwnStanding,
+    /// When Twitch was last asked for it.
+    standing_asked: Instant,
     /// The text last sent here, as Twitch got it.
     last_sent: String,
     /// How our own messages look here, from `USERSTATE`: Twitch never sends
@@ -322,6 +331,8 @@ impl Room {
             modes: RoomModes::default(),
             own_mod: false,
             own_vip: false,
+            standing: OwnStanding::default(),
+            standing_asked: Instant::now(),
             last_sent: String::new(),
             own_look: None,
             own_ban: None,
@@ -556,6 +567,7 @@ impl App {
                 room_state: room.modes,
                 own_mod: room.own_mod,
                 own_vip: room.own_vip,
+                own_standing: room.standing,
                 own_ban: room.own_ban,
                 shared_with: room.shared_with.clone(),
                 followed: room.followed_list(),
@@ -577,7 +589,9 @@ impl App {
             RingRow::Message(id) => {
                 ChatRow::Message(self.view_of(channel, room, room.messages.get(id)?))
             }
-            RingRow::Moderation(moderation) => ChatRow::Moderation(moderation.clone()),
+            RingRow::Moderation(moderation) => {
+                ChatRow::Moderation(self.moderation_view(moderation))
+            }
             RingRow::Redemption(redemption) => {
                 ChatRow::Redemption(self.redemption_view(redemption))
             }
@@ -588,6 +602,7 @@ impl App {
     fn redemption_view(&self, redemption: &RedemptionView) -> RedemptionView {
         let mut view = redemption.clone();
         self.dress(&mut view.user);
+        view.user.blocked = self.is_blocked(view.channel, view.user.id);
         view
     }
 
@@ -672,6 +687,11 @@ impl App {
             );
         }
         self.dress(&mut sender);
+        sender.blocked = self.is_blocked(channel, sender.id);
+        let mut reply = msg.reply.clone();
+        if let Some(reply) = &mut reply {
+            reply.sender_blocked = self.is_blocked(channel, reply.sender);
+        }
         ChatMessageView {
             channel,
             id: msg.id.clone(),
@@ -680,7 +700,7 @@ impl App {
             kind,
             text: msg.text.clone(),
             segments,
-            reply: msg.reply.clone(),
+            reply,
             bits: msg.bits,
             first_msg: msg.first_msg,
             deleted: msg.deleted,
@@ -795,6 +815,7 @@ impl App {
             room_state: room.modes,
             own_mod: room.own_mod,
             own_vip: room.own_vip,
+            own_standing: room.standing,
             own_ban: room.own_ban,
             shared_with: room.shared_with.clone(),
             followed: room.followed_list(),
@@ -817,6 +838,9 @@ impl App {
         // Sorted so the room-limit cut is deterministic.
         let mut gained: Vec<u64> = after.difference(&before).copied().collect();
         gained.sort_unstable();
+        if !gained.is_empty() {
+            self.read_blocks();
+        }
         for (index, channel) in gained.iter().enumerate() {
             if self.room_login(*channel).is_none() {
                 tracing::info!(target: "chat", "room {channel} has no known login, not joining");
@@ -896,6 +920,7 @@ impl App {
         self.chat_irc_maintain().await;
         self.chat_events_maintain().await;
         self.chat_bttv_maintain().await;
+        self.ask_standings(Instant::now());
         if self.third_party_wanted() {
             self.retry_set_loads(Instant::now());
         }
@@ -940,6 +965,7 @@ impl App {
             .into_iter()
             .flatten()
             .flatten()
+            .chain(self.standing_deadline())
             .min()
     }
 
@@ -1156,6 +1182,7 @@ impl App {
         for channel in self.room_ids() {
             self.start_join_query(channel);
         }
+        self.read_blocks();
     }
 
     /// A sign-in landed: adopt the login, and reconnect the socket so the
@@ -1200,6 +1227,7 @@ impl App {
             self.register_topic(crate::hermes::Topic::ChatUser(account_id))
                 .await;
         }
+        self.read_blocks();
         // Our own 7TV personal emote set (if the account has one) is public:
         // fetch it once rather than waiting for an entitlement event that
         // only a 7TV extension presence would trigger.
@@ -1249,6 +1277,7 @@ impl App {
                 }
                 room.own_mod = false;
                 room.own_vip = false;
+                room.standing = OwnStanding::default();
                 room.own_look = None;
                 room.own_ban = None;
                 room.followed.clear();
@@ -1512,6 +1541,7 @@ impl App {
             display_name: String::new(),
             color: None,
             badges: Vec::new(),
+            blocked: false,
         };
         let id = MessageId::Local(rand::random());
         let msg = ChatMsg::plain(id.clone(), nobody, sent_at_ms, kind, text);
@@ -1651,6 +1681,7 @@ impl App {
                     sender: parent.sender.id,
                     sender_display_name: parent.sender.display_name.clone(),
                     body: parent.text.clone(),
+                    sender_blocked: false,
                 })
             }
             None => None,
@@ -1687,6 +1718,7 @@ impl App {
                     login: account,
                     color,
                     badges,
+                    blocked: false,
                 },
                 crate::time::now_ms(),
                 kind,
@@ -2739,6 +2771,7 @@ impl App {
             display_name,
             color: line.tag("color").and_then(irc::parse_color),
             badges: line.tag("badges").map_or_else(Vec::new, irc::parse_badges),
+            blocked: false,
         }
     }
 
@@ -2813,6 +2846,7 @@ impl App {
                 sender,
                 sender_display_name,
                 body,
+                sender_blocked: false,
             }
         });
         let source = line
@@ -2916,6 +2950,7 @@ impl App {
                 .map(|msg| msg.sender.display_name.clone())
                 .or_else(|| line.trailing.map(str::to_owned))
                 .unwrap_or_default(),
+            blocked: false,
         });
         let seconds = line.tag("ban-duration").and_then(|raw| raw.parse().ok());
         let action = match (user, seconds) {
@@ -2932,8 +2967,9 @@ impl App {
             action,
         };
         room.push(RingRow::Moderation(moderation.clone()));
+        let view = self.moderation_view(&moderation);
         self.bus
-            .publish(Update::ChatRow(Box::new(ChatRow::Moderation(moderation))));
+            .publish(Update::ChatRow(Box::new(ChatRow::Moderation(view))));
     }
 
     fn on_roomstate(&mut self, line: &irc::IrcLine<'_>) {
@@ -2968,8 +3004,11 @@ impl App {
         let Some(channel) = self.irc_channel(line) else {
             return;
         };
+        let mut role_changed = false;
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
-            room.own_mod = line.tag("mod") == Some("1");
+            let own_mod = line.tag("mod") == Some("1");
+            role_changed = room.own_mod != own_mod;
+            room.own_mod = own_mod;
             room.own_vip = line.tag("vip") == Some("1");
             room.own_look = Some(OwnLook {
                 display_name: line
@@ -2979,6 +3018,10 @@ impl App {
                 color: line.tag("color").and_then(irc::parse_color),
                 badges: line.tag("badges").map_or_else(Vec::new, irc::parse_badges),
             });
+        }
+        if role_changed {
+            // Blocked people are shown where the account moderates.
+            self.republish_blocked(channel);
         }
         self.publish_room_state(channel);
         self.mark_joined(channel);
@@ -3035,7 +3078,10 @@ fn enlarge(segments: &mut [ChatSegment], code: &str, big: Option<&emote::CachedI
         if let ChatSegment::Emote { picture, .. } = segment
             && picture.code == code
         {
-            let picture = big.map_or_else(|| picture.clone(), |big| big.picture(code));
+            let picture = big.map_or_else(
+                || picture.clone(),
+                |big| big.picture(code, EmoteSource::Twitch),
+            );
             *segment = ChatSegment::GiantEmote(picture);
             return;
         }
@@ -3153,6 +3199,7 @@ fn pinned_user(value: &sonic_rs::Value, badges: Vec<ChatBadge>) -> ChatUserView 
             .or_else(|| value["chat_color"].as_str())
             .and_then(irc::parse_color),
         badges,
+        blocked: false,
     }
 }
 
@@ -3602,6 +3649,7 @@ fn redemption_from_hermes(channel: u64, pubsub: &sonic_rs::Value) -> Option<Rede
             login,
             color: None,
             badges: Vec::new(),
+            blocked: false,
         },
         reward: RewardId::Custom(parse_uuid(reward["id"].as_str()?)?),
         title: reward["title"].as_str()?.to_owned(),
@@ -3945,6 +3993,7 @@ mod tests {
             let bob = ModeratedUser {
                 id: NonZeroU64::new(7).expect("an id"),
                 display_name: "Bob".to_owned(),
+                blocked: false,
             };
             let row = |at_ms, action| {
                 ChatRow::Moderation(ModerationView {
@@ -4199,7 +4248,7 @@ mod tests {
             size: NonZeroU16::new(112).zip(NonZeroU16::new(112)),
         };
         let emote = |code: &str| ChatSegment::Emote {
-            picture: small.picture(code),
+            picture: small.picture(code, EmoteSource::Twitch),
             zero_width: false,
         };
         let mut segments = [emote("Kappa"), emote("Kappa"), emote("Other")];
@@ -4208,12 +4257,15 @@ mod tests {
             segments,
             [
                 emote("Kappa"),
-                ChatSegment::GiantEmote(big.picture("Kappa")),
+                ChatSegment::GiantEmote(big.picture("Kappa", EmoteSource::Twitch)),
                 emote("Other"),
             ]
         );
         enlarge(&mut segments, "Other", None);
-        assert_eq!(segments[2], ChatSegment::GiantEmote(small.picture("Other")));
+        assert_eq!(
+            segments[2],
+            ChatSegment::GiantEmote(small.picture("Other", EmoteSource::Twitch))
+        );
     }
 
     #[test]

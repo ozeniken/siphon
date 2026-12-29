@@ -274,6 +274,9 @@ pub enum JobDone {
     /// The emotes the account can use in one channel were read.
     OwnEmotesRead(Generation, u64, Result<Vec<EmoteSetView>, String>),
     OwnEmotesReread(Generation, u64, Result<Vec<EmoteSetView>, String>),
+    BlocksRead(Generation, Result<HashSet<NonZeroU64>, String>),
+    /// The list of blocked people is due to be asked for again.
+    BlocksDue(Generation),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -322,6 +325,8 @@ pub enum JobDone {
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
     /// `None` when the request failed.
     ChatCosmetics(Option<Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>>),
+    /// Whether the account follows a channel or subscribes to it.
+    ChatStanding(u64, NonZeroU64, Option<siphon_shared::riffle::OwnStanding>),
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
@@ -1388,6 +1393,8 @@ impl App {
             JobDone::OwnEmotesReread(epoch, channel, result) => {
                 self.on_own_emotes_reread(epoch, channel, result);
             }
+            JobDone::BlocksRead(read, result) => self.on_blocks_read(read, result),
+            JobDone::BlocksDue(read) => self.on_blocks_due(read),
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
@@ -1456,6 +1463,9 @@ impl App {
             JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
             JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
+            JobDone::ChatStanding(channel, account, standing) => {
+                self.on_chat_standing(channel, account, standing);
+            }
             JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);

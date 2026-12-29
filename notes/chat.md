@@ -583,6 +583,15 @@ count. A message that is nine tenths the same as one of its sender's last three
 from the past five seconds is left out, except mentions, own messages and those
 of moderators. Both have a switch in Settings, like the emote rows.
 
+People the account has blocked on Twitch are left out: their messages, notices,
+redemptions, mentions, timeouts and bans, and their names in the completion. A reply to one
+of them says so in place of the quote. The pinned message always shows. The daemon only marks them
+(`ChatUserView.blocked`, `chat/blocks.rs`) and `hide_blocked` in Settings decides,
+so turning it off brings them back at once. As on Twitch, nobody is
+hidden where the account moderates. No Hermes topic tells of a block, so the
+list (`BlockedUsers`, Twitch's own hashed query) is read at sign-in, whenever a
+chat is opened, and after Hermes lost events.
+
 Gifted subs are `ChatKind::Gift`. A gift to the community arrives as one
 `submysterygift` with the total, then one `subgift` for each person, and each
 gets its own row: the first with a large gift, the others with a small one.
@@ -716,8 +725,12 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   for a few seconds. `/me ` prefix sends an action; `/pin <text>` uses the
   send-and-pin path when available. A line
   above the box names the room modes (`RoomModes`), and the Chat button counts
-  down while slow mode makes the account wait. Followers-only with zero
-  minutes is on, for any follower.
+  down while slow mode makes the account wait. Followers-only and
+  subscribers-only are named only while they keep the account out
+  (`OwnStanding`), and no mode is named to the streamer, moderators and VIPs.
+  The join query says since when the account follows and whether it
+  subscribes; while a mode keeps it out, `chat/standing.rs` asks again every
+  minute. Followers-only with zero minutes is on, for any follower.
 - **Completion and picker** (`app/emotes.rs`): typing `:` and a word, or `@`,
   opens a list over the box. Tab or Enter takes the marked entry, the arrows
   move, Escape closes it. The smiley button in the box opens the picker: a

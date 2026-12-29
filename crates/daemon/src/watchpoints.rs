@@ -631,6 +631,7 @@ impl App {
         self.reset_follows();
         self.reset_cheers();
         self.own_emotes = crate::own_emotes::OwnEmotes::default();
+        self.forget_blocks();
         if !self.config.watchpoints.attempts.is_empty() {
             self.config.watchpoints.attempts.clear();
             self.queue_save();

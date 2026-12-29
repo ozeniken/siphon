@@ -148,7 +148,8 @@ pub fn decide_mention(
     channel: &str,
     now_ms: i64,
 ) -> Option<(String, String)> {
-    let wanted = message.mention && !message.deleted && settings.notifications.mentions;
+    let hidden = message.deleted || settings.chat.hide_blocked && message.sender.blocked;
+    let wanted = message.mention && !hidden && settings.notifications.mentions;
     (wanted && now_ms - message.sent_at_ms < MENTION_AGE_MS).then(|| {
         (
             format!("[{channel}] {}", message.sender.display_name),

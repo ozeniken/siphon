@@ -3224,6 +3224,7 @@ pub const SHEET: &str = css!(
     padding: 3px 12px;
 }
 .chat-msg:hover {
+    z-index: 1;
     background-color: oklch(1 0 0 / 0.06);
 }
 .chat-msg.hl-mention,
@@ -3369,9 +3370,9 @@ pub const SHEET: &str = css!(
     white-space: nowrap;
     color: var(--ink-3);
 }
-/* A zero-width emote overlays its base emote, centered: the stack box is
-   the base emote's size, the overlay keeps its own aspect at that height
-   and bleeds past the base's sides when it is wider (WideAlert-style). */
+/* A zero-width emote overlays its base emote, centered. The stack box is as
+   wide as the widest of them, as in Chatterino, so that a wide one covers no
+   text beside it. */
 .emote-stack .chat-emote.zw {
     position: absolute;
     top: 0;
@@ -3385,6 +3386,9 @@ pub const SHEET: &str = css!(
 .fx-outer,
 .fx-body {
     display: block;
+}
+.fx-outer {
+    margin: 0 auto;
 }
 .fx-outer.fx-rainbow {
     animation: chatEmoteRainbow 2s linear infinite;
@@ -3640,6 +3644,30 @@ pub const SHEET: &str = css!(
     background-color: var(--panel);
     box-shadow: 0 6px 20px oklch(0 0 0 / 0.5);
 }
+.hover-title {
+    gap: 6px;
+    align-items: center;
+    justify-content: center;
+}
+.hover-logo {
+    width: 14px;
+    height: 14px;
+    flex: none;
+}
+.hover-added {
+    gap: 6px;
+    align-items: center;
+    align-self: stretch;
+}
+.hover-plus {
+    font-size: 14px;
+    color: var(--ink-3);
+}
+.hover-added-picture {
+    height: 24px;
+    max-width: 72px;
+    object-fit: contain;
+}
 .hover-picture {
     object-fit: contain;
 }
@@ -3666,9 +3694,11 @@ pub const SHEET: &str = css!(
     white-space: nowrap;
     text-overflow: ellipsis;
 }
+/* The buttons stand on top of their message, so that it can still be read. They
+   touch it, or the pointer would leave the message on its way to them. */
 .chat-msg-actions {
     position: absolute;
-    top: -6px;
+    bottom: 100%;
     right: 10px;
     display: flex;
     padding: 1px;
@@ -3677,6 +3707,11 @@ pub const SHEET: &str = css!(
     background-color: var(--panel);
     opacity: 0;
     pointer-events: none;
+}
+/* Where the list ends above the message, they hang under it. */
+.chat-msg-actions.below {
+    top: 100%;
+    bottom: auto;
 }
 .chat-msg:hover .chat-msg-actions {
     opacity: 1;
