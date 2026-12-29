@@ -1341,6 +1341,7 @@ impl App {
             crate::hermes::Topic::ViewerMilestones(user_id),
             crate::hermes::Topic::UserDrops(user_id),
             crate::hermes::Topic::UserBits(user_id),
+            crate::hermes::Topic::UserEmotes(user_id),
         ] {
             self.ensure_topic(topic);
         }
@@ -1371,6 +1372,7 @@ impl App {
                     | crate::hermes::Topic::ViewerMilestones(_)
                     | crate::hermes::Topic::UserDrops(_)
                     | crate::hermes::Topic::UserBits(_)
+                    | crate::hermes::Topic::UserEmotes(_)
             )
         });
     }

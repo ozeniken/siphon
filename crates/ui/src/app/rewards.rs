@@ -1,9 +1,11 @@
 //! The channel's rewards, which open over the message box from the points
 //! under it.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::Duration;
 
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::Currency;
@@ -24,6 +26,8 @@ use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
+use zgui::reactive::on_cleanup_local;
+use zgui::view::Timers;
 use zgui_ui::prelude::*;
 
 use super::ActiveRoom;
@@ -39,6 +43,10 @@ use crate::riffle::UiState;
 
 /// The most emotes offered at once to gigantify. The rest are found by name.
 const EMOTES_SHOWN: usize = 120;
+/// How long the panel says that a reward was redeemed.
+const NEWS: Duration = Duration::from_secs(4);
+/// The same, when it also names the emote Twitch picked.
+const EMOTE_NEWS: Duration = Duration::from_secs(8);
 
 /// What the account has to spend, as far as is known.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -425,6 +433,46 @@ fn RewardDetail(
     let progress = Signal::derive_local(move || {
         let key = (active.get()?, reward.get()?.id);
         redemptions.with(|redemptions| redemptions.get(&key).cloned())
+    });
+    // How it went is news for a moment only, and none the next time the reward
+    // is opened. A refusal stays while the reward is open.
+    let open = Rc::new(Cell::new(None));
+    let news_effect = RenderEffect::new({
+        let state = state.clone();
+        let open = Rc::clone(&open);
+        let timers = Timers::current();
+        let timer = StoredValue::new_local(None);
+        move |before: Option<Option<Redemption>>| {
+            let key = active.get().zip(reward.get().map(|reward| reward.id));
+            let now = progress.get();
+            let last = open.replace(key);
+            if last == key && before.as_ref() == Some(&now) {
+                return now;
+            }
+            if let Some((channel, reward)) = last.filter(|_| last != key) {
+                state.forget_redemption(channel, reward);
+            }
+            timer.set_value(match (&now, key, &timers) {
+                (Some(Redemption::Done(emote)), Some((channel, reward)), Some(timers)) => {
+                    let state = state.clone();
+                    // An emote's name takes longer to read.
+                    let rest = if emote.is_some() { EMOTE_NEWS } else { NEWS };
+                    let forget = move || state.forget_redemption(channel, reward);
+                    Some(timers.set_timeout(rest, forget))
+                }
+                _ => None,
+            });
+            now
+        }
+    });
+    let _news_effect = StoredValue::new_local(news_effect);
+    on_cleanup_local({
+        let state = state.clone();
+        move || {
+            if let Some((channel, reward)) = open.get() {
+                state.forget_redemption(channel, reward);
+            }
+        }
     });
     let kind = Signal::derive_local(move || match reward.get()?.id {
         RewardId::Automatic(kind) => Some(kind),

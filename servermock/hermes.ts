@@ -245,7 +245,15 @@ const liveClients = new Set<Client>();
  * sockets subscribed to that user's topic (`main.ts` calls this when a
  * decoded SendEvents heartbeat credits mock points, or some are spent). */
 export function notifyPoints(userId: string, payload: object): void {
-  const topic = `community-points-user-v1.${userId}`;
+  pushToTopic(`community-points-user-v1.${userId}`, payload);
+}
+
+/** Pushes one `user-emote-entitlements-v1` notification. */
+export function notifyEmotes(userId: string, payload: object): void {
+  pushToTopic(`user-emote-entitlements-v1.${userId}`, payload);
+}
+
+function pushToTopic(topic: string, payload: object): void {
   for (const client of liveClients) {
     for (const sub of client.subs.values()) {
       if (sub.topic === topic) {
