@@ -393,7 +393,6 @@ mod tests {
         };
         let priorities = Priorities {
             streaks: vec![7],
-            watched_first: false,
             ..Priorities::default()
         };
         let config = Config {

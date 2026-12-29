@@ -152,9 +152,6 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
     let narrow = view.narrow;
     let active = Signal::derive_local(move || config.with(|config| config.watchpoints_active));
     let credited = Signal::derive_local(move || {
-        if !active.get() {
-            return Vec::new();
-        }
         channels
             .get()
             .iter()
@@ -191,7 +188,7 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
                         text(class = "earning__title") {"Earning now"}
                         {Place::Daemon.tag()}
                     }
-                    text(class = "s-sub") {"Twitch counts two channels at a time."}
+                    text(class = "s-sub") {"Twitch counts two channels at a time. Streams you watch count even with earning off."}
                 }
                 if move || credited.get().is_empty() {
                     text(class = "s-sub") {{move || if active.get() { "No channel" } else { "Off" }}}
@@ -248,14 +245,6 @@ pub(super) fn PrioritiesPage(state: UiState, view: ViewState) -> impl IntoView {
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn PriorityList(state: UiState, intents: Rc<IntentSender>, earning: Earning) -> impl IntoView {
-    let config = state.config;
-    let watched_first = Binding::controlled(
-        Signal::derive_local(move || config.with(|config| config.priorities.watched_first)),
-        {
-            let intents = Rc::clone(&intents);
-            move |on: bool| set_priorities(config, &intents, |lists| lists.watched_first = on)
-        },
-    );
     let (title, sub) = match earning {
         Earning::Streaks => (
             "Watch streaks",
@@ -263,7 +252,7 @@ fn PriorityList(state: UiState, intents: Rc<IntentSender>, earning: Earning) -> 
         ),
         Earning::Points => (
             "Channel points",
-            "These fill the places that streaks leave free.",
+            "These come after streaks and the streams you watch.",
         ),
     };
 
@@ -272,12 +261,6 @@ fn PriorityList(state: UiState, intents: Rc<IntentSender>, earning: Earning) -> 
             column(class = "prio-head") {
                 text(class = "panel-title") {{title}}
                 text(class = "s-sub") {{sub}}
-            }
-            if move || earning == Earning::Points {
-                row(class = "prio-watched") {
-                    text(class = "s-label") {"Channels I am watching go first"}
-                    Switch(size = SwitchSize::Sm, checked = watched_first, a11y:label = "Channels I am watching go first")
-                }
             }
             ScrollArea(class = "scrollable") {
                 PriorityRows(state = state, intents = intents, earning = earning)

@@ -1312,6 +1312,11 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
         |settings| settings.chat.hide_repeats,
         |settings, on| settings.chat.hide_repeats = on,
     );
+    let hide_blocked = settings_switch(
+        settings,
+        |settings| settings.chat.hide_blocked,
+        |settings, on| settings.chat.hide_blocked = on,
+    );
     let emote_changes = settings_switch(
         settings,
         |settings| settings.chat.emote_changes,
@@ -1345,6 +1350,12 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
             last = true
         )
         Subhead(name = "Messages", place = Place::ThisPc)
+        SettingSwitch(
+            name = "Hide people you've blocked on Twitch",
+            sub = "Except in chats you moderate, as on Twitch.",
+            checked = hide_blocked,
+            last = false
+        )
         SettingSwitch(
             name = "Fold repeated timeouts",
             sub = "One line for a person timed out again and again.",

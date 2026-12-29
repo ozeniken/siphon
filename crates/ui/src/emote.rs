@@ -3,6 +3,8 @@
 
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::EmotePicture;
+use siphon_shared::riffle::EmoteProvider;
+use siphon_shared::riffle::EmoteSource;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_HIDDEN;
 
 /// One render unit of a message body.
@@ -17,7 +19,28 @@ pub enum Piece {
         effects: u32,
         /// Drawn over the base, bottom first.
         overlays: Vec<EmotePicture>,
+        /// All of it by name, in the order typed.
+        added: Vec<Added>,
     },
+}
+
+/// A zero-width emote or modifier typed onto an emote.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Added {
+    pub code: String,
+    /// Absent for BTTV's modifiers, which have none, and until it is here.
+    pub image: Option<u128>,
+    pub source: EmoteSource,
+}
+
+impl Added {
+    fn emote(picture: &EmotePicture) -> Self {
+        Self {
+            code: picture.code.clone(),
+            image: Some(picture.image),
+            source: picture.source,
+        }
+    }
 }
 
 impl Piece {
@@ -26,6 +49,7 @@ impl Piece {
             base,
             effects: 0,
             overlays: Vec::new(),
+            added: Vec::new(),
         }
     }
 }
@@ -38,6 +62,7 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
     // Prefix modifiers waiting for their emote: as typed, and their effects.
     let mut waiting = String::new();
     let mut waiting_effects = 0;
+    let mut waiting_added = Vec::new();
     for segment in segments {
         match &segment {
             ChatSegment::Modifier {
@@ -47,6 +72,11 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
                 ..
             } => {
                 waiting.push_str(code);
+                waiting_added.push(Added {
+                    code: code.clone(),
+                    image: None,
+                    source: EmoteSource::ThirdParty(EmoteProvider::Bttv),
+                });
                 waiting_effects |= effects;
                 continue;
             }
@@ -62,20 +92,25 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
                     base: picture.clone(),
                     effects: waiting_effects,
                     overlays: Vec::new(),
+                    added: std::mem::take(&mut waiting_added),
                 });
                 waiting.clear();
                 waiting_effects = 0;
                 continue;
             }
-            _ => flush(&mut pieces, &mut waiting, &mut waiting_effects),
+            _ => {
+                flush(&mut pieces, &mut waiting, &mut waiting_effects);
+                waiting_added.clear();
+            }
         }
         match segment {
             ChatSegment::Emote {
                 picture,
                 zero_width,
             } => {
-                if zero_width && let Some((_, overlays)) = target(&mut pieces) {
-                    overlays.push(picture);
+                if zero_width && let Some(onto) = target(&mut pieces) {
+                    onto.added.push(Added::emote(&picture));
+                    onto.overlays.push(picture);
                 } else {
                     pieces.push(Piece::emote(picture));
                 }
@@ -86,10 +121,15 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
                 picture,
                 ..
             } => {
-                if let Some((applied, overlays)) = target(&mut pieces) {
-                    *applied |= effects & !FFZ_EFFECT_HIDDEN;
+                if let Some(onto) = target(&mut pieces) {
+                    onto.added.push(Added {
+                        code,
+                        image: picture.as_ref().map(|picture| picture.image),
+                        source: EmoteSource::ThirdParty(EmoteProvider::Ffz),
+                    });
+                    *onto.effects |= effects & !FFZ_EFFECT_HIDDEN;
                     if effects & FFZ_EFFECT_HIDDEN == 0 {
-                        overlays.extend(picture);
+                        onto.overlays.extend(picture);
                     }
                 } else {
                     pieces.push(
@@ -117,9 +157,16 @@ fn flush(pieces: &mut Vec<Piece>, waiting: &mut String, effects: &mut u32) {
     }
 }
 
+/// The parts of an emote piece that what follows it can change.
+struct Target<'a> {
+    effects: &'a mut u32,
+    overlays: &'a mut Vec<EmotePicture>,
+    added: &'a mut Vec<Added>,
+}
+
 /// The trailing emote a stacked picture or modifier lands on, dropping the
 /// space typed between the two.
-fn target(pieces: &mut Vec<Piece>) -> Option<(&mut u32, &mut Vec<EmotePicture>)> {
+fn target(pieces: &mut Vec<Piece>) -> Option<Target<'_>> {
     if let [
         ..,
         Piece::Emote { .. },
@@ -131,14 +178,37 @@ fn target(pieces: &mut Vec<Piece>) -> Option<(&mut u32, &mut Vec<EmotePicture>)>
     }
     match pieces.last_mut()? {
         Piece::Emote {
-            effects, overlays, ..
-        } => Some((effects, overlays)),
+            effects,
+            overlays,
+            added,
+            ..
+        } => Some(Target {
+            effects,
+            overlays,
+            added,
+        }),
         Piece::Plain(_) => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_APPEAR;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_BOUNCE;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_CURSED;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_X;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_FLIP_Y;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_GREYSCALE;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_GROW_X;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_HYPER_RED;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_JAM;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_LEAVE;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_RAINBOW;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_ROTATE;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_SEPIA;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
+    use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
+
     use super::*;
 
     fn picture(image: u128) -> EmotePicture {
@@ -146,6 +216,7 @@ mod tests {
             image,
             code: format!("e{image}"),
             size: None,
+            source: EmoteSource::ThirdParty(EmoteProvider::SevenTv),
         }
     }
 
@@ -190,6 +261,7 @@ mod tests {
                     base,
                     effects,
                     overlays,
+                    ..
                 } => Ok((
                     base.image,
                     effects,
@@ -270,5 +342,66 @@ mod tests {
                 Err("mod".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn every_modifier_stacks_with_a_zero_width_emote_in_any_order() {
+        const FFZ: [u32; 15] = [
+            FFZ_EFFECT_FLIP_X,
+            FFZ_EFFECT_FLIP_Y,
+            FFZ_EFFECT_GROW_X,
+            FFZ_EFFECT_SLIDE,
+            FFZ_EFFECT_APPEAR,
+            FFZ_EFFECT_LEAVE,
+            FFZ_EFFECT_ROTATE,
+            FFZ_EFFECT_GREYSCALE,
+            FFZ_EFFECT_SEPIA,
+            FFZ_EFFECT_RAINBOW,
+            FFZ_EFFECT_HYPER_RED,
+            FFZ_EFFECT_SHAKE,
+            FFZ_EFFECT_CURSED,
+            FFZ_EFFECT_JAM,
+            FFZ_EFFECT_BOUNCE,
+        ];
+        let codes = |segments| match compose(segments).as_slice() {
+            [
+                Piece::Emote {
+                    base,
+                    effects,
+                    overlays,
+                    added,
+                },
+            ] => {
+                assert_eq!(base.image, 1);
+                assert_eq!(
+                    overlays.iter().map(|over| over.image).collect::<Vec<_>>(),
+                    [2]
+                );
+                let codes = added.iter().map(|added| added.code.clone());
+                (*effects, codes.collect::<Vec<_>>())
+            }
+            pieces => panic!("{} pieces", pieces.len()),
+        };
+        for first in FFZ {
+            for second in FFZ {
+                let one = || modifier(FFZ_EFFECT_HIDDEN | first, Some(8));
+                let two = || modifier(FFZ_EFFECT_HIDDEN | second, None);
+                let over = || emote(2, true);
+                for (stack, names) in [
+                    ([one(), two(), over()], ["mod", "mod", "e2"]),
+                    ([one(), over(), two()], ["mod", "e2", "mod"]),
+                    ([over(), one(), two()], ["e2", "mod", "mod"]),
+                ] {
+                    let mut typed = vec![prefix("w!", FFZ_EFFECT_GROW_X), space(), emote(1, false)];
+                    for segment in stack {
+                        typed.extend([space(), segment]);
+                    }
+                    let (effects, codes) = codes(typed);
+                    assert_eq!(effects, FFZ_EFFECT_GROW_X | first | second);
+                    assert_eq!(codes[0], "w!");
+                    assert_eq!(codes[1..], names);
+                }
+            }
+        }
     }
 }
