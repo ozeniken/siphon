@@ -407,6 +407,13 @@ mod tests {
     }
 
     #[test]
+    fn the_ring_holds_two_of_the_largest_buffers_asked_for() {
+        assert_eq!(ring_ahead(96_000, 0), 28_800);
+        assert_eq!(ring_ahead(96_000, 960), 28_800);
+        assert_eq!(ring_ahead(96_000, 192_000), 384_000);
+    }
+
+    #[test]
     fn a_new_speed_does_not_move_the_wall_clock() {
         let ring = Ring::with_capacity(16, 1);
         let clock = Clock::new();
@@ -506,6 +513,8 @@ struct Counters {
     audio_packets: AtomicU64,
     audio_samples_dropped: AtomicU64,
     underruns: AtomicU64,
+    /// The most samples the output ever asked for at once.
+    asked: AtomicU64,
     resyncs: AtomicU64,
     /// Mixer routing, gain (linear, 0-4) and balance pan (-1..1): the
     /// window stores them, the audio callback reads them.
@@ -537,6 +546,7 @@ impl Default for Counters {
             audio_packets: AtomicU64::new(0),
             audio_samples_dropped: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            asked: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
             audible: AtomicBool::new(true),
             gain: AtomicU32::new(1.0f32.to_bits()),
@@ -995,6 +1005,9 @@ fn build_stream(
         .build_output_stream(
             config,
             move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                counters
+                    .asked
+                    .fetch_max(data.len() as u64, Ordering::Relaxed);
                 // When the first frame of this buffer is heard.
                 let time = info.timestamp();
                 let plays_at = Instant::now() + time.playback.duration_since(time.callback);
@@ -1197,10 +1210,18 @@ struct Runner {
     speed: f32,
 }
 
-/// How much stretched audio waits in the ring. The rest of a backlog waits
+/// How much stretched audio waits in the ring, at least. The rest of a backlog waits
 /// before the stretcher, so that a new speed is heard this soon and not once the
 /// whole backlog has played at the old one.
 const RING_AHEAD: Duration = Duration::from_millis(300);
+
+/// How many samples to keep in the ring: [`RING_AHEAD`], or two of the largest
+/// buffers the output `asked` for. Some outputs take seconds at once, and would
+/// get silence for what is not there.
+fn ring_ahead(per_second: u64, asked: u64) -> u64 {
+    let least = per_second * RING_AHEAD.as_millis() as u64 / 1000;
+    least.max(asked.saturating_mul(2))
+}
 
 /// Held decoded frames at which new video packets stop decoding until
 /// `flush_pending` puts some.
@@ -1268,11 +1289,12 @@ impl Runner {
         self.tempo.as_ref().is_some_and(TempoStretcher::is_ready)
     }
 
-    /// Stretches decoded audio into the ring, up to [`RING_AHEAD`].
+    /// Stretches decoded audio into the ring, up to [`ring_ahead`].
     fn fill_ring(&mut self) -> bool {
         let spec = self.audio_spec;
-        let rate = u64::from(spec.sample_rate) * u64::from(spec.channels);
-        self.stretch(rate * RING_AHEAD.as_millis() as u64 / 1000)
+        let per_second = u64::from(spec.sample_rate) * u64::from(spec.channels);
+        let asked = self.counters.asked.load(Ordering::Relaxed);
+        self.stretch(ring_ahead(per_second, asked))
     }
 
     /// Stretches decoded audio at the current speed until the ring holds
