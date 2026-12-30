@@ -97,6 +97,28 @@ pub struct Rewards {
     pub bits: Option<u64>,
 }
 
+impl Rewards {
+    /// What a reward in this channel is called and its price in points, as far
+    /// as its list says.
+    pub(crate) fn label(&self, channel: u64, reward: RewardId) -> (Option<String>, Option<u64>) {
+        let listed = self.listed(channel, reward);
+        let title = match reward {
+            RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
+            RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
+            _ => listed.map(|reward| reward.view.title.as_str()),
+        };
+        let cost = listed
+            .filter(|reward| reward.view.currency == Currency::Points)
+            .map(|reward| reward.view.cost);
+        (title.map(str::to_owned), cost)
+    }
+
+    fn listed(&self, channel: u64, reward: RewardId) -> Option<&Reward> {
+        let mut rewards = self.channels.get(&channel)?.list.rewards.iter();
+        rewards.find(|known| known.view.id == reward)
+    }
+}
+
 /// One channel somebody asked about.
 #[derive(Default)]
 struct Channel {
@@ -707,25 +729,6 @@ impl App {
         }
     }
 
-    /// What a reward in this channel is called and its price in points, as far
-    /// as its list says.
-    pub(crate) fn reward_label(
-        &self,
-        channel: u64,
-        reward: RewardId,
-    ) -> (Option<String>, Option<u64>) {
-        let listed = self.listed_reward(channel, reward);
-        let title = match reward {
-            RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
-            RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
-            _ => listed.map(|reward| reward.view.title.as_str()),
-        };
-        let cost = listed
-            .filter(|reward| reward.view.currency == Currency::Points)
-            .map(|reward| reward.view.cost);
-        (title.map(str::to_owned), cost)
-    }
-
     /// Reads what a channel's rewards cost, once, for the messages sent with
     /// them.
     pub(crate) fn want_reward_labels(&mut self, channel: u64) {
@@ -895,7 +898,8 @@ impl App {
             .auth()
             .ok_or("Sign in to Twitch to use channel points.")?;
         let listed = self
-            .listed_reward(channel, reward)
+            .rewards
+            .listed(channel, reward)
             .ok_or("This reward is no longer available.")?;
         if listed.view.cost != cost {
             return Err(refusal("REWARD_COST_MISMATCH").to_owned());
@@ -908,11 +912,6 @@ impl App {
         Ok(async move { redeem(&client, &auth, &body, field).await })
     }
 
-    fn listed_reward(&self, channel: u64, reward: RewardId) -> Option<&Reward> {
-        let mut rewards = self.rewards.channels.get(&channel)?.list.rewards.iter();
-        rewards.find(|known| known.view.id == reward)
-    }
-
     /// Notes in the event log what points or Bits went to: this reward, or a
     /// cheer.
     pub(crate) fn log_payment(&self, channel: u64, reward: Option<RewardId>) {
@@ -923,7 +922,8 @@ impl App {
             return;
         };
         let title = self
-            .listed_reward(channel, reward)
+            .rewards
+            .listed(channel, reward)
             .map_or("a reward", |known| known.view.title.as_str());
         let line = format!("redeemed {title} on {name}");
         self.bus.log(LogLevel::Info, LogSource::Rewards, line);

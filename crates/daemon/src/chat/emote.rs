@@ -15,7 +15,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use siphon_shared::riffle::ChatSegment;
@@ -43,7 +43,7 @@ use crate::http::Client;
 
 /// Emotes by code. The merged maps hold the same emotes again, so copying an
 /// entry copies no text.
-pub type EmoteMap = HashMap<Rc<str>, EmoteDef>;
+pub type EmoteMap = HashMap<Arc<str>, EmoteDef>;
 
 /// One scope's emotes from every provider, by code.
 #[derive(Debug, Default)]
@@ -120,7 +120,7 @@ pub struct RoomEmotes {
     pub twitch: TwitchArt,
     /// The id of the channel's active 7TV set, for `EventAPI` subscriptions
     /// (`emote_set.update` by object id).
-    pub seven_tv_set_id: Option<Rc<str>>,
+    pub seven_tv_set_id: Option<Arc<str>>,
 }
 
 /// One provider's answer for one set. A provider that knows no such channel
@@ -129,7 +129,7 @@ pub struct RoomEmotes {
 pub struct EmoteSet {
     pub emotes: EmoteMap,
     /// The set's own id, for 7TV.
-    pub seven_tv_id: Option<Rc<str>>,
+    pub seven_tv_id: Option<Arc<str>>,
     /// The global FFZ set only.
     pub supporters: HashMap<String, EmoteMap>,
 }
@@ -172,7 +172,7 @@ pub struct PersonalEmotes {
     /// Twitch user id -> set ids entitled to that user.
     pub by_owner: HashMap<u64, HashSet<String>>,
     /// Set id -> owning Twitch user ids.
-    pub by_set: HashMap<Rc<str>, HashSet<u64>>,
+    pub by_set: HashMap<Arc<str>, HashSet<u64>>,
     /// Loaded set id -> parsed emote codes.
     pub sets: HashMap<String, EmoteMap>,
     /// Owner -> merged personal map across their loaded sets.
@@ -783,7 +783,7 @@ fn parse_set(key: &SetKey, body: &Value) -> EmoteSet {
         | SetKey::Personal(_) => {
             return EmoteSet {
                 emotes: parse_seven_tv_set(body),
-                seven_tv_id: body["id"].as_str().map(Rc::from),
+                seven_tv_id: body["id"].as_str().map(Arc::from),
                 supporters: HashMap::new(),
             };
         }
@@ -1389,7 +1389,7 @@ mod tests {
         assert_eq!(text_of(&segments), text, "nothing typed is lost");
     }
 
-    fn def(code: &str, url: &str) -> (Rc<str>, EmoteDef) {
+    fn def(code: &str, url: &str) -> (Arc<str>, EmoteDef) {
         let def = EmoteDef {
             provider: Provider::SevenTv,
             image: url.into(),
@@ -1400,7 +1400,7 @@ mod tests {
         (code.into(), def)
     }
 
-    fn sets(emotes: impl IntoIterator<Item = (Provider, (Rc<str>, EmoteDef))>) -> ProviderSets {
+    fn sets(emotes: impl IntoIterator<Item = (Provider, (Arc<str>, EmoteDef))>) -> ProviderSets {
         let mut by_provider: HashMap<Provider, EmoteMap> = HashMap::new();
         for (provider, (code, def)) in emotes {
             by_provider.entry(provider).or_default().insert(code, def);
@@ -1412,7 +1412,7 @@ mod tests {
         sets
     }
 
-    fn room(emotes: impl IntoIterator<Item = (Provider, (Rc<str>, EmoteDef))>) -> RoomEmotes {
+    fn room(emotes: impl IntoIterator<Item = (Provider, (Arc<str>, EmoteDef))>) -> RoomEmotes {
         RoomEmotes {
             sets: sets(emotes),
             ..RoomEmotes::default()

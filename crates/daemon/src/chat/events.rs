@@ -7,7 +7,7 @@
 //! personal emote sets).
 
 use std::collections::HashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -40,7 +40,7 @@ pub enum EventSub {
     Entitlements(u64),
     /// `emote_set.update` by object id: a channel's active 7TV set or a
     /// personal emote set.
-    Set(Rc<str>),
+    Set(Arc<str>),
 }
 
 impl EventSub {
