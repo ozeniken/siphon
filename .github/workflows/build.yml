@@ -9,8 +9,8 @@ name: build
 # A branch push of a commit that already carries a release tag is skipped --
 # that tag's run is the build -- so pushing both refs at once builds once.
 # Manual dispatch builds any branch, tag or commit and uploads artifacts only: by
-# default a test build, which has the debug app id and so runs beside an
-# installed Siphon, or else the same files as a push to main.
+# default a test build, Siphon Dev, which has the debug app id and installs and
+# runs beside Siphon, or else the same files as a push to main.
 # There is no nightly: a successful main push is the nightly.
 # Nothing runs on pull requests. GitHub adds the source archives itself; the
 # assets below are the setup, the portable zip and the symbols zip.
@@ -47,7 +47,7 @@ on:
         required: false
         type: string
       test:
-        description: "Test build: a zip that runs beside the installed Siphon, with its own login and settings"
+        description: "Test build: Siphon Dev, which installs and runs beside Siphon with its own login and settings"
         required: false
         default: true
         type: boolean
@@ -262,7 +262,7 @@ jobs:
       # file per artifact is what makes that three steps instead of one.
       # `act` sets ACT=true for local runs, where there is nowhere to upload to.
       - name: upload the installer
-        if: ${{ !env.ACT && !inputs.test }}
+        if: ${{ !env.ACT }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ steps.build.outputs.out }}/*-setup.exe

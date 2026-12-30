@@ -140,11 +140,7 @@ const MENU_QUIT: i32 = 1004;
 /// payload that ships copies has to carry the notices.
 const NOTICES: &str = "THIRD-PARTY-NOTICES.txt";
 
-const TOOLTIP: &str = if siphon_shared::riffle::DEBUG_ID {
-    "Siphon Dev"
-} else {
-    "Siphon"
-};
+const TOOLTIP: &str = siphon_shared::riffle::APP_NAME;
 
 /// Owns the tray thread. Held alive for the app lifetime; dropping asks
 /// the thread to close its window and joins it.

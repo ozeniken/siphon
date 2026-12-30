@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use siphon_shared::riffle::APP_ID;
+use siphon_shared::riffle::APP_NAME;
 use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::BetResult;
@@ -2327,8 +2329,8 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let logo_url = logo.url();
 
     let window = app()
-        .with_application_id("com.iken.siphon")
-        .with_title("Siphon")
+        .with_application_id(APP_ID)
+        .with_title(APP_NAME)
         .with_size(1280.0, 720.0)
         .with_min_size(mini::WINDOW_MIN.0, mini::WINDOW_MIN.1)
         .with_resizable(true)
@@ -3134,7 +3136,7 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
             row(class = "topbar-left") {
                 row(class = "brand") {
                     image(class = "logo-img", src = Some(logo_url))
-                    text(class = "brand-name") {"Siphon"}
+                    text(class = "brand-name") {{APP_NAME}}
                 }
                 box(class = "brand-divider") {}
                 row(class = "topbar-status", a11y:label = "Daemon status") {

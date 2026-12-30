@@ -4,10 +4,16 @@
 ;   -DVERSION=... -DPAYLOAD=... -DMANIFEST=... -DVCREDIST=... -DVCRT_MINOR=...
 ;   -DOUTFILE=...
 ;
+; With -DDEV it installs Siphon Dev instead: a build with the debug app id, which
+; lives beside Siphon and shares nothing with it. Setup and uninstall close
+; processes by the name of their exe, so Siphon Dev's exes have names of their
+; own: neither installer may ever close, replace or remove the other app.
+;
 ; The script is deliberately small: no registry beyond the two keys the updater
 ; and Apps & features need, no services, no machine-wide state. Everything
 ; lives under %LOCALAPPDATA%\Programs\Siphon, and the daemon keeps its data in
-; %LOCALAPPDATA%\com.iken.siphon, which uninstall leaves alone.
+; %LOCALAPPDATA%\com.iken.siphon (com.iken.siphon.debug for Siphon Dev), which
+; uninstall leaves alone.
 ;
 ; Silent install (`/S`) is the update hand-off: it closes both processes and
 ; lays the files down. The updater also passes `/RESTART`, and the section then
@@ -39,22 +45,32 @@ Unicode true
   !error "VCRT_MINOR is not defined (pass -DVCRT_MINOR=<the 14.x toolset's x>)"
 !endif
 
-!define APP_NAME "Siphon"
-!define APP_EXE "siphon.exe"
-!define DAEMON_EXE "siphon-daemon.exe"
+; TOAST_ID is `AUMID` in crates/ui/src/notify.rs.
+!ifdef DEV
+  !define APP_NAME "Siphon Dev"
+  !define APP_EXE "siphon-dev.exe"
+  !define DAEMON_EXE "siphon-dev-daemon.exe"
+  !define MANIFEST_NAME "siphon-dev-files.txt"
+  !define TOAST_ID "twitch-siphon-dev"
+!else
+  !define APP_NAME "Siphon"
+  !define APP_EXE "siphon.exe"
+  !define DAEMON_EXE "siphon-daemon.exe"
+  !define MANIFEST_NAME "siphon-files.txt"
+  !define TOAST_ID "twitch-siphon"
+!endif
 !define PUBLISHER "Ozeniken"
 ; update.rs reads InstallDir from here to tell an install from a portable copy.
-!define REG_KEY "Software\Ozeniken\Siphon"
-!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Siphon"
-; Installed beside the payload, naming every file of it. Upgrades and the
+!define REG_KEY "Software\Ozeniken\${APP_NAME}"
+!define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+; MANIFEST_NAME is installed beside the payload, naming every file of it. Upgrades and the
 ; uninstaller delete what it lists and nothing else: the folder is the user's
 ; choice, so anything in it may be theirs.
-!define MANIFEST_NAME "siphon-files.txt"
 
 Name "${APP_NAME} ${VERSION}"
 Caption "${APP_NAME} ${VERSION} Setup"
 OutFile "${OUTFILE}"
-InstallDir "$LOCALAPPDATA\Programs\Siphon"
+InstallDir "$LOCALAPPDATA\Programs\${APP_NAME}"
 InstallDirRegKey HKCU "${REG_KEY}" "InstallDir"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
@@ -176,8 +192,8 @@ Function RemoveStaleFiles
   FileClose $2
 FunctionEnd
 
-; A folder that already holds something other than Siphon gets a `Siphon`
-; subfolder, so a README.md in it is not replaced by ours. Any one of our files
+; A folder that already holds something other than this app gets a subfolder
+; named after it, so a README.md in it is not replaced by ours. Any one of our files
 ; marks an install: a scanner may have taken one of the exes.
 Function PickInstallDir
   ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
@@ -218,10 +234,10 @@ Function EnsureVCRuntime
 
   DetailPrint "Visual C++ runtime install failed ($0)"
   IfSilent +2
-  MessageBox MB_ICONEXCLAMATION|MB_OK "Siphon needs the Microsoft Visual C++ v14 Redistributable (x64), 14.${VCRT_MINOR} or newer. Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again."
+  MessageBox MB_ICONEXCLAMATION|MB_OK "${APP_NAME} needs the Microsoft Visual C++ v14 Redistributable (x64), 14.${VCRT_MINOR} or newer. Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again."
 FunctionEnd
 
-Section "Siphon" SecMain
+Section "${APP_NAME}" SecMain
   SetShellVarContext current
 
   ; The updater's hand-off. GetOptions sets the error flag when the switch is
@@ -243,7 +259,7 @@ Section "Siphon" SecMain
     ${If} $R1 == 1
       Exec '"$INSTDIR\${APP_EXE}"'
     ${EndIf}
-    Abort "Siphon's files are in use. Close Siphon and run this installer again."
+    Abort "${APP_NAME}'s files are in use. Close ${APP_NAME} and run this installer again."
   ${EndIf}
   Call EnsureVCRuntime
 
@@ -268,7 +284,7 @@ Section "Siphon" SecMain
   File "/oname=${MANIFEST_NAME}" "${MANIFEST}"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
-    Abort "Could not write Siphon's files to $INSTDIR. Free some disk space or check the folder, then run this installer again."
+    Abort "Could not write ${APP_NAME}'s files to $INSTDIR. Free some disk space or check the folder, then run this installer again."
   ${EndIf}
   Call RemoveStaleFiles
 
@@ -279,10 +295,12 @@ Section "Siphon" SecMain
   ; the tray, and starts the daemon itself when the admin port is idle. There is
   ; no service and nothing runs while the user is logged out.
   ; Written on a first install or when the folder moved, so an update does not
-  ; bring back a value the user deleted.
-  ${If} $R2 != $INSTDIR
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
-  ${EndIf}
+  ; bring back a value the user deleted. Siphon Dev only runs when it is opened.
+  !ifndef DEV
+    ${If} $R2 != $INSTDIR
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}" '"$INSTDIR\${APP_EXE}" --minimized'
+    ${EndIf}
+  !endif
 
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
@@ -313,7 +331,7 @@ Section "Uninstall"
   !insertmacro CloseSiphon
   Call un.WaitForFiles
   ${If} $0 != 0
-    Abort "Siphon's files are in use. Close Siphon and run the uninstaller again."
+    Abort "${APP_NAME}'s files are in use. Close ${APP_NAME} and run the uninstaller again."
   ${EndIf}
 
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
@@ -321,7 +339,7 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\${APP_NAME}"
 
   ; Our own files only, then the folder if that left it empty. Config, logs and
-  ; recordings stay in %LOCALAPPDATA%\com.iken.siphon for a reinstall to pick up.
+  ; recordings stay in the data folder for a reinstall to pick up.
   FileOpen $2 "$INSTDIR\${MANIFEST_NAME}" r
   ${IfNot} ${Errors}
     ${Do}
@@ -338,8 +356,8 @@ Section "Uninstall"
   RMDir "$INSTDIR"
 
   ; The toast registration and icon `notify::register_aumid` writes.
-  DeleteRegKey HKCU "Software\Classes\AppUserModelId\twitch-siphon"
-  Delete "$TEMP\twitch-siphon-icon.png"
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\${TOAST_ID}"
+  Delete "$TEMP\${TOAST_ID}-icon.png"
 
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_NAME}"
   DeleteRegKey HKCU "${UNINST_KEY}"

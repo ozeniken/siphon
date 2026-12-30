@@ -298,9 +298,11 @@ fn init_apartment() -> bool {
 /// `AppUserModelId` the toasts are shown under; registered per user on startup
 /// so the banner shows this app instead of the PowerShell fallback.
 #[cfg(windows)]
-const AUMID: &str = "twitch-siphon";
-#[cfg(windows)]
-const DISPLAY_NAME: &str = "Siphon";
+const AUMID: &str = if siphon_shared::riffle::DEBUG_ID {
+    "twitch-siphon-dev"
+} else {
+    "twitch-siphon"
+};
 
 /// The tray's icon, written to disk for the toast registration.
 #[cfg(windows)]
@@ -309,7 +311,7 @@ static ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
 /// Registers the per-user AUMID so Windows attributes the toast to us.
 #[cfg(windows)]
 pub fn register_aumid() {
-    let icon_path = std::env::temp_dir().join("twitch-siphon-icon.png");
+    let icon_path = std::env::temp_dir().join(format!("{AUMID}-icon.png"));
     if let Err(error) = std::fs::write(&icon_path, ICON_PNG) {
         tracing::info!(target: "notify", "failed to write notification icon: {error}");
         return;
@@ -317,7 +319,7 @@ pub fn register_aumid() {
     let result = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .create_subkey(format!("Software\\Classes\\AppUserModelId\\{AUMID}"))
         .and_then(|(key, _)| {
-            key.set_value("DisplayName", &DISPLAY_NAME)?;
+            key.set_value("DisplayName", &siphon_shared::riffle::APP_NAME)?;
             key.set_value("IconUri", &icon_path.as_os_str())
         });
     if let Err(error) = result {
