@@ -451,10 +451,14 @@ struct Wish {
     parked: bool,
 }
 
-/// The catch-up controller, grown from the MPV prototype's: keep the moving
-/// average of remaining time-to-live-edge near a small target by steering
-/// playback tempo ([`catch_up_speed`], a hysteresis deadzone and a sample
-/// window). It decides again with every tick.
+/// The catch-up controller: keeps the least media there is to play, over the last
+/// few seconds, near a small target by steering playback tempo
+/// ([`catch_up_speed`] and a hysteresis deadzone). It decides again with every
+/// tick.
+///
+/// Media comes in pieces, up to a whole segment at once, so how much there is
+/// goes up and down all the time. The least of it does not, and is what the
+/// sound would run dry by.
 struct CatchUp {
     enabled: bool,
     correction_active: bool,
@@ -462,8 +466,12 @@ struct CatchUp {
     /// The speed before the 0.01 step, which climbs too little in one tick to
     /// pass it.
     ramp: f64,
+    /// The media there was to play, in seconds, with `gained` added: that makes
+    /// a sample from before a change of speed comparable with one after it.
     samples: std::collections::VecDeque<(std::time::Instant, f64)>,
-    /// The streaming target in seconds behind the newest media.
+    /// The seconds played beyond normal speed.
+    gained: f64,
+    /// The media that should always be left, in seconds.
     floor: f64,
     /// The player's underrun count when last seen.
     underruns: Option<u64>,
@@ -473,14 +481,8 @@ struct CatchUp {
     far_since: Option<std::time::Instant>,
 }
 
-// The prototype's 0.5 s target assumes a continuously available edge.
-// HLS here lists segments in ~1.5-2 s steps, so a playback position inside
-// the newest segment would run past its end and wait for the next listing;
-// 1.5 s keeps at least ~0.5 s of available media at the bottom of the step.
-const CATCH_UP_TARGET_REMAINING: f64 = 1.5;
-// Media past the listed edge means segments are arriving as they download,
-// without the steps: catch-up then plays as close behind the newest of it as
-// it can. The floor starts low and rises each time the audio runs dry.
+// Playback stays as close to the newest media as it can. The floor starts low and
+// rises each time the audio runs dry.
 const CATCH_UP_FLOOR_START: f64 = 0.15;
 const CATCH_UP_FLOOR_STEP: f64 = 0.1;
 const CATCH_UP_FLOOR_MAX: f64 = 1.5;
@@ -496,12 +498,24 @@ const CATCH_UP_HALF_SPEED_AT: f64 = 2.0;
 /// The most the speed may climb in a second, so that it does not jump when
 /// catch-up starts. It may fall at once: the media could be running out.
 const CATCH_UP_RISE_PER_SECOND: f64 = 0.25;
-const CATCH_UP_DEADZONE_OUTER: f64 = 0.03;
-const CATCH_UP_DEADZONE_INNER: f64 = 0.015;
-const CATCH_UP_SAMPLE_WINDOW: Duration = Duration::from_secs(1);
-/// The window while the edge moves in steps: about one segment, so that the
-/// speed does not swing with each listing.
-const CATCH_UP_LISTED_SAMPLE_WINDOW: Duration = Duration::from_secs(2);
+const CATCH_UP_DEADZONE_OUTER: f64 = 0.08;
+const CATCH_UP_DEADZONE_INNER: f64 = 0.02;
+/// How far back the least is looked for: longer than a segment, so that there is
+/// always the end of one in it.
+const CATCH_UP_WINDOW: Duration = Duration::from_secs(4);
+/// How long to look before the first change of speed: about a segment.
+const CATCH_UP_FIRST_LOOK: Duration = Duration::from_secs(2);
+/// How much of the way the media goes up and down is kept on top of the floor.
+/// Whole segments are late by more than small pieces are.
+const CATCH_UP_SWING_KEPT: f64 = 0.2;
+/// The most that way counts for, in seconds: more is a stall and not a segment.
+const CATCH_UP_SWING_MAX: f64 = 2.0;
+/// How long the sound has to run dry, or the stream to be far behind, to count
+/// again.
+const CATCH_UP_SPELL: Duration = Duration::from_secs(1);
+/// Listed media this far past the newest received is still to be downloaded, and
+/// does count as there. Closer than that it is a segment on its way.
+const CATCH_UP_ON_ITS_WAY: f64 = 3.0;
 
 /// The tempo for playing `error` seconds further behind live than wanted. It
 /// eases off towards the target and levels out far from it.
@@ -525,6 +539,7 @@ impl Default for CatchUp {
             current_speed: 1.0,
             ramp: 1.0,
             samples: std::collections::VecDeque::new(),
+            gained: 0.0,
             floor: CATCH_UP_FLOOR_START,
             underruns: None,
             floor_moved: None,
@@ -592,13 +607,13 @@ impl CatchUp {
         }
     }
 
-    /// Moves the streaming floor by whether the audio ran dry since the last
+    /// Moves the floor by whether the audio ran dry since the last
     /// look, and returns it.
     fn floor(&mut self, now: std::time::Instant, underruns: u64) -> f64 {
         let moved = *self.floor_moved.get_or_insert(now);
         if self.underruns.is_some_and(|seen| underruns > seen) {
             // One raise per dry spell, however many callbacks it spans.
-            if now.saturating_duration_since(moved) >= CATCH_UP_SAMPLE_WINDOW {
+            if now.saturating_duration_since(moved) >= CATCH_UP_SPELL {
                 self.floor = (self.floor + CATCH_UP_FLOOR_STEP).min(CATCH_UP_FLOOR_MAX);
                 self.floor_moved = Some(now);
             }
@@ -610,7 +625,7 @@ impl CatchUp {
         self.floor
     }
 
-    /// Whether it has been too far behind for a whole sample window. One look
+    /// Whether it has been too far behind for a whole spell. One look
     /// is not enough: a seek's answer takes a moment to move the playhead.
     fn stays_far(&mut self, now: std::time::Instant, far: bool) -> bool {
         if !far {
@@ -618,7 +633,7 @@ impl CatchUp {
             return false;
         }
         let since = *self.far_since.get_or_insert(now);
-        now.saturating_duration_since(since) >= CATCH_UP_SAMPLE_WINDOW
+        now.saturating_duration_since(since) >= CATCH_UP_SPELL
     }
 
     /// Whether it is where it should be and plays at normal speed.
@@ -637,39 +652,43 @@ impl CatchUp {
         reset
     }
 
-    /// One observation of remaining seconds to the live edge. Returns the
-    /// new speed when it changed by more than the prototype's 0.01 step.
-    fn update(
-        &mut self,
-        now: std::time::Instant,
-        remaining: f64,
-        streaming: bool,
-        underruns: u64,
-    ) -> Option<f32> {
+    /// One observation of the seconds of media there are to play. Returns the
+    /// new speed when it changed by more than a 0.01 step.
+    fn update(&mut self, now: std::time::Instant, remaining: f64, underruns: u64) -> Option<f32> {
         if !self.enabled {
             return None;
         }
-        let (target, window) = if streaming {
-            (self.floor(now, underruns), CATCH_UP_SAMPLE_WINDOW)
-        } else {
-            (CATCH_UP_TARGET_REMAINING, CATCH_UP_LISTED_SAMPLE_WINDOW)
-        };
+        let floor = self.floor(now, underruns);
         let since_last = self
             .samples
             .back()
             .map_or(Duration::ZERO, |(at, _)| now.saturating_duration_since(*at));
-        self.samples.push_back((now, remaining));
+        if since_last > CATCH_UP_WINDOW {
+            // It was paused.
+            self.samples.clear();
+        }
+        self.gained += (f64::from(self.current_speed) - 1.0) * since_last.as_secs_f64();
+        self.samples.push_back((now, remaining + self.gained));
         while self
             .samples
             .front()
-            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > window)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > CATCH_UP_WINDOW)
         {
             self.samples.pop_front();
         }
-        // Never empty: the sample pushed above has no age.
-        let average =
-            self.samples.iter().map(|(_, value)| *value).sum::<f64>() / self.samples.len() as f64;
-        let error = average - target;
+        let looked_for = self
+            .samples
+            .front()
+            .map_or(Duration::ZERO, |(at, _)| now.saturating_duration_since(*at));
+        if looked_for < CATCH_UP_FIRST_LOOK {
+            return None;
+        }
+        let (least, most) = self.samples.iter().fold(
+            (f64::INFINITY, f64::NEG_INFINITY),
+            |(least, most), (_, value)| (least.min(*value), most.max(*value)),
+        );
+        let swing = (most - least).min(CATCH_UP_SWING_MAX);
+        let error = least - self.gained - CATCH_UP_SWING_KEPT.mul_add(swing, floor);
         let abs_error = error.abs();
         if self.correction_active && abs_error <= CATCH_UP_DEADZONE_INNER {
             self.correction_active = false;
@@ -1375,8 +1394,17 @@ impl WatchContext {
             let (Some(edge_ms), Some(position_ms)) = (edge, player.last_put_pts()) else {
                 return;
             };
-            let newest_ms = player.newest_pts().unwrap_or(0);
-            let remaining = (edge_ms.max(newest_ms) as f64 - position_ms as f64) / 1000.0;
+            // Unknown for a moment after a new configuration.
+            let Some(newest_ms) = player.newest_pts() else {
+                return;
+            };
+            let until = |end_ms: u64| (end_ms as f64 - position_ms as f64) / 1000.0;
+            let (listed, received) = (until(edge_ms), until(newest_ms));
+            let remaining = if listed > received + CATCH_UP_ON_ITS_WAY {
+                listed
+            } else {
+                received
+            };
             let now = std::time::Instant::now();
             let far = wish == CatchUpWish::Auto && remaining > CATCH_UP_AUTO_WITHIN;
             let seeking = tile.wanted_seek.is_some() || tile.pending_seek.is_some();
@@ -1387,12 +1415,8 @@ impl WatchContext {
                 tile.catch_up.disable().then_some(1.0)
             } else {
                 tile.catch_up.enable();
-                tile.catch_up.update(
-                    now,
-                    remaining,
-                    newest_ms > edge_ms,
-                    player.stats().underruns,
-                )
+                tile.catch_up
+                    .update(now, remaining, player.stats().underruns)
             };
             if wish == CatchUpWish::On && !grouped && tile.catch_up.is_there() {
                 self.wall.set_catch_up(key.channel, CatchUpWish::Auto);
@@ -7179,65 +7203,68 @@ mod tests {
         assert!(catch_up.stays_far(at(2_300), true));
     }
 
-    /// Plays from `behind` seconds behind the catch-up target, and returns
-    /// the distance left and the speed at each tick.
-    fn play_catch_up(behind: f64, streaming: bool, seconds: u64) -> Vec<(f64, f64)> {
+    /// Plays from `behind` seconds behind the newest media, which comes `piece`
+    /// seconds at a time. Returns the media there is and the speed at each tick.
+    fn play_catch_up(behind: f64, piece: f64, seconds: u64) -> Vec<(f64, f64)> {
         const TICK: Duration = Duration::from_millis(16);
-        const SEGMENT: f64 = 2.0;
         let start = std::time::Instant::now();
         let mut catch_up = CatchUp::default();
         catch_up.enable();
-        let target = if streaming {
-            CATCH_UP_FLOOR_START
-        } else {
-            CATCH_UP_TARGET_REMAINING
-        };
-        let mut position = 0.0;
+        let mut position = -behind;
         let mut ticks = Vec::new();
         let mut elapsed = Duration::ZERO;
         while elapsed < Duration::from_secs(seconds) {
-            let live = behind + target + elapsed.as_secs_f64();
-            // A listed edge moves a segment at a time, and is on average where
-            // the smooth one is.
-            let edge = if streaming {
-                live
-            } else {
-                (live / SEGMENT).floor().mul_add(SEGMENT, SEGMENT / 2.0)
-            };
-            catch_up.update(start + elapsed, edge - position, streaming, 0);
+            let newest = (elapsed.as_secs_f64() / piece).floor() * piece;
             let speed = f64::from(catch_up.current_speed);
             position = speed.mul_add(TICK.as_secs_f64(), position);
+            catch_up.update(start + elapsed, newest - position, 0);
             elapsed += TICK;
-            ticks.push((live - position - target, speed));
+            ticks.push((newest - position, f64::from(catch_up.current_speed)));
         }
         ticks
     }
 
+    /// Small pieces as they download, and whole segments.
+    const PIECES: [f64; 2] = [0.1, 2.0];
+
     #[test]
     fn catch_up_takes_about_half_a_minute_from_ten_seconds_behind() {
-        for streaming in [true, false] {
+        for piece in PIECES {
             for (behind, fastest) in [(5.0, 1.4), (10.0, 1.45)] {
-                let ticks = play_catch_up(behind, streaming, 60);
-                let (left, _) = ticks[33 * 1000 / 16];
-                assert!(left < 0.3, "{left} s left from {behind}");
+                let ticks = play_catch_up(behind, piece, 60);
+                let segment = &ticks[33 * 1000 / 16..36 * 1000 / 16];
+                let least = segment
+                    .iter()
+                    .map(|(left, _)| *left)
+                    .fold(f64::MAX, f64::min);
+                assert!(least < 1.0, "{least} s left from {behind}");
                 let top = ticks.iter().map(|(_, speed)| *speed).fold(1.0, f64::max);
                 assert!(top < fastest, "{top}x from {behind} s behind");
             }
-            let far = play_catch_up(600.0, streaming, 60);
+            let far = play_catch_up(600.0, piece, 60);
             assert!(far.iter().all(|(_, speed)| *speed < CATCH_UP_MAX_SPEED));
         }
     }
 
     #[test]
     fn catch_up_changes_speed_without_a_jump_and_settles() {
-        for streaming in [true, false] {
-            let ticks = play_catch_up(10.0, streaming, 90);
+        for piece in PIECES {
+            let ticks = play_catch_up(10.0, piece, 90);
+            assert!(ticks.iter().all(|(left, _)| *left > 0.0), "it runs dry");
             for pair in ticks.windows(2) {
                 let change = (pair[1].1 - pair[0].1).abs();
                 assert!(change < 0.03, "a step of {change}");
             }
-            // Once there it plays at normal speed, also while a listed edge
-            // moves in steps.
+            // It only ever slows down once it has sped up.
+            let top = ticks
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.1.total_cmp(&b.1.1))
+                .map_or(0, |(at, _)| at);
+            for pair in ticks[top..].windows(2) {
+                assert!(pair[1].1 <= pair[0].1 + 0.02, "faster again");
+            }
+            // Once there it plays at normal speed, also between segments.
             let settled = &ticks[60 * 1000 / 16..];
             assert!(settled.iter().all(|(_, speed)| (speed - 1.0).abs() < 0.02));
         }
