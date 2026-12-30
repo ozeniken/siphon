@@ -288,6 +288,18 @@ impl Decoder {
         })
     }
 
+    /// Leaves out the frames that no other frame is decoded from, or stops
+    /// leaving them out.
+    pub fn skip_unreferenced(&mut self, skip: bool) {
+        let discard = if skip {
+            sys::AVDiscard::AVDISCARD_NONREF
+        } else {
+            sys::AVDiscard::AVDISCARD_DEFAULT
+        };
+        // SAFETY: the context is open, and FFmpeg reads the field with each packet.
+        unsafe { (*self.ctx.0).skip_frame = discard };
+    }
+
     /// Feeds one access unit; `emit` sees every frame it completes, valid
     /// for the call (take a reference to keep it).
     pub fn push(

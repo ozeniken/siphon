@@ -156,6 +156,11 @@ impl VideoDecoder {
         })
     }
 
+    /// See [`Decoder::skip_unreferenced`].
+    pub fn skip_unreferenced(&mut self, skip: bool) {
+        self.context.skip_unreferenced(skip);
+    }
+
     /// Feeds one access unit; returns every frame it completes (owned
     /// references, safe to hand across threads).
     pub fn push(&mut self, packet: &crate::media::Packet) -> eros::Result<Vec<Frame>> {

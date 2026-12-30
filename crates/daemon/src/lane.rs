@@ -48,11 +48,10 @@ pub const MAX_BUFFER_MS: u32 = 120_000;
 /// queued ahead of a catch-up lane's (`notes/riffle.md`, "Multiple lanes").
 pub const EDGE_MARGIN_MS: u64 = 2_000;
 
-/// The rate a lane may report. A modulator nudges 0.98–1.02; anything further
-/// is catch-up or a stall, and a zero or negative rate would freeze the
-/// estimate instead of advancing it.
+/// The rate a lane may report: people play at up to eight times normal speed. A
+/// zero or negative rate would freeze the estimate instead of advancing it.
 pub const MIN_RATE: f32 = 0.25;
-const MAX_RATE: f32 = 4.0;
+const MAX_RATE: f32 = 8.0;
 
 /// What the client last reported, plus when. One `Copy` value, so it moves
 /// between the app and the producer task by value and never behind a borrow.
@@ -283,8 +282,29 @@ impl LaneHandle {
         self.sent_ms().saturating_sub(self.playhead_ms(now))
     }
 
-    /// The time this lane's producer waited for the carrier, less the media it
-    /// sent since, and never less than zero. A carrier that takes media as fast
+    /// How fast the client plays, by its last report.
+    #[must_use]
+    pub fn rate(&self) -> f32 {
+        self.0
+            .playback
+            .get()
+            .map_or(1.0, |playback| playback.rate())
+    }
+
+    /// The media that the client plays in `time_ms`, by its last report, and never
+    /// less than plays at normal speed.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )] // some seconds, at a rate between 1 and `MAX_RATE`
+    pub fn media_in_ms(&self, time_ms: u32) -> u32 {
+        (time_ms as f32 * self.rate().max(1.0)) as u32
+    }
+
+    /// The time this lane's producer waited for the carrier, less the time that
+    /// the media it sent since plays for, and never less than zero. A carrier that takes media as fast
     /// as it plays leaves none, however long a burst waits for room.
     #[must_use]
     pub fn debt(&self, now: Instant) -> Duration {
@@ -315,7 +335,7 @@ impl LaneHandle {
     pub fn note_sent(&self, track: Track, media_ms: u64) {
         let index = slot(track);
         let furthest = self.0.furthest_ms.get().unwrap_or(media_ms);
-        let paid = Duration::from_millis(media_ms.saturating_sub(furthest));
+        let paid = Duration::from_millis(media_ms.saturating_sub(furthest)).div_f32(self.rate());
         self.0.debt.set(self.0.debt.get().saturating_sub(paid));
         self.0.furthest_ms.set(Some(furthest.max(media_ms)));
         self.0.sent_ms[index].set(media_ms);
@@ -949,6 +969,27 @@ mod tests {
         assert!(handle.already_sent(Track::Video, 900));
         assert!(!handle.already_sent(Track::Video, 1_501));
         assert!(!handle.already_sent(Track::Audio, 0));
+    }
+
+    /// At four times normal speed, media pays for a quarter of its length.
+    #[test]
+    fn fast_playback_needs_a_faster_carrier() {
+        let start = Instant::now();
+        let mut lanes = Lanes::default();
+        lanes.open(
+            key(7),
+            playback(PlaybackPosition::Live, 4.0, 0),
+            0,
+            None,
+            start,
+        );
+        let handle = lanes.handle(&key(7)).unwrap();
+        handle.note_sent(Track::Video, 0);
+        handle.wait_begins(start);
+        handle.wait_ends(start + Duration::from_secs(2));
+        handle.note_sent(Track::Video, 4_000);
+        let debt = handle.debt(start + Duration::from_secs(2));
+        assert_eq!(debt, Duration::from_secs(1));
     }
 
     /// An access unit the playhead has already passed is superseded, and it is

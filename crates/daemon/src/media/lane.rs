@@ -1140,8 +1140,9 @@ impl ConfigSink {
 /// the same places, but each playlist rounds its own durations.
 const VOD_SEAM_MS: u64 = 500;
 
-/// The least a VOD replay keeps ahead of the playhead, and no more for a client
-/// that asked for no buffer.
+/// The least a VOD replay keeps ahead of the playhead at normal speed, and no more
+/// for a client that asked for no buffer. Faster playback uses it up sooner, and
+/// keeps as many times more.
 const VOD_AHEAD_MS: u32 = 5_000;
 
 /// How long a new lane waits for the segment being broadcast to begin to arrive,
@@ -1829,7 +1830,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
     fn ahead_ms(&self) -> u32 {
         let buffer = self.handle.buffer_ms();
         if self.replaying {
-            buffer.max(VOD_AHEAD_MS)
+            buffer.max(self.handle.media_in_ms(VOD_AHEAD_MS))
         } else {
             buffer
         }
@@ -2384,9 +2385,11 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // send a handful of units, pauses again, and repeats — measured
         // at ~1 AU per replay cycle. The margin amortizes the replay
         // over seconds of media.
-        let buffer = u64::from(self.ahead_ms());
-        let resume_below = buffer.saturating_sub((buffer / 4).min(2_000));
         loop {
+            // Both follow the rate, which can change while this waits.
+            let buffer = u64::from(self.ahead_ms());
+            let margin = u64::from(self.handle.media_in_ms(2_000));
+            let resume_below = buffer.saturating_sub((buffer / 4).min(margin));
             let now = Instant::now();
             if self.handle.buffered_ahead_ms(now) < resume_below {
                 break;
@@ -2406,13 +2409,8 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // guess: the buffer is a duration of media and the rate is how fast the
         // client consumes it.
         let needed = ahead.saturating_sub(resume_below).saturating_add(1);
-        let rate = self
-            .handle
-            .playback()
-            .map_or(1.0, |playback| playback.rate())
-            .max(crate::lane::MIN_RATE);
         Duration::from_millis(needed)
-            .div_f32(rate)
+            .div_f32(self.handle.rate())
             .clamp(Duration::from_millis(20), PAUSE_RECHECK)
     }
 }

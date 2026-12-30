@@ -316,7 +316,7 @@ impl Clock {
 /// A playback tempo WSOLA can produce.
 const fn sanitize_speed(speed: f32) -> f32 {
     if speed.is_finite() {
-        speed.clamp(0.25, 4.0)
+        speed.clamp(0.25, 8.0)
     } else {
         1.0
     }
@@ -498,6 +498,7 @@ mod tests {
             tempo: None,
             tempo_out: Vec::new(),
             speed: 1.0,
+            overrun_at: None,
         };
         runner.lanes.bind(1);
         runner.config = Some(video_config(1080));
@@ -805,6 +806,7 @@ impl Player {
             tempo: None,
             tempo_out: Vec::with_capacity(8192),
             speed: 1.0,
+            overrun_at: None,
         };
         let thread = {
             let sound = Output::new(output.clone(), sender.clone());
@@ -1336,8 +1338,11 @@ struct Runner {
     /// reusable output scratch. `None` until an audio track is opened.
     tempo: Option<TempoStretcher>,
     tempo_out: Vec<f32>,
-    /// Current playback tempo; 1.0 unless catch-up is active.
+    /// Current playback tempo.
     speed: f32,
+    /// The speed at which the video decoder last could not keep up. Near it, the
+    /// frames that no other needs are left out.
+    overrun_at: Option<f32>,
 }
 
 /// How much stretched audio waits in the ring, at least. The rest of a backlog waits
@@ -1370,6 +1375,14 @@ fn late_after_ms(per_second: u64, asked: u64, speed: f32) -> i64 {
     LATE_MS.saturating_add(step_ms as i64)
 }
 
+/// Above this speed the video decoder may be too slow. Sound then goes first, and
+/// packets of the picture are passed over to keep up with it.
+const FAST: f32 = 1.5;
+
+/// How much sound, in seconds of playing it, is decoded before more of the picture
+/// when playing [`FAST`].
+const FAST_SOUND: f64 = 0.5;
+
 /// How long one AAC packet sounds: 1024 samples, at 48 kHz.
 const AUDIO_PACKET_MS: i64 = 21;
 
@@ -1386,6 +1399,15 @@ impl Runner {
         while !self.stop.load(Ordering::Relaxed) {
             self.tend_output(&mut output);
             self.fill_ring();
+            if self.is_short_of_sound()
+                && let Some(message) = self.next_message()
+            {
+                if !self.handle(message, &mut output) {
+                    break;
+                }
+                continue;
+            }
+            self.pass_over_late();
             // Deferred video goes ahead of what arrives: behind a feed that never
             // runs dry it would starve, and age past the late window. That is one
             // decode ahead of the next audio packet, and only below the bound.
@@ -1449,6 +1471,61 @@ impl Runner {
         }
         let message = self.feed.messages.try_recv();
         message.map_or(Some(InMsg::FeedClosed), |message| message.map(InMsg::Feed))
+    }
+
+    /// Whether the picture has to wait for sound to be decoded. With video decoded
+    /// in the order it comes, a decoder that is too slow would hold the sound back,
+    /// and that would stop and go.
+    fn is_short_of_sound(&self) -> bool {
+        if self.speed <= FAST || self.flow != Flow::Playing || self.audio.is_none() {
+            return false;
+        }
+        let waiting = self.tempo.as_ref().map_or(0.0, TempoStretcher::waiting);
+        waiting < FAST_SOUND * f64::from(self.speed)
+    }
+
+    /// Goes on at a later keyframe when the next video packet should have been
+    /// seen by now.
+    fn pass_over_late(&mut self) {
+        if self.speed <= FAST || self.flow != Flow::Playing || self.is_dark() {
+            return;
+        }
+        let Some(now_ms) = self.clock.now_ms(&self.ring) else {
+            return;
+        };
+        let offset_ms = self.clock.offset_ms().unwrap_or(0);
+        let shown_at = |packet: &Packet| Some(self.container_ms(packet)? + offset_ms);
+        let late_ms = now_ms.saturating_sub(self.late_after_ms());
+        let is_late = self
+            .deferred
+            .front()
+            .and_then(shown_at)
+            .is_some_and(|at| at < late_ms);
+        if !is_late {
+            return;
+        }
+        // The last one the clock has passed, or the first that is still to come.
+        let mut next = None;
+        for (index, packet) in self.deferred.iter().enumerate().skip(1) {
+            if !packet.keyframe {
+                continue;
+            }
+            let is_due = shown_at(packet).is_some_and(|at| at < now_ms);
+            if is_due || next.is_none() {
+                next = Some(index);
+            }
+            if !is_due {
+                break;
+            }
+        }
+        let Some(next) = next else {
+            return;
+        };
+        self.deferred.drain(..next);
+        self.counters
+            .video_dropped_late
+            .fetch_add(next as u64, Ordering::Relaxed);
+        self.overrun_at = Some(self.overrun_at.map_or(self.speed, |at| at.min(self.speed)));
     }
 
     fn has_audio_to_come(&self) -> bool {
@@ -1609,6 +1686,10 @@ impl Runner {
             InMsg::FeedClosed => return false,
             InMsg::Cmd(PlayerCmd::SetSpeed(speed)) => {
                 self.speed = speed;
+                // A tenth slower it may manage.
+                if self.overrun_at.is_some_and(|at| speed < at * 0.9) {
+                    self.overrun_at = None;
+                }
                 self.set_clock_speed();
                 tracing::debug!(target: "media", channel = self.key.channel, speed, "playback speed");
             }
@@ -1741,7 +1822,9 @@ impl Runner {
                     }
                     self.keep(packet);
                 } else if packet.class == Class::Video
-                    && (self.pending.len() >= DEFER_BOUND || !self.deferred.is_empty())
+                    && (self.pending.len() >= DEFER_BOUND
+                        || !self.deferred.is_empty()
+                        || self.speed > FAST)
                 {
                     // Behind the packets already held: a later one decoded
                     // first loses its references.
@@ -2096,6 +2179,7 @@ impl Runner {
         self.origin_ms = None;
         // A decoder given up on gets another chance.
         self.video_reopens = 0;
+        self.overrun_at = None;
         if let Some(tempo) = self.tempo.as_mut() {
             tempo.clear();
         }
@@ -2166,6 +2250,7 @@ impl Runner {
             return;
         };
         let timescale = decoder.timescale;
+        decoder.skip_unreferenced(self.overrun_at.is_some());
         match decoder.push(packet) {
             Ok(frames) => {
                 if !frames.is_empty() && (self.video_broken || self.video_reopens > 0) {
@@ -2239,7 +2324,9 @@ impl Runner {
         }
         while let Some(front_ms) = self.pending.front().map(|frame| frame.pts_ms) {
             let mut now_ms = self.clock.now_ms(&self.ring);
-            if self.audio.is_none() && now_ms.is_none_or(|now_ms| front_ms.abs_diff(now_ms) > 1_000)
+            let astray_ms = (1_000.0 * self.speed.max(1.0)) as u64;
+            if self.audio.is_none()
+                && now_ms.is_none_or(|now_ms| front_ms.abs_diff(now_ms) > astray_ms)
             {
                 self.clock.set_video_anchor(front_ms);
                 now_ms = Some(front_ms);
@@ -2247,7 +2334,10 @@ impl Runner {
             if self.flow == Flow::Previewing {
                 now_ms = Some(front_ms);
             }
-            let Some(now_ms) = now_ms.filter(|now_ms| front_ms <= now_ms.saturating_add(50)) else {
+            // As early at any speed that needs it: this looks every few milliseconds.
+            let early_ms = ((20.0 * self.speed) as i64).max(50);
+            let Some(now_ms) = now_ms.filter(|now_ms| front_ms <= now_ms.saturating_add(early_ms))
+            else {
                 break;
             };
             let frame = self
