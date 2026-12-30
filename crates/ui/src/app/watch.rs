@@ -78,10 +78,12 @@ use super::vods::VodPageProps;
 use super::vods::past_name;
 use super::wall_order;
 use super::with_chats;
+use crate::format::clock;
 use crate::format::format_ago;
 use crate::format::format_count;
 use crate::format::format_duration_ms;
 use crate::format::format_uptime;
+use crate::format::now_ms;
 use crate::riffle::Opening;
 use crate::riffle::UiState;
 use crate::riffle::followed_rows;
@@ -180,6 +182,9 @@ impl Playback {
     }
 }
 
+/// How many seconds away being live again has to be for the time of day to say it.
+const WORTH_A_CLOCK: f64 = 60.0;
+
 /// The numbers in a stream's controls that change with every frame. They are apart
 /// from [`Playback`] so that such a change only touches what shows them.
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -189,6 +194,9 @@ pub(super) struct Readout {
     speed: f32,
     position_ms: Option<u64>,
     edge_ms: Option<u64>,
+    /// When it is live again if it catches up, in whole minutes since the Unix
+    /// epoch, and the seconds until then. `None` when that is soon.
+    caught_up: Option<(i64, u64)>,
 }
 
 impl Readout {
@@ -197,13 +205,42 @@ impl Readout {
         speed: f32,
         position_ms: Option<u64>,
         edge_ms: Option<u64>,
+        seconds_to_live: Option<f64>,
     ) -> Self {
+        let caught_up = seconds_to_live
+            .filter(|seconds| *seconds >= WORTH_A_CLOCK)
+            .map(|seconds| {
+                let at_ms = now_ms() + (seconds * 1000.0) as i64;
+                ((at_ms + 30_000).div_euclid(60_000), seconds as u64)
+            });
         Self {
+            caught_up,
             lag_ms: lag_ms.map(|ms| ms / 10 * 10),
             speed: (speed * 100.0).round() / 100.0,
             position_ms,
             edge_ms,
         }
+    }
+
+    /// The catch-up button: how fast it plays while it does, and the time of day at
+    /// which it is live again.
+    fn catch_up_label(&self, catching_up: bool) -> String {
+        let mut label = "Catch up".to_owned();
+        if catching_up {
+            label.push_str(&format!(" {:.2}×", self.speed));
+        }
+        if let Some((minute, _)) = self.caught_up {
+            label.push_str(&format!(" ({})", clock(minute * 60_000)));
+        }
+        label
+    }
+
+    /// What the button says when the pointer rests on it.
+    fn catch_up_hint(&self) -> String {
+        self.caught_up.map_or_else(
+            || "Play faster to stay at the live edge".to_owned(),
+            |(_, seconds)| format!("Live again in {}", format_duration_ms(seconds * 1000)),
+        )
     }
 
     /// Where a stream is on its seek bar, which runs from `start_ms` to the live
@@ -1379,22 +1416,23 @@ fn WallTile(
                     }
                     spacer()
                     if move || !offline.get() && !recorded.get() {
-                        control(
-                            class = "text-btn tile-catch-up",
-                            class:on = move || catching_up.get(),
-                            tabindex = Focus::Sequential,
-                            a11y:label = "Catch up: play faster to stay at the live edge",
-                            on:click = toggle_catch_up.clone()
-                        ) {
-                            if move || compact.get() {
-                                vector(class = "icon", prop:svg = ICON_CATCH_UP)
-                            } else {
-                                text {{move || if catching_up.get() {
-                                    format!("Catch up {:.2}×", readout.get().speed)
-                                } else {
-                                    "Catch up".to_owned()
-                                }}}
+                        Tooltip {
+                            TooltipTrigger {
+                                control(
+                                    class = "text-btn tile-catch-up",
+                                    class:on = move || catching_up.get(),
+                                    tabindex = Focus::Sequential,
+                                    a11y:label = "Catch up: play faster to stay at the live edge",
+                                    on:click = toggle_catch_up.clone()
+                                ) {
+                                    if move || compact.get() {
+                                        vector(class = "icon", prop:svg = ICON_CATCH_UP)
+                                    } else {
+                                        text {{move || readout.get().catch_up_label(catching_up.get())}}
+                                    }
+                                }
                             }
+                            TooltipContent {{move || readout.get().catch_up_hint()}}
                         }
                     }
                     if move || !offline.get() {
@@ -2129,7 +2167,7 @@ mod tests {
     #[test]
     fn the_seek_bar_ends_at_the_live_edge() {
         let fraction = |position_ms, edge_ms| {
-            Readout::new(None, 1.0, Some(position_ms), Some(edge_ms)).fraction(0)
+            Readout::new(None, 1.0, Some(position_ms), Some(edge_ms), None).fraction(0)
         };
         assert!((fraction(150_000, 600_000) - 0.25).abs() < 1e-9);
         assert!((fraction(601_000, 600_000) - 1.0).abs() < 1e-9);
@@ -2137,12 +2175,22 @@ mod tests {
     }
 
     #[test]
+    fn the_catch_up_button_says_when_it_is_live_again() {
+        let near = Readout::new(Some(5_000), 1.36, None, None, Some(20.0));
+        assert_eq!(near.catch_up_label(true), "Catch up 1.36×");
+        assert_eq!(near.catch_up_label(false), "Catch up");
+        let far = Readout::new(Some(3_000_000), 3.2, None, None, Some(1_363.0));
+        assert!(far.catch_up_label(false).starts_with("Catch up ("));
+        assert_eq!(far.catch_up_hint(), "Live again in 22:43");
+    }
+
+    #[test]
     fn a_recording_is_timed_from_where_it_starts() {
         let start_ms = 3_600_000;
-        let at = Readout::new(None, 1.0, Some(3_690_000), Some(3_960_000));
+        let at = Readout::new(None, 1.0, Some(3_690_000), Some(3_960_000), None);
         assert!((at.fraction(start_ms) - 0.25).abs() < 1e-9);
         assert_eq!(at.time_label(start_ms), "01:30 / 06:00");
-        let opening = Readout::new(None, 1.0, None, Some(3_960_000));
+        let opening = Readout::new(None, 1.0, None, Some(3_960_000), None);
         assert_eq!(opening.time_label(start_ms), "00:00 / 06:00");
     }
 }

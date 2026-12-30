@@ -351,11 +351,30 @@ those from before a change of speed count as well.
 - The media is what was received. Listed media counts only when it is more than 3 s
   past that, as after going back.
 
-The curve is `1 + 0.5 * error / (error + 2)`, so 1.17× at 1 s too far behind, 1.36×
-at 5 s, 1.42× at 10 s and never above 1.5×. It is tuned to take about 30 s from
-10 s behind, and `Skip to live` is there for more. Too close to the edge it slows
-down, to 0.9× at most. The speed climbs by at most 0.25× a second but may fall at
-once.
+Up to 10 s behind, the curve is `1 + 0.5 * error / (error + 2)`, so 1.17× at 1 s too
+far behind, 1.36× at 5 s and 1.42× at 10 s. It is tuned to take about 30 s from 10 s
+behind. Further back it goes on to the top speed in Settings (1.5× by default, up to
+8×), along `1 - exp(-((error - 10) / 60)²)`: with 3.2×, 2.3× a minute behind and
+3.2× from about three. Close to live a higher top speed changes nothing. Too close to
+the edge it slows down, to 0.9× at most. The speed climbs by at most a quarter of
+itself a second but may fall at once.
+
+**A picked speed** (`CatchUpWish::At`, the Speed page of a stream's menu) goes from
+0.5× to 8×. On a live stream one above normal is a catch-up of its own: it plays at just
+that speed and slows down over the last seconds, `1 + error / 4` at most, and is
+forgotten once it is there. A VOD or recording plays at it to the end.
+
+The Catch up button shows the time of day at which it is live again (`Pace::time_to_live`).
+Live moves on meanwhile, so at 2× an hour behind takes an hour, and the last seconds
+take longer than that.
+
+**Keeping up at high speed.** The client reports its speed (`StreamPlayback::rate`), also
+between heartbeats when it changed by a tenth. A VOD lane keeps that many times more
+media ahead. Above 1.5× the decode thread decodes sound first, half a second of playing
+ahead, and video after it. Decoded in the order it comes, video that is slower than the
+clock would hold the sound back. Video packets that are already late are passed over up
+to the next keyframe, and from then on the decoder leaves out the frames that no other
+frame needs, until the speed is a tenth lower or a seek.
 
 It used to steer by an average, with a target of 0.15 s or 1.5 s by whether the
 newest video was past the listed edge. That changed many times a segment: with whole
@@ -365,7 +384,7 @@ between 0.9× and 1.2× every 2 s for as long as it played. Replaying what arriv
 there, the rule above holds 1× from about 25 s on, with no underrun in 6 minutes.
 
 Every stream is caught up by itself (`CatchUpWish`). It holds at 1× after the
-user goes back, or when the stream stays more than 30 s behind, until
+user goes back (unless they picked a speed), or when the stream stays more than 30 s behind, until
 `Skip to live` or `Catch up` is pressed; a stream whose catch-up was turned off
 stays off. A stream in a sync group with others also plays at 1×, because the
 group measures and delays its members at normal speed and catch-up would undo that.

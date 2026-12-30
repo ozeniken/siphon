@@ -110,6 +110,11 @@ impl TempoStretcher {
         self.timescale
     }
 
+    /// The seconds of source that have not been played.
+    pub fn waiting(&self) -> f64 {
+        (self.end_frame() as f64 - self.nominal).max(0.0) / f64::from(self.sample_rate)
+    }
+
     /// Whether what plays is too far from where it should be.
     fn must_jump(&self) -> bool {
         (self.nominal - self.playing).abs() > self.search as f64
@@ -406,6 +411,14 @@ mod tests {
     }
 
     #[test]
+    fn eight_times_normal_speed_keeps_the_pitch() {
+        let pcm = tone(440.0, 24.0);
+        let out = played(&pcm, |_| 8.0);
+        assert!(out.len().abs_diff(pcm.len() / 8) < 1_000, "{}", out.len());
+        assert!((pitch(&out) - 440.0).abs() < 25.0, "{}", pitch(&out));
+    }
+
+    #[test]
     fn normal_speed_copies_the_input() {
         let rate = 48_000;
         let channels = 2;
@@ -483,7 +496,7 @@ mod tests {
         // Its period is 12.5 ms. With a narrower search than that, the two
         // sides of a crossfade can be opposite and cancel out.
         let pcm = tone(80.0, 4.0);
-        for speed in [0.9, 1.1, 1.2, 1.35, 1.5] {
+        for speed in [0.5, 0.9, 1.1, 1.2, 1.35, 1.5, 3.2, 8.0] {
             let out = played(&pcm, |_| speed);
             for period in out.as_chunks::<600>().0 {
                 let peak = period.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));

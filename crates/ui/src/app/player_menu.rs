@@ -4,6 +4,7 @@
 
 use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::QualityView;
+use siphon_shared::settings::Speed;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -15,6 +16,7 @@ use zgui_ui_primitives::Align;
 use zgui_ui_primitives::Placement;
 use zgui_ui_primitives::Side;
 
+use super::CatchUpWish;
 use super::ViewState;
 use super::display_name_for;
 use super::preset_menu::PresetPageProps;
@@ -33,6 +35,7 @@ use crate::riffle::UiState;
 enum Page {
     Main,
     Quality,
+    Speed,
     Sync,
     Preset,
     Sound,
@@ -192,6 +195,41 @@ fn MenuPages(
         })
     };
 
+    let wishes = view.wall.catch_up;
+    let wish = Signal::derive_local(move || {
+        wishes.with(|wishes| wishes.get(&id).copied().unwrap_or_default())
+    });
+    // Only a stream that is live has something to catch up with.
+    let is_live = Signal::derive_local(move || past.with(Option::is_none));
+    let paced = Signal::derive_local(move || {
+        is_live.get() && matches!(wish.get(), CatchUpWish::Auto | CatchUpWish::On)
+    });
+    let speed = Signal::derive_local(move || wish.get().picked());
+    let speed_value = Signal::derive_local(move || {
+        if paced.get() {
+            "Auto".to_owned()
+        } else {
+            speed_name(speed.get())
+        }
+    });
+    let speed_note = Signal::derive_local(move || {
+        let top = settings.with(|settings| settings.catch_up_speed);
+        match wish.get() {
+            _ if !is_live.get() => None,
+            CatchUpWish::Auto | CatchUpWish::On => Some(format!(
+                "Plays up to {top} to catch up, slower the closer it gets to live. Settings has the top speed."
+            )),
+            CatchUpWish::At(speed) if speed > Speed::NORMAL => {
+                Some("Slows down to normal as it gets to live.".to_owned())
+            }
+            _ => None,
+        }
+    });
+    let set_speed = Binding::controlled(
+        Signal::derive_local(move || speed.get().factor()),
+        move |factor: f64| wall.with_value(|wall| wall.pick_speed(id, Speed::of(factor))),
+    );
+
     let color = Signal::derive_local(move || groups.with(|groups| sync_color_of(groups, id)));
     let status = Signal::derive_local(move || {
         groups.with(|groups| Some(groups.get(color.get()?)?.status()))
@@ -248,6 +286,11 @@ fn MenuPages(
                         open = UnsyncCallback::new(move |()| page.set(Page::Quality))
                     )
                 }
+                MenuRow(
+                    label = "Speed",
+                    value = speed_value,
+                    open = UnsyncCallback::new(move |()| page.set(Page::Speed))
+                )
                 if move || !alone.get() {
                     MenuRow(
                         label = "Audio sync",
@@ -309,6 +352,31 @@ fn MenuPages(
                 }
             }
         }
+        if move || page.get() == Page::Speed {
+            MenuPage(title = "Speed", back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
+                row(class = "menu-slider") {
+                    Slider(value = set_speed, min = Speed::SLOWEST.factor(), max = Speed::FASTEST.factor(), step = 0.1, label = "Speed", class = "menu-fader")
+                    text(class = "menu-amount") {{move || speed.get().to_string()}}
+                }
+                if move || is_live.get() {
+                    MenuChoice(
+                        label = "Auto",
+                        chosen = paced,
+                        choose = UnsyncCallback::new(move |()| wall.with_value(|wall| wall.set_catch_up(id, CatchUpWish::On)))
+                    )
+                }
+                for offered in move || SPEEDS, key = |offered: &f64| offered.to_bits() {
+                    MenuChoice(
+                        label = speed_name(Speed::of(offered)),
+                        chosen = Signal::derive_local(move || !paced.get() && speed.get() == Speed::of(offered)),
+                        choose = UnsyncCallback::new(move |()| wall.with_value(|wall| wall.pick_speed(id, Speed::of(offered))))
+                    )
+                }
+                if move || speed_note.get().is_some() {
+                    text(class = "menu-note") {{move || speed_note.get().unwrap_or_default()}}
+                }
+            }
+        }
         if move || page.get() == Page::Sync {
             MenuPage(title = "Audio sync", back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
                 MenuChoice(
@@ -342,6 +410,17 @@ fn MenuPages(
                 back = UnsyncCallback::new(move |()| page.set(Page::Main))
             )
         }
+    }
+}
+
+/// The speeds to pick with one click. The slider has all others.
+const SPEEDS: [f64; 7] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0];
+
+fn speed_name(speed: Speed) -> String {
+    if speed == Speed::NORMAL {
+        "Normal".to_owned()
+    } else {
+        speed.to_string()
     }
 }
 

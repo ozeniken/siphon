@@ -253,7 +253,7 @@ pub enum PlaybackPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct StreamPlayback {
     pub position: PlaybackPosition,
-    /// `0.25..=4.0`. Above 1.0 is catch-up; the client stalls when it runs dry.
+    /// How fast it plays: `0.25..=8.0`, the client stalls when it runs dry.
     pub rate: f32,
     /// How far ahead of the playhead the client may be pushed. This is the
     /// client's RAM, clamped to `1_000..=120_000` by the daemon.

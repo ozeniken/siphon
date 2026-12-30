@@ -1351,6 +1351,16 @@ pub const SHEET: &str = css!(
 .setting-row.last {
     border-bottom: 0;
 }
+.setting-slider.setting-slider {
+    width: 180px;
+    flex: none;
+}
+.setting-amount {
+    width: 40px;
+    flex: none;
+    text-align: right;
+    color: var(--ink-2);
+}
 .s-label {
     flex: 1;
     min-width: 0;

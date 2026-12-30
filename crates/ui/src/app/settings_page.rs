@@ -21,6 +21,7 @@ use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
 use siphon_shared::settings::PreferredQuality;
 use siphon_shared::settings::PresetRef;
+use siphon_shared::settings::Speed;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -1211,6 +1212,15 @@ fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
             }
         },
     );
+    let catch_up_speed = Binding::controlled(
+        Signal::derive_local(move || settings.with(|settings| settings.catch_up_speed.factor())),
+        move |factor: f64| {
+            let speed = Speed::of(factor);
+            if settings.with_untracked(|settings| settings.catch_up_speed) != speed {
+                crate::settings::update(settings, |settings| settings.catch_up_speed = speed);
+            }
+        },
+    );
     let library = Rc::clone(&state.presets);
     let hdr_now = move || match (library.hdr(), settings.with(|settings| settings.hdr)) {
         (None, _) => "",
@@ -1240,6 +1250,21 @@ fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
             options = Signal::derive_local(quality_labels),
             last = false
         )
+        row(class = "setting-row") {
+            column(class = "s-label") {
+                text(class = "s-label__name") {"Top catch-up speed"}
+                text(class = "s-sub") {"How fast a stream far behind live may play to catch up. It slows down as it gets closer."}
+            }
+            Slider(
+                value = catch_up_speed,
+                min = 1.1,
+                max = Speed::FASTEST.factor(),
+                step = 0.1,
+                label = "Top catch-up speed",
+                class = "setting-slider"
+            )
+            text(class = "setting-amount") {{move || settings.with(|settings| settings.catch_up_speed).to_string()}}
+        }
         PresetSelect(
             name = "Preset",
             sub = "How streams are scaled and tone mapped.",
