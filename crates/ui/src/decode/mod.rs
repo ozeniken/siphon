@@ -21,6 +21,8 @@ mod lanes;
 #[cfg(all(video_backend, target_os = "linux"))]
 mod linux;
 #[cfg(video_backend)]
+mod output;
+#[cfg(video_backend)]
 mod player;
 #[cfg(video_backend)]
 mod slot;
@@ -43,7 +45,11 @@ use linux as backend;
 #[cfg(all(video_backend, target_os = "linux"))]
 pub use linux::Frame as DecodedFrame;
 #[cfg(video_backend)]
+pub use output::list as sound_outputs;
+#[cfg(video_backend)]
 pub use player::Player;
+#[cfg(video_backend)]
+use siphon_shared::settings::SoundOutput;
 #[cfg(video_backend)]
 pub use slot::VideoSlot;
 #[cfg(not(video_backend))]
@@ -52,6 +58,8 @@ pub use stub::HwDevice;
 pub use stub::Player;
 #[cfg(not(video_backend))]
 pub use stub::VideoSlot;
+#[cfg(not(video_backend))]
+pub use stub::sound_outputs;
 pub use tap::AudioTap;
 pub use tap::CAPTURE_RATE;
 
@@ -74,6 +82,11 @@ pub enum PlayerCmd {
     /// stretches audio without shifting pitch while video is paced off
     /// the same accelerated clock.
     SetSpeed(f32),
+    /// Plays on this device from now on; `None` is the system's default.
+    SetOutput(Option<SoundOutput>),
+    /// The output stream with this number failed, or the system's default is
+    /// another device now.
+    OutputLost(u32),
     /// Stops where playback is, sound and picture, or goes on from there.
     Pause(bool),
 }
@@ -108,7 +121,13 @@ mod stub {
     //! No backend is linked on this build: the `video` feature is off, or the
     //! platform has none.
 
+    use siphon_shared::settings::SoundOutput;
+
     use super::AudioTap;
+
+    pub const fn sound_outputs() -> Vec<SoundOutput> {
+        Vec::new()
+    }
 
     /// The stub's device handle: unconstructible, because there is no
     /// device to open. Kept so callers are written once against the real
@@ -160,8 +179,19 @@ mod stub {
             _key: siphon_shared::riffle::StreamKey,
             _device: std::sync::Arc<HwDevice>,
             _audible: bool,
+            _output: Option<SoundOutput>,
         ) -> eros::Result<Self> {
             eros::bail!("video decoding is not available in this build")
+        }
+
+        #[must_use]
+        pub const fn is_sound_only(&self) -> bool {
+            false
+        }
+
+        #[must_use]
+        pub const fn has_started(&self) -> bool {
+            false
         }
 
         #[must_use]
@@ -178,6 +208,8 @@ mod stub {
         pub const fn set_speed(&self, _speed: f32) {}
 
         pub const fn set_paused(&self, _paused: bool) {}
+
+        pub fn set_output(&mut self, _output: Option<&SoundOutput>) {}
 
         pub const fn set_gain(&self, _gain: f32) {}
 

@@ -31,7 +31,9 @@ pub fn init(path: &Path) {
     let failed = log.file.is_none();
     // Without a directive the default is `error` only, which would make the
     // file useless: it exists to be read back after something went wrong.
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // The PulseAudio client calls every ordinary disconnect an error.
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,pulseaudio=off"));
     let file_layer = fmt::layer()
         .json()
         .flatten_event(true)

@@ -2,6 +2,7 @@
 //! setting; a row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
+use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::QualityView;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -19,6 +20,8 @@ use super::display_name_for;
 use super::preset_menu::PresetPageProps;
 use super::preset_menu::PresetRowProps;
 use super::recording_keys;
+use super::sound::SoundPageProps;
+use super::sound::SoundRowProps;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
@@ -31,6 +34,7 @@ enum Page {
     Quality,
     Sync,
     Preset,
+    Sound,
 }
 
 /// The gear button of one stream and the menu it opens. `open` is held by the
@@ -113,10 +117,23 @@ fn MenuPages(
             })
             .unwrap_or_default()
     });
+    let audio_only = Signal::derive_local(move || {
+        pipelines.get().iter().any(|pipeline| {
+            pipeline.with(|pipeline| pipeline.key.channel == id && pipeline.audio_only)
+        })
+    });
+    let outputs = StoredValue::new_local(view.wall.outputs.clone());
     let picked = view.wall.quality;
     let settings = view.wall.settings;
     // Nothing picked means Auto.
     let automatic = Signal::derive_local(move || !picked.with(|picked| picked.contains_key(&id)));
+    let sound_only = Signal::derive_local(move || {
+        picked.with(|picked| {
+            picked
+                .get(&id)
+                .is_some_and(|quality| **quality == *AUDIO_ONLY)
+        })
+    });
     let lowered = Signal::derive_local(move || {
         let lanes = lanes.get();
         lanes.iter().find_map(|lane| {
@@ -135,6 +152,9 @@ fn MenuPages(
             .cloned()
     });
     let quality_value = Signal::derive_local(move || {
+        if sound_only.get() {
+            return "Audio only".to_owned();
+        }
         let name = playing.get().map(|quality| quality_name(&quality));
         match (automatic.get(), name) {
             (true, Some(name)) => format!("Auto ({})", name.trim_end_matches(" (source)")),
@@ -241,6 +261,10 @@ fn MenuPages(
                         }
                     }
                 }
+                SoundRow(
+                    settings = settings,
+                    open = UnsyncCallback::new(move |()| page.set(Page::Sound))
+                )
                 row(class = "menu-slider") {
                     text(class = "menu-label") {"Volume"}
                     Slider(value = set_volume, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "menu-fader")
@@ -269,9 +293,16 @@ fn MenuPages(
                         note = Some(Signal::stored_local(bitrate(&quality))),
                         chosen = {
                             let own = quality.id.clone();
-                            Signal::derive_local(move || !automatic.get() && playing.get().is_some_and(|playing| playing.id == own))
+                            Signal::derive_local(move || !automatic.get() && !sound_only.get() && playing.get().is_some_and(|playing| playing.id == own))
                         },
                         choose = pick_quality(Some(quality.id.clone()))
+                    )
+                }
+                if move || audio_only.get() {
+                    MenuChoice(
+                        label = "Audio only",
+                        chosen = sound_only,
+                        choose = pick_quality(Some(AUDIO_ONLY.into()))
                     )
                 }
                 if move || quality_note.get().is_some() {
@@ -297,6 +328,13 @@ fn MenuPages(
                 }
                 text(class = "menu-note") {{move || sync_note.get()}}
             }
+        }
+        if move || page.get() == Page::Sound {
+            SoundPage(
+                settings = settings,
+                outputs = outputs.get_value(),
+                back = UnsyncCallback::new(move |()| page.set(Page::Main))
+            )
         }
         if move || page.get() == Page::Preset {
             PresetPage(
