@@ -209,8 +209,7 @@ mod tests {
              reply-parent-user-id=7;reply-parent-display-name=Bob;reply-parent-msg-body=one \
              :eve!eve@eve PRIVMSG #nas :three\r\n\
              @room-id=1;target-user-id=7;tmi-sent-ts=4 :tmi.twitch.tv CLEARCHAT #nas :bob",
-        )
-        .await;
+        );
         assert!(marks(&app).iter().all(|(_, marked)| !marked));
 
         let rows = |marked| ["one", "three", "ban"].map(|row| (row.to_owned(), marked));
@@ -221,9 +220,9 @@ mod tests {
         assert_eq!(marks(&app), []);
 
         let state = "@room-id=1;mod=1 :tmi.twitch.tv USERSTATE #nas";
-        app.handle_chat_text(state).await;
+        app.handle_chat_text(state);
         assert_eq!(marks(&app), rows(false));
-        app.handle_chat_text(&state.replace("mod=1", "mod=0")).await;
+        app.handle_chat_text(&state.replace("mod=1", "mod=0"));
         assert_eq!(marks(&app), rows(true));
 
         let old = app.chat.blocks.read;

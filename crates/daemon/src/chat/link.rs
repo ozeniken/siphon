@@ -174,10 +174,7 @@ impl<T> Link<T> {
                 attempt.saturating_add(1)
             }
         };
-        self.phase = Phase::Down {
-            retry_at: Instant::now() + self.delay(attempt),
-            attempt,
-        };
+        self.go_down(Instant::now() + self.delay(attempt), attempt);
     }
 
     fn delay(&self, attempt: u32) -> Duration {
@@ -187,23 +184,21 @@ impl<T> Link<T> {
     }
 
     /// Closes the socket and waits before the next attempt.
-    pub async fn drop_and_retry(&mut self) {
-        if let Some(socket) = self.socket_mut() {
-            let _ = socket.close(1000, "").await;
-        }
+    pub fn drop_and_retry(&mut self) {
         self.back_off();
     }
 
     /// Closes the socket or abandons the attempt. The next one is due as soon
     /// as the socket is wanted again.
-    pub async fn shut(&mut self) {
-        if let Some(socket) = self.socket_mut() {
-            let _ = socket.close(1000, "").await;
+    pub fn shut(&mut self) {
+        self.go_down(Instant::now(), 0);
+    }
+
+    fn go_down(&mut self, retry_at: Instant, attempt: u32) {
+        let down = Phase::Down { retry_at, attempt };
+        if let Phase::Open(open) = std::mem::replace(&mut self.phase, down) {
+            open.socket.close();
         }
-        self.phase = Phase::Down {
-            retry_at: Instant::now(),
-            attempt: 0,
-        };
     }
 
     pub const fn is_down(&self) -> bool {
@@ -213,8 +208,6 @@ impl<T> Link<T> {
 
 #[cfg(test)]
 mod tests {
-    use futures_util::FutureExt as _;
-
     use super::*;
 
     #[test]
@@ -236,7 +229,7 @@ mod tests {
     fn a_superseded_attempt_changes_nothing() {
         let mut link: Link<()> = Link::new(Duration::from_secs(15));
         let old = link.begin(Instant::now()).expect("due");
-        link.shut().now_or_never().expect("no socket to close");
+        link.shut();
         let new = link.begin(Instant::now()).expect("due again");
         link.land(old, None, ());
         assert!(!link.is_down(), "the new attempt still runs");

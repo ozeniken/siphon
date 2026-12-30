@@ -572,8 +572,7 @@ mod tests {
             for (id, source) in [("here", 7), ("there", 8)] {
                 app.handle_chat_text(&format!(
                     "@id={id};room-id=7;source-room-id={source};user-id=42 :a!a@a.tmi.twitch.tv PRIVMSG #nas :hi"
-                ))
-                .await;
+                ));
             }
             let sources = |app: &App| -> Vec<Option<SharedSource>> {
                 app.chat_snapshot_rooms()
@@ -675,7 +674,7 @@ mod tests {
                     Some(OwnBan::Banned),
                 ),
             ] {
-                app.handle_chat_text(line).await;
+                app.handle_chat_text(line);
                 assert_eq!(app.chat.rooms[&7].own_ban, ban, "{line}");
             }
             // Asked before the ban, answered after it.
