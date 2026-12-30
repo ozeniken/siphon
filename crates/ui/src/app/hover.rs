@@ -1,10 +1,6 @@
 //! The card that names the emote or badge under the pointer and shows it
 //! larger. The chat dock has one, whatever the number of pictures in it.
 
-use std::collections::HashMap;
-use std::num::NonZeroU16;
-use std::rc::Rc;
-
 use siphon_shared::riffle::EmoteProvider;
 use siphon_shared::riffle::EmoteSource;
 use zgui::prelude::*;
@@ -14,9 +10,9 @@ use zgui::reactive::Signal;
 use zgui::reactive::on_cleanup_local;
 use zgui::reactive::use_local_context;
 
-use crate::avatar::PictureKind;
-use crate::avatar::cached;
 use crate::emote::Added;
+use crate::pictures::Pictures;
+use crate::pictures::Size;
 use crate::riffle::UiState;
 
 /// The picture's height on the card, in CSS pixels. Emotes arrive at up to 64.
@@ -33,8 +29,6 @@ const HALF_CARD: f32 = 126.0;
 pub(super) struct Named {
     pub image: Option<u128>,
     pub name: String,
-    /// The picture's own size, when known.
-    pub size: Option<(NonZeroU16, NonZeroU16)>,
     /// Whose emote it is; `None` for a badge.
     pub source: Option<EmoteSource>,
     /// What was typed onto the emote, in order.
@@ -46,7 +40,6 @@ impl Named {
         Self {
             image,
             name,
-            size: None,
             source: None,
             added: Vec::new(),
         }
@@ -102,17 +95,6 @@ impl Hover {
         impl Fn(&mut EventCx<'_, events::PointerEnter>) + 'static,
         impl Fn(&mut EventCx<'_, events::PointerLeave>) + 'static,
     ) {
-        Self::over_with(move || named.clone())
-    }
-
-    /// [`Self::over`] for a picture whose id may only be known later: `named`
-    /// is asked each time the pointer comes onto it.
-    pub(super) fn over_with(
-        named: impl Fn() -> Named + 'static,
-    ) -> (
-        impl Fn(&mut EventCx<'_, events::PointerEnter>) + 'static,
-        impl Fn(&mut EventCx<'_, events::PointerLeave>) + 'static,
-    ) {
         let hover = use_local_context::<Self>();
         let by = hover.map_or(0, |hover| {
             hover
@@ -139,7 +121,7 @@ impl Hover {
             move |ev: &mut EventCx<'_, events::PointerEnter>| {
                 if let Some(hover) = hover {
                     hover.shown.set(Some(Shown {
-                        named: named(),
+                        named: named.clone(),
                         by,
                         at: (ev.position.x.0, ev.position.y.0),
                     }));
@@ -151,7 +133,7 @@ impl Hover {
 }
 
 /// The size a picture is drawn at on the card.
-fn drawn(size: Option<(NonZeroU16, NonZeroU16)>) -> (f32, f32) {
+fn drawn(size: Option<Size>) -> (f32, f32) {
     let Some((width, height)) = size else {
         return (PICTURE_HEIGHT, PICTURE_HEIGHT);
     };
@@ -164,19 +146,11 @@ fn drawn(size: Option<(NonZeroU16, NonZeroU16)>) -> (f32, f32) {
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn HoverCard(state: UiState, hover: Hover, dock: NodeRef) -> impl IntoView {
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let shown = hover.shown;
     let named = Signal::derive_local(move || shown.get().map(|shown| shown.named));
-    // The picker draws a picture this client already had without putting it in
-    // the shared table, so the card looks for the file too.
-    let on_disk = Signal::derive_local(move || cached(PictureKind::Emote, named.get()?.image?));
-    let source = Signal::derive_local(move || {
-        let id = named.get()?.image?;
-        images
-            .with(|paths| paths.get(&id).cloned())
-            .or_else(|| on_disk.get())
-    });
-    let size = Signal::derive_local(move || named.get().map(|named| drawn(named.size)));
+    let source = Signal::derive_local(move || images.path(named.get()?.image?));
+    let size = Signal::derive_local(move || Some(drawn(images.size(named.get()?.image?))));
     let source_of = Signal::derive_local(move || named.get()?.source);
     let added =
         Signal::derive_local(move || named.get().map_or_else(Vec::new, |named| named.added));
@@ -225,12 +199,9 @@ pub(super) fn HoverCard(state: UiState, hover: Hover, dock: NodeRef) -> impl Int
 /// One thing typed onto the emote: a plus, its picture, its name.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn AddedRow(
-    added: Added,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-) -> impl IntoView {
+fn AddedRow(added: Added, images: Pictures) -> impl IntoView {
     let image = added.image;
-    let path = move || images.with(|paths| paths.get(&image?).cloned());
+    let path = move || images.path(image?);
     view! {
         row(class = "hover-added") {
             text(class = "hover-plus") {"+"}
@@ -256,6 +227,8 @@ const LOGO_FFZ: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU16;
+
     use super::*;
 
     #[test]

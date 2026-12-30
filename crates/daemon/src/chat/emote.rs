@@ -10,8 +10,8 @@
 //! until a retry reaches it.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -63,13 +63,13 @@ impl ProviderSets {
         &self.sets[provider as usize]
     }
 
-    /// Takes a provider's new set. Returns what the provider changed since it
-    /// last answered: a copy from the disk may be days old.
-    pub fn replace(&mut self, provider: Provider, emotes: EmoteMap, fetched: bool) -> SetChange {
+    /// Takes a provider's new set.
+    pub fn replace(&mut self, provider: Provider, emotes: EmoteMap, fetched: bool) -> Replaced {
         let slot = provider as usize;
         let known = std::mem::replace(&mut self.fetched[slot], fetched) && fetched;
         let old = std::mem::replace(&mut self.sets[slot], emotes);
-        let change = if known {
+        let redrawn = codes_between(&old, &self.sets[slot]);
+        let told = if known {
             SetChange::between(&old, &self.sets[slot])
         } else {
             SetChange::default()
@@ -79,8 +79,25 @@ impl ProviderSets {
             self.merged
                 .extend(set.iter().map(|(code, def)| (code.clone(), def.clone())));
         }
-        change
+        Replaced { redrawn, told }
     }
+}
+
+/// What a new set changed.
+#[derive(Debug, Default)]
+pub struct Replaced {
+    /// The codes that came, went or stand for another emote.
+    pub redrawn: HashSet<Arc<str>>,
+    /// What the provider changed since it last answered. Empty for a copy from
+    /// the disk, which may be days old, and for the first answer after one.
+    pub told: SetChange,
+}
+
+fn codes_between(old: &EmoteMap, new: &EmoteMap) -> HashSet<Arc<str>> {
+    let differs = |(code, def): &(&Arc<str>, &EmoteDef)| old.get(*code) != Some(*def);
+    let gone = old.keys().filter(|code| !new.contains_key(*code));
+    let changed = new.iter().filter(differs).map(|(code, _)| code);
+    changed.chain(gone).cloned().collect()
 }
 
 /// The codes a provider added to a set and took out of it.
@@ -279,11 +296,14 @@ impl PersonalEmotes {
     }
 
     /// Stores a freshly fetched set and rebuilds every owner's merged map.
-    /// Returns the affected owners.
+    /// Returns the affected owners, who are none when nothing in it changed.
     pub fn set_loaded(&mut self, set_id: &str, map: EmoteMap) -> Vec<u64> {
         let Some(owners) = self.by_set.get(set_id).cloned() else {
             return Vec::new();
         };
+        if self.sets.get(set_id) == Some(&map) {
+            return Vec::new();
+        }
         self.sets.insert(set_id.to_owned(), map);
         for owner in &owners {
             self.rebuild_owner(*owner);
@@ -403,22 +423,12 @@ pub fn still_url(url: &str) -> Option<String> {
     url.contains(from).then(|| url.replacen(from, to, 1))
 }
 
-/// A downloaded emote picture: its content id and pixel size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CachedImage {
-    pub id: u128,
-    /// Width and height, when the file could be read.
-    pub size: Option<(NonZeroU16, NonZeroU16)>,
-}
-
-impl CachedImage {
-    pub(super) fn picture(self, code: &str, source: EmoteSource) -> EmotePicture {
-        EmotePicture {
-            image: self.id,
-            code: code.to_owned(),
-            size: self.size,
-            source,
-        }
+/// An emote's picture, as the window draws it.
+pub(super) fn picture(image: &ImageKey, code: &str, source: EmoteSource) -> EmotePicture {
+    EmotePicture {
+        image: image.id(),
+        code: code.to_owned(),
+        source,
     }
 }
 
@@ -427,17 +437,13 @@ impl CachedImage {
 /// `twitch` is `(byte_start, byte_end, emote_id)` ranges into `text`, sorted
 /// and non-overlapping (the caller converted UTF-16 ranges already).
 /// `reply_display_name` strips one leading `@Name ` web clients prepend to
-/// reply bodies (the raw `text` keeps it for search). `images` holds the
-/// pictures downloaded so far; a range whose picture has not
-/// landed yet falls back to its code as text, and the caller kicks the
-/// download (the enriched republish lands the image segment when it does).
+/// reply bodies (the raw `text` keeps it for search).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_segments(
     text: &str,
     twitch: &[(usize, usize, TwitchEmoteId)],
     reply_display_name: Option<&str>,
-    images: &HashMap<ImageKey, CachedImage>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
     personal: Option<&EmoteMap>,
@@ -456,7 +462,6 @@ pub fn build_segments(
                 &mut segments,
                 &text[cursor..start],
                 first_run.then_some(reply_display_name).flatten(),
-                images,
                 room,
                 global,
                 personal,
@@ -465,13 +470,11 @@ pub fn build_segments(
             first_run = false;
         }
         let code = &text[start..end];
-        match images.get(&ImageKey::TwitchEmote(id.clone())) {
-            Some(image) => segments.push(ChatSegment::Emote {
-                picture: image.picture(code, EmoteSource::Twitch),
-                zero_width: false,
-            }),
-            None => push_text(&mut segments, code),
-        }
+        let image = ImageKey::TwitchEmote(id.clone());
+        segments.push(ChatSegment::Emote {
+            picture: picture(&image, code, EmoteSource::Twitch),
+            zero_width: false,
+        });
         cursor = end;
     }
     if cursor < text.len() {
@@ -479,7 +482,6 @@ pub fn build_segments(
             &mut segments,
             &text[cursor..],
             first_run.then_some(reply_display_name).flatten(),
-            images,
             room,
             global,
             personal,
@@ -512,7 +514,6 @@ fn push_text_run(
     segments: &mut Vec<ChatSegment>,
     run: &str,
     strip_mention: Option<&str>,
-    images: &HashMap<ImageKey, CachedImage>,
     room: &RoomEmotes,
     global: &GlobalEmotes,
     personal: Option<&EmoteMap>,
@@ -551,26 +552,21 @@ fn push_text_run(
             .flatten();
         if let Some(def) = third_party {
             let source = EmoteSource::ThirdParty(def.provider);
-            let picture = images
-                .get(&def.image)
-                .map(|image| image.picture(token, source));
+            let picture = picture(&def.image, token, source);
             // FFZ effect modifiers (`ffzX`, `ffzY`, `ffzW`, `ffzCursed`, …)
-            // are told apart from emotes, and kept even before their picture
-            // lands.
+            // are told apart from emotes.
             if def.zero_width && def.modifier_flags != 0 {
                 segments.push(ChatSegment::Modifier {
                     code: token.to_owned(),
                     effects: def.modifier_flags,
-                    picture,
+                    picture: Some(picture),
                     before: false,
                 });
-            } else if let Some(picture) = picture {
+            } else {
                 segments.push(ChatSegment::Emote {
                     picture,
                     zero_width: def.zero_width,
                 });
-            } else {
-                push_text(segments, token);
             }
         } else if let Some((before, address, after)) = super::address::split(token) {
             push_text(segments, before);
@@ -1128,11 +1124,12 @@ mod tests {
     use std::collections::HashMap;
 
     use siphon_shared::riffle::ChatSegment;
+    use siphon_shared::riffle::PictureId;
 
     use super::*;
 
-    const fn cached(id: u128) -> CachedImage {
-        CachedImage { id, size: None }
+    fn id(url: &str) -> PictureId {
+        ImageKey::from(url).id()
     }
 
     #[test]
@@ -1208,35 +1205,21 @@ mod tests {
     fn twitch_ranges_become_emote_segments_once_the_image_lands() {
         let text = "hi Kappa bye";
         let ranges = [(3, 8, TwitchEmoteId::Number(25))];
-        // Before the download: the code as text, nothing lost.
-        let early = build_segments(
+        let segments = build_segments(
             text,
             &ranges,
             None,
-            &HashMap::new(),
-            &RoomEmotes::default(),
-            &GlobalEmotes::default(),
-            None,
-            true,
-        );
-        assert_eq!(text_of(&early), text);
-        // After: the image segment carries the code for fallback/tips.
-        let mut images = HashMap::new();
-        images.insert(ImageKey::TwitchEmote(TwitchEmoteId::Number(25)), cached(42));
-        let late = build_segments(
-            text,
-            &ranges,
-            None,
-            &images,
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
             None,
             true,
         );
         assert!(matches!(
-            &late[1],
-            ChatSegment::Emote { picture, .. } if picture.image == 42 && picture.code == "Kappa"
+            &segments[1],
+            ChatSegment::Emote { picture, .. } if picture.code == "Kappa"
+                && picture.image == ImageKey::TwitchEmote(TwitchEmoteId::Number(25)).id()
         ));
+        assert_eq!(text_of(&segments), text);
     }
 
     #[test]
@@ -1245,7 +1228,6 @@ mod tests {
             "@Bob hello there",
             &[],
             Some("Bob"),
-            &HashMap::new(),
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
             None,
@@ -1261,7 +1243,6 @@ mod tests {
             text,
             &[],
             None,
-            &HashMap::new(),
             &RoomEmotes::default(),
             &GlobalEmotes::default(),
             None,
@@ -1358,15 +1339,33 @@ mod tests {
         let mut sets = ProviderSets::default();
         let nothing = SetChange::default();
         let provider = Provider::SevenTv;
-        assert_eq!(sets.replace(provider, set(&["old"]), false), nothing);
-        assert_eq!(sets.replace(provider, set(&["A", "B"]), true), nothing);
+        let mut told = |codes, fetched| sets.replace(provider, set(codes), fetched).told;
+        assert_eq!(told(&["old"], false), nothing);
+        assert_eq!(told(&["A", "B"], true), nothing);
         assert_eq!(
-            sets.replace(provider, set(&["B", "D", "C"]), true),
+            told(&["B", "D", "C"], true),
             SetChange {
                 added: vec!["C".to_owned(), "D".to_owned()],
                 removed: vec!["A".to_owned()],
             }
         );
+    }
+
+    /// The same set comes from the disk and then from the network, and only
+    /// what differs is worth sending messages for again.
+    #[test]
+    fn only_codes_that_stand_for_something_else_are_redrawn() {
+        let mut sets = ProviderSets::default();
+        let mut redrawn = |emotes: [(&str, &str); 2]| {
+            let emotes = emotes.map(|(code, url)| def(code, url)).into();
+            let replaced = sets.replace(Provider::SevenTv, emotes, false);
+            let mut codes: Vec<_> = replaced.redrawn.iter().map(ToString::to_string).collect();
+            codes.sort_unstable();
+            codes
+        };
+        assert_eq!(redrawn([("A", "a"), ("B", "b")]), ["A", "B"]);
+        assert_eq!(redrawn([("A", "a"), ("B", "b")]), [""; 0]);
+        assert_eq!(redrawn([("B", "other"), ("C", "c")]), ["A", "B", "C"]);
     }
 
     #[test]
@@ -1453,17 +1452,10 @@ mod tests {
             (Provider::SevenTv, def("wide", "https://cdn/wide.webp")),
             (Provider::SevenTv, zw),
         ]);
-        let images: HashMap<ImageKey, CachedImage> = [
-            ("https://cdn/wide.webp".into(), cached(1)),
-            ("https://cdn/zw.webp".into(), cached(2)),
-        ]
-        .into_iter()
-        .collect();
         let segments = build_segments(
             "wide zw done",
             &[],
             None,
-            &images,
             &room,
             &GlobalEmotes::default(),
             None,
@@ -1472,11 +1464,11 @@ mod tests {
         // Kept in the order typed, the zero-width one only marked.
         assert!(matches!(
             &segments[0],
-            ChatSegment::Emote { picture, zero_width: false } if picture.image == 1
+            ChatSegment::Emote { picture, zero_width: false } if picture.image == id("https://cdn/wide.webp")
         ));
         assert!(matches!(
             &segments[2],
-            ChatSegment::Emote { picture, zero_width: true } if picture.image == 2
+            ChatSegment::Emote { picture, zero_width: true } if picture.image == id("https://cdn/zw.webp")
         ));
         assert_eq!(text_of(&segments), "wide zw done");
         // Off means no third-party segments at all (Twitch ranges unaffected).
@@ -1484,7 +1476,6 @@ mod tests {
             "wide zw done",
             &[],
             None,
-            &images,
             &room,
             &GlobalEmotes::default(),
             None,
@@ -1520,16 +1511,11 @@ mod tests {
             (Provider::Ffz, grow),
         ]);
 
-        // Modifiers are reported as typed, with their flags, whether or not
-        // their own picture has landed.
-        let mut images: HashMap<ImageKey, CachedImage> = HashMap::new();
-        images.insert("https://cdn/cat.webp".into(), cached(1));
-        images.insert("https://cdn/ffzx.webp".into(), cached(2));
+        // Modifiers are reported as typed, with their flags.
         let segments = build_segments(
             "Cat ffzX ffzY ffzW",
             &[],
             None,
-            &images,
             &room,
             &GlobalEmotes::default(),
             None,
@@ -1553,7 +1539,11 @@ mod tests {
             .collect();
         assert_eq!(
             modifiers,
-            [("ffzX", 3, Some(2)), ("ffzY", 5, None), ("ffzW", 9, None)]
+            [
+                ("ffzX", 3, Some(id("https://cdn/ffzx.webp"))),
+                ("ffzY", 5, Some(id("https://cdn/ffzy.webp"))),
+                ("ffzW", 9, Some(id("https://cdn/ffzw.webp"))),
+            ]
         );
         assert_eq!(text_of(&segments), "Cat ffzX ffzY ffzW");
     }
@@ -1582,13 +1572,6 @@ mod tests {
                 .chain([(Provider::SevenTv, wide_alert)]),
         );
         let twitch = TwitchEmoteId::from("25");
-        let images: HashMap<ImageKey, CachedImage> = [
-            ("https://cdn/base.webp".into(), cached(1)),
-            ("https://cdn/alert.webp".into(), cached(2)),
-            ("https://cdn/modifier.webp".into(), cached(3)),
-            (ImageKey::TwitchEmote(twitch.clone()), cached(4)),
-        ]
-        .into();
         let sources = std::iter::once(("Kappa", EmoteSource::Twitch)).chain(
             Provider::ALL.map(|provider| (provider.name(), EmoteSource::ThirdParty(provider))),
         );
@@ -1604,7 +1587,6 @@ mod tests {
                         &text,
                         &ranges,
                         None,
-                        &images,
                         &room,
                         &GlobalEmotes::default(),
                         None,
@@ -1724,7 +1706,7 @@ mod tests {
                 .to_string();
             for url in [&ffz_url, &bttv_static, &bttv_animated] {
                 let bytes =
-                    crate::gql::fetch_bytes(&client, url, siphon_shared::riffle::MAX_EMOTE_IMAGE)
+                    crate::gql::fetch_bytes(&client, url, siphon_shared::riffle::MAX_PICTURE)
                         .await
                         .unwrap_or_else(|error| panic!("{url}: {error}"));
                 assert!(!bytes.is_empty(), "{url} returned an empty body");

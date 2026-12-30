@@ -550,17 +550,13 @@ The pin, poll and prediction are read with the join query and then follow
 Hermes. A Hermes session that could not be resumed has lost events, so every
 room is queried again; what Hermes said since the query went out wins.
 
-Images go through a picture cache mirroring avatars: daemon downloads once
-into `emotes/img/` named by xxh3-128 of the bytes (URL marker beside it),
-protocol carries the `u128` id, UI fetches with `Request::GetEmoteImage`
-(cap 960 KiB, `Response::EmoteImage`) and caches locally like avatars.
-Inside the daemon a picture is an `ImageKey` (`chat/image.rs`): a Twitch emote
-by its id, a Twitch badge by the UUID in its URL (badges have no numeric id),
-anything else by its URL.
-Extract the shared cache core from `avatar.rs` into `picture.rs` rather
-than copying it. The daemon asks for each provider's animated rendition; one
-over the cap falls back to the first-frame rendition (`emote::still_url`).
-ZGUI plays the frames (see `emote-rendering.md`).
+Every picture goes the way of "Pictures" in `riffle.md`: a row names it by the
+hash of its URL, whether or not it is downloaded yet. Inside the daemon a
+picture is an `ImageKey` (`chat/image.rs`): a Twitch emote by its id, a Twitch
+badge by the UUID in its URL (badges have no numeric id), anything else by its
+URL. The daemon asks for each provider's animated rendition; one over the cap
+falls back to the first-frame rendition (`emote::still_url`), under the id of
+the animation. ZGUI plays the frames (see `emote-rendering.md`).
 
 Join: a new room makes one GQL query (`chat/join.rs`) for its badges,
 cheermotes, points icon, poll, pin, predictions and history. Signed out, or
@@ -581,16 +577,20 @@ Points icon: `communityPointsSettings.image`, loaded with the channel's badges
 and sent on the room as `points_icon`.
 
 Badges: the `badges` tag parses into `{set, version}` pairs. The daemon adds
-each one's picture from GQL (`badges`, `user.broadcastBadges`); until it lands
+each one's picture from GQL (`badges`, `user.broadcastBadges`); until it is here
 the UI shows a text chip for the sets it names. Cheermotes (`cheerConfig`,
 `user.cheer`) become `Cheer` segments in messages that carried bits.
 
 Every emote is fetched before anybody uses it (`chat/preload.rs`): the
 channel's and the global sets as they load, and the account's own Twitch
-emotes. The pictures are on disk under their content, so all chats share them.
+emotes. The pictures are on disk once, so all chats share them.
 A few are fetched at a time, and one that a message on screen waits for goes
 ahead of the queue. `GetChatEmotes` lists what a channel's third-party
 providers offer; `ChatEmotesChanged` says to ask again.
+
+When a set is replaced, only messages that use a code whose picture came, went
+or changed are sent again, each once. The same set read from the disk and then
+from the network sends nothing.
 
 When a set changes while we run, the chat gets a row that names what was added
 or removed (`ChatKind::EmoteChange`). The first load of a set says nothing.
@@ -693,7 +693,7 @@ pub enum ChatSegment { Text(String),
                        Emote { picture: EmotePicture, zero_width: bool },
                        Modifier { code: String, effects: u32,
                                   picture: Option<EmotePicture> },
-                       // EmotePicture { image, code, size: Option<_> }
+                       // EmotePicture { image, code, source }
                        Mention { login: String, display_name: String },
                        Link { address: String } }  // as typed; see chat/address.rs
 pub struct ReplyRef { parent_id: MessageId, thread_root_id: Option<MessageId>,
@@ -719,8 +719,8 @@ pub struct PollView { id, title, active: bool, choices: Vec<PollChoiceView{id,ti
                              votes_total}>,
                       total_votes }
 pub enum ChatRoomStatus { Joining, Joined, Failed(String), SignedOut }
-pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll,
-                          recent: Vec<ChatRow> }   // snapshot only
+pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll }
+pub struct ChatRoomSnapshot { view: ChatRoomView, recent: Vec<ChatRow> }
 ```
 
 Updates (entity-level, coalescing keys in `bus.rs`): `ChatRow` keyed by
@@ -737,21 +737,20 @@ reply_to: Option<MessageId> }`, `ChatPin { channel, message_id,
 duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 `ChatPinSetDuration { channel, duration_secs: Option<u32> }`,
 `PredictionPlaceBet { channel, prediction_id, outcome_id, points }`,
-`GetEmoteImage { id: u128 }` →
-`Response::EmoteImage(Vec<u8>)`.
+`GetPicture { id }` →
+`Response::Picture(Vec<u8>)` (see "Pictures" in riffle.md).
 
-Snapshot gains `chat_rooms: Vec<ChatRoomView>`: recent = last 100 ring messages, so a reconnected UI resyncs
+Snapshot gains `chat_rooms: Vec<ChatRoomSnapshot>`: recent = last 100 ring messages, so a reconnected UI resyncs
 without replays. Append-only messages that raced the snapshot dedupe by id
 in the UI.
 
 ## UI design
 
 State in `crates/ui/src/riffle.rs` (`UiState`): one
-`chat_rooms: Rows<ChatRoomView>` keyed by channel (the channels/pipelines
-pattern), plus `emote_images` + in-flight set mirroring `avatars`
-(`ensure_emote(id)` called whenever a `ChatRow` upsert lands; the
-existing avatar self-heal semantics — forget failed ids, retry on next
-publish — apply verbatim). Wall-local state stays on `Wall` in `app.rs`:
+`ChatRooms` (`chat_rooms.rs`), where each room has its rows apart from the rest
+of its view and shares each row, so a new message copies and compares no other
+one, plus the `Pictures` that everything drawn shares. Wall-local state stays on
+`Wall` in `app.rs`:
 `reply_draft`, `open_thread`, per-channel unread counts, hidden pin id.
 
 Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):

@@ -215,7 +215,6 @@ impl Key {
             | Update::IdentityChanged { .. }
             | Update::FollowChanged { .. }
             | Update::ChatEchoed { .. }
-            | Update::EmotePictures(_)
             | Update::LaneRemove(_)
             | Update::StreamConfig { .. } => None,
         }

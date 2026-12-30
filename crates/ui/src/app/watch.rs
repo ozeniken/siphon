@@ -78,6 +78,7 @@ use super::vods::VodPageProps;
 use super::vods::past_name;
 use super::wall_order;
 use super::with_chats;
+use crate::chat_rooms::ChatRoom;
 use crate::format::clock;
 use crate::format::format_ago;
 use crate::format::format_count;
@@ -678,34 +679,41 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
 
     // Unread counts: messages arriving in a non-active channel accumulate, and
     // switching to a channel clears its count.
+    // An effect for each room, so that a message is no work for the others.
     let unread_effect = RenderEffect::new({
         let wall = wall.clone();
         let chat_rooms = state.chat_rooms;
         let settings = state.settings;
-        move |_previous: Option<()>| {
-            let active = active_chat.get();
-            let mut unread = (*wall.unread.get_untracked()).clone();
-            let mut changed = false;
-            let hide_blocked = settings.with_untracked(|settings| settings.chat.hide_blocked);
-            let mut seen = wall.seen_messages.borrow_mut();
-            for row in chat_rooms.get().iter() {
-                row.with(|room| {
-                    let new = unread_since(&room.recent, seen.get(&room.channel), hide_blocked);
-                    if active == Some(room.channel) {
-                        changed |= unread.remove(&room.channel).is_some();
-                    } else if new > 0 {
-                        *unread.entry(room.channel).or_insert(0) += new;
-                        changed = true;
+        move |_previous: Option<Vec<RenderEffect<()>>>| {
+            let count = |room: ChatRoom| {
+                let wall = wall.clone();
+                RenderEffect::new(move |_previous: Option<()>| {
+                    let read = active_chat.get() == Some(room.channel);
+                    let hide_blocked =
+                        settings.with_untracked(|settings| settings.chat.hide_blocked);
+                    let new = room.rows.with(|rows| {
+                        let mut seen = wall.seen_messages.borrow_mut();
+                        let new = unread_since(rows, seen.get(&room.channel), hide_blocked);
+                        if let Some(last) = rows.last() {
+                            seen.insert(room.channel, (last.id(), last.at_ms()));
+                        }
+                        new
+                    });
+                    let known = wall
+                        .unread
+                        .with_untracked(|unread| unread.get(&room.channel).copied());
+                    if (read && known.is_some()) || (!read && new > 0) {
+                        let mut unread = (*wall.unread.get_untracked()).clone();
+                        if read {
+                            unread.remove(&room.channel);
+                        } else {
+                            unread.insert(room.channel, known.unwrap_or(0) + new);
+                        }
+                        wall.unread.set(Rc::new(unread));
                     }
-                    if let Some(last) = room.recent.last() {
-                        seen.insert(room.channel, (last.id(), last.at_ms()));
-                    }
-                });
-            }
-            drop(seen);
-            if changed {
-                wall.unread.set(Rc::new(unread));
-            }
+                })
+            };
+            chat_rooms.all().iter().copied().map(count).collect()
         }
     });
     let _unread_effect = StoredValue::new_local(unread_effect);

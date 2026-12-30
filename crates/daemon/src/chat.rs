@@ -10,7 +10,6 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::num::NonZeroU16;
 use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 use std::rc::Rc;
@@ -28,6 +27,7 @@ use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
@@ -66,7 +66,6 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::outbox::Via;
-use crate::cheers::CheerList;
 use crate::constants::CHAT_JOIN_TIMEOUT;
 use crate::constants::CHAT_JOIN_TIMEOUT_MAX;
 use crate::constants::CHAT_PATIENCE;
@@ -77,7 +76,6 @@ use crate::constants::CHAT_WELCOME_TIMEOUT;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::hermes::Topic;
 use crate::http::ws::WsStream;
-use crate::identity::Identity;
 use crate::link;
 use crate::link::Landed;
 use crate::link::Link;
@@ -87,10 +85,8 @@ use crate::link::Ping;
 use crate::link::Side;
 use crate::link::Step;
 use crate::own_emotes::OwnEmotes;
-use crate::picture::PictureCache;
 use crate::query::Auth;
 use crate::query::Operation;
-use crate::rewards::RewardList;
 use crate::spending::Bet;
 use crate::utils::Few as _;
 use crate::utils::Generation;
@@ -141,10 +137,6 @@ const MAKE_PREDICTION: Operation = Operation::new(
     "b44682ecc88358817009f20e69d75081b1e58825bb40aa53d5dbadcc17c881d8",
 );
 
-/// The emote image cache: downloaded once under `emotes/img/`, served by
-/// content id like avatars.
-pub static EMOTE_CACHE: PictureCache = PictureCache::new("emotes/img");
-
 /// The chat endpoint to connect to. `SIPHON_CHAT_URL` points the daemon at
 /// servermock (or any stand-in), like `SIPHON_HERMES_URL` for Hermes.
 pub fn url() -> String {
@@ -163,11 +155,6 @@ pub struct ChatState {
     pub socket: Link<Irc>,
     /// Desired rooms only, by channel id.
     pub rooms: HashMap<u64, Room>,
-    /// The content id and size of each picture, once downloaded.
-    pub images: HashMap<ImageKey, emote::CachedImage>,
-    /// Image downloads in flight, and whether anything on screen waits for
-    /// one.
-    pub images_pending: HashMap<ImageKey, bool>,
     /// Pictures of listed emotes to download before somebody uses them.
     preload: preload::Preload,
     /// The global third-party sets, loaded once for every room.
@@ -237,8 +224,6 @@ impl ChatState {
             party: party_pictures(),
             socket: Link::new(Duration::from_secs(15)),
             rooms: HashMap::new(),
-            images: HashMap::new(),
-            images_pending: HashMap::new(),
             preload: preload::Preload::default(),
             globals: emote::GlobalEmotes::default(),
             globals_requested: false,
@@ -643,20 +628,6 @@ impl ChatMsg {
     }
 }
 
-/// Reads a cached emote picture's size from its header, unless the file or its
-/// format cannot be read.
-async fn measure_emote(id: u128) -> emote::CachedImage {
-    let bytes = match EMOTE_CACHE.path_for(id) {
-        Some(path) => compio::fs::read(path).await.ok(),
-        None => None,
-    };
-    let size = bytes
-        .as_deref()
-        .and_then(crate::picture::dimensions)
-        .and_then(|(width, height)| Some((NonZeroU16::new(width)?, NonZeroU16::new(height)?)));
-    emote::CachedImage { id, size }
-}
-
 impl App {
     /// Whether chat is signed in: a TV access token and an account to `NICK`
     /// as. Without them it can only be read.
@@ -690,8 +661,8 @@ impl App {
     }
 
     /// The snapshot's chat rooms: every desired room, recent ring last 100.
-    pub(crate) fn chat_snapshot_rooms(&self) -> Vec<ChatRoomView> {
-        let mut rooms: Vec<ChatRoomView> = Vec::with_capacity(self.chat.rooms.len());
+    pub(crate) fn chat_snapshot_rooms(&self) -> Vec<ChatRoomSnapshot> {
+        let mut rooms: Vec<ChatRoomSnapshot> = Vec::with_capacity(self.chat.rooms.len());
         for (&channel, room) in &self.chat.rooms {
             let recent: Vec<ChatRow> = room
                 .ring
@@ -699,7 +670,7 @@ impl App {
                 .skip(room.ring.len().saturating_sub(CHAT_SNAPSHOT_RECENT))
                 .filter_map(|row| self.viewer().row_view(channel, room, row))
                 .collect();
-            rooms.push(ChatRoomView {
+            let view = ChatRoomView {
                 channel,
                 status: room.status.clone(),
                 room_state: room.modes,
@@ -709,16 +680,16 @@ impl App {
                 own_ban: room.own_ban,
                 shared_with: self.viewer().sharer_names(room),
                 followed: room.followed_list(),
-                points_icon: self.viewer().points_icon(room),
+                points_icon: room.emotes.twitch.points_icon.as_ref().map(ImageKey::id),
                 pinned: self.viewer().pin_view(channel, room),
                 prediction: self.shown_prediction(room),
                 poll: room.shown_poll(),
                 raid: room.raid.clone(),
                 train: room.train.clone(),
-                recent,
-            });
+            };
+            rooms.push(ChatRoomSnapshot { view, recent });
         }
-        rooms.sort_by_key(|view| view.channel);
+        rooms.sort_by_key(|room| room.view.channel);
         rooms
     }
 
@@ -735,18 +706,13 @@ impl App {
         }
     }
 
-    /// Requests every picture a message of this room draws.
-    fn kick_message_images(&mut self, channel: u64, msg: &ChatMsg) {
+    /// Downloads every picture a message of this room draws.
+    fn want_message_pictures(&mut self, channel: u64, msg: &ChatMsg) {
         let Some(room) = self.chat.rooms.get(&channel) else {
             return;
         };
-        let mut images: Vec<ImageKey> = Vec::new();
-        self.viewer().draws(room, msg, |image| {
-            images.push(image.clone());
-            false
-        });
-        for image in &images {
-            self.kick_emote_image(image);
+        for picture in &self.viewer().draws(room, msg) {
+            self.draw_picture(picture);
         }
     }
 
@@ -797,7 +763,7 @@ impl App {
             own_ban: room.own_ban,
             shared_with: self.viewer().sharer_names(room),
             followed: room.followed_list(),
-            points_icon: self.viewer().points_icon(room),
+            points_icon: room.emotes.twitch.points_icon.as_ref().map(ImageKey::id),
         });
         self.record_room(channel);
     }
@@ -1158,79 +1124,11 @@ impl App {
         }
     }
 
-    /// Kicks one emote image download (deduped against the landed map and
-    /// the in-flight set).
-    pub(crate) fn kick_emote_image(&mut self, image: &ImageKey) {
-        self.record_picture(image);
-        if self.chat.images.contains_key(image)
-            || self
-                .chat
-                .images_pending
-                .insert(image.clone(), true)
-                .is_some()
-        {
-            return;
-        }
-        self.fetch_image(image);
-    }
-
-    fn fetch_image(&self, image: &ImageKey) {
-        let client = Rc::clone(&self.client);
-        let image = image.clone();
-        self.spawn_job(async move {
-            let cap = siphon_shared::riffle::MAX_EMOTE_IMAGE;
-            let image_url = image.to_string();
-            let mut cached = EMOTE_CACHE.ensure(&client, &image_url, cap).await;
-            if cached.is_none()
-                && let Some(still) = emote::still_url(&image_url)
-            {
-                cached = EMOTE_CACHE.ensure(&client, &still, cap).await;
-            }
-            let cached = match cached {
-                Some(id) => Some(measure_emote(id).await),
-                None => None,
-            };
-            JobDone::EmoteImageCached(image, cached)
-        });
-    }
-
-    /// An emote image landed: record it and republish every ring message
-    /// that references it, so the text fallback becomes the image segment.
-    pub(crate) fn on_emote_image_cached(
-        &mut self,
-        key: &ImageKey,
-        cached: Option<emote::CachedImage>,
-    ) {
-        let awaited = self.chat.images_pending.remove(key) == Some(true);
-        if let Some(image) = cached {
-            self.chat.images.insert(key.clone(), image);
-            self.record_landed(key);
-        }
-        self.on_preloaded(key);
-        self.on_menu_picture::<RewardList>(key);
-        self.on_menu_picture::<Identity>(key);
-        self.on_menu_picture::<CheerList>(key);
-        self.on_own_emote_picture(key);
-        if !awaited || cached.is_none() {
-            return;
-        }
-        for (&channel, room) in &self.chat.rooms {
-            if room.emotes.twitch.points_icon.as_ref() == Some(key) {
-                self.publish_room_state(channel);
-            }
-            for msg in room.ring_messages() {
-                if self.viewer().shows(room, msg, key) {
-                    self.publish_chat_message(channel, &msg.id);
-                }
-            }
-            if let Some(pin) = &room.pinned
-                && !room.messages.contains_key(&pin.message.id)
-                && self.viewer().shows(room, &pin.message, key)
-            {
-                self.publish_pinned(channel);
-            }
-        }
-        self.republish_redemptions(|user| self.chat.cosmetics.wears(user.get(), key));
+    /// Something in a chat draws this picture: downloads it, and keeps it with
+    /// the saved chat.
+    pub(crate) fn draw_picture(&mut self, picture: &ImageKey) {
+        self.record_picture(picture);
+        self.want_picture(picture);
     }
 
     /// Loads Twitch's global badges and cheermotes once; a room's own come
@@ -1283,49 +1181,35 @@ impl App {
                 .get(&channel)
                 .and_then(|room| room.emotes.twitch.points_icon.clone());
             if let Some(icon) = icon {
-                self.kick_emote_image(&icon);
+                self.draw_picture(&icon);
                 self.publish_room_state(channel);
             }
-            self.republish_room_messages(channel, None);
+            self.republish_messages(channel, |_| true);
         }
     }
 
-    /// Requests the pictures a room's messages draw and republishes them, so
-    /// that what has landed since is drawn. `only_sender` restricts it to one
-    /// chatter's messages (personal set changes).
-    fn republish_room_messages(&mut self, channel: u64, only_sender: Option<u64>) {
-        if !self.config.chat_third_party_emotes && only_sender.is_some() {
-            return;
-        }
+    /// Sends the messages of a room that `changed` picks again.
+    fn republish_messages(&mut self, channel: u64, changed: impl Fn(&ChatMsg) -> bool) {
         let Some(room) = self.chat.rooms.get(&channel) else {
             return;
         };
-        let of_sender = |msg: &ChatMsg| {
-            only_sender.is_none_or(|owner| msg.sender.id.is_some_and(|id| id.get() == owner))
-        };
         // The pin's message has often left the room, or was never in it.
         let pin = room.pinned.as_ref().map(|pin| &pin.message);
-        let pin = pin.filter(|msg| of_sender(msg) && !room.messages.contains_key(&msg.id));
+        let pin = pin.filter(|msg| changed(msg) && !room.messages.contains_key(&msg.id));
         let mut images: HashSet<ImageKey> = HashSet::new();
         let mut ids: Vec<MessageId> = Vec::new();
         for msg in room.ring_messages() {
-            if of_sender(msg) {
+            if changed(msg) {
                 ids.push(msg.id.clone());
-                self.viewer().draws(room, msg, |image| {
-                    images.insert(image.clone());
-                    false
-                });
+                images.extend(self.viewer().draws(room, msg));
             }
         }
         if let Some(msg) = pin {
-            self.viewer().draws(room, msg, |image| {
-                images.insert(image.clone());
-                false
-            });
+            images.extend(self.viewer().draws(room, msg));
         }
         let pin = pin.is_some();
         for image in &images {
-            self.kick_emote_image(image);
+            self.draw_picture(image);
         }
         for id in ids {
             self.publish_chat_message(channel, &id);
@@ -1338,8 +1222,13 @@ impl App {
     /// Republishes one chatter's messages across every room (after their
     /// personal emote set loaded, changed or was revoked).
     fn republish_owner_messages(&mut self, owner: u64) {
+        if !self.config.chat_third_party_emotes {
+            return;
+        }
         for channel in self.room_ids() {
-            self.republish_room_messages(channel, Some(owner));
+            self.republish_messages(channel, |msg| {
+                msg.sender.id.is_some_and(|id| id.get() == owner)
+            });
         }
     }
 
@@ -1376,29 +1265,27 @@ impl App {
         }
         for channel in self.room_ids() {
             self.publish_emotes_changed(channel);
-            self.republish_room_messages(channel, None);
+            self.republish_messages(channel, |_| true);
         }
     }
 
-    /// Gives a chatter the effects FFZ grants their login, if it grants any.
-    fn note_ffz_supporter(&mut self, chatter: &ChatUserView) {
-        let Some(owner) = chatter.id.map(NonZeroU64::get) else {
-            return;
-        };
+    /// Gives a chatter the effects FFZ grants their login. Returns their id if
+    /// that gave them any.
+    fn note_ffz_supporter(&mut self, chatter: &ChatUserView) -> Option<u64> {
+        let owner = chatter.id.map(NonZeroU64::get)?;
         if self.chat.personal.has_ffz_personal(owner) {
-            return;
+            return None;
         }
-        let Some(map) = self.chat.globals.ffz_supporters.get(&chatter.login) else {
-            return;
-        };
+        let map = self.chat.globals.ffz_supporters.get(&chatter.login)?;
         let map = map.clone();
         if self.config.chat_third_party_emotes {
             for def in map.values() {
-                self.kick_emote_image(&def.image);
+                self.draw_picture(&def.image);
             }
         }
         self.chat.personal.set_ffz_personal(owner, map);
         self.record_personal(owner);
+        Some(owner)
     }
 
     /// Adds a row nobody wrote.
@@ -1414,7 +1301,7 @@ impl App {
         };
         let id = MessageId::Local(rand::random());
         let msg = ChatMsg::plain(id.clone(), nobody, sent_at_ms, kind, text);
-        self.kick_message_images(channel, &msg);
+        self.want_message_pictures(channel, &msg);
         self.insert_chat_msg(channel, msg);
         self.publish_chat_message(channel, &id);
     }
@@ -1542,7 +1429,7 @@ impl App {
         {
             self.publish_room_state(channel);
         }
-        self.kick_message_images(channel, &own);
+        self.want_message_pictures(channel, &own);
         let own_id = own.id.clone();
         self.insert_chat_msg(channel, own);
         if !matches!(how, SendAs::Chat { .. })
@@ -1664,7 +1551,7 @@ impl App {
                 let Some(pin) = pin_from_hermes(data) else {
                     return;
                 };
-                self.kick_message_images(channel, &pin.message);
+                self.want_message_pictures(channel, &pin.message);
                 if let Some(room) = self.chat.rooms.get_mut(&channel) {
                     room.pinned = Some(pin);
                     room.moved.pin = true;
@@ -1731,13 +1618,13 @@ impl App {
         for id in &added {
             self.record_message(channel, id, Arrival::Past);
         }
-        self.republish_room_messages(channel, None);
+        self.republish_messages(channel, |_| true);
     }
 
     /// The pin as the join query found it.
     fn on_chat_pin_snapshot(&mut self, channel: u64, pin: Option<Pin>) {
         if let Some(pin) = &pin {
-            self.kick_message_images(channel, &pin.message);
+            self.want_message_pictures(channel, &pin.message);
         }
         if let Some(room) = self.chat.rooms.get_mut(&channel)
             && !room.moved.pin
@@ -2598,7 +2485,7 @@ impl App {
             delivery: Delivery::Sent,
             source,
         };
-        self.kick_message_images(channel, &msg);
+        self.want_message_pictures(channel, &msg);
         if self.config.chat_third_party_emotes
             && let Some(sender) = msg.sender.id
         {
@@ -2780,18 +2667,13 @@ impl App {
     }
 }
 
-/// Makes the last emote called `code` a large one, with the big picture once
-/// that is here.
-fn enlarge(segments: &mut [ChatSegment], code: &str, big: Option<&emote::CachedImage>) {
+/// Makes the last emote called `code` a large one, with the big picture.
+fn enlarge(segments: &mut [ChatSegment], code: &str, big: &ImageKey) {
     for segment in segments.iter_mut().rev() {
         if let ChatSegment::Emote { picture, .. } = segment
             && picture.code == code
         {
-            let picture = big.map_or_else(
-                || picture.clone(),
-                |big| big.picture(code, EmoteSource::Twitch),
-            );
-            *segment = ChatSegment::GiantEmote(picture);
+            *segment = ChatSegment::GiantEmote(emote::picture(big, code, EmoteSource::Twitch));
             return;
         }
     }
@@ -3432,18 +3314,8 @@ fn notice_text(msg_id: &str, said: &str) -> String {
     words.to_owned()
 }
 
-/// Serves one emote image by content id, from the emote cache.
-pub async fn get_emote_image(id: u128) -> Result<Response, RpcError> {
-    EMOTE_CACHE
-        .read(id, siphon_shared::riffle::MAX_EMOTE_IMAGE)
-        .await
-        .map(Response::EmoteImage)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::num::NonZeroU16;
-
     use siphon_shared::riffle::Uuid;
 
     use super::*;
@@ -4134,32 +4006,21 @@ mod tests {
 
     #[test]
     fn the_last_emote_of_that_name_is_the_large_one() {
-        let small = emote::CachedImage {
-            id: 1,
-            size: NonZeroU16::new(56).zip(NonZeroU16::new(56)),
-        };
-        let big = emote::CachedImage {
-            id: 2,
-            size: NonZeroU16::new(112).zip(NonZeroU16::new(112)),
-        };
+        let small = ImageKey::from("small");
+        let big = ImageKey::from("big");
         let emote = |code: &str| ChatSegment::Emote {
-            picture: small.picture(code, EmoteSource::Twitch),
+            picture: emote::picture(&small, code, EmoteSource::Twitch),
             zero_width: false,
         };
         let mut segments = [emote("Kappa"), emote("Kappa"), emote("Other")];
-        enlarge(&mut segments, "Kappa", Some(&big));
+        enlarge(&mut segments, "Kappa", &big);
         assert_eq!(
             segments,
             [
                 emote("Kappa"),
-                ChatSegment::GiantEmote(big.picture("Kappa", EmoteSource::Twitch)),
+                ChatSegment::GiantEmote(emote::picture(&big, "Kappa", EmoteSource::Twitch)),
                 emote("Other"),
             ]
-        );
-        enlarge(&mut segments, "Other", None);
-        assert_eq!(
-            segments[2],
-            ChatSegment::GiantEmote(small.picture("Other", EmoteSource::Twitch))
         );
     }
 

@@ -16,6 +16,7 @@ use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::Presence;
 
 use crate::app::JobDone;
+use crate::chat::image::ImageKey;
 use crate::http::Client;
 use crate::query::GqlError;
 use crate::query::Operation;
@@ -44,13 +45,11 @@ impl Baseline {
 }
 
 /// The channel-tracking state, owned by `App` as one field: resolved
-/// channel details by id, avatar downloads in flight, login resolves
-/// pending admission, and the baseline clock.
+/// channel details by id, login resolves pending admission, and the baseline
+/// clock.
 #[derive(Debug, Default)]
 pub struct Channels {
     pub by_id: HashMap<u64, ChannelDetail>,
-    /// Avatar downloads in flight, so a refresh does not start a second one.
-    pub avatars_pending: Vec<u64>,
     pub pending: Vec<String>,
     /// Followed channels the last baseline did not return. The user is asked
     /// about one only when the next misses it too.
@@ -94,9 +93,8 @@ pub struct ChannelDetail {
     /// CSS color for this channel's switches: Twitch's chat color, or a
     /// stable generated one when the user has not picked a chat color.
     pub chat_color: ChatColor,
-    pub profile_image_url: String,
-    /// The avatar's content id, once the picture is cached under its hash.
-    pub avatar: Option<u128>,
+    /// The profile picture.
+    pub avatar: ImageKey,
     /// Twitch's `BROADCAST-ID` from the active stream; `None` when offline.
     pub stream_id: Option<NonZeroU64>,
     /// The broadcast id last seen on a successful GQL fetch. `stream-down`
@@ -188,7 +186,7 @@ impl ChannelDetail {
             login: self.login.clone(),
             display_name: self.display_name.clone(),
             chat_color: self.chat_color,
-            avatar: self.avatar,
+            avatar: Some(self.avatar.id()),
             live: self.live,
             title: self.stream_title.clone(),
             game: self.game.as_ref().map(|game| game.display_name.clone()),
@@ -460,8 +458,7 @@ impl GqlUser {
                 chat_color,
                 login,
                 display_name,
-                profile_image_url,
-                avatar: None,
+                avatar: profile_image_url.into(),
                 stream_id,
                 last_stream_id: None,
                 live_announced: false,
@@ -623,7 +620,7 @@ fn parse_users(payload: &[u8]) -> Result<FetchedChannels, GqlError> {
 
 /// Downloads one small asset (an avatar) into memory, up to `limit` bytes.
 ///
-/// The caller hashes and writes the body, so nothing is created for a failed
+/// The caller writes the body, so nothing is created for a failed
 /// transfer and a truncated download leaves no file behind.
 pub async fn fetch_bytes(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>, GqlError> {
     let mut response = crate::http::timeout(PICTURE_TIMEOUT, client.get(url))
@@ -715,7 +712,7 @@ mod tests {
         assert_eq!(user.id, 123);
         assert_eq!(user.login, "alice");
         assert_eq!(user.display_name, "Alice");
-        assert_eq!(user.profile_image_url, "http://x/y.png");
+        assert_eq!(user.avatar, "http://x/y.png".into());
         assert_eq!(user.stream_id, NonZeroU64::new(42));
         assert_eq!(user.stream_title.as_deref(), Some("hi"));
         assert_eq!(user.stream_start, parse_iso_ms("2026-09-10T18:35:06Z"));

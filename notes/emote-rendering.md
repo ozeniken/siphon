@@ -34,7 +34,7 @@ Providers differ only in the daemon's parsers. It sends what was typed, in
 order, and composes nothing:
 
 ```
-Emote { picture: {image, code, width, height, animated}, zero_width }
+Emote { picture: {image, code, source}, zero_width }
 Modifier { code, effects, picture?, before }
 Cheer { picture, bits }
 ```
@@ -47,8 +47,10 @@ Cheer { picture, bits }
   show which modifiers were used and choose not to apply them.
 - The UI never branches on provider.
 
-The daemon reads dimensions from the PNG, GIF or WebP header (`picture.rs`);
-both are zero when it cannot, and the UI then lets the picture size itself.
+The UI reads a picture's dimensions from the PNG, GIF or WebP header of the file
+(`ui/src/pictures.rs`), and lets it size itself when it cannot. A message can be
+here before its pictures: an emote shows its code until then, and one that was
+not in the folder yet can wrap its line anew when it arrives.
 
 ## Assets (daemon)
 

@@ -25,15 +25,15 @@ use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
-use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::EmoteSetView;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::LoginPhase;
-use siphon_shared::riffle::MAX_AVATAR;
 use siphon_shared::riffle::Origin;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::Request;
@@ -314,8 +314,6 @@ pub enum JobDone {
     ),
     /// The account's drops were read.
     DropsRead(Generation, Result<Vec<crate::drops::AccountDrop>, String>),
-    /// A drop's picture finished caching: its URL and content id, if it worked.
-    DropPictureCached(String, Option<u128>),
     /// A claim of one drop finished.
     DropClaimed(Generation, u128, Result<(), String>),
     /// The account's Bits were read.
@@ -367,7 +365,7 @@ pub enum JobDone {
     PastChat(
         Asker,
         u64,
-        Option<Box<ChatRoomView>>,
+        Option<Box<ChatRoomSnapshot>>,
         Option<Vec<crate::chat::ChatMsg>>,
     ),
     /// Old recordings were deleted: which.
@@ -392,9 +390,8 @@ pub enum JobDone {
     /// The GQL baseline finished. Unlike the socket, it is retried on a minute
     /// clock until it succeeds.
     BaselineRefreshed(Box<BaselineOutcome>),
-    /// A picture finished caching: the channel id and the avatar's content id,
-    /// or `None` when the download failed.
-    AvatarCached(u64, Option<u128>),
+    /// A picture was downloaded into the cache, or could not be.
+    PictureLoaded(PictureId, bool),
     /// Work the registry queued for the loop: it owns no reactor handle, so an
     /// activation or a recorder that ended comes back here to be performed.
     Registry(Job),
@@ -413,11 +410,6 @@ pub enum JobDone {
         key: StreamKey,
         found: LaneFound,
     },
-    /// One emote image download finished: its URL and picture, if any.
-    EmoteImageCached(
-        crate::chat::image::ImageKey,
-        Option<crate::chat::emote::CachedImage>,
-    ),
     /// One third-party emote set load finished.
     ChatEmoteSet(crate::chat::SetKey, crate::chat::SetAnswer),
     ChatGlobalArtLoaded(Option<Box<crate::chat::twitch_art::TwitchArt>>),
@@ -492,7 +484,7 @@ impl LaneSource {
 }
 
 /// The request a lane's work belongs to: the connection and the request's id.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Asker {
     pub conn: usize,
     pub request: u64,
@@ -608,6 +600,8 @@ pub struct App {
     /// The login subsystem's state (flow, credentials, published view);
     /// its handlers live in `login.rs`.
     pub(crate) login_state: crate::login::LoginState,
+    /// What each picture id stands for, and which are downloaded.
+    pub pictures: crate::picture::Pictures,
     /// The chat subsystem's state (IRC socket, rooms, emote images); its
     /// handlers live in `chat.rs`.
     pub(crate) chat: crate::chat::ChatState,
@@ -680,7 +674,7 @@ impl App {
             account
                 .avatar
                 .as_ref()
-                .is_none_or(|id| !crate::avatar::CACHE.cached(*id))
+                .is_none_or(|id| crate::picture::CACHE.find(*id).is_none())
         });
         // Seed the signed-in identity from the config cache only when a
         // credential is actually stored to validate at startup. With
@@ -729,9 +723,9 @@ impl App {
             client_id,
             // Due at startup: the first tick fetches the baseline before the
             // socket has anything to subscribe to.
+            pictures: crate::picture::Pictures::default(),
             channels_state: gql::Channels {
                 by_id: HashMap::new(),
-                avatars_pending: Vec::new(),
                 pending: Vec::new(),
                 unseen: Vec::new(),
                 baseline: Baseline::Due { at: Instant::now() },
@@ -849,7 +843,7 @@ impl App {
             };
 
             match event {
-                Event::Conn(event) => self.handle_conn(event, &mut conns, &ops).await,
+                Event::Conn(event) => self.handle_conn(event, &mut conns, &ops),
                 Event::Link(peer, side, read) => self.on_link(peer, side, read),
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => {
@@ -950,7 +944,7 @@ impl App {
             .max(Duration::from_millis(10))
     }
 
-    async fn handle_conn(
+    fn handle_conn(
         &mut self,
         event: riffle::ConnEvent,
         conns: &mut Conns,
@@ -995,7 +989,7 @@ impl App {
                         conn.reader = Some(reader);
                     }
                 }
-                self.serve_conn(id, conns, ops).await;
+                self.serve_conn(id, conns, ops);
             }
             riffle::ConnEvent::Write {
                 conn: id,
@@ -1017,7 +1011,7 @@ impl App {
                 buf.clear();
                 conn.spare = buf;
                 // Requests may have waited for this write to make room.
-                self.serve_conn(id, conns, ops).await;
+                self.serve_conn(id, conns, ops);
             }
         }
     }
@@ -1039,8 +1033,8 @@ impl App {
     }
 
     /// Answers what one connection has sent, then arms its next read.
-    async fn serve_conn(&mut self, id: usize, conns: &mut Conns, ops: &FuturesUnordered<Op>) {
-        self.handle_frames(id, conns).await;
+    fn serve_conn(&mut self, id: usize, conns: &mut Conns, ops: &FuturesUnordered<Op>) {
+        self.handle_frames(id, conns);
         if let Some(read) = conns.get_mut(&id).and_then(riffle::Conn::take_reader) {
             ops.push(read_op(id, read));
         }
@@ -1078,7 +1072,7 @@ impl App {
     ///
     /// Stops early when the client has too many answers waiting; the write that
     /// makes room picks it up again.
-    async fn handle_frames(&mut self, id: usize, conns: &mut Conns) {
+    fn handle_frames(&mut self, id: usize, conns: &mut Conns) {
         let mut close = false;
         loop {
             let Some(conn) = conns.get_mut(&id) else {
@@ -1159,7 +1153,7 @@ impl App {
                         conn: id,
                         request: request_id,
                     };
-                    let answer = self.handle_request(request, conn, asker).await;
+                    let answer = self.handle_request(request, conn, asker);
                     // Answered when the work it waits for is done.
                     let Some(result) = answer.transpose() else {
                         continue;
@@ -1452,9 +1446,6 @@ impl App {
                 self.on_claim_finished(epoch, channel_id, claim_id, result);
             }
             JobDone::DropsRead(epoch, result) => self.on_drops_read(epoch, result),
-            JobDone::DropPictureCached(url, picture) => {
-                self.on_drop_picture_cached(url, picture);
-            }
             JobDone::DropClaimed(epoch, id, result) => self.on_drop_claimed(epoch, id, result),
             JobDone::BitsRead(epoch, result) => self.on_bits_read(epoch, result),
             JobDone::RewardsRead(epoch, channel, result) => {
@@ -1541,27 +1532,8 @@ impl App {
             JobDone::BaselineRefreshed(outcome) => {
                 self.complete_baseline(*outcome);
             }
-            JobDone::AvatarCached(id, avatar) => {
-                self.channels_state.avatars_pending.drop_item(&id);
-                let Some(avatar) = avatar else {
-                    return;
-                };
-                let flags = self
-                    .config
-                    .channels
-                    .iter()
-                    .find(|channel| channel.id == id)
-                    .cloned();
-                if let Some(user) = self.channels_state.by_id.get_mut(&id) {
-                    user.avatar = Some(avatar);
-                    let view = user.view(flags.as_ref());
-                    self.bus.publish(Update::ChannelUpsert(Box::new(view)));
-                }
-            }
             JobDone::Registry(job) => self.registry.apply(job),
-            JobDone::EmoteImageCached(image, cached) => {
-                self.on_emote_image_cached(&image, cached);
-            }
+            JobDone::PictureLoaded(id, cached) => self.on_picture_loaded(id, cached),
             JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
             JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
@@ -1608,7 +1580,7 @@ impl App {
 
     /// Answers one request. `None` when the answer follows later, from
     /// [`Self::complete_lane_work`] or a [`JobDone::Answer`].
-    async fn handle_request(
+    fn handle_request(
         &mut self,
         request: Request,
         conn: &mut riffle::Conn,
@@ -1722,10 +1694,6 @@ impl App {
                 self.read_own_emotes(channel);
                 Ok(Response::Ack)
             }
-            Request::GetEmotePictures { ids } => {
-                self.want_emote_pictures(ids);
-                Ok(Response::Ack)
-            }
             Request::ClearError => {
                 self.clear_error();
                 Ok(Response::Ack)
@@ -1775,8 +1743,10 @@ impl App {
                 return Ok(None);
             }
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
-            Request::GetAvatar { id } => get_avatar(id).await,
-            Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
+            Request::GetPicture { id } => {
+                self.get_picture(asker, id);
+                return Ok(None);
+            }
             Request::GetPreview { channel } => return self.get_preview(asker, channel),
             Request::ChatSetRooms(channels) => {
                 self.handle_chat_set_rooms(asker.conn, &channels);
@@ -3283,8 +3253,7 @@ pub mod tests {
             login: login.to_owned(),
             display_name: login.to_owned(),
             chat_color: siphon_shared::riffle::ChatColor::Twitch(0x00ff_0000),
-            profile_image_url: String::new(),
-            avatar: None,
+            avatar: "https://p/avatar.png".into(),
             stream_id: None,
             last_stream_id: None,
             live_announced: false,
@@ -3541,7 +3510,6 @@ pub mod tests {
                     request: 0,
                 },
             )
-            .await
             .unwrap();
             assert!(app.registry.views()[0].recording);
             std::fs::remove_dir_all(&output).ok();
@@ -4001,20 +3969,4 @@ pub mod tests {
             assert_eq!(app.registry.views().len(), 0);
         });
     }
-}
-
-/// Reads one cached avatar for a client.
-///
-/// The read is asynchronous, like every other file the daemon touches: the app
-/// loop is the reactor's own task, and a picture is a disk read rather than a
-/// `memcpy`. The id is checked against [`crate::picture::PictureCache::path_for`] first, because
-/// it arrives from the client and becomes a path.
-///
-/// Nothing is re-encoded or resized: the daemon has no image encoder, so the
-/// bytes are the ones it downloaded and the client scales them where it draws.
-async fn get_avatar(id: u128) -> Result<Response, RpcError> {
-    crate::avatar::CACHE
-        .read(id, MAX_AVATAR)
-        .await
-        .map(Response::Avatar)
 }

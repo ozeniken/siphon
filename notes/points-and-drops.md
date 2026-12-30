@@ -282,8 +282,8 @@ while signed in. A push for a reward that took a message adds no row of its own.
   is not touched. Signed out, Twitch knows the hashes; whether it takes a follow
   from the TV login is not known.
 - `own_emotes.rs`: `AvailableEmotesForChannelPaginated` lists the Twitch emotes
-  the account can use in a channel, by id and name. The window asks for the
-  pictures it is about to draw (`Request::GetEmotePictures`). A modified emote
+  the account can use in a channel, by id, name and
+  picture id. A modified emote
   is only named as a `modifiers` code of the emote it changes; its id and name
   are `<id>_BW` and `<name>_BW`. The lists are read again, two seconds later,
   whenever points are spent (a redemption here, or a `points-spent` push for one

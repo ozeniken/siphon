@@ -103,10 +103,10 @@ pub(super) fn DropsPanel(state: UiState, view: ViewState) -> impl IntoView {
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn DropRow(state: UiState, view: ViewState, drop: DropView) -> impl IntoView {
-    let paths = state.avatars.paths;
+    let paths = state.pictures;
     let id = drop.id;
     let picture = drop.picture;
-    let picture = Signal::derive_local(move || paths.with(|paths| paths.get(&picture?).cloned()));
+    let picture = Signal::derive_local(move || paths.path(picture?));
     let can_claim = claimable(&drop);
     let status = match &drop.state {
         DropState::Locked => "Locked".to_owned(),
