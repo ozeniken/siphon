@@ -25,6 +25,13 @@ in
   vendorDeps = craneLib.vendorCargoDeps {
     src = depsSrc;
     outputHashes = cargoHashes;
+    # Vello reserves 165 MiB of video memory for any window that draws one icon.
+    overrideVendorCargoPackage =
+      p: drv:
+      if p.name == "vello_encoding" then
+        drv.overrideAttrs { patches = [ ./patches/vello-buffer-sizes.patch ]; }
+      else
+        drv;
   };
 
   # The dependency layer. Built from `depsSrc` at a fixed version, so it is

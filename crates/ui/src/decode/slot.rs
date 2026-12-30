@@ -6,6 +6,8 @@ use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use super::DecodedFrame as Frame;
 
@@ -14,10 +16,22 @@ use super::DecodedFrame as Frame;
 /// reference travels with the queue entry, so the GPU map in the renderer never
 /// races the decoder.
 pub struct VideoSlot {
-    queue: Mutex<VecDeque<SlotFrame>>,
+    queue: Mutex<Queue>,
     /// Frames the renderer mapped for presenting (see `Stats`).
     presented: AtomicU64,
 }
+
+struct Queue {
+    frames: VecDeque<SlotFrame>,
+    /// When the renderer last took a frame, or the first one was put since the
+    /// queue was empty. `None` while it is empty.
+    waiting_since: Option<Instant>,
+}
+
+/// Frames that wait longer than this are not being drawn: the stream is not on
+/// screen. Only the newest is then kept, because every one holds video memory
+/// (3 MB at 1080p), and the ones before it would be shown late, behind the sound.
+const UNSEEN_AFTER: Duration = Duration::from_millis(250);
 
 /// Most frames the queue holds before dropping the oldest: enough to ride out
 /// the ~1 s decode-thread blocks measured at segment bursts under GPU
@@ -37,12 +51,15 @@ impl VideoSlot {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(Queue {
+                frames: VecDeque::new(),
+                waiting_since: None,
+            }),
             presented: AtomicU64::new(0),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, VecDeque<SlotFrame>> {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
         self.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -58,26 +75,25 @@ impl VideoSlot {
         self.presented.load(Ordering::Relaxed)
     }
 
-    /// Queues one decoded frame for presenting, dropping the oldest
-    /// queued frame past the bound.
+    /// Queues one decoded frame for presenting, dropping the oldest queued
+    /// frame past the bound, and all of them when nobody draws this stream.
     pub fn put(&self, frame: SlotFrame) {
-        let mut queue = self.lock();
-        queue.push_back(frame);
-        while queue.len() > SLOT_BOUND {
-            queue.pop_front();
-        }
-        drop(queue);
+        self.lock().put(frame, Instant::now());
     }
 
     /// Returns a frame whose map failed to the front, for a retry on
     /// the next draw.
     pub fn put_front(&self, frame: SlotFrame) {
-        self.lock().push_front(frame);
+        let mut queue = self.lock();
+        queue.frames.push_front(frame);
+        queue.waiting_since.get_or_insert_with(Instant::now);
     }
 
     /// Drops every queued frame (a seek, a close).
     pub fn clear(&self) {
-        self.lock().clear();
+        let mut queue = self.lock();
+        queue.frames.clear();
+        queue.waiting_since = None;
     }
 
     /// Drops queued frames older than `pts_ms`. During a catch-up the
@@ -85,27 +101,104 @@ impl VideoSlot {
     /// them; without this the slot would accumulate a backlog that
     /// remains when the tempo returns to 1x.
     pub fn trim_before(&self, pts_ms: i64) {
-        let mut queue = self.lock();
-        while queue.front().is_some_and(|frame| frame.pts_ms < pts_ms) {
-            queue.pop_front();
-        }
-        drop(queue);
+        self.lock().trim_before(pts_ms);
     }
 
     /// Whether a frame is queued.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
-        !self.lock().is_empty()
+        !self.lock().frames.is_empty()
     }
 
     /// Takes the oldest queued frame.
     pub fn pop(&self) -> Option<SlotFrame> {
-        self.lock().pop_front()
+        self.lock().pop(Instant::now())
+    }
+}
+
+impl Queue {
+    fn put(&mut self, frame: SlotFrame, now: Instant) {
+        let since = *self.waiting_since.get_or_insert(now);
+        if now.duration_since(since) > UNSEEN_AFTER {
+            self.frames.clear();
+        }
+        self.frames.push_back(frame);
+        while self.frames.len() > SLOT_BOUND {
+            self.frames.pop_front();
+        }
+    }
+
+    fn trim_before(&mut self, pts_ms: i64) {
+        while self
+            .frames
+            .front()
+            .is_some_and(|frame| frame.pts_ms < pts_ms)
+        {
+            self.frames.pop_front();
+        }
+        if self.frames.is_empty() {
+            self.waiting_since = None;
+        }
+    }
+
+    fn pop(&mut self, now: Instant) -> Option<SlotFrame> {
+        let frame = self.frames.pop_front();
+        self.waiting_since = (!self.frames.is_empty()).then_some(now);
+        frame
     }
 }
 
 impl Default for VideoSlot {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn frame(pts_ms: i64) -> SlotFrame {
+        SlotFrame {
+            frame: Frame::alloc().expect("a frame"),
+            pts_ms,
+        }
+    }
+
+    const fn empty() -> Queue {
+        Queue {
+            frames: VecDeque::new(),
+            waiting_since: None,
+        }
+    }
+
+    #[test]
+    fn a_stream_nobody_draws_keeps_only_its_newest_frame() {
+        let (mut queue, start) = (empty(), Instant::now());
+        for index in 0..60 {
+            queue.put(
+                frame(index * 16),
+                start + Duration::from_millis(16) * index as u32,
+            );
+            assert!(queue.frames.len() <= 17, "{} frames", queue.frames.len());
+        }
+        assert_eq!(queue.frames.len(), 1);
+        let shown = queue.pop(start + Duration::from_secs(1));
+        assert_eq!(shown.map(|frame| frame.pts_ms), Some(59 * 16));
+    }
+
+    #[test]
+    fn a_burst_that_is_being_drawn_keeps_every_frame() {
+        let (mut queue, start) = (empty(), Instant::now());
+        for index in 0..30 {
+            queue.put(frame(index), start);
+        }
+        // Drawn slower than frames come in, but drawn.
+        for index in 0..20 {
+            let now = start + Duration::from_millis(100) * (index as u32 + 1);
+            assert_eq!(queue.pop(now).map(|frame| frame.pts_ms), Some(index));
+            queue.put(frame(30 + index), now);
+        }
+        assert_eq!(queue.frames.len(), 30);
     }
 }
