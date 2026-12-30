@@ -259,6 +259,9 @@ pub const SHEET: &str = css!(
     font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .account-avatar,
 .account-row__avatar {
@@ -326,11 +329,24 @@ pub const SHEET: &str = css!(
 .caption-btn.is-maximized .glyph-max {
     display: none;
 }
-@media (max-width: 900px) {
-    .status-count {
+/* Beside the buttons for the wall there is no room for it under the tabs. */
+@media (max-width: 1400px) {
+    .account-name {
         display: none;
     }
-    .account-name {
+}
+@media (max-width: 1200px) {
+    .add-label {
+        display: none;
+    }
+}
+@media (max-width: 1050px) {
+    .account-avatar.signed-out {
+        display: none;
+    }
+}
+@media (max-width: 900px) {
+    .status-count {
         display: none;
     }
 }
