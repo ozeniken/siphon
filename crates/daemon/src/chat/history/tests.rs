@@ -717,7 +717,7 @@ fn assert_varied(seen: &BTreeMap<i64, ChatRoomView>) {
 fn play(seed: u64) {
     in_runtime(async {
         let folder = Folder::new();
-        let history = History::open_with(folder.db(), FAKE);
+        let history = History::open_with(folder.db(), FAKE, Thread::default());
         let mut stage = Stage::new(Some(history), seed);
         stage.change_art();
         stage.land();
@@ -760,7 +760,7 @@ fn saving_can_start_and_stop_at_any_time() {
                 stage.step().await;
             }
             stage.past = true;
-            stage.app.chat_history = Some(History::open_with(folder.db(), FAKE));
+            stage.app.chat_history = Some(History::open_with(folder.db(), FAKE, Thread::default()));
             stage.app.record_everything();
             for _ in 0..150 {
                 stage.look();
@@ -772,6 +772,26 @@ fn saving_can_start_and_stop_at_any_time() {
         }
         compare(&folder, &stage.seen);
     });
+}
+
+/// The loop does not wait for the disk when saving is turned off, and what comes
+/// after waits for its turn.
+#[test]
+fn turning_saving_off_and_on_does_not_wait() {
+    let folder = Folder::new();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let busy = Thread(Some(std::thread::spawn(move || {
+        let _ = held.recv();
+    })));
+    let first = History::open_with(folder.db(), FAKE, busy);
+    first.tell(Event::Opened(ROOM));
+    let second = History::open_with(folder.db(), FAKE, first.stop());
+    second.tell(Event::Closed(ROOM));
+    assert!(!folder.db().exists(), "the first is still waiting");
+    go.send(()).expect("still waiting");
+    drop(second);
+    let visits = schema::visit::table.count().get_result(&mut folder.open());
+    assert_eq!(visits, Ok(1));
 }
 
 /// What is written twice, or was there before a crash, is not saved again.

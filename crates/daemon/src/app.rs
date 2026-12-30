@@ -519,6 +519,8 @@ pub struct App {
     pub(crate) chat: crate::chat::ChatState,
     /// The chat that is being saved, while it is (`chat/history.rs`), and where.
     pub(crate) chat_history: Option<crate::chat::history::History>,
+    /// The one before, which may still be writing.
+    pub(crate) chat_history_ending: crate::chat::history::Thread,
     pub(crate) chat_history_path: Option<PathBuf>,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `private.watchpoints`.
@@ -674,6 +676,7 @@ impl App {
             },
             chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
             chat_history: None,
+            chat_history_ending: crate::chat::history::Thread::default(),
             chat_history_path,
             watchpoints: crate::watchpoints::Watchpoints::default(),
             drops: crate::drops::Drops::default(),

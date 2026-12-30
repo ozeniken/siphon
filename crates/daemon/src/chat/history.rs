@@ -179,11 +179,25 @@ enum Job {
     },
 }
 
+/// The thread that writes, if there is one. Dropping this waits for it to end,
+/// so the loop must not, except when the daemon ends.
+#[derive(Default)]
+pub struct Thread(Option<std::thread::JoinHandle<()>>);
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// The chat that is being saved. Dropping it ends that, once everything told so
-/// far is on the disk.
+/// far is on the disk. [`History::stop`] does not wait for that.
 pub struct History {
-    jobs: Option<kanal::Sender<Job>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    /// Before `thread`, which ends when this is gone.
+    jobs: kanal::Sender<Job>,
+    thread: Thread,
     /// The pictures already told, so that each is told once.
     told: HashSet<ImageKey>,
     /// The pictures that were drawn before they were downloaded.
@@ -191,44 +205,42 @@ pub struct History {
 }
 
 impl History {
-    /// Saves to the database at `path`, which is made when there is none.
-    pub fn open(path: PathBuf) -> Self {
-        Self::open_with(path, CACHE)
+    /// Saves to the database at `path`, which is made when there is none, once
+    /// the thread `before` is done with it.
+    pub fn open(path: PathBuf, before: Thread) -> Self {
+        Self::open_with(path, CACHE, before)
     }
 
-    fn open_with(path: PathBuf, pictures: Pictures) -> Self {
+    fn open_with(path: PathBuf, pictures: Pictures, before: Thread) -> Self {
         let (jobs, todo) = kanal::unbounded();
         let thread = std::thread::Builder::new()
             .name("chat-history".to_owned())
-            .spawn(move || run(&path, pictures, &todo))
+            .spawn(move || {
+                drop(before);
+                run(&path, pictures, &todo);
+            })
             .inspect_err(|error| tracing::error!(target: "chat", "no chat history: {error}"))
             .ok();
         Self {
-            jobs: Some(jobs),
-            thread,
+            jobs,
+            thread: Thread(thread),
             told: HashSet::new(),
             awaited: HashSet::new(),
         }
     }
 
     fn send(&self, job: Job) {
-        if let Some(jobs) = &self.jobs {
-            // The thread has said why it is gone.
-            let _ = jobs.send(job);
-        }
+        // The thread has said why it is gone.
+        let _ = self.jobs.send(job);
+    }
+
+    /// Ends the saving. The thread still writes what it was told.
+    pub fn stop(self) -> Thread {
+        self.thread
     }
 
     pub fn tell(&self, event: Event) {
         self.send(Job::Event(crate::time::now_ms(), event));
-    }
-}
-
-impl Drop for History {
-    fn drop(&mut self) {
-        self.jobs = None;
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
     }
 }
 
@@ -347,10 +359,12 @@ impl App {
         if wanted == self.saves_chat() {
             return;
         }
-        self.chat_history = match &self.chat_history_path {
-            Some(path) if wanted => Some(History::open(path.clone())),
-            _ => None,
-        };
+        if let Some(history) = self.chat_history.take() {
+            self.chat_history_ending = history.stop();
+        } else if let Some(path) = &self.chat_history_path {
+            let before = std::mem::take(&mut self.chat_history_ending);
+            self.chat_history = Some(History::open(path.clone(), before));
+        }
         self.record_everything();
     }
 
