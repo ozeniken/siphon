@@ -194,7 +194,10 @@ impl Reader<'_> {
             let worn = self.cosmetic(chatter)?;
             state.cosmetics.known.insert(chatter, worn);
         }
-        let mut sources: Vec<u64> = messages().filter_map(|msg| msg.source).collect();
+        let mut sources: Vec<u64> = messages()
+            .filter_map(|msg| msg.source)
+            .chain(room.shared_with.iter().copied())
+            .collect();
         sources.sort_unstable();
         sources.dedup();
         for source in sources {
@@ -250,13 +253,10 @@ impl Reader<'_> {
                     .is_null()
                     .or(shared_chat::until.gt(self.at.0)),
             )
+            .order(shared_chat::position)
             .select(shared_chat::partner)
             .load(self.db)?;
-        for partner in partners {
-            if let Some(sharer) = self.sharer(id(partner))? {
-                room.shared_with.push(sharer.name);
-            }
-        }
+        room.shared_with = partners.into_iter().map(id).collect();
         Ok(room)
     }
 
@@ -886,7 +886,7 @@ impl Reader<'_> {
             own_vip: false,
             own_standing: OwnStanding::default(),
             own_ban: None,
-            shared_with: room.shared_with.clone(),
+            shared_with: viewer.sharer_names(room),
             followed: Vec::new(),
             points_icon: viewer.points_icon(room),
             pinned,

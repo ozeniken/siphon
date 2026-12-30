@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use siphon_shared::riffle::Followed;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -18,12 +19,13 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::http::Client;
-use crate::http::Replay;
-use crate::persisted::Auth;
-use crate::persisted::Operation;
+use crate::query::Auth;
+use crate::query::Operation;
+use crate::time::parse_iso_ms;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
 use crate::watchpoints::num_field;
+use crate::watchpoints::push_fields;
+use crate::watchpoints::str_field;
 
 const READ: Operation = Operation::new(
     "FollowButton_User",
@@ -89,24 +91,20 @@ fn parse_change(data: &Value, field: &str) -> Result<(), String> {
 /// Sends one change, once. The error is for the person to read.
 async fn change(client: &Client, auth: &Auth, channel: u64, follow: bool) -> Result<(), String> {
     let (body, field) = mutation(channel, follow);
-    let (status, value) = auth
-        .post(client, &body, Replay::Never)
+    let data = auth
+        .change(client, &body)
         .await
-        .map_err(|error| {
-            tracing::info!(target: "chat", "no answer to {field}: {error}");
-            "Twitch did not answer. Try again.".to_owned()
-        })?;
-    answer_data(field, status, &value)
-        .and_then(|data| parse_change(data, field))
-        .map_err(|error| {
-            tracing::warn!(target: "chat", "{error}");
-            if follow {
-                "Twitch refused the follow. You can follow on Twitch's website."
-            } else {
-                "Twitch refused the unfollow. You can unfollow on Twitch's website."
-            }
-            .to_owned()
-        })
+        .map_err(|error| (error.unanswered(), error.about(field)));
+    let changed = data.and_then(|data| parse_change(&data, field).map_err(|error| (false, error)));
+    changed.map_err(|(unanswered, error)| {
+        tracing::warn!(target: "chat", "{error}");
+        match (unanswered, follow) {
+            (true, _) => "Twitch did not answer. Try again.",
+            (false, true) => "Twitch refused the follow. You can follow on Twitch's website.",
+            (false, false) => "Twitch refused the unfollow. You can unfollow on Twitch's website.",
+        }
+        .to_owned()
+    })
 }
 
 impl App {
@@ -129,8 +127,8 @@ impl App {
         let epoch = self.watchpoints.epoch();
         let changes = self.follows.changes;
         self.spawn_job(async move {
-            let variables = json!({ "login": login });
-            let result = auth.read(&client, "the follow", &READ, &variables).await;
+            let query = READ.body(&json!({ "login": login }));
+            let result = auth.read(&client, "the follow", &query).await;
             let result = result.map(|data| parse(channel, &data));
             JobDone::FollowRead(epoch, changes, channel, result)
         });
@@ -197,13 +195,40 @@ impl App {
         self.follows.changing.remove(&channel);
         self.follows.changes.bump();
         if result.is_ok() {
-            self.publish_follow(channel, Some(follow));
+            self.set_followed(channel, follow.then(crate::time::now_ms));
         } else {
             self.publish_follow(channel, Some(!follow));
             // An answer that got lost can still have made the change.
             self.read_follow(channel);
         }
         self.bus.publish(Update::FollowChanged { channel, result });
+    }
+
+    /// One `follows` push: a follow or unfollow made anywhere.
+    pub(crate) fn on_follow_push(&mut self, pubsub: &Value) {
+        let fields = push_fields(pubsub);
+        let at_ms = str_field(fields, &["timestamp"]).and_then(parse_iso_ms);
+        let since_ms = match str_field(pubsub, &["type"]) {
+            Some("user-followed") => Some(at_ms.unwrap_or_else(crate::time::now_ms)),
+            Some("user-unfollowed") => None,
+            _ => return,
+        };
+        let Some(channel) = num_field(fields, &["target_user_id"]) else {
+            return;
+        };
+        // A read under way may be from before this. The end of a change made
+        // here says how it is.
+        self.follows.changes.bump();
+        if !self.follows.changing.contains(&channel) {
+            self.set_followed(channel, since_ms);
+        }
+    }
+
+    /// The account follows a channel since then, or does not: for the button,
+    /// and for a followers-only chat.
+    fn set_followed(&mut self, channel: u64, since_ms: Option<i64>) {
+        self.publish_follow(channel, Some(since_ms.is_some()));
+        self.set_standing_followed(channel, since_ms.map_or(Followed::No, Followed::Since));
     }
 
     fn publish_follow(&self, channel: u64, following: Option<bool>) {

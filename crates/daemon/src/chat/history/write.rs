@@ -679,10 +679,11 @@ impl Writer {
         let open = shared_chat::table
             .filter(shared_chat::room.eq(int(room)))
             .filter(shared_chat::until.is_null());
-        let mut before: Vec<i64> = open.select(shared_chat::partner).load(&mut self.db)?;
-        let mut now: Vec<i64> = partners.iter().copied().map(int).collect();
-        before.sort_unstable();
-        now.sort_unstable();
+        let before: Vec<i64> = open
+            .order(shared_chat::position)
+            .select(shared_chat::partner)
+            .load(&mut self.db)?;
+        let now: Vec<i64> = partners.iter().copied().map(int).collect();
         if before == now {
             return Ok(());
         }
@@ -693,11 +694,12 @@ impl Writer {
         )
         .set(shared_chat::until.eq(at.0))
         .execute(&mut self.db)?;
-        for partner in now {
+        for (position, partner) in (0_i64..).zip(now) {
             diesel::insert_into(shared_chat::table)
                 .values((
                     shared_chat::room.eq(int(room)),
                     shared_chat::since.eq(at.0),
+                    shared_chat::position.eq(position),
                     shared_chat::partner.eq(partner),
                 ))
                 .execute(&mut self.db)?;

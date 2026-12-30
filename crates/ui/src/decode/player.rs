@@ -452,6 +452,131 @@ mod tests {
         })
     }
 
+    /// A player whose picture is closed, playing lane 1 in milliseconds.
+    fn dark_runner() -> Runner {
+        let (_, inbox) = kanal::bounded(1);
+        let spec = AudioSpec {
+            channels: 1,
+            sample_rate: 1_000,
+        };
+        let mut runner = Runner {
+            inbox,
+            stop: Arc::default(),
+            key: StreamKey {
+                channel: 1,
+                stream_id: None,
+                quality: None,
+                recorded: false,
+            },
+            lanes: Lanes::default(),
+            device: None,
+            slot: Arc::default(),
+            clock: Arc::new(Clock::new()),
+            ring: Arc::new(Ring::with_capacity(20_000, 1)),
+            counters: Arc::default(),
+            tap: Arc::new(AudioTap::new(1_000)),
+            faults: Arc::default(),
+            audio_spec: spec,
+            video: None,
+            audio: None,
+            video_broken: false,
+            video_reopens: 0,
+            audio_broken: false,
+            config: None,
+            origin_ms: None,
+            discard_before_ms: i64::MIN,
+            pending_anchor_ms: None,
+            newest_frame_ms: i64::MIN,
+            shown_ms: i64::MIN,
+            pending: VecDeque::new(),
+            deferred: VecDeque::new(),
+            deferred_audio: VecDeque::new(),
+            held: VecDeque::new(),
+            holding: None,
+            rejoining: false,
+            awaiting_config: false,
+            flow: Flow::Playing,
+            tempo: None,
+            tempo_out: Vec::new(),
+            speed: 1.0,
+        };
+        runner.lanes.bind(1);
+        runner.config = Some(video_config(1080));
+        runner
+    }
+
+    fn video_config(height: u32) -> StreamConfig {
+        StreamConfig {
+            video: Some(siphon_shared::riffle::VideoConfig {
+                codec: siphon_shared::riffle::VideoCodec::H264,
+                extradata: Vec::new(),
+                width: height * 16 / 9,
+                height,
+                timescale: 1_000,
+                origin_ms: None,
+            }),
+            audio: None,
+        }
+    }
+
+    fn picture(lane: u16, pts: i64) -> Packet {
+        Packet {
+            lane,
+            class: Class::Video,
+            pts,
+            dts: pts,
+            keyframe: pts % 2_000 == 0,
+            bytes: Vec::new(),
+        }
+    }
+
+    /// Plays the sound of `runner` up to `ms`, from zero.
+    fn hear(runner: &Runner, ms: usize) {
+        runner.clock.push_audio_anchor(0, 0, 1_000.0, 1.0);
+        runner.ring.push(&vec![0.0; ms]);
+        runner.ring.skip(ms);
+    }
+
+    fn kept(runner: &Runner) -> Vec<i64> {
+        runner.deferred.iter().map(|packet| packet.pts).collect()
+    }
+
+    #[test]
+    fn a_closed_picture_keeps_packets_from_the_last_keyframe_passed() {
+        let mut runner = dark_runner();
+        hear(&runner, 4_100);
+        for pts in (1_500..=8_000).step_by(500) {
+            runner.keep(picture(1, pts));
+        }
+        let expected: Vec<i64> = (4_000..=8_000).step_by(500).collect();
+        assert_eq!(kept(&runner), expected);
+    }
+
+    #[test]
+    fn a_closed_picture_takes_over_a_new_quality_once_the_clock_is_there() {
+        let mut runner = dark_runner();
+        runner.lanes.announce(2, video_config(720));
+        hear(&runner, 1_000);
+        runner.keep(picture(1, 0));
+        runner.keep(picture(2, 2_000));
+        runner.trim_kept();
+        assert_eq!(kept(&runner), [0, 2_000]);
+        assert!(runner.lanes.plays(Class::Video, 1));
+        hear(&runner, 1_500);
+        runner.trim_kept();
+        assert_eq!(kept(&runner), [2_000]);
+        assert!(runner.lanes.plays(Class::Video, 2));
+        assert_eq!(runner.config, Some(video_config(720)));
+    }
+
+    #[test]
+    fn a_seek_without_a_picture_is_anchored_by_its_keyframe() {
+        let mut runner = dark_runner();
+        runner.pending_anchor_ms = Some(62_000);
+        runner.keep(picture(1, 2_000));
+        assert_eq!(runner.clock.offset_ms(), Some(60_000));
+    }
+
     #[test]
     fn the_forwarder_ends_with_either_side() {
         // `Player::close` closes the feed while the forwarder waits on it.
@@ -516,6 +641,8 @@ struct Counters {
     /// The most samples the output ever asked for at once.
     asked: AtomicU64,
     resyncs: AtomicU64,
+    /// Whether a frame went to the slot since the picture was last closed.
+    pictured: AtomicBool,
     /// Mixer routing, gain (linear, 0-4) and balance pan (-1..1): the
     /// window stores them, the audio callback reads them.
     audible: AtomicBool,
@@ -548,6 +675,7 @@ impl Default for Counters {
             underruns: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
+            pictured: AtomicBool::new(false),
             audible: AtomicBool::new(true),
             gain: AtomicU32::new(1.0f32.to_bits()),
             pan: AtomicU32::new(0.0f32.to_bits()),
@@ -681,7 +809,7 @@ impl Player {
             stop: Arc::clone(&stop),
             key,
             lanes: Lanes::default(),
-            device,
+            device: Some(device),
             slot: Arc::clone(&slot),
             clock: Arc::clone(&clock),
             ring: Arc::clone(&ring),
@@ -704,6 +832,7 @@ impl Player {
             deferred_audio: VecDeque::new(),
             held: VecDeque::new(),
             holding: None,
+            rejoining: false,
             awaiting_config: false,
             flow: Flow::Playing,
             tap: Arc::clone(&tap),
@@ -737,11 +866,12 @@ impl Player {
         self.counters.sound_origin_ms.load(Ordering::Relaxed) != i64::MIN
     }
 
-    /// Whether it has shown a picture yet, or played a sound where there is none.
+    /// Whether it has a picture to show, or played a sound where there is none.
+    /// It has none from [`Player::set_picture`] closing it until the next frame.
     #[must_use]
     pub fn has_started(&self) -> bool {
         let counters = &self.counters;
-        counters.video_frames.load(Ordering::Relaxed) > 0
+        counters.pictured.load(Ordering::Relaxed)
             || (self.is_sound_only() && counters.audio_packets.load(Ordering::Relaxed) > 0)
     }
 
@@ -828,6 +958,14 @@ impl Player {
     /// sent while paused shows the picture it lands on.
     pub fn set_paused(&self, paused: bool) {
         self.send(PlayerCmd::Pause(paused));
+    }
+
+    /// Decodes the picture on `device`, or with `None` closes the decoder and
+    /// goes on with the sound alone. The compressed packets are then kept from
+    /// the last keyframe on, so that the picture is back as fast as those
+    /// decode. Paused there are none, and it takes a seek to show one again.
+    pub fn set_picture(&self, device: Option<Arc<HwDevice>>) {
+        self.send(PlayerCmd::SetPicture(device));
     }
 
     /// Stops the decode thread, and drops the audio stream with it.
@@ -1142,6 +1280,10 @@ enum Flow {
 }
 
 /// The decode thread's state and loop. One lane, one thread.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each says something about another part of the pipeline"
+)]
 struct Runner {
     inbox: kanal::Receiver<InMsg>,
     stop: Arc<AtomicBool>,
@@ -1150,7 +1292,9 @@ struct Runner {
     /// The lane numbers that stream's packets carry, learned from its
     /// configuration messages.
     lanes: Lanes,
-    device: Arc<HwDevice>,
+    /// `None` while no picture is wanted. A decoder that is still open then
+    /// goes on until the next keyframe (see [`Runner::is_dark`]).
+    device: Option<Arc<HwDevice>>,
     slot: Arc<VideoSlot>,
     clock: Arc<Clock>,
     ring: Arc<Ring>,
@@ -1188,7 +1332,8 @@ struct Runner {
     pending: VecDeque<SlotFrame>,
     /// Video packets held back because `pending` is at [`DEFER_BOUND`]. A
     /// compressed packet pins no decoder surface, and holding it lets the
-    /// audio packets behind it decode first.
+    /// audio packets behind it decode first. Without a picture, all of them since
+    /// the last keyframe the clock has passed.
     deferred: VecDeque<Packet>,
     /// Audio packets held back because the ring has [`AUDIO_AHEAD`] in it. The
     /// daemon sends what it has at once, and that can be more than the ring
@@ -1199,6 +1344,9 @@ struct Runner {
     held: VecDeque<FeedMsg>,
     /// When that seek was sent.
     holding: Option<Instant>,
+    /// The picture was just opened again, and is decoded up to the clock. Only
+    /// what is due now is shown, not what was passed on the way.
+    rejoining: bool,
     /// Packets are dropped until the restarted lane's configuration.
     awaiting_config: bool,
     flow: Flow,
@@ -1247,9 +1395,15 @@ impl Runner {
             // inbox it would starve, and age past the late window. That is one
             // decode ahead of the next audio packet, and only below the bound.
             if self.pending.len() < DEFER_BOUND
+                && !self.is_dark()
                 && let Some(packet) = self.deferred.pop_front()
             {
-                self.on_packet(&packet, &mut output);
+                if self.goes_dark(&packet) {
+                    self.close_picture();
+                    self.deferred.push_front(packet);
+                } else {
+                    self.on_packet(&packet, &mut output);
+                }
                 continue;
             }
             if !self.audio_is_ahead()
@@ -1470,6 +1624,7 @@ impl Runner {
             }
             InMsg::Cmd(PlayerCmd::OutputLost(_)) => {}
             InMsg::Cmd(PlayerCmd::Pause(paused)) => self.set_paused(paused, output),
+            InMsg::Cmd(PlayerCmd::SetPicture(device)) => self.set_picture(device),
             InMsg::Cmd(PlayerCmd::SeekSent) => {
                 self.flush_for_seek();
                 if self.flow == Flow::Paused {
@@ -1523,6 +1678,9 @@ impl Runner {
         self.flow = if paused { Flow::Paused } else { Flow::Playing };
         self.set_clock_speed();
         if paused {
+            if self.device.is_none() {
+                self.close_picture();
+            }
             self.pause_output(output);
         } else if self.holding.is_none() {
             if self.ring.pushed_total() > self.ring.popped_total() {
@@ -1569,7 +1727,12 @@ impl Runner {
             FeedMsg::Packet(_) if self.awaiting_config => {}
             FeedMsg::Packet(packet) => {
                 self.note_newest(&packet);
-                if packet.class == Class::Video
+                if packet.class == Class::Video && (self.is_dark() || self.goes_dark(&packet)) {
+                    if self.video.is_some() {
+                        self.close_picture();
+                    }
+                    self.keep(packet);
+                } else if packet.class == Class::Video
                     && (self.pending.len() >= DEFER_BOUND || !self.deferred.is_empty())
                 {
                     // Behind the packets already held: a later one decoded
@@ -1618,6 +1781,12 @@ impl Runner {
             if let Some(new) = origin_ms {
                 if let Some(old) = self.origin_ms {
                     if old != new {
+                        // A small step only corrects the origin. After a large
+                        // one, the times that packets are kept by mean
+                        // something else.
+                        if self.is_dark() && old.abs_diff(new) > 1_000 {
+                            self.deferred.clear();
+                        }
                         // What is left of the old timeline goes by its origin.
                         self.stretch(u64::MAX);
                     }
@@ -1695,6 +1864,128 @@ impl Runner {
         self.open_video();
     }
 
+    /// Whether the picture is closed: none is wanted, and no decoder is left.
+    const fn is_dark(&self) -> bool {
+        self.device.is_none() && self.video.is_none()
+    }
+
+    /// Whether the picture closes before `packet`, the next one to decode. It
+    /// has to be a keyframe, because what is kept from there on has to decode on
+    /// its own. A seek first gets the frame that anchors it.
+    const fn goes_dark(&self, packet: &Packet) -> bool {
+        self.device.is_none()
+            && packet.keyframe
+            && matches!(self.flow, Flow::Playing)
+            && self.pending_anchor_ms.is_none()
+    }
+
+    fn set_picture(&mut self, device: Option<Arc<HwDevice>>) {
+        let reopens = device.is_some() && self.is_dark();
+        if reopens {
+            self.trim_kept();
+        }
+        self.device = device;
+        if self.device.is_none() {
+            // No keyframe comes while paused, and the feed is held.
+            if self.flow == Flow::Paused {
+                self.close_picture();
+            }
+        } else if reopens {
+            self.rejoining = self.flow == Flow::Playing;
+            self.video_reopens = 0;
+            let started = Instant::now();
+            self.open_video();
+            tracing::debug!(
+                target: "media",
+                channel = self.key.channel,
+                kept = self.deferred.len(),
+                took = ?started.elapsed(),
+                "picture opened again"
+            );
+        }
+    }
+
+    /// Closes the decoder and lets go of every frame.
+    fn close_picture(&mut self) {
+        self.video = None;
+        self.video_broken = false;
+        self.rejoining = false;
+        self.pending.clear();
+        self.slot.clear();
+        self.counters.pictured.store(false, Ordering::Relaxed);
+        set_fault(&self.faults, Fault::Video, None);
+        tracing::debug!(target: "media", channel = self.key.channel, "picture closed");
+    }
+
+    /// Keeps a video packet for when the picture is wanted again.
+    fn keep(&mut self, packet: Packet) {
+        let keyframe = packet.keyframe;
+        // With no frame to do it, the keyframe a seek starts at anchors it.
+        if keyframe
+            && self.pending_anchor_ms.is_some()
+            && let Some(container_ms) = self.container_ms(&packet)
+        {
+            self.anchor(container_ms);
+        }
+        self.deferred.push_back(packet);
+        if keyframe {
+            self.trim_kept();
+        }
+    }
+
+    /// Drops the kept packets before the last keyframe that the clock has
+    /// passed, and takes over the quality that one is in.
+    fn trim_kept(&mut self) {
+        let offset_ms = self.clock.offset_ms().unwrap_or(0);
+        let now_ms = self.clock.now_ms(&self.ring);
+        let is_past = |packet: &Packet| {
+            // Sound that is still to come starts the clock. Without any, only a
+            // frame does, and the newest will do.
+            now_ms.map_or_else(
+                || self.audio.is_none(),
+                |now_ms| {
+                    self.container_ms(packet)
+                        .is_some_and(|ms| ms.saturating_add(offset_ms) <= now_ms)
+                },
+            )
+        };
+        let start = self
+            .deferred
+            .iter()
+            .rposition(|packet| packet.keyframe && is_past(packet))
+            // Nothing decodes without the keyframe before it.
+            .or_else(|| self.deferred.iter().position(|packet| packet.keyframe));
+        self.deferred.drain(..start.unwrap_or(self.deferred.len()));
+        if let Some(lane) = self.deferred.front().map(|packet| packet.lane)
+            && let Route::Change(config) = self.lanes.route(Class::Video, lane)
+        {
+            self.change_quality(Class::Video, config);
+        }
+    }
+
+    /// When a video packet is shown, in its container's milliseconds.
+    fn container_ms(&self, packet: &Packet) -> Option<i64> {
+        let config = if self.lanes.plays(Class::Video, packet.lane) {
+            self.config.as_ref()
+        } else {
+            self.lanes.upcoming(packet.lane)
+        };
+        let video = config?.video.as_ref()?;
+        Some(ticks_to_ms(packet.pts, video.timescale))
+    }
+
+    /// Anchors the clock's offset for a seek that still waits for its first frame.
+    fn anchor(&mut self, container_ms: i64) {
+        if let Some(start_ms) = self.pending_anchor_ms.take() {
+            // The seek named the keyframe it starts at, but that one may have been
+            // lost on the way, and this is then a later frame.
+            let at_ms = self
+                .origin_ms
+                .map_or(start_ms, |origin_ms| container_ms.saturating_add(origin_ms));
+            self.clock.anchor_offset(container_ms, at_ms);
+        }
+    }
+
     fn open_video(&mut self) {
         self.video = None;
         self.video_broken = false;
@@ -1705,7 +1996,10 @@ impl Runner {
         else {
             return;
         };
-        match VideoDecoder::open(config, &self.device) {
+        let Some(device) = &self.device else {
+            return;
+        };
+        match VideoDecoder::open(config, device) {
             Ok(decoder) => self.video = Some(decoder),
             Err(failure) => self.video_failed("video decoder", &failure),
         }
@@ -1883,14 +2177,7 @@ impl Runner {
     /// frames a second behind the audio, then the wait for the clock.
     fn present_video(&mut self, frame: Frame, timescale: u32) {
         let container_ms = ticks_to_ms(frame.pts(), timescale);
-        if let Some(start_ms) = self.pending_anchor_ms.take() {
-            // The seek named the keyframe it starts at, but that one may have been
-            // lost on the way, and this is then a later frame.
-            let at_ms = self
-                .origin_ms
-                .map_or(start_ms, |origin_ms| container_ms.saturating_add(origin_ms));
-            self.clock.anchor_offset(container_ms, at_ms);
-        }
+        self.anchor(container_ms);
         let pts_ms = container_ms.saturating_add(self.clock.offset_ms().unwrap_or(0));
         if pts_ms < self.discard_before_ms {
             self.counters
@@ -1939,6 +2226,9 @@ impl Runner {
         if self.flow == Flow::Paused {
             return;
         }
+        if self.is_dark() {
+            self.note_heard();
+        }
         while let Some(front_ms) = self.pending.front().map(|frame| frame.pts_ms) {
             let mut now_ms = self.clock.now_ms(&self.ring);
             if self.audio.is_none() && now_ms.is_none_or(|now_ms| front_ms.abs_diff(now_ms) > 1_000)
@@ -1959,34 +2249,57 @@ impl Runner {
             // While speeding up, frames can become due faster than the
             // display draws; keep only frames close to the clock so
             // the slot does not hold a backlog the display would have to
-            // play through at 1x after catch-up ends.
-            if self.speed > 1.001 {
+            // play through at 1x after catch-up ends. The same goes for a
+            // picture that is decoded up to the clock.
+            if self.speed > 1.001 || self.rejoining {
                 let oldest_ms = now_ms.saturating_sub(40);
                 if frame.pts_ms < oldest_ms {
                     continue;
                 }
                 self.slot.trim_before(oldest_ms);
+                self.rejoining = false;
             }
             // Report in broadcast ms, which frames already carry once a seek
             // has anchored the clock.
-            let origin_ms = match self.clock.offset_ms() {
-                Some(_) => 0,
-                None => self
-                    .config
-                    .as_ref()
-                    .and_then(|config| config.video.as_ref())
-                    .and_then(|video| video.origin_ms)
-                    .unwrap_or_default(),
-            };
-            self.counters
-                .last_put_pts
-                .store(frame.pts_ms.saturating_add(origin_ms), Ordering::Relaxed);
+            self.note_consumed(frame.pts_ms);
             self.slot.put(frame);
+            self.counters.pictured.store(true, Ordering::Relaxed);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
             if self.flow == Flow::Previewing {
                 self.flow = Flow::Paused;
+                if self.device.is_none() {
+                    self.close_picture();
+                }
                 break;
             }
+        }
+    }
+
+    /// Notes the position consumed, `pts_ms` being on the timeline of the media
+    /// pushed.
+    fn note_consumed(&self, pts_ms: i64) {
+        let origin_ms = match self.clock.offset_ms() {
+            Some(_) => 0,
+            None => self
+                .config
+                .as_ref()
+                .and_then(|config| config.video.as_ref())
+                .and_then(|video| video.origin_ms)
+                .unwrap_or_default(),
+        };
+        self.counters
+            .last_put_pts
+            .store(pts_ms.saturating_add(origin_ms), Ordering::Relaxed);
+    }
+
+    /// While the picture is closed, what is consumed is what is heard.
+    fn note_heard(&self) {
+        let has_picture = self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.video.is_some());
+        if has_picture && let Some(now_ms) = self.clock.now_ms(&self.ring) {
+            self.note_consumed(now_ms);
         }
     }
 

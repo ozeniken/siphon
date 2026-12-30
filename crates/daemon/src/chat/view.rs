@@ -237,6 +237,15 @@ impl Viewer<'_> {
             })
     }
 
+    /// The names of the channels a room shares its chat with, as far as they
+    /// are known.
+    pub fn sharer_names(&self, room: &Room) -> Vec<String> {
+        let sharers = room.shared_with.iter();
+        sharers
+            .filter_map(|id| Some(self.chat.sharers.get(id)?.name.clone()))
+            .collect()
+    }
+
     /// The channel's own points icon, once downloaded.
     pub(super) fn points_icon(&self, room: &Room) -> Option<u128> {
         let icon = room.emotes.twitch.points_icon.as_ref()?;

@@ -346,15 +346,17 @@ impl Stage {
     }
 
     fn share(&mut self) {
-        let sharers = match self.below(3) {
-            0 => Vec::new(),
-            version => vec![Sharer {
-                id: 8,
-                name: format!("There{version}"),
-                picture: Some(format!("https://there/{version}").into()),
-            }],
+        let version = self.below(4);
+        let sharer = |id| Sharer {
+            id,
+            name: format!("There{id}{version}"),
+            picture: Some(format!("https://there/{id}/{version}").into()),
         };
-        self.app.set_shared_with(ROOM, sharers);
+        self.app.learn_sharers(vec![sharer(8), sharer(9)]);
+        let partners = [&[][..], &[8], &[9, 8], &[8, 9]][usize::try_from(version).expect("few")];
+        let sharing = partners.to_vec();
+        self.app
+            .change_room_state(ROOM, |room| room.shared_with = sharing);
     }
 
     /// A new prediction, a change to the one there is, or none.
@@ -667,6 +669,7 @@ fn assert_varied(seen: &BTreeMap<i64, ChatRoomView>) {
     let cards = |there: fn(&ChatRoomView) -> bool| seen.values().any(there);
     some("prediction", cards(|room| room.prediction.is_some()));
     some("poll", cards(|room| room.poll.is_some()));
+    some("shared chat", cards(|room| room.shared_with.len() == 2));
     some("raid", cards(|room| room.raid.is_some()));
     some("hype train", cards(|room| room.train.is_some()));
     some(

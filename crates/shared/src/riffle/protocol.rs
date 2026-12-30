@@ -2559,8 +2559,8 @@ pub enum Response {
     EmoteImage(Vec<u8>),
     ChatEmotes(Vec<EmoteGroup>),
     /// The room, with its newest rows, or `None` when its chat was not open
-    /// then. The cards over the chat are left out, except for the pin, and so
-    /// is what only concerned the account.
+    /// then. What only concerned the account is left out, except for its bets
+    /// and votes.
     ChatAt(Option<Box<ChatRoomView>>),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),

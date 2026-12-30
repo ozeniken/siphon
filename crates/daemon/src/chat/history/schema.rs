@@ -165,9 +165,10 @@ table! {
 }
 
 table! {
-    shared_chat (room, since, partner) {
+    shared_chat (room, since, position) {
         room -> BigInt,
         since -> BigInt,
+        position -> BigInt,
         partner -> BigInt,
         until -> Nullable<BigInt>,
     }

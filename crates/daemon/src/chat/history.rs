@@ -457,6 +457,7 @@ impl App {
                 },
             )
         });
+        self.record(|| Event::SharedWith(channel, room.shared_with.clone()));
     }
 
     pub(super) fn record_prediction(&self, channel: u64) {
@@ -472,7 +473,7 @@ impl App {
         }
     }
 
-    /// What is over a room, and the partners in its shared chat.
+    /// What is over a room.
     pub(super) fn record_around(&self, channel: u64) {
         let Some(room) = self.chat.rooms.get(&channel) else {
             return;
@@ -482,18 +483,6 @@ impl App {
         self.record_poll(channel);
         self.record(|| Event::Raid(channel, room.raid.clone().map(Box::new)));
         self.record(|| Event::HypeTrain(channel, room.train.clone()));
-        let partners = self.chat.sharers.values();
-        let partners = partners.filter(|sharer| room.shared_with.contains(&sharer.name));
-        let partners = partners.map(|sharer| sharer.id);
-        self.record(|| Event::SharedWith(channel, partners.collect()));
-    }
-
-    pub(super) fn record_shared_with(&self, channel: u64, sharers: &[Sharer]) {
-        for sharer in sharers {
-            self.record(|| Event::Sharer(sharer.clone()));
-        }
-        let ids = sharers.iter().map(|sharer| sharer.id);
-        self.record(|| Event::SharedWith(channel, ids.collect()));
     }
 
     /// A message that is in the room by now.

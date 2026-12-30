@@ -156,11 +156,12 @@ CREATE TABLE room_state (
 
 -- The channels a room shared its chat with.
 CREATE TABLE shared_chat (
-  room    INTEGER NOT NULL,
-  since   INTEGER NOT NULL,
-  partner INTEGER NOT NULL,
-  until   INTEGER,
-  PRIMARY KEY (room, since, partner)
+  room     INTEGER NOT NULL,
+  since    INTEGER NOT NULL,
+  position INTEGER NOT NULL,
+  partner  INTEGER NOT NULL,
+  until    INTEGER,
+  PRIMARY KEY (room, since, position)
 ) STRICT, WITHOUT ROWID;
 -- What those channels are called.
 CREATE TABLE channel (
