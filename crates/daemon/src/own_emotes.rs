@@ -590,7 +590,7 @@ mod tests {
         let mut app = crate::app::tests::app();
         app.own_emotes.reading.push(7);
         app.own_emotes.rereading = true;
-        app.chat_on_logout().await;
+        app.chat_on_logout();
         assert_eq!(app.own_emotes.reading, [] as [u64; 0]);
         assert!(!app.own_emotes.rereading);
     }
