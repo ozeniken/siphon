@@ -1563,7 +1563,6 @@ pub(super) fn WallActions(state: UiState, view: ViewState) -> impl IntoView {
     let recording = view.wall.recording;
     let wall = StoredValue::new_local(view.wall.clone());
     let chat_closed = view.wall.chat_closed;
-    let narrow = view.narrow;
     let list_state = StoredValue::new_local(state);
     let list_view = StoredValue::new_local(view);
     // With an empty wall, the page itself is the list.
@@ -1576,9 +1575,7 @@ pub(super) fn WallActions(state: UiState, view: ViewState) -> impl IntoView {
                 Popover {
                     PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn", a11y:label = "Add stream") {
                         vector(class = "icon", prop:svg = ICON_PLUS)
-                        if move || !narrow.get() {
-                            text {"Add stream"}
-                        }
+                        text(class = "add-label") {"Add stream"}
                     }
                     PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
                         AddStreamList(state = list_state.get_value(), view = list_view.get_value(), members = members)
