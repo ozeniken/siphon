@@ -84,6 +84,8 @@ use crate::lane::LaneHandle;
 use crate::lane::Start;
 use crate::lane::slot;
 use crate::media::dvr::Dvr;
+use crate::media::dvr::DvrChunk;
+use crate::media::dvr::Following;
 use crate::media::wire::AccessUnit;
 use crate::media::wire::AccessUnits;
 use crate::media::wire::Container;
@@ -775,9 +777,28 @@ pub struct Vod {
     pub arena: Rc<ArenaSet>,
     pub wakes: Rc<WakeSet>,
     pub downloaders: AsyncSender<FetchRequest>,
+    /// Held while the lane plays from the VOD.
+    pub following: Option<Following>,
 }
 
 impl Vod {
+    /// Keeps the VOD's playlist fresh until [`Self::following`] is dropped.
+    fn follow(&mut self) {
+        if self.following.is_none() {
+            self.following = Some(self.dvr.follow());
+        }
+    }
+
+    /// The chunk to play at `cursor`, unless the live window has it.
+    async fn chunk_before_live(&mut self, cursor: u64) -> Option<DvrChunk> {
+        if cursor >= self.live_start_ms()? {
+            return None;
+        }
+        self.follow();
+        let chunk = self.dvr.newest_chunk_at(cursor).await?;
+        (chunk.meta.start_ms.get() < self.live_start_ms()?).then_some(chunk)
+    }
+
     /// Where the live window begins, in broadcast milliseconds.
     fn live_start_ms(&self) -> Option<u64> {
         self.live_window
@@ -1632,10 +1653,11 @@ impl<S: Sink + 'static> LaneProducer<S> {
         if !self.follow_orders() {
             return false;
         }
-        let Some(incoming) = &self.incoming else {
+        let Some(incoming) = &mut self.incoming else {
             return false;
         };
-        incoming.vod.as_ref().is_some_and(|vod| {
+        incoming.vod.as_mut().is_some_and(|vod| {
+            vod.follow();
             vod.live_start_ms()
                 .is_some_and(|start| cursor >= start || vod.dvr.chunk_at(cursor).is_some())
         })
@@ -1831,11 +1853,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         };
         let mut cursor = from_ms;
         let mut map = None;
-        while let Some(live_start) = vod.live_start_ms()
-            && cursor < live_start
-            && let Some(chunk) = vod.dvr.chunk_at(cursor)
-            && chunk.meta.start_ms.get() < live_start
-        {
+        while let Some(Some(chunk)) = or_stop(&self.stop, vod.chunk_before_live(cursor)).await {
             let mut init = None;
             if chunk.map != map
                 && let Some(wanted) = &chunk.map
@@ -1922,6 +1940,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
             }
         }
+        vod.following = None;
         self.vod = Some(vod);
         let served = std::mem::take(&mut self.replaying);
         if served {
@@ -2473,7 +2492,6 @@ mod tests {
     use crate::arena::ArenaSet;
     use crate::lane::Lanes;
     use crate::media::SegmentMeta;
-    use crate::media::dvr::DvrChunk;
     use crate::media::dvr::DvrTimeline;
     use crate::spool::Spool;
     use crate::spool::WakeSet;
@@ -3286,6 +3304,7 @@ mod tests {
                 arena,
                 wakes: WakeSet::new(),
                 downloaders: downloaders.to_async(),
+                following: None,
             };
             let mut harness = Harness::with_vod(1_000, 1.0, 0, 1_182, Some(vod));
             let handle = harness.handle();

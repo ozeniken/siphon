@@ -1,4 +1,4 @@
-//! A value with a change generation and one waiting task.
+//! A value with a change generation and the tasks that wait for it.
 
 use std::cell::Cell;
 use std::cell::Ref;
@@ -7,9 +7,10 @@ use std::cell::RefMut;
 use std::rc::Rc;
 
 use crate::spool::ConsumerWake;
+use crate::spool::WakeSet;
 use crate::utils::Generation;
 
-/// A value, a change generation and the one task waiting for changes.
+/// A value, a change generation and the tasks waiting for changes.
 ///
 /// The generation is the truth a watcher compares; waking it is only an
 /// optimization, so a wake that arrives between a check and a park costs a poll
@@ -17,7 +18,7 @@ use crate::utils::Generation;
 pub struct Watch<T> {
     value: RefCell<T>,
     generation: Cell<Generation>,
-    wake: RefCell<Option<Rc<ConsumerWake>>>,
+    wakes: WakeSet,
 }
 
 impl<T> Watch<T> {
@@ -25,7 +26,7 @@ impl<T> Watch<T> {
         Self {
             value: RefCell::new(value),
             generation: Cell::new(Generation::default()),
-            wake: RefCell::new(None),
+            wakes: WakeSet::default(),
         }
     }
 
@@ -38,14 +39,17 @@ impl<T> Watch<T> {
     }
 
     /// Announce that the value changed: bump the generation and wake the
-    /// subscriber.
+    /// subscribers.
     pub fn changed(&self) {
         let mut generation = self.generation.get();
         generation.bump();
         self.generation.set(generation);
-        if let Some(wake) = self.wake.borrow().as_ref() {
-            wake.wake();
-        }
+        self.wake();
+    }
+
+    /// Wakes the subscribers for something other than a change of the value.
+    pub fn wake(&self) {
+        self.wakes.wake_all();
     }
 
     pub const fn generation(&self) -> Generation {
@@ -53,7 +57,7 @@ impl<T> Watch<T> {
     }
 
     pub fn subscribe(&self, wake: &Rc<ConsumerWake>) {
-        *self.wake.borrow_mut() = Some(Rc::clone(wake));
+        self.wakes.register(wake);
     }
 }
 
@@ -61,11 +65,10 @@ impl<T> Watch<T> {
 mod tests {
     use super::*;
 
-    /// The generation is the truth a watcher compares, and there is exactly one
-    /// waiting task: a second subscribe replaces the first, and one change
-    /// latches one wake.
+    /// The generation is the truth a watcher compares, and one change latches one
+    /// wake for each subscriber.
     #[test]
-    fn a_change_bumps_the_generation_and_wakes_the_one_subscriber() {
+    fn a_change_bumps_the_generation_and_wakes_every_subscriber() {
         let watch = Watch::new(1);
         let first = ConsumerWake::new();
         let second = ConsumerWake::new();
@@ -75,10 +78,7 @@ mod tests {
         let before = watch.generation();
         watch.changed();
         assert_ne!(watch.generation(), before);
-        assert!(
-            !first.take_signal(),
-            "the latest subscriber replaced the first"
-        );
+        assert!(first.take_signal());
         assert!(second.take_signal());
         assert!(!second.take_signal(), "the wake latches once");
 

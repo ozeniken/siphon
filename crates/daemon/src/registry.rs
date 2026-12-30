@@ -58,6 +58,7 @@ use crate::disk::DiskOutput;
 use crate::downloader::FetchRequest;
 use crate::gql::fetch_renamed;
 use crate::http::Client;
+use crate::http::timeout;
 use crate::media::dvr;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
@@ -424,6 +425,7 @@ impl StreamRuntime {
                 arena: Rc::clone(&self.vod_arena),
                 wakes: Rc::clone(&self.wakes),
                 downloaders: self.downloaders.clone(),
+                following: None,
             }),
         })
     }
@@ -527,24 +529,42 @@ impl StreamRuntime {
     pub(crate) async fn past_ready(&self, target_ms: u64) {
         /// Longer than this, the archive is not coming.
         const PATIENCE: Duration = Duration::from_secs(3);
-        let deadline = Instant::now() + PATIENCE;
-        while Instant::now() < deadline {
-            let ready = {
-                let window = self.live_window.borrow();
-                let after =
-                    window.partition_point(|segment| segment.meta.start_ms.get() <= target_ms);
-                match after.checked_sub(1).and_then(|at| window.get(at)) {
-                    // The newest segment is always still arriving, and a seek
-                    // there begins in the one before.
-                    Some(segment) => after == window.len() || segment.reader.is_closed(),
-                    None if window.is_empty() => false,
-                    None => self.dvr.snapshot().is_some() || self.dvr.is_absent(),
+        // Everything `reaches` looks at wakes one of the two.
+        let wake = ConsumerWake::new();
+        self.wakes.register(&wake);
+        self.dvr.subscribe(&wake);
+        let mut following = None;
+        let ready = async {
+            while !self.reaches(target_ms) {
+                if following.is_none() && self.before_window(target_ms) {
+                    following = Some(self.dvr.follow());
                 }
-            };
-            if ready {
-                return;
+                wake.wait().await;
             }
-            compio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let _ = timeout(PATIENCE, ready).await;
+    }
+
+    fn before_window(&self, target_ms: u64) -> bool {
+        self.live_window
+            .borrow()
+            .first()
+            .is_some_and(|segment| target_ms < segment.meta.start_ms.get())
+    }
+
+    /// Whether a seek to `target_ms` finds what it needs.
+    fn reaches(&self, target_ms: u64) -> bool {
+        let window = self.live_window.borrow();
+        let after = window.partition_point(|segment| segment.meta.start_ms.get() <= target_ms);
+        match after.checked_sub(1).and_then(|at| window.get(at)) {
+            // The newest segment is always still arriving, and a seek there
+            // begins in the one before.
+            Some(segment) => after == window.len() || segment.reader.is_closed(),
+            None if window.is_empty() => false,
+            None => {
+                self.dvr.is_absent()
+                    || (self.dvr.snapshot().is_some() && self.dvr.covers(target_ms))
+            }
         }
     }
 
@@ -2290,6 +2310,37 @@ mod tests {
             let second = registry.attach_resolved(&key, two).expect("attach");
             assert!(Rc::ptr_eq(&first, &second));
             assert_eq!(second.consumers.borrow().viewers, 2);
+        });
+    }
+
+    /// A new pipeline knows nothing at first. The wait for its window, then for
+    /// the archive, ends with what it waits for and not with its patience.
+    #[test]
+    fn a_seek_into_a_new_pipeline_is_woken_by_the_window_and_the_archive() {
+        run(async {
+            let harness = Harness::new();
+            harness.live(OLD);
+            let runtime = attached(&harness.registry, &StreamKey::new(7, None));
+            let arrives = async |ready: &mut std::pin::Pin<&mut dyn Future<Output = ()>>| {
+                timeout(Duration::from_millis(500), ready).await.is_ok()
+            };
+
+            let mut in_window = std::pin::pin!(runtime.past_ready(21_000));
+            let mut before = std::pin::pin!(runtime.past_ready(5_000));
+            assert!(futures_util::poll!(&mut in_window).is_pending());
+            assert!(futures_util::poll!(&mut before).is_pending());
+
+            let segment = spooled(&runtime.vod_arena, &runtime.wakes, b"x");
+            let segment = retained(segment, 10, 20_000, 2_000);
+            runtime.live_window.borrow_mut().push(segment);
+            runtime.wakes.wake_all();
+            assert!(arrives(&mut (in_window as _)).await);
+            assert!(futures_util::poll!(&mut before).is_pending());
+
+            let list = "#EXTINF:10.000,\n0.ts\n";
+            let timeline = dvr::DvrTimeline::parse("http://host/index-dvr.m3u8", list);
+            runtime.dvr.set_timeline(timeline);
+            assert!(arrives(&mut (before as _)).await);
         });
     }
 

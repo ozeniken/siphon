@@ -57,7 +57,7 @@ impl WakeSet {
         self.consumers.borrow_mut().push(Rc::downgrade(wake));
     }
 
-    fn wake_all(&self) {
+    pub fn wake_all(&self) {
         // Holding the borrow across `wake` is fine: compio's waker schedules the
         // task, and a consumer only registers while parking, never during a wake.
         self.consumers.borrow_mut().retain(|weak| {

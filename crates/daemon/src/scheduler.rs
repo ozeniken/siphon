@@ -842,6 +842,8 @@ impl StreamScheduler {
         }
 
         self.window.publish(&self.live_window, &self.init_window);
+        // A seek may wait for the window to reach its target.
+        self.wakes.wake_all();
         self.priming = false;
         if let Some(metrics) = &self.metrics {
             metrics.segment_tail.set(self.window.segment_tail);
