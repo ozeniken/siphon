@@ -375,7 +375,7 @@ impl App {
     }
 }
 
-#[cfg(all(test, not(miri)))]
+#[cfg(all(test, unix, not(miri)))]
 mod tests {
     use siphon_shared::riffle::Request;
 
@@ -387,7 +387,6 @@ mod tests {
 
     /// The switch was saved but never reached the registry, so nothing recorded
     /// until the next restart.
-    #[cfg(unix)]
     #[test]
     fn recording_enabled_without_a_directory_starts_once_one_is_chosen() {
         run(async {

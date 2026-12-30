@@ -847,11 +847,14 @@ fn quic_without_datagrams() -> RpcError {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    #[cfg(unix)]
     use std::num::NonZeroU64;
 
+    #[cfg(unix)]
     use futures_util::stream::FuturesUnordered;
 
     use super::*;
+    #[cfg(unix)]
     use crate::app::tests::app;
 
     /// A `Live` report against a pipeline with no place yet (parked, its
