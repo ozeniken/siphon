@@ -2163,28 +2163,28 @@ pub const SHEET: &str = css!(
 }
 
 /* The live channels, while nothing is being watched. */
-.picker {
+.live-picker {
     flex: 1;
     min-height: 0;
     background-color: var(--paper);
 }
-.picker-body {
+.live-picker-body {
     display: flex;
     flex-direction: column;
     gap: 14px;
     padding: 22px 24px;
 }
-.picker-title {
+.live-picker-title {
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
     font-size: 20px;
 }
-.picker-empty {
+.live-picker-empty {
     font-size: 13.5px;
     color: var(--ink-3);
 }
-.picker-grid {
+.live-picker-grid {
     display: flex;
     flex-wrap: wrap;
     gap: 18px 14px;
@@ -2239,7 +2239,9 @@ pub const SHEET: &str = css!(
     min-width: 0;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    /* Not flex-start: that makes a long title as wide as its text. */
+    align-items: stretch;
+    text-align: left;
 }
 .pick-viewers {
     position: absolute;
@@ -2914,6 +2916,7 @@ pub const SHEET: &str = css!(
 .picker-row.picker-title {
     height: 30px;
     align-items: center;
+    font-family: BrandFont, Chillax, sans-serif;
     font-size: 12px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
@@ -3214,6 +3217,22 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
 }
+/* The bar always has its place: lines must not wrap anew when it comes. */
+.chat-messages .zui-scroll-area__viewport {
+    overflow-y: scroll;
+}
+/* While the list follows its newest row, only the reader moves it up. */
+.chat-messages.following .zui-scroll-area__viewport {
+    overflow-anchor: none;
+}
+.chat-row {
+    display: block;
+    flex: none;
+}
+/* What is in a row can be built again, so the row itself is what anchors. */
+.chat-row-content {
+    overflow-anchor: none;
+}
 .chat-msg {
     position: relative;
     display: flex;
@@ -3299,6 +3318,16 @@ pub const SHEET: &str = css!(
 }
 .chat-msg.deleted {
     opacity: 0.45;
+}
+.chat-msg.undelivered .chat-msg-line,
+.chat-msg.undelivered .chat-reply-quote {
+    opacity: 0.55;
+}
+.chat-undelivered {
+    display: block;
+    font-size: 12px;
+    line-height: 18px;
+    color: #ff8280;
 }
 .chat-msg.action .chat-sender {
     font-style: italic;

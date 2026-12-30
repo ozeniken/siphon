@@ -1643,12 +1643,10 @@ impl App {
             }
             Request::ChatSend {
                 channel,
+                nonce,
                 text,
                 reply_to,
-            } => {
-                self.handle_chat_send(channel, &text, reply_to.as_ref())
-                    .await
-            }
+            } => self.handle_chat_send(channel, nonce, &text, reply_to.as_ref()),
             Request::ChatPin {
                 channel,
                 message_id,

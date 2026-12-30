@@ -33,6 +33,7 @@ libplacebo-sys = { path = "../libplacebo-sys" }
 # Preset files are reloaded when they are saved: inotify, ReadDirectoryChangesW.
 notify = { version = "9", default-features = false }
 pollster = "0.4"
+rand = "0.10.2"
 raw-window-handle = "0.6"
 realfft = "3.5"
 siphon-shared = { path = "../shared" }
@@ -91,6 +92,9 @@ windows-sys = { workspace = true, features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+zgui-platform-headless = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 
 [build-dependencies]
 # Same bindgen the libplacebo bindings use, for the libav bindings the

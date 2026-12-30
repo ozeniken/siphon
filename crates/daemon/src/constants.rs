@@ -46,6 +46,10 @@ pub const CHAT_SEND_SPACING: Duration = Duration::from_millis(1500);
 /// rather than queued without bound.
 pub const CHAT_SEND_QUEUE_CAP: usize = 10;
 
+/// How long Twitch has to answer a sent message before it counts as
+/// unconfirmed: it drops some without a word.
+pub const CHAT_ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 
 /// The Nintendo Switch app's client id: the device-flow login identity

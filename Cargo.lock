@@ -4884,6 +4884,7 @@ dependencies = [
  "libplacebo-sys",
  "notify",
  "pollster",
+ "rand",
  "raw-window-handle",
  "realfft",
  "siphon-shared",
@@ -4895,6 +4896,7 @@ dependencies = [
  "windows-sys 0.101.0",
  "winreg",
  "zgui",
+ "zgui-platform-headless",
  "zgui-render-vector-vello",
  "zgui-render-wgpu",
  "zgui-ui",
@@ -7655,6 +7657,18 @@ dependencies = [
  "thiserror 2.0.21",
  "web-time",
  "zgui-geom",
+ "zgui-vocab",
+]
+
+[[package]]
+name = "zgui-platform-headless"
+version = "0.1.0"
+source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+dependencies = [
+ "accesskit",
+ "web-time",
+ "zgui-geom",
+ "zgui-platform",
  "zgui-vocab",
 ]
 

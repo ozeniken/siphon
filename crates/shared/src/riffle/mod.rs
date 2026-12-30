@@ -71,6 +71,7 @@ pub use protocol::ClientMessage;
 pub use protocol::Config;
 pub use protocol::ConnHealth;
 pub use protocol::Currency;
+pub use protocol::Delivery;
 pub use protocol::DiskView;
 pub use protocol::DropGoal;
 pub use protocol::DropState;

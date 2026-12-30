@@ -27,6 +27,7 @@ use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::EmotePicture;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
@@ -100,6 +101,7 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 
+mod chat_list;
 mod chat_rows;
 mod cheer;
 mod composer;
@@ -118,6 +120,7 @@ mod tabs;
 mod tray;
 mod watch;
 
+use self::chat_list::ChatListProps;
 use self::chat_rows::Shown;
 use self::chat_rows::by_blocked;
 use self::chat_rows::shown;
@@ -1453,10 +1456,10 @@ struct Wall {
     rewards: RewardsUi,
     /// Whether the chat dock is put away outside full screen.
     chat_closed: RwSignal<bool, LocalStorage>,
-    /// Whether the chat list is scrolled away from its newest message.
-    chat_scrolled: RwSignal<bool, LocalStorage>,
-    /// Counts the asks to go back to the newest message.
-    chat_jump: RwSignal<u32, LocalStorage>,
+    /// Whether the chat list stays at its newest message.
+    chat_following: RwSignal<bool, LocalStorage>,
+    /// Whether the reader is away from it.
+    chat_away: RwSignal<bool, LocalStorage>,
     /// Set once the pointer rested for a moment: the controls on the videos
     /// hide.
     controls_idle: RwSignal<bool, LocalStorage>,
@@ -1515,8 +1518,8 @@ impl Wall {
             bet_outcome: RwSignal::new_local(None),
             bet_amount: RwSignal::new_local(String::new()),
             chat_closed: RwSignal::new_local(false),
-            chat_scrolled: RwSignal::new_local(false),
-            chat_jump: RwSignal::new_local(0),
+            chat_following: RwSignal::new_local(true),
+            chat_away: RwSignal::new_local(false),
             controls_idle: RwSignal::new_local(false),
             keys_used: RwSignal::new_local(false),
             tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
@@ -2678,79 +2681,6 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
-/// What the chat list last looked like to `follow_newest`.
-struct Followed {
-    channel: Option<u64>,
-    jumps: u32,
-    end: f32,
-    offset: f32,
-    following: bool,
-}
-
-/// Keeps its scroll area at the newest line, until the reader scrolls up; back
-/// at the bottom, or in another room, it follows again.
-fn follow_newest(
-    room: ActiveRoom,
-    scrolled: RwSignal<bool, LocalStorage>,
-    jump: RwSignal<u32, LocalStorage>,
-) -> impl IntoView {
-    /// How far off the end still counts as at it, in device pixels.
-    const SLACK: f32 = 40.0;
-    let context = ScrollAreaContext::current();
-    let effect = RenderEffect::new(move |previous: Option<Followed>| {
-        let channel = room.with(|room| room.channel);
-        let jumps = jump.get();
-        let Some(context) = context else {
-            return Followed {
-                channel,
-                jumps,
-                end: 0.0,
-                offset: 0.0,
-                following: true,
-            };
-        };
-        let position = context.position();
-        let end = (position.content_size.height.0 - position.scrollport.height.0).max(0.0);
-        let offset = position.offset.y.0;
-        let last = previous.unwrap_or(Followed {
-            channel: None,
-            jumps,
-            end: 0.0,
-            offset: 0.0,
-            following: true,
-        });
-        let asked = channel != last.channel || jumps != last.jumps;
-        // New lines move the end, and only the reader moves the list up. A
-        // list that merely has not reached its new end yet still follows.
-        let moved = (end - last.end).abs() > 0.5;
-        let following =
-            asked || offset >= end - SLACK || (last.following && (moved || offset >= last.offset));
-        if scrolled.get_untracked() == following {
-            scrolled.set(!following);
-        }
-        if following && (moved || asked) && offset < end {
-            context.viewport().scroll_to(
-                ScrollTarget::Offset(zgui::geom::Point::new(
-                    position.offset.x,
-                    zgui::geom::DevicePx(end),
-                )),
-                ScrollBehavior::Instant,
-            );
-        }
-        Followed {
-            channel,
-            jumps,
-            end,
-            offset,
-            following,
-        }
-    });
-    let _effect = StoredValue::new_local(effect);
-    view! {
-        box(a11y:hidden = true)
-    }
-}
-
 /// A channel's picture, or its initials until the picture is here.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
@@ -3784,6 +3714,9 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     let mut mix = |bytes: &[u8]| hash = mixed(hash, bytes);
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    if let Some(line) = undelivered(msg.delivery) {
+        mix(line.as_bytes());
+    }
     // What a reward is called and costs can arrive after the message.
     if let ChatKind::Redeemed { title, cost, .. } = &msg.kind {
         mix(title.as_deref().unwrap_or_default().as_bytes());
@@ -3953,6 +3886,15 @@ fn chat_row_items(
 }
 
 impl ChatItem {
+    /// The row it is, also after it changed.
+    fn row_id(&self) -> ChatRowId {
+        match self {
+            Self::Message(item) => ChatRowId::Message(item.msg.id.clone()),
+            Self::Moderation(row, _) => row.id(),
+            Self::Redemption(row) => ChatRowId::Redemption(row.id),
+        }
+    }
+
     fn key(&self) -> ChatItemKey {
         match self {
             Self::Message(item) => ChatItemKey::Message(item.key.clone()),
@@ -4107,8 +4049,14 @@ fn ChatDockBody(
     let rewards_state = state.clone();
     let rewards_view = view.clone();
     let rewards_open = wall.rewards.open;
-    let chat_scrolled = wall.chat_scrolled;
-    let chat_jump = wall.chat_jump;
+    let chat_following = wall.chat_following;
+    let chat_away = wall.chat_away;
+    let items = Signal::derive_local(move || {
+        let id = account_id.get();
+        room.with(|room| chat_row_items(room, prefs.get(), id))
+            .unwrap_or_default()
+    });
+    let list_of = Signal::derive_local(move || room.with(|room| room.channel));
 
     view! {
         column(class = "chat-body", node_ref = dock) {
@@ -4124,43 +4072,44 @@ fn ChatDockBody(
                 )
             }
             box(class = "chat-scroll") {
-            ScrollArea(class = "chat-messages") {
-                column(class = "chat-msg-list") {
-                    { follow_newest(room, chat_scrolled, chat_jump) }
-                    if move || status.get().is_none() {
-                        text(class = "chat-empty") {"Joining chat…"}
-                    }
-                    if move || matches!(status.get(), Some(ChatRoomStatus::Failed(_))) {
-                        text(class = "chat-empty") {{move || match status.get() {
-                            Some(ChatRoomStatus::Failed(reason)) => format!("Chat unavailable: {reason}"),
-                            _ => String::new(),
-                        }}}
-                    }
-                    if move || room.with(|room| {
-                        room.recent.is_empty() && room.status == ChatRoomStatus::Joined
-                    }) == Some(true) {
-                        text(class = "chat-empty") {"No messages yet. Say hello."}
-                    }
-                    for item in move || {
-                        let id = account_id.get();
-                        room.with(|room| chat_row_items(room, prefs.get(), id)).unwrap_or_default()
-                    }, key = ChatItem::key {
-                        ChatItemView(
-                            state = list_state.clone(),
-                            view = list_view.clone(),
-                            item = item.clone(),
-                            images = images,
-                            show_ts = show_ts,
-                            points_icon = points_icon
-                        )
-                    }
+            ChatList(
+                items = items,
+                id = ChatItem::row_id,
+                version = ChatItem::key,
+                row = move |item: ChatItem| view! {
+                    ChatItemView(
+                        state = list_state.clone(),
+                        view = list_view.clone(),
+                        item = item,
+                        images = images,
+                        show_ts = show_ts,
+                        points_icon = points_icon
+                    )
+                },
+                of = list_of,
+                following = chat_following,
+                away = chat_away
+            ) {
+                if move || status.get().is_none() {
+                    text(class = "chat-empty") {"Joining chat…"}
+                }
+                if move || matches!(status.get(), Some(ChatRoomStatus::Failed(_))) {
+                    text(class = "chat-empty") {{move || match status.get() {
+                        Some(ChatRoomStatus::Failed(reason)) => format!("Chat unavailable: {reason}"),
+                        _ => String::new(),
+                    }}}
+                }
+                if move || room.with(|room| {
+                    room.recent.is_empty() && room.status == ChatRoomStatus::Joined
+                }) == Some(true) {
+                    text(class = "chat-empty") {"No messages yet. Say hello."}
                 }
             }
             control(
                 class = "chat-newest",
-                class:hidden = move || !chat_scrolled.get(),
+                class:hidden = move || !chat_away.get(),
                 tabindex = Focus::Sequential,
-                on:click = move |_| chat_jump.update(|jumps| *jumps = jumps.wrapping_add(1))
+                on:click = move |_| chat_following.set(true)
             ) {"Chat paused. Go to newest"}
             }
             if move || rewards_open.get() {
@@ -5049,6 +4998,15 @@ fn ChatSender(
     }
 }
 
+/// What is said under a message sent from here that Twitch does not show.
+const fn undelivered(delivery: Delivery) -> Option<&'static str> {
+    match delivery {
+        Delivery::Sent => None,
+        Delivery::Refused => Some("Not sent"),
+        Delivery::Unconfirmed => Some("May not have been sent"),
+    }
+}
+
 /// The button that copies a chat row.
 /// The height of a message's buttons, in CSS pixels (`.chat-msg-actions`).
 const ACTIONS_HEIGHT: f32 = 28.0;
@@ -5199,6 +5157,8 @@ fn ChatMessageRow(
     let intents = Rc::clone(&view.intents);
     let msg = item.msg.clone();
     let deleted = msg.deleted;
+    let undelivered = undelivered(msg.delivery);
+    let is_undelivered = undelivered.is_some();
     let is_local = msg.id.is_local();
     // The line above the message: what happened, in Twitch's words.
     let (headline, accent) = match &msg.kind {
@@ -5311,6 +5271,7 @@ fn ChatMessageRow(
             node_ref = place.message,
             on:pointer_enter = move |_| place.update(),
             class:deleted = move || deleted,
+            class:undelivered = move || is_undelivered,
             class:hl-mention = move || item.highlight == Some(Highlight::Mention),
             class:hl-announcement = move || item.highlight == Some(Highlight::Announcement),
             class:hl-event = move || item.highlight == Some(Highlight::Event),
@@ -5374,6 +5335,9 @@ fn ChatMessageRow(
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }
             }
+            }
+            if move || is_undelivered {
+                text(class = "chat-undelivered") {{undelivered.unwrap_or_default()}}
             }
             if move || has_text {
                 row(class = "chat-msg-actions", class:below = move || place.below.get()) {
@@ -6555,6 +6519,7 @@ mod tests {
             bits: None,
             first_msg: false,
             deleted: false,
+            delivery: Delivery::Sent,
             source: None,
             mention: false,
         }
