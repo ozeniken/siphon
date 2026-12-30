@@ -33,6 +33,7 @@ use crate::gql::GqlError;
 use crate::gql::StreamGame;
 use crate::http::ws::WsStream;
 use crate::time::now_iso;
+use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 use crate::utils::encode_component;
@@ -577,7 +578,7 @@ impl App {
                 let seen: HashSet<u64> = fresh.iter().map(|channel| channel.id).collect();
                 for mut channel in fresh {
                     let id = channel.id;
-                    self.channels_state.unseen.remove(&id);
+                    self.channels_state.unseen.drop_item(&id);
                     self.set_presence(id, Presence::Found);
                     if !self.reconcile_baseline(&mut channel, started) {
                         continue;
@@ -658,7 +659,7 @@ impl App {
             if channel.presence != Presence::Found {
                 continue;
             }
-            if self.channels_state.unseen.insert(id) {
+            if self.channels_state.unseen.add(id) {
                 unconfirmed = true;
                 continue;
             }
@@ -724,7 +725,7 @@ impl App {
 
     /// Starts one avatar download, if this channel does not have one.
     fn ensure_avatar(&mut self, id: u64, url: &str) {
-        if url.is_empty() || !self.channels_state.avatars_pending.insert(id) {
+        if url.is_empty() || !self.channels_state.avatars_pending.add(id) {
             return;
         }
         let client = std::rc::Rc::clone(&self.client);

@@ -3,7 +3,6 @@
 //! Every query and mutation is Twitch's own, named by its hash; see
 //! `notes/points-and-drops.md`.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use futures_util::future::try_join;
@@ -22,6 +21,9 @@ use crate::chat::outbox::Unsent;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::Client;
 use crate::http::Replay;
+use crate::menu::ChannelRead;
+use crate::menu::Menu;
+use crate::menu::Menus;
 use crate::persisted::Auth;
 use crate::persisted::Operation;
 use crate::rewards::array;
@@ -44,13 +46,9 @@ const SEND: Operation = Operation::new(
     "57b0d6bd979e516ae3767f6586e7f23666d612d3a65af1d5436dba130c9426fd",
 );
 
-/// Pictures that land before a list is sent again, so that a hundred of them
-/// don't send it a hundred times.
-const PICTURES_PER_UPDATE: usize = 25;
-
 #[derive(Default)]
 pub struct Cheers {
-    channels: HashMap<u64, CheerList>,
+    lists: Menus<CheerList>,
 }
 
 /// What one channel offers. The view's pictures stay empty here; they are
@@ -60,11 +58,17 @@ pub struct CheerList {
     view: CheersView,
     /// The picture of each cheermote's tiers, in the view's order.
     pictures: Vec<Vec<ImageKey>>,
-    /// Pictures that landed since the list was last sent.
-    landed: usize,
 }
 
 impl CheerList {
+    #[cfg(test)]
+    pub(crate) fn with_pictures(pictures: Vec<ImageKey>) -> Self {
+        Self {
+            pictures: vec![pictures],
+            ..Self::default()
+        }
+    }
+
     /// Adds the cheermotes a chatter can choose, but for those already there. Twitch's page leaves out
     /// those without a tier to show, which are old ones and other sites'.
     fn add(&mut self, groups: &Value) {
@@ -116,22 +120,66 @@ fn parse(global: &Value, channel: &Value) -> CheerList {
             cheermote_minimum: minimum("emoteMinimumBits"),
             cheermotes: Vec::new(),
         },
-        ..CheerList::default()
+        pictures: Vec::new(),
     };
     list.add(&cheer["cheerGroups"]);
     list.add(&global["cheerConfig"]["groups"]);
     list
 }
 
-async fn read(client: &Client, auth: &Auth, login: &str) -> Result<CheerList, String> {
-    let everywhere = json!({});
-    let here = json!({ "login": login });
-    let (global, channel) = Box::pin(try_join(
-        auth.read(client, "the cheermotes", &GLOBAL, &everywhere),
-        auth.read(client, "the channel's cheermotes", &CHANNEL, &here),
-    ))
-    .await?;
-    Ok(parse(&global, &channel))
+impl ChannelRead for CheerList {
+    const FAILED: &'static str = "The cheermotes could not be loaded.";
+    const NAME: &'static str = "cheermotes";
+    const SIGNED_OUT: &'static str = "Sign in to Twitch to cheer.";
+
+    async fn read(client: &Client, auth: &Auth, _: u64, login: &str) -> Result<Self, String> {
+        let everywhere = json!({});
+        let here = json!({ "login": login });
+        let (global, channel) = Box::pin(try_join(
+            auth.read(client, "the cheermotes", &GLOBAL, &everywhere),
+            auth.read(client, "the channel's cheermotes", &CHANNEL, &here),
+        ))
+        .await?;
+        Ok(parse(&global, &channel))
+    }
+
+    fn done(epoch: Generation, channel: u64, result: Result<Self, String>) -> JobDone {
+        JobDone::CheersRead(epoch, channel, result)
+    }
+
+    fn failed(channel: u64, why: String) -> Update {
+        Update::Cheers {
+            channel,
+            cheers: Err(why),
+        }
+    }
+
+    fn keep(self, app: &mut App, channel: u64) {
+        app.keep_menu(channel, self);
+    }
+}
+
+impl Menu for CheerList {
+    fn menus(app: &mut App) -> &mut Menus<Self> {
+        &mut app.cheers.lists
+    }
+
+    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
+        self.pictures.iter().flatten()
+    }
+
+    fn view(&self, channel: u64, picture: impl Fn(&ImageKey) -> Option<u128>) -> Update {
+        let mut view = self.view.clone();
+        for (cheermote, pictures) in view.cheermotes.iter_mut().zip(&self.pictures) {
+            for ((_, image), key) in cheermote.tiers.iter_mut().zip(pictures) {
+                *image = picture(key);
+            }
+        }
+        Update::Cheers {
+            channel,
+            cheers: Ok(view),
+        }
+    }
 }
 
 /// The mutation that sends a cheer.
@@ -204,87 +252,6 @@ fn refusal(code: &str) -> &'static str {
 }
 
 impl App {
-    pub(crate) fn read_cheers(&mut self, channel: u64) {
-        let Some((login, auth)) = self.channel_auth(channel) else {
-            self.bus.publish(Update::Cheers {
-                channel,
-                cheers: Err("Sign in to Twitch to cheer.".to_owned()),
-            });
-            return;
-        };
-        let client = Rc::clone(&self.client);
-        let epoch = self.watchpoints.epoch();
-        self.spawn_job(async move {
-            JobDone::CheersRead(epoch, channel, read(&client, &auth, &login).await)
-        });
-    }
-
-    pub(crate) fn on_cheers_read(
-        &mut self,
-        epoch: Generation,
-        channel: u64,
-        result: Result<CheerList, String>,
-    ) {
-        if epoch != self.watchpoints.epoch() {
-            return;
-        }
-        match result {
-            Ok(list) => {
-                for picture in list.pictures.iter().flatten() {
-                    self.kick_emote_image(picture);
-                }
-                self.cheers.channels.insert(channel, list);
-                self.publish_cheers(channel);
-            }
-            Err(error) => {
-                tracing::info!(target: "cheers", "no cheermotes for {channel}: {error}");
-                self.bus.publish(Update::Cheers {
-                    channel,
-                    cheers: Err("The cheermotes could not be loaded.".to_owned()),
-                });
-            }
-        }
-    }
-
-    fn publish_cheers(&mut self, channel: u64) {
-        let Some(list) = self.cheers.channels.get_mut(&channel) else {
-            return;
-        };
-        list.landed = 0;
-        let mut view = list.view.clone();
-        for (cheermote, pictures) in view.cheermotes.iter_mut().zip(&list.pictures) {
-            for ((_, image), key) in cheermote.tiers.iter_mut().zip(pictures) {
-                *image = self.chat.images.get(key).map(|image| image.id);
-            }
-        }
-        self.bus.publish(Update::Cheers {
-            channel,
-            cheers: Ok(view),
-        });
-    }
-
-    /// A picture landed, or will not.
-    pub(crate) fn on_cheer_picture(&mut self, key: &ImageKey) {
-        let mut due = Vec::new();
-        for (&channel, list) in &mut self.cheers.channels {
-            if !list.pictures.iter().flatten().any(|picture| picture == key) {
-                continue;
-            }
-            list.landed += 1;
-            let waiting = list
-                .pictures
-                .iter()
-                .flatten()
-                .any(|picture| self.chat.images_pending.contains_key(picture));
-            if !waiting || list.landed >= PICTURES_PER_UPDATE {
-                due.push(channel);
-            }
-        }
-        for channel in due {
-            self.publish_cheers(channel);
-        }
-    }
-
     /// Spends Bits on a chat message. What comes of it is the message's
     /// [`siphon_shared::riffle::Delivery`].
     pub(crate) fn start_cheer(
@@ -295,7 +262,7 @@ impl App {
         bits: u32,
     ) -> Result<(), String> {
         let auth = self.auth().ok_or("Sign in to Twitch to cheer.")?;
-        let list = self.cheers.channels.get(&channel);
+        let list = self.cheers.lists.get(channel);
         let list = list.ok_or("Open the cheer menu again first.")?;
         if list.view.price(text)? != bits {
             return Err("The cheer changed. Look at its Bits again first.".to_owned());

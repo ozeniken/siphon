@@ -67,6 +67,7 @@ use sonic_rs::JsonValueTrait as _;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::outbox::Via;
+use crate::cheers::CheerList;
 use crate::constants::CHAT_JOIN_TIMEOUT;
 use crate::constants::CHAT_JOIN_TIMEOUT_MAX;
 use crate::constants::CHAT_RING_CAP;
@@ -75,7 +76,10 @@ use crate::constants::CHAT_SNAPSHOT_RECENT;
 use crate::constants::CHAT_WELCOME_TIMEOUT;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::ws::WsStream;
+use crate::identity::Identity;
+use crate::own_emotes::OwnEmotes;
 use crate::picture::PictureCache;
+use crate::rewards::RewardList;
 use crate::spending::Bet;
 use crate::utils::Generation;
 use crate::utils::NanoId;
@@ -586,7 +590,7 @@ impl App {
     }
 
     /// One channel's login, from the config or the tracked detail.
-    fn room_login(&self, channel: u64) -> Option<&str> {
+    pub(crate) fn room_login(&self, channel: u64) -> Option<&str> {
         self.config
             .channels
             .iter()
@@ -1171,7 +1175,7 @@ impl App {
         }
         self.chat.account_login = None;
         self.chat.account_id = None;
-        self.own_emotes.clear();
+        self.own_emotes = OwnEmotes::default();
         self.chat.personal.own = None;
         // Queued sends belong to the signed-out session: drop them rather
         // than flush them on some later sign-in.
@@ -1257,9 +1261,9 @@ impl App {
             self.chat.images.insert(key.clone(), image);
         }
         self.on_preloaded(key);
-        self.on_reward_picture(key);
-        self.on_identity_picture(key);
-        self.on_cheer_picture(key);
+        self.on_menu_picture::<RewardList>(key);
+        self.on_menu_picture::<Identity>(key);
+        self.on_menu_picture::<CheerList>(key);
         self.on_own_emote_picture(key);
         if !awaited || cached.is_none() {
             return;

@@ -259,6 +259,8 @@ while signed in. A push for a reward that took a message adds no row of its own.
 
 ### Cheers, badges and emotes
 
+- `menu.rs`: how the rewards, cheermotes, badges and emotes of one channel are
+  read (`ChannelRead`), kept, and sent again as their pictures land (`Menu`).
 - `cheers.rs`: `BitsConfigContext_Global` and `BitsConfigContext_Channel` name
   the cheermotes and the channel's minimums, `ChatInput_SendCheer` sends. A
   typed `cheer100` is a cheer only while the strip says so; otherwise it is an

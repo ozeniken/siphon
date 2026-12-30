@@ -44,7 +44,7 @@ through `recordDir`; nothing records until a directory is configured.
   streak lane, and the HLS HEAD watcher. Points and streaks (`watchpoints.rs`),
   channel point rewards and the Bits balance (`rewards.rs`), cheers
   (`cheers.rs`), the account's color and badges in chat (`identity.rs`),
-  its emotes (`own_emotes.rs`), following a channel on Twitch (`follows.rs`), and Drops progress and claiming (`drops.rs`) are
+  its emotes (`own_emotes.rs`), what those four share (`menu.rs`), following a channel on Twitch (`follows.rs`), and Drops progress and claiming (`drops.rs`) are
   implemented; farming Drops is design only.
 - `chat.md` — Twitch chat: IRC-over-WebSocket messages/replies, Hermes-backed
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ

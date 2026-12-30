@@ -7,7 +7,6 @@
 //! takes a list. Every operation is Twitch's own, named by its hash; see
 //! `notes/points-and-drops.md`.
 
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use siphon_shared::riffle::Update;
@@ -21,6 +20,7 @@ use crate::http::Client;
 use crate::http::Replay;
 use crate::persisted::Auth;
 use crate::persisted::Operation;
+use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::watchpoints::answer_data;
 use crate::watchpoints::num_field;
@@ -41,7 +41,7 @@ const UNFOLLOW: Operation = Operation::new(
 #[derive(Default)]
 pub struct Follows {
     /// The channels with a change that Twitch has not answered yet.
-    changing: HashSet<u64>,
+    changing: Vec<u64>,
     /// Moves when a change starts and when it ends, so that a read which
     /// overlapped one is known to be out of date.
     changes: Generation,
@@ -164,7 +164,7 @@ impl App {
         let refused = if self.follows.changing.contains(&channel) {
             "Twitch is still working on the last change."
         } else if let Some(auth) = self.auth() {
-            self.follows.changing.insert(channel);
+            self.follows.changing.push(channel);
             self.follows.changes.bump();
             let client = Rc::clone(&self.client);
             let epoch = self.watchpoints.epoch();
@@ -194,7 +194,7 @@ impl App {
         if epoch != self.watchpoints.epoch() {
             return;
         }
-        self.follows.changing.remove(&channel);
+        self.follows.changing.drop_item(&channel);
         self.follows.changes.bump();
         if result.is_ok() {
             self.publish_follow(channel, Some(follow));
@@ -279,7 +279,7 @@ mod tests {
         let mut app = crate::app::tests::app();
         app.set_follow(7, true);
         app.read_follow(7);
-        assert!(app.follows.changing.is_empty());
+        assert_eq!(app.follows.changing, [] as [u64; 0]);
         let updates: Vec<Update> = app
             .bus
             .take_pending()

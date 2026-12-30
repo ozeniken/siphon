@@ -4,7 +4,6 @@
 //! a window asks for the pictures it is about to draw.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
@@ -23,6 +22,7 @@ use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 use crate::chat::image::TwitchEmoteId;
 use crate::http::Client;
+use crate::menu::ChannelRead;
 use crate::persisted::Auth;
 use crate::persisted::Operation;
 use crate::rewards::array;
@@ -53,7 +53,7 @@ const GRANT_SETTLES: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct OwnEmotes {
-    reading: HashSet<u64>,
+    reading: Vec<u64>,
     /// The pictures a window waits for, with the emote's id as Twitch spells
     /// it.
     wanted: HashMap<ImageKey, String>,
@@ -84,14 +84,6 @@ impl OwnEmotes {
             .collect()
     }
 
-    pub fn clear(&mut self) {
-        *self = Self {
-            reading: std::mem::take(&mut self.reading),
-            rereading: self.rereading,
-            ..Self::default()
-        };
-    }
-
     /// Marks every list as out of date, `first` before the others.
     fn mark_stale(&mut self, first: u64) {
         self.stale = self.lists.keys().copied().collect();
@@ -119,6 +111,31 @@ fn typed(name: &str) -> &str {
         r"R-?\)" => "R)",
         r"B-?\)" => "B)",
         name => name,
+    }
+}
+
+impl ChannelRead for Vec<EmoteSetView> {
+    const FAILED: &'static str = "Your emotes could not be loaded.";
+    const NAME: &'static str = "emotes";
+    const SIGNED_OUT: &'static str = "Sign in to Twitch to use its emotes.";
+
+    async fn read(client: &Client, auth: &Auth, channel: u64, _: &str) -> Result<Self, String> {
+        read(client, auth, channel).await
+    }
+
+    fn done(epoch: Generation, channel: u64, result: Result<Self, String>) -> JobDone {
+        JobDone::OwnEmotesRead(epoch, channel, result)
+    }
+
+    fn failed(channel: u64, why: String) -> Update {
+        Update::OwnEmotes {
+            channel,
+            sets: Err(why),
+        }
+    }
+
+    fn keep(self, app: &mut App, channel: u64) {
+        app.keep_own_emotes(channel, self);
     }
 }
 
@@ -265,21 +282,11 @@ fn trim(mut sets: Vec<EmoteSetView>) -> Vec<EmoteSetView> {
 
 impl App {
     pub(crate) fn read_own_emotes(&mut self, channel: u64) {
-        let Some(auth) = self.auth() else {
-            self.bus.publish(Update::OwnEmotes {
-                channel,
-                sets: Err("Sign in to Twitch to use its emotes.".to_owned()),
-            });
-            return;
-        };
-        if !self.own_emotes.reading.insert(channel) {
-            return;
+        if !self.own_emotes.reading.contains(&channel)
+            && self.start_read::<Vec<EmoteSetView>>(channel)
+        {
+            self.own_emotes.reading.push(channel);
         }
-        let client = Rc::clone(&self.client);
-        let epoch = self.watchpoints.epoch();
-        self.spawn_job(async move {
-            JobDone::OwnEmotesRead(epoch, channel, read(&client, &auth, channel).await)
-        });
     }
 
     pub(crate) fn on_own_emotes_read(
@@ -288,19 +295,11 @@ impl App {
         channel: u64,
         result: Result<Vec<EmoteSetView>, String>,
     ) {
-        if epoch != self.watchpoints.epoch() {
-            return;
-        }
-        self.own_emotes.reading.remove(&channel);
-        match result {
-            Ok(sets) => self.keep_own_emotes(channel, sets),
-            Err(error) => {
-                tracing::info!(target: "chat", "no emotes for {channel}: {error}");
-                self.bus.publish(Update::OwnEmotes {
-                    channel,
-                    sets: Err("Your emotes could not be loaded.".to_owned()),
-                });
-            }
+        if epoch == self.watchpoints.epoch() {
+            self.own_emotes
+                .reading
+                .retain(|reading| *reading != channel);
+            self.finish_read(epoch, channel, result);
         }
     }
 
@@ -581,6 +580,19 @@ mod tests {
             })
             .collect();
         assert_eq!(lists, [(7, true)]);
+    }
+
+    /// The answer to a read that a sign-out overtook is thrown away, which used
+    /// to leave the channel marked as being read for good.
+    #[cfg(not(miri))]
+    #[compio::test]
+    async fn signing_out_forgets_the_reads_under_way() {
+        let mut app = crate::app::tests::app();
+        app.own_emotes.reading.push(7);
+        app.own_emotes.rereading = true;
+        app.chat_on_logout().await;
+        assert_eq!(app.own_emotes.reading, [] as [u64; 0]);
+        assert!(!app.own_emotes.rereading);
     }
 
     #[test]
