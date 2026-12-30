@@ -1251,7 +1251,7 @@ enum Highlight {
 }
 
 /// One rendered chat row.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[allow(
     variant_size_differences,
     clippy::large_enum_variant,
@@ -1277,7 +1277,7 @@ type MessageKey = (MessageId, u64, bool, bool, Option<Highlight>, bool, bool);
 /// One rendered message's precomputed facts. The key carries a content
 /// fingerprint so an enrich or deletion (same id, new segments) rebuilds
 /// the row instead of leaving the old props on screen.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
     reason = "five independent row facts; each already travels in the key"
@@ -3910,7 +3910,7 @@ fn ChatDockBody(
     let rewards_open = wall.rewards.open;
     let chat_following = wall.chat_following;
     let chat_away = wall.chat_away;
-    let items = Signal::derive_local(move || {
+    let items = Memo::new(move |_| {
         let id = account_id.get();
         room.with(|room| chat_row_items(room, prefs.get(), id))
             .unwrap_or_default()

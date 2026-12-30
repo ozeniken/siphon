@@ -739,8 +739,16 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   row is keyed by its id and its content by what it shows, so a changed message
   is built again without losing its place. The scrollbar's gutter is always
   there; ZGUI at 05c18f38 fails a debug assertion (`rigid/walk.rs`) when the
-  width changes in the frame that builds the rows. The list is not virtualized:
-  the ring holds 200 rows. `chat_list/tests.rs` runs it in a headless window.
+  width changes in the frame that builds the rows. `chat_list/tests.rs` runs it
+  in a headless window.
+- **Only what shows is built** (`Rows` in `app/chat_list.rs`): opening another
+  chat used to build all 200 rows in one frame, which held the window, video
+  included, for over 100 ms. Now the rows in view and eight beyond each edge
+  exist; `Gap` stands in for the others, at their measured height or an
+  estimate. It uses ZGUI's `measured_window` and not its `KeyedVirtualize`,
+  which decides by itself when to follow the end and would end a scroll that
+  has just begun. `Gap` is many small boxes because one tall one is not a whole
+  number of device pixels, which brings the pixel of jitter back.
 - **Composer**: the existing `Input` becomes controlled (draft signal);
   Enter sends, button mirrors it. A reply strip above the composer shows
   the reply target (sender + truncated body) with a clear button. Failure

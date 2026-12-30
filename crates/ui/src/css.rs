@@ -3229,6 +3229,12 @@ pub const SHEET: &str = css!(
     display: block;
     flex: none;
 }
+/* Where rows are that are not built. */
+.chat-gap {
+    display: block;
+    flex: none;
+    overflow-anchor: none;
+}
 /* What is in a row can be built again, so the row itself is what anchors. */
 .chat-row-content {
     overflow-anchor: none;
