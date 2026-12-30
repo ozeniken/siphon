@@ -1,5 +1,5 @@
 # The native Linux build: the daemon and the ZGUI window, linked against
-# nixpkgs' libplacebo, with the `video` feature on. The point of the derivation
+# nixpkgs' libplacebo and FFmpeg. The point of the derivation
 # is that it needs none of the distribution's -devel packages.
 #
 # Three derivations, so that editing one crate does not redo the others:
@@ -67,11 +67,7 @@ let
     inherit nativeBuildInputs buildInputs;
 
     cargoVendorDir = cargoLib.vendorDeps;
-    # `video` is the UI's decode path, on for this derivation (and the
-    # clippy check on the same artifacts), as in `windows.nix`. A plain
-    # `cargo` build leaves it off, so a box without the headers compiles the
-    # stub instead of failing.
-    cargoExtraArgs = "--locked --features siphon-ui/video";
+    cargoExtraArgs = "--locked";
 
     env = {
       # `build.rs` downloads Chillax unless this names a copy (see nix/sources.nix).
@@ -140,16 +136,6 @@ in
   clippy = cargoLib.mkClippy {
     inherit commonArgs deps;
     pname = "siphon";
-  };
-
-  # The same lint without `video`: what a plain `cargo build` compiles, and the
-  # only build of the stub in `decode/mod.rs`.
-  clippyNoVideo = cargoLib.mkClippy {
-    inherit deps;
-    commonArgs = commonArgs // {
-      cargoExtraArgs = "--locked";
-    };
-    pname = "siphon-no-video";
   };
 
   tests = cargoLib.mkTests {

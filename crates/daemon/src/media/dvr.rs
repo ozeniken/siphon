@@ -245,8 +245,8 @@ impl Dvr {
         Self::with_source(variant, url, source)
     }
 
-    /// A DVR that is known not to exist, for a recording of the live side only.
-    #[must_use]
+    /// A DVR that is known not to exist.
+    #[cfg(test)]
     pub fn absent(variant: &Variant) -> Rc<Self> {
         Self::with_source(variant, None, DvrSource::Absent)
     }

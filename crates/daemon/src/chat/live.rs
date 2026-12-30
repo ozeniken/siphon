@@ -23,6 +23,7 @@ use super::irc;
 use super::iso_ms;
 use crate::app::App;
 use crate::app::JobDone;
+use crate::chat::history::Event;
 use crate::gql::ChannelDetail;
 use crate::gql::fetch_channels;
 use crate::query::Operation;
@@ -40,7 +41,7 @@ const LEAVE_RAID: Operation = Operation::new(
 /// A channel in a shared chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sharer {
-    id: u64,
+    pub(super) id: u64,
     pub(super) name: String,
     pub(super) picture: Option<ImageKey>,
 }
@@ -73,7 +74,6 @@ fn raid_change(pubsub: &sonic_rs::Value, now_ms: i64) -> Option<Change<RaidView>
     Some(Change::Set(RaidView {
         id: raid["id"].as_str()?.to_owned(),
         target: id(&raid["target_id"])?,
-        target_login: raid["target_login"].as_str()?.to_owned(),
         target_display_name: raid["target_display_name"].as_str()?.to_owned(),
         viewers: raid["viewer_count"]
             .as_u64()
@@ -220,6 +220,7 @@ impl App {
         };
         if room.raid != raid {
             room.raid.clone_from(&raid);
+            self.record(|| Event::Raid(channel, raid.clone().map(Box::new)));
             self.bus.publish(Update::ChatRaid { channel, raid });
         }
     }
@@ -288,11 +289,12 @@ impl App {
         }
     }
 
-    fn set_hype_train(&mut self, channel: u64, train: Option<HypeTrainView>) {
+    pub(super) fn set_hype_train(&mut self, channel: u64, train: Option<HypeTrainView>) {
         if let Some(room) = self.chat.rooms.get_mut(&channel)
             && room.train != train
         {
             room.train.clone_from(&train);
+            self.record(|| Event::HypeTrain(channel, train.clone()));
             self.bus.publish(Update::ChatHypeTrain { channel, train });
         }
     }
@@ -310,15 +312,6 @@ impl App {
         room.moved.shared = true;
         self.want_sharers(&sharing);
         self.change_room_state(channel, |room| room.shared_with = sharing);
-    }
-
-    /// The names of the channels a room shares its chat with, as far as they
-    /// are known.
-    pub(super) fn sharer_names(&self, room: &Room) -> Vec<String> {
-        let sharers = room.shared_with.iter();
-        sharers
-            .filter_map(|id| Some(self.chat.sharers.get(id)?.name.clone()))
-            .collect()
     }
 
     /// Finds out who these channels are. Asked once for each: a busy chat must
@@ -373,6 +366,7 @@ impl App {
         for sharer in sharers {
             let id = sharer.id;
             if self.chat.sharers.get(&id) != Some(&sharer) {
+                self.record(|| Event::Sharer(sharer.clone()));
                 self.chat.sharers.insert(id, sharer);
                 changed.insert(id);
             }
@@ -495,7 +489,6 @@ mod tests {
         let view = RaidView {
             id: "8648afea-1d2e-45c9-925a-69d3e5e53baf".to_owned(),
             target: 137,
-            target_login: "target".to_owned(),
             target_display_name: "Target".to_owned(),
             viewers: 22,
             goes_at_ms: created + 90_000,

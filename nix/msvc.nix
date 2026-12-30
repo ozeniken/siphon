@@ -347,7 +347,7 @@ in
     LIBPLACEBO_PREFIX = "${libplacebo}";
     LIBPLACEBO_LINK = "static";
     VULKAN_SDK = "${sources.vulkanSdk}";
-    # The UI's `video` feature: `libplacebo-sys` and `crates/ui/build.rs` read
+    # FFmpeg for the UI's decode path: `libplacebo-sys` and `crates/ui/build.rs` read
     # the headers and import libraries from here.
     FFMPEG_DIR = "${sources.ffmpegWindows}";
     LIBPLACEBO_SPLAT = "${sdk}";

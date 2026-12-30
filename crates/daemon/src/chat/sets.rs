@@ -241,6 +241,7 @@ impl App {
                     .globals
                     .sets
                     .replace(*provider, set.emotes, fetched);
+                self.record_global_emotes(*provider);
                 for channel in self.room_ids() {
                     self.republish_room_messages(channel, None);
                     self.publish_emotes_changed(channel);
@@ -254,12 +255,14 @@ impl App {
                     room.emotes.seven_tv_set_id = set.seven_tv_id;
                 }
                 let change = room.emotes.sets.replace(*provider, set.emotes, fetched);
+                self.record_room_emotes(*channel, *provider);
                 self.republish_room_messages(*channel, None);
                 self.publish_emotes_changed(*channel);
                 self.tell_emote_change(*channel, *provider, &change);
             }
             SetKey::Personal(id) => {
                 for owner in self.chat.personal.set_loaded(id, set.emotes) {
+                    self.record_personal(owner);
                     self.republish_owner_messages(owner);
                     if NonZeroU64::new(owner) == self.chat.account_id {
                         for channel in self.room_ids() {

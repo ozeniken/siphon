@@ -23,10 +23,11 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
+use serde::Deserialize;
+use serde::Serialize;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Priorities;
-use siphon_shared::riffle::StreakAttempt;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::ranked;
 use sonic_rs::JsonContainerTrait as _;
@@ -91,8 +92,46 @@ pub struct StreakRow {
     pub achieved_at_ms: i64,
 }
 
+/// Heartbeats sent toward counting this channel's streak on one
+/// broadcast, the round/rest state machine over them (rounds of 15
+/// events, 30 min rests, at most 3 rounds), and the last streak stamp
+/// Twitch confirmed, against which a newer stamp restarts the attempt
+/// instead of settling it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct StreakAttempt {
+    pub channel_id: u64,
+    /// The broadcast this attempt belongs to; a different live broadcast
+    /// restarts it. `None` before the first heartbeat names one.
+    pub broadcast_id: Option<u64>,
+    /// Minute-watched events sent in the current round.
+    pub events_in_round: u32,
+    /// Rounds already completed on this broadcast (0-based count).
+    pub round: u32,
+    /// Ms epoch until which this channel rests; `None` = not resting.
+    pub rest_until_ms: Option<i64>,
+    /// Ms epoch of the last heartbeat sent for this attempt.
+    pub last_event_ms: Option<i64>,
+    /// The last streak value Twitch confirmed for this channel.
+    pub last_value: u32,
+    /// Its `achievedAt`, ms epoch; `None` = never confirmed.
+    pub last_achieved_ms: Option<i64>,
+}
+
+/// Persisted watchpoints state.
+///
+/// Streak attempts in flight and bonus claim ids already redeemed (a
+/// claim is one-shot; the id set is what stops a catch-up read from
+/// claiming the same chest twice).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WatchpointsState {
+    pub attempts: Vec<StreakAttempt>,
+    pub claimed: Vec<String>,
+}
+
 /// Runtime watchpoints state (the persisted half lives in
-/// `Config.watchpoints`): balance, the last streak reads, credited
+/// [`WatchpointsState`]): balance, the last streak reads, credited
 /// slots and in-flight dedupe sets.
 pub struct Watchpoints {
     /// Each channel has its own points.
@@ -529,7 +568,7 @@ impl App {
             self.watchpoints
                 .slots
                 .retain(|slot| watched.contains(&slot.channel));
-            self.config.watchpoints.attempts.clear();
+            self.private.watchpoints.attempts.clear();
             self.sync_all_points();
         }
     }
@@ -551,8 +590,8 @@ impl App {
         self.lose_payments();
         self.own_emotes = crate::own_emotes::OwnEmotes::default();
         self.forget_blocks();
-        if !self.config.watchpoints.attempts.is_empty() {
-            self.config.watchpoints.attempts.clear();
+        if !self.private.watchpoints.attempts.is_empty() {
+            self.private.watchpoints.attempts.clear();
             self.queue_save();
         }
         self.sync_all_points();
@@ -561,11 +600,11 @@ impl App {
     /// The stable per-install device id, generated (and queued for
     /// saving) on first use after a config that predates one.
     pub(crate) fn ensure_device_id(&mut self) -> u128 {
-        if self.config.device_id.is_none() {
-            self.config.device_id = Some(crate::config::generate_device_id());
+        if self.private.device_id.is_none() {
+            self.private.device_id = Some(crate::config::generate_device_id());
             self.queue_save();
         }
-        let device_id = self.config.device_id.unwrap_or_default();
+        let device_id = self.private.device_id.unwrap_or_default();
         if device_id != 0 {
             self.registry.set_device_id(device_id);
         }
@@ -602,7 +641,7 @@ impl App {
         // awaiting confirmation (events sent, channel since gone quiet).
         let active = self.watchpoints_active();
         let awaiting = active
-            && self.config.watchpoints.attempts.iter().any(|attempt| {
+            && self.private.watchpoints.attempts.iter().any(|attempt| {
                 attempt.events_in_round > 0
                     && attempt.last_event_ms.is_some_and(|last| {
                         (CONFIRM_AFTER_MS..CONFIRM_UNTIL_MS).contains(&now_ms.saturating_sub(last))
@@ -708,7 +747,7 @@ impl App {
             .get(&channel_id)
             .and_then(|detail| detail.stream_id);
         !suspended
-            && !self.config.watchpoints.attempts.iter().any(|attempt| {
+            && !self.private.watchpoints.attempts.iter().any(|attempt| {
                 attempt.channel_id == channel_id && resting(attempt, broadcast_id, now_ms)
             })
     }
@@ -784,7 +823,7 @@ impl App {
     /// A new attempt starts from the streak Twitch already counts, because it is
     /// settled by that number going up.
     fn record_streak_event(&mut self, channel_id: u64, broadcast_id: u64, now_ms: i64) -> bool {
-        let attempts = &mut self.config.watchpoints.attempts;
+        let attempts = &mut self.private.watchpoints.attempts;
         let Some(attempt) = attempts
             .iter_mut()
             .find(|attempt| attempt.channel_id == channel_id)
@@ -823,7 +862,7 @@ impl App {
             return;
         };
         let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
+        compio::runtime::spawn(async move {
             if let Err(error) = send_minute_watched(&client, &auth, &event).await {
                 tracing::info!(
                     target: "watchpoints",
@@ -831,8 +870,8 @@ impl App {
                     event.login
                 );
             }
-            JobDone::HeartbeatDone
-        });
+        })
+        .detach();
     }
 
     /// Applies a streak-list read: refreshes rows and due-ness, settles
@@ -871,7 +910,7 @@ impl App {
         let mut attempts_changed = false;
         let mut settled: Vec<u64> = Vec::new();
         let mut achieved_logins: Vec<String> = Vec::new();
-        for attempt in &mut self.config.watchpoints.attempts {
+        for attempt in &mut self.private.watchpoints.attempts {
             if !self
                 .config
                 .channels
@@ -908,7 +947,7 @@ impl App {
             }
         }
         if !settled.is_empty() {
-            self.config
+            self.private
                 .watchpoints
                 .attempts
                 .retain(|attempt| !settled.contains(&attempt.channel_id));
@@ -1017,7 +1056,7 @@ impl App {
             self.spawn_points_context(channel_id);
             return;
         };
-        if self.config.watchpoints.claimed.contains(&claim_id)
+        if self.private.watchpoints.claimed.contains(&claim_id)
             || !self.watchpoints.claim_in_flight.add(claim_id.clone())
         {
             return;
@@ -1056,7 +1095,7 @@ impl App {
         match result {
             Ok(outcome) => {
                 self.set_balance(channel_id, outcome.current);
-                let claimed = &mut self.config.watchpoints.claimed;
+                let claimed = &mut self.private.watchpoints.claimed;
                 if !claimed.contains(&claim_id) {
                     claimed.push(claim_id);
                     if claimed.len() > 512 {
@@ -1180,12 +1219,12 @@ impl App {
     /// another attempt at the streak it just counted.
     fn confirm_attempt(&mut self, channel_id: u64, source: &str) {
         self.watchpoints.due.remove(&channel_id);
-        let before = self.config.watchpoints.attempts.len();
-        self.config
+        let before = self.private.watchpoints.attempts.len();
+        self.private
             .watchpoints
             .attempts
             .retain(|attempt| attempt.channel_id != channel_id);
-        if self.config.watchpoints.attempts.len() != before {
+        if self.private.watchpoints.attempts.len() != before {
             self.queue_save();
             let login = self
                 .channels_state

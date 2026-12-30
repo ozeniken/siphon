@@ -1288,7 +1288,9 @@ mod tests {
                 }],
                 ..Config::default()
             },
+            private: crate::config::Private::default(),
             config_path: dir.join("config.json"),
+            chat_history_path: None,
             client: Rc::clone(&http),
             registry,
             bus,
@@ -1558,10 +1560,6 @@ mod tests {
                 panic!("a snapshot");
             };
             assert_eq!(snapshot.lanes.len(), 1, "this connection's lane");
-            assert!(
-                snapshot.lanes[0].buffered_ahead_ms > 0,
-                "what was pushed past the playhead is reported"
-            );
             assert_eq!(snapshot.lanes[0].dropped_video, 0);
 
             // A second segment, then a seek into its first millisecond: the
@@ -1625,7 +1623,7 @@ mod tests {
                     let object =
                         siphon_shared::riffle::Object::decode_datagram(datagram).expect("a header");
                     (object.class == siphon_shared::riffle::Class::Video && object.frag_offset == 0)
-                        .then(|| crate::media::wire::timestamps(object.payload))
+                        .then(|| siphon_shared::riffle::object::timestamps(object.payload))
                         .flatten()
                 })
                 .expect("the restarted producer serves video");

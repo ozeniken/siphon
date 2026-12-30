@@ -718,7 +718,7 @@ impl App {
         // transition without knowing that the stored tokens are dead too.
         if clear_tokens {
             self.login_state.refresh = None;
-            self.store_credentials(CredentialChange::Rejected, auth::clear_tv());
+            self.store_credentials(CredentialChange::Rejected, auth::clear());
         }
         if self.login_state.view.login_again {
             return;

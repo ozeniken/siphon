@@ -3,22 +3,12 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use siphon_shared::riffle::DiskView;
-use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::SavedSpan;
-use siphon_shared::riffle::StreamKey;
 
 use crate::media::SegmentMeta;
-
-/// The last pipeline views the loop published: the diff state for the publisher
-/// in `app.rs`, so an unchanged view is not re-published every tick.
-#[derive(Debug, Default)]
-pub struct LastPublished {
-    pub pipelines: HashMap<StreamKey, PipelineView>,
-}
 
 /// What one running pipeline reports about itself.
 pub struct StreamMetrics {
@@ -47,7 +37,6 @@ impl StreamMetrics {
 #[derive(Default)]
 pub struct DiskMetrics {
     pub active: Cell<bool>,
-    pub segments: Cell<u64>,
     pub bytes: Cell<u64>,
     pub position_ms: Cell<u64>,
     pub last_error: RefCell<Option<String>>,
@@ -69,7 +58,6 @@ impl From<&DiskMetrics> for DiskView {
 impl DiskMetrics {
     /// Accounts for one segment that is now in the recording.
     pub fn note_written(&self, meta: &SegmentMeta, bytes: u64) {
-        self.segments.set(self.segments.get().saturating_add(1));
         self.bytes.set(self.bytes.get().saturating_add(bytes));
         self.position_ms
             .set(self.position_ms.get().max(meta.start_ms.get()));

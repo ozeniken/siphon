@@ -713,7 +713,7 @@ pub enum ModerationAction { Clear, Timeout { user, seconds: NonZeroU32 }, Ban(us
 pub struct ModerationView { channel, at_ms, action }
 pub struct RedemptionView { channel, id: u128, at_ms, user, reward, title, cost }
 pub enum ChatRow { Message, Moderation, Redemption }   // one row of the chat
-pub struct PinnedChatView { message: ChatMessageView, pin_id,
+pub struct PinnedChatView { message: ChatMessageView,
                             pinned_by_display_name, ends_at_ms: Option<i64> }
 pub enum PredictionStatus { Active, Locked, ResolvePending, Resolved, CancelPending, Canceled }
 pub struct PredictionOutcomeView { id, title, color: OutcomeColor, points: u64, users: u64,
@@ -843,6 +843,7 @@ Settings split by who acts on the preference: third-party emotes are the
 daemon's to resolve, so `chatThirdPartyEmotes: bool = true` lives in the
 daemon config (surfaced in the Settings panel like Record dir; off still
 resolves Twitch ranges, it only drops the third-party segments).
+`saveChat` is there too (`notes/chat-history.md`).
 Timestamps are purely presentational and stay client-local:
 `ClientSettings.chat.show_timestamps: bool = true` in `ui.json`, switched
 in the same panel.
