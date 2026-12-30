@@ -4,9 +4,6 @@
 //! registry entry) for as long as a connection has it open. It is never written
 //! to the config, and its transitions are no notifications.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
-
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
@@ -17,26 +14,25 @@ use crate::app::JobDone;
 use crate::gql;
 use crate::gql::ChannelDetail;
 use crate::query::GqlError;
+use crate::utils::Few as _;
 
-/// What each connection has open, by channel id.
+/// Which connection has which channel open.
 #[derive(Default)]
-pub struct Visits(HashMap<usize, HashSet<u64>>);
+pub struct Visits(Vec<(usize, u64)>);
 
 impl Visits {
     pub fn contains(&self, channel: u64) -> bool {
-        self.0.values().any(|open| open.contains(&channel))
+        self.ids().any(|open| open == channel)
     }
 
     /// Every open channel. One that two connections have open comes twice.
     pub fn ids(&self) -> impl Iterator<Item = u64> + '_ {
-        self.0.values().flatten().copied()
+        self.0.iter().map(|(_, channel)| *channel)
     }
 
     /// The user removed the channel, so it closes everywhere.
     pub fn forget(&mut self, channel: u64) {
-        for open in self.0.values_mut() {
-            open.remove(&channel);
-        }
+        self.0.retain(|(_, open)| *open != channel);
     }
 }
 
@@ -106,7 +102,7 @@ impl App {
             self.channel_view(&channel)
         } else {
             let view = self.channels_state.by_id.get(&id)?.view(None);
-            self.visits.0.entry(conn).or_default().insert(id);
+            self.visits.0.add((conn, id));
             view
         };
         Some(Response::Channel(Box::new(view)))
@@ -133,7 +129,7 @@ impl App {
         if let Some(opened) = self.open_known(conn, id) {
             return Ok(opened);
         }
-        self.visits.0.entry(conn).or_default().insert(id);
+        self.visits.0.add((conn, id));
         self.track_channel(user);
         self.sync_channels();
         self.ensure_subs(id);
@@ -144,19 +140,18 @@ impl App {
     }
 
     pub(crate) fn leave_channel(&mut self, conn: usize, channel: u64) {
-        let left = self
-            .visits
-            .0
-            .get_mut(&conn)
-            .is_some_and(|open| open.remove(&channel));
-        if left {
+        if self.visits.0.drop_item(&(conn, channel)) {
             self.drop_unvisited(channel);
         }
     }
 
     /// Closes what one connection had open (its slot is going away).
     pub(crate) fn visits_closed(&mut self, conn: usize) {
-        for channel in self.visits.0.remove(&conn).unwrap_or_default() {
+        let closed = self
+            .visits
+            .0
+            .extract_if(.., |(open_in, _)| *open_in == conn);
+        for (_, channel) in closed.collect::<Vec<_>>() {
             self.drop_unvisited(channel);
         }
     }
