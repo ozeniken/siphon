@@ -608,11 +608,12 @@ its producer reads segments from disk or from Twitch into the same demuxer, pack
 
 ## Pictures
 
-Profile pictures, emotes, badges, rewards and drops are all one thing to the
-protocol. A row names a picture by a `PictureId`, the xxh3-128 hash of the URL it
-is downloaded from, so the name is known before the picture is and a row is not
-sent again when its picture arrives. `GetPicture { id }` returns the bytes, once
-the download is done; everybody who asks meanwhile waits for the same one.
+Profile pictures, emotes, badges, rewards, drops and the pictures of VODs are all
+one thing to the protocol. A row names a picture by a `PictureId`, the xxh3-128
+hash of the URL it is downloaded from, so the name is known before the picture is
+and a row is not sent again when its picture arrives. `GetPicture { id }` returns
+the bytes, once the download is done; everybody who asks meanwhile waits for the
+same one.
 
 - Only the daemon fetches from Twitch and the emote providers (`picture.rs`). An
   id says nothing about its URL, so the daemon keeps what each id it sent stands

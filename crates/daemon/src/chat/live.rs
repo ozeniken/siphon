@@ -5,6 +5,7 @@
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::RaidView;
@@ -27,7 +28,6 @@ use crate::gql::ChannelDetail;
 use crate::gql::fetch_channels;
 use crate::query::Operation;
 use crate::rewards::array;
-use crate::utils::Few as _;
 
 const JOIN_RAID: Operation = Operation::new(
     "JoinRaid",

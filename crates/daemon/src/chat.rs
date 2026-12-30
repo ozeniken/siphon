@@ -22,6 +22,8 @@ use history::Event;
 use history::Scope;
 use image::ImageKey;
 use image::TwitchEmoteId;
+use siphon_shared::few::Few as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChatBadge;
@@ -88,7 +90,6 @@ use crate::own_emotes::OwnEmotes;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::spending::Bet;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 
@@ -154,7 +155,7 @@ pub struct ChatState {
     /// The IRC socket.
     pub socket: Link<Irc>,
     /// Desired rooms only, by channel id.
-    pub rooms: HashMap<u64, Room>,
+    pub rooms: FewMap<u64, Room>,
     /// Pictures of listed emotes to download before somebody uses them.
     preload: preload::Preload,
     /// The global third-party sets, loaded once for every room.
@@ -177,7 +178,7 @@ pub struct ChatState {
     pub bttv: bttv::ChatBttv,
     /// Who the channels in shared chats are, by channel ID. Kept when a shared
     /// chat ends, for the messages that came from it.
-    sharers: HashMap<u64, Sharer>,
+    sharers: FewMap<u64, Sharer>,
     /// The senders of shared messages that Twitch was asked about.
     sharers_asked: Vec<u64>,
 }
@@ -223,7 +224,7 @@ impl ChatState {
             cosmetics: cosmetics::Cosmetics::default(),
             party: party_pictures(),
             socket: Link::new(Duration::from_secs(15)),
-            rooms: HashMap::new(),
+            rooms: FewMap::new(),
             preload: preload::Preload::default(),
             globals: emote::GlobalEmotes::default(),
             globals_requested: false,
@@ -234,7 +235,7 @@ impl ChatState {
             personal: emote::PersonalEmotes::new(account_id),
             events: Link::new(Duration::from_secs(60)),
             bttv: bttv::ChatBttv::new(),
-            sharers: HashMap::new(),
+            sharers: FewMap::new(),
             sharers_asked: Vec::new(),
         }
     }
@@ -853,7 +854,7 @@ impl App {
     }
 
     /// Whether the third-party providers have anything to serve.
-    fn third_party_wanted(&self) -> bool {
+    const fn third_party_wanted(&self) -> bool {
         self.config.chat_third_party_emotes && !self.chat.rooms.is_empty()
     }
 
@@ -2139,11 +2140,11 @@ impl App {
         };
         for sub in to_unsub {
             open.socket.send_text(&sub.unsubscribe_frame());
-            open.state.subscribed.remove(&sub);
+            open.state.subscribed.drop_item(&sub);
         }
         for sub in to_sub {
             open.socket.send_text(&sub.subscribe_frame());
-            open.state.subscribed.insert(sub);
+            open.state.subscribed.add(sub);
         }
     }
 
@@ -2167,7 +2168,7 @@ impl App {
                 if let Some(open) = self.chat.events.open_mut() {
                     open.state = events::Session {
                         heartbeat,
-                        subscribed: HashSet::new(),
+                        subscribed: Vec::new(),
                     };
                 }
                 self.chat.events.welcome(Side::Current);

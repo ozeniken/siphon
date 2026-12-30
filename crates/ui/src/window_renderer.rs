@@ -8,7 +8,6 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -16,6 +15,7 @@ use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::StreamKey;
 use zgui::atlas::SinkError;
 use zgui::atlas::TextureFormat;
@@ -81,8 +81,8 @@ impl Graphics {
 #[derive(Clone)]
 pub struct Sources {
     pub display: Rc<Display>,
-    pub video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
-    pub video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
+    pub video: Arc<Mutex<FewMap<StreamKey, Arc<VideoSlot>>>>,
+    pub video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
 }
 
 enum State {

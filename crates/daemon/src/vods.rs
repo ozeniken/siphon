@@ -7,7 +7,6 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
@@ -23,6 +22,7 @@ use futures_util::future::Shared;
 use futures_util::future::join_all;
 use serde::Deserialize;
 use serde::Serialize;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::VodAccess;
@@ -37,6 +37,7 @@ use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
+use crate::chat::image::ImageKey;
 use crate::chat::past::Comments;
 use crate::constants::MAX_VOD_MANIFEST;
 use crate::disk::fetch_map;
@@ -136,7 +137,7 @@ struct Listed {
     view: VodView,
     login: String,
     place: Place,
-    picture: Option<String>,
+    picture: Option<ImageKey>,
 }
 
 #[derive(Clone)]
@@ -151,7 +152,7 @@ enum Place {
 struct Opened {
     variants: Vec<Variant>,
     /// The playlists read so far, by address.
-    timelines: RefCell<HashMap<Box<str>, Rc<DvrTimeline>>>,
+    timelines: RefCell<FewMap<Box<str>, Rc<DvrTimeline>>>,
 }
 
 pub struct Vods {
@@ -159,14 +160,14 @@ pub struct Vods {
     path: Option<PathBuf>,
     seen: RefCell<Seen>,
     saving: Cell<bool>,
-    lists: RefCell<HashMap<u64, Rc<Vec<Listed>>>>,
-    opened: RefCell<HashMap<NonZeroU64, Rc<Opened>>>,
+    lists: RefCell<FewMap<u64, Rc<Vec<Listed>>>>,
+    opened: RefCell<FewMap<NonZeroU64, Rc<Opened>>>,
     /// The chat of the VODs that play, by the video's id.
-    comments: RefCell<HashMap<String, Rc<Comments>>>,
+    comments: RefCell<FewMap<String, Rc<Comments>>>,
     /// The broadcasts that were not in the list when their chat was wanted, and when
     /// the list was read for them. One that goes on gets its VOD a moment after it
     /// starts, or never.
-    unlisted: RefCell<HashMap<NonZeroU64, Instant>>,
+    unlisted: RefCell<FewMap<NonZeroU64, Instant>>,
 }
 
 impl Vods {
@@ -285,16 +286,19 @@ impl Vods {
     }
 
     /// The VODs of a channel, the newest first. `live` is the broadcast it has
-    /// right now, which is only one of them when its page says so.
+    /// right now, which is only one of them when its page says so. With them come
+    /// the pictures they name.
     pub async fn list(
         &self,
         channel: u64,
         login: &str,
         auth: Option<&Auth>,
         live: Option<NonZeroU64>,
-    ) -> Result<Vec<VodView>, GqlError> {
+    ) -> Result<(Vec<VodView>, Vec<ImageKey>), GqlError> {
         let listed = self.read_list(channel, login, auth, live).await?;
-        Ok(listed.iter().map(|listed| listed.view.clone()).collect())
+        let views = listed.iter().map(|listed| listed.view.clone()).collect();
+        let pictures = listed.iter().filter_map(|listed| listed.picture.clone());
+        Ok((views, pictures.collect()))
     }
 
     async fn read_list(
@@ -388,6 +392,7 @@ impl Vods {
             }
             seen.changed = true;
         }
+        let picture = private_picture(&folder);
         Some(Listed {
             view: VodView {
                 channel: broadcast.channel,
@@ -400,9 +405,10 @@ impl Vods {
                     .and_then(|ended| u64::try_from(ended - broadcast.started_at_ms).ok()),
                 views: None,
                 access: VodAccess::Private,
+                picture: picture.as_ref().map(ImageKey::id),
             },
             login: broadcast.login,
-            picture: private_picture(&folder),
+            picture,
             place: Place::Folder(folder),
         })
     }
@@ -526,22 +532,6 @@ impl Vods {
         Past::vod(chunks, pieces(&timeline)).map_err(|_| VodError::Gone)
     }
 
-    /// The picture of a VOD.
-    pub async fn picture(&self, channel: u64, stream_id: NonZeroU64) -> Option<Vec<u8>> {
-        let url = {
-            let lists = self.lists.borrow();
-            let listed = lists
-                .get(&channel)?
-                .iter()
-                .find(|listed| listed.view.stream_id == stream_id)?;
-            listed.picture.clone()?
-        };
-        crate::preview::download(&self.client, &url)
-            .await
-            .inspect_err(|error| debug!(%error, "vods: no picture"))
-            .ok()?
-    }
-
     /// The chat Twitch has for a broadcast. `None` when it is not on the
     /// channel's page: Twitch gives a private one's to nobody.
     pub async fn comments(
@@ -557,8 +547,8 @@ impl Vods {
         if comments.len() > 1 && !comments.contains_key(&video) {
             comments.clear();
         }
-        let of_this = comments.entry(video).or_insert_with_key(|video| {
-            Comments::new(Rc::clone(&self.client), video.clone(), started_at_ms)
+        let of_this = comments.get_or_insert_with(video.clone(), || {
+            Comments::new(Rc::clone(&self.client), video, started_at_ms)
         });
         Some(Rc::clone(of_this))
     }
@@ -602,7 +592,11 @@ impl Vods {
 /// One video of the channel's page.
 fn listed(channel: u64, login: &str, node: &Value) -> Option<Listed> {
     let id = node["id"].as_str()?;
-    let picture = node["previewThumbnailURL"].as_str().unwrap_or_default();
+    // The placeholder of a VOD that Twitch still works on says nothing.
+    let picture = node["previewThumbnailURL"]
+        .as_str()
+        .filter(|url| url.contains("/cf_vods/"))
+        .map(ImageKey::from);
     let started_at_ms = node["publishedAt"].as_str().and_then(parse_iso_ms)?;
     // A video without its broadcast still needs an id of its own.
     let stream_id = node["broadcastIdentifier"]["id"].as_str().unwrap_or(id);
@@ -621,11 +615,11 @@ fn listed(channel: u64, login: &str, node: &Value) -> Option<Listed> {
             } else {
                 VodAccess::Public
             },
+            picture: picture.as_ref().map(ImageKey::id),
         },
         login: login.to_owned(),
         place: Place::Page(id.to_owned()),
-        // The placeholder of a VOD that Twitch still works on says nothing.
-        picture: picture.contains("/cf_vods/").then(|| picture.to_owned()),
+        picture,
     })
 }
 
@@ -664,12 +658,12 @@ async fn find_folder(
 }
 
 /// Twitch makes the pictures of a private broadcast too.
-fn private_picture(folder: &str) -> Option<String> {
+fn private_picture(folder: &str) -> Option<ImageKey> {
     let (host, path) = folder.strip_prefix("https://")?.split_once('/')?;
     let domain = host.split('.').next()?;
-    Some(format!(
+    Some(ImageKey::from(format!(
         "https://static-cdn.jtvnw.net/cf_vods/{domain}/{path}//thumb/thumb0-320x180.jpg"
-    ))
+    )))
 }
 
 /// What a private broadcast can be played in: there is no master to read, so
@@ -888,16 +882,16 @@ mod tests {
         assert_eq!(listed.view.length_ms, Some(120_000));
         assert_eq!(listed.view.access, VodAccess::Restricted);
         assert_eq!(listed.view.game.as_deref(), Some("Chess"));
-        assert!(listed.picture.is_none());
+        assert!(listed.view.picture.is_none());
     }
 
     #[test]
     fn a_private_broadcast_has_a_picture() {
         assert_eq!(
-            private_picture("https://d3fi1amfgojobc.cloudfront.net/1a_someone_3_4").as_deref(),
-            Some(
+            private_picture("https://d3fi1amfgojobc.cloudfront.net/1a_someone_3_4"),
+            Some(ImageKey::from(
                 "https://static-cdn.jtvnw.net/cf_vods/d3fi1amfgojobc/1a_someone_3_4//thumb/thumb0-320x180.jpg"
-            )
+            ))
         );
     }
 

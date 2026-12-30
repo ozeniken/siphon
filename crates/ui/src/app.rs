@@ -5,7 +5,6 @@ use std::cell::Cell;
 #[cfg(windows)]
 use std::cell::OnceCell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
@@ -18,6 +17,8 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use siphon_shared::few::Few as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::APP_NAME;
 use siphon_shared::riffle::AutomaticReward;
@@ -208,22 +209,22 @@ enum RailTab {
 /// wall player is rendered; audibility follows the per-stream Mute/Solo
 /// mixer toggles (mute zeroes output but keeps the transport running).
 struct WatchState {
-    tiles: HashMap<StreamKey, Tile>,
+    tiles: FewMap<StreamKey, Tile>,
     /// Where the streams that closed while paused go on.
-    paused_at: HashMap<u64, WantedSeek>,
+    paused_at: FewMap<u64, WantedSeek>,
     /// When a stream that just failed may be opened again.
-    retry_at: HashMap<StreamKey, std::time::Instant>,
+    retry_at: FewMap<StreamKey, std::time::Instant>,
     /// Why a stream last failed, shown on its tile until its next frame.
-    failures: HashMap<u64, String>,
+    failures: FewMap<u64, String>,
 }
 
 impl WatchState {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
-            tiles: HashMap::new(),
-            paused_at: HashMap::new(),
-            retry_at: HashMap::new(),
-            failures: HashMap::new(),
+            tiles: FewMap::new(),
+            paused_at: FewMap::new(),
+            retry_at: FewMap::new(),
+            failures: FewMap::new(),
         }
     }
 
@@ -251,7 +252,7 @@ struct Look {
     /// The one of them that comes before the others.
     main: Option<u64>,
     /// The live edge the daemon reports of each channel, in milliseconds.
-    edges: HashMap<u64, u64>,
+    edges: FewMap<u64, u64>,
 }
 
 /// One stream being decoded.
@@ -444,8 +445,8 @@ struct WatchContext {
     state: UiState,
     intents: Rc<IntentSender>,
     watch: Rc<RefCell<Option<WatchState>>>,
-    video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
-    video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
+    video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+    video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>>,
     mode: RwSignal<Mode, LocalStorage>,
     wall: Wall,
     device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
@@ -1041,8 +1042,8 @@ impl WatchContext {
             }
         }
         *self.device.borrow_mut() = None;
-        self.wall.paused.set(HashSet::new());
-        self.wall.playback.set(Rc::new(HashMap::new()));
+        self.wall.paused.set(Vec::new());
+        self.wall.playback.set(Rc::new(FewMap::new()));
     }
 
     /// Takes a stream off the wall, or closes the recording that plays in its
@@ -1222,13 +1223,13 @@ impl WatchContext {
     }
 
     /// The live edge the daemon reports of each channel it fetches.
-    fn listed_edges(&self) -> HashMap<u64, u64> {
-        let mut edges = HashMap::new();
+    fn listed_edges(&self) -> FewMap<u64, u64> {
+        let mut edges = FewMap::new();
         self.state.pipelines.with_untracked(|pipelines| {
             for pipeline in pipelines.iter() {
                 pipeline.with_untracked(|pipeline| {
                     if let Some(edge_ms) = pipeline.live_edge_ms {
-                        edges.entry(pipeline.key.channel).or_insert(edge_ms);
+                        edges.get_or_insert_with(pipeline.key.channel, || edge_ms);
                     }
                 });
             }
@@ -1239,7 +1240,7 @@ impl WatchContext {
     /// The newest broadcast position there is to play. Media received can be
     /// ahead of what the playlist lists, which is in `edges` (see
     /// [`Self::listed_edges`]). A recording has an end instead.
-    fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &HashMap<u64, u64>) -> Option<u64> {
+    fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &FewMap<u64, u64>) -> Option<u64> {
         if key.is_past() {
             let recording = self.wall.past.get_untracked()?;
             return Some(recording.end_ms);
@@ -1368,7 +1369,7 @@ impl WatchContext {
     /// Outside the Watch workspace no tile is on screen, so the rects clear
     /// and the underlays rest (players keep decoding and sounding).
     fn publish_rects(&self, live: &[u64]) {
-        let mut rects = HashMap::new();
+        let mut rects = FewMap::new();
         if self.mode.get_untracked() == Mode::Watch {
             for (id, node) in self.wall.tile_surfaces() {
                 if live.contains(&id)
@@ -1764,7 +1765,7 @@ impl WatchContext {
 
     /// Takes the chat of a live stream that is behind to the moment on screen.
     /// `behind` has every one of them, with how far that is.
-    fn follow_rewound_chat(&self, behind: &HashMap<u64, u64>) {
+    fn follow_rewound_chat(&self, behind: &FewMap<u64, u64>) {
         let hidden = self.wall.chat_closed.get_untracked() && !self.wall.chat_open.get_untracked();
         let of = self
             .wall
@@ -1796,9 +1797,9 @@ impl WatchContext {
     /// with the frames, as `drawing` says one is about to be drawn: on their own
     /// they would keep the window redrawing.
     fn report(&self, current: &mut WatchState, look: &Look, drawing: bool) {
-        let mut playback = HashMap::new();
-        let mut readouts = HashMap::new();
-        let mut behind = HashMap::new();
+        let mut playback = FewMap::new();
+        let mut readouts = FewMap::new();
+        let mut behind = FewMap::new();
         let mut refresh = drawing;
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
@@ -1874,10 +1875,7 @@ impl WatchContext {
             self.follow_rewound_chat(&behind);
         }
         for (id, failure) in &current.failures {
-            playback
-                .entry(*id)
-                .or_insert_with(Playback::default)
-                .failure = Some(failure.clone());
+            playback.get_or_insert_with(*id, Playback::default).failure = Some(failure.clone());
         }
         if self
             .wall
@@ -2123,19 +2121,19 @@ struct Wall {
     /// Where the pointer is during that, in the window.
     drag_at: RwSignal<(f32, f32), LocalStorage>,
     /// How many lines of picture each stream's tile has a use for.
-    lines: Rc<RefCell<HashMap<u64, Option<NonZeroU16>>>>,
+    lines: Rc<RefCell<FewMap<u64, Option<NonZeroU16>>>>,
     /// The audio sync groups, one for each color (see [`sync`]).
     groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
     /// The paused streams. The tick pauses their players.
-    paused: RwSignal<HashSet<u64>, LocalStorage>,
-    muted: RwSignal<HashMap<u64, bool>, LocalStorage>,
-    solo: RwSignal<HashMap<u64, bool>, LocalStorage>,
+    paused: RwSignal<Vec<u64>, LocalStorage>,
+    muted: RwSignal<FewMap<u64, bool>, LocalStorage>,
+    solo: RwSignal<FewMap<u64, bool>, LocalStorage>,
     /// The volume of each stream that is or was on the wall.
-    gain: RwSignal<HashMap<u64, f32>, LocalStorage>,
+    gain: RwSignal<FewMap<u64, f32>, LocalStorage>,
     /// The volumes set by hand that are not in the settings file yet, in the
     /// order they were set, and when the last one was.
     unsaved_volumes: Rc<RefCell<(Vec<u64>, Option<std::time::Instant>)>>,
-    pan: RwSignal<HashMap<u64, f32>, LocalStorage>,
+    pan: RwSignal<FewMap<u64, f32>, LocalStorage>,
     active_chat: RwSignal<Option<u64>, LocalStorage>,
     chat_open: RwSignal<bool, LocalStorage>,
     /// The composer's text.
@@ -2156,9 +2154,9 @@ struct Wall {
     /// Pin message id hidden for yourself (client-local; a new pin shows).
     hidden_pin: RwSignal<Option<MessageId>, LocalStorage>,
     /// Unread counts per non-active chat channel.
-    unread: RwSignal<Rc<HashMap<u64, u32>>, LocalStorage>,
+    unread: RwSignal<Rc<FewMap<u64, u32>>, LocalStorage>,
     /// The newest message seen per channel (id and time), for the unread effect.
-    seen_messages: Rc<RefCell<HashMap<u64, (ChatRowId, i64)>>>,
+    seen_messages: Rc<RefCell<FewMap<u64, (ChatRowId, i64)>>>,
     /// The outcome a bet is being placed on: `(prediction_id, outcome_id)`.
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The choice a vote is about to go to: `(poll_id, choice_id)`.
@@ -2183,18 +2181,18 @@ struct Wall {
     /// wherever the pointer is.
     keys_used: RwSignal<bool, LocalStorage>,
     /// Per-tile surface nodes, by channel id (created at tile mount).
-    tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
+    tile_surfaces: Rc<RefCell<FewMap<u64, NodeRef>>>,
     /// The streams whose catch-up is not [`CatchUpWish::Auto`].
-    catch_up: RwSignal<HashMap<u64, CatchUpWish>, LocalStorage>,
+    catch_up: RwSignal<FewMap<u64, CatchUpWish>, LocalStorage>,
     /// The quality picked for each stream, by its id at Twitch. One without an
     /// entry is on Auto: the default watch quality, or a lower one while the
     /// connection to the daemon is too slow.
-    quality: RwSignal<HashMap<u64, Box<str>>, LocalStorage>,
+    quality: RwSignal<FewMap<u64, Box<str>>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
-    playback: RwSignal<Rc<HashMap<u64, Playback>>, LocalStorage>,
+    playback: RwSignal<Rc<FewMap<u64, Playback>>, LocalStorage>,
     /// The numbers in them that change with every frame, by channel id.
-    readouts: RwSignal<HashMap<u64, Readout>, LocalStorage>,
+    readouts: RwSignal<FewMap<u64, Readout>, LocalStorage>,
     /// Flips for every frame there is to draw (see [`arm_watch`]).
     frame_pulse: RwSignal<bool, LocalStorage>,
     /// Whether the graphics card stopped answering, and the videos stand still.
@@ -2206,7 +2204,7 @@ struct Wall {
     /// The stream it shows.
     mini_stream: RwSignal<Option<u64>, LocalStorage>,
     /// Per-stream audio output taps, for sync-group listening and delays.
-    taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
+    taps: Rc<RefCell<FewMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
     listen_seq: Rc<Cell<u64>>,
     /// The devices sound can go to.
@@ -2236,12 +2234,12 @@ impl Wall {
             drag_at: RwSignal::new_local((0.0, 0.0)),
             lines: Rc::default(),
             groups: RwSignal::new_local(Default::default()),
-            paused: RwSignal::new_local(HashSet::new()),
-            muted: RwSignal::new_local(HashMap::new()),
-            solo: RwSignal::new_local(HashMap::new()),
-            gain: RwSignal::new_local(HashMap::new()),
+            paused: RwSignal::new_local(Vec::new()),
+            muted: RwSignal::new_local(FewMap::new()),
+            solo: RwSignal::new_local(FewMap::new()),
+            gain: RwSignal::new_local(FewMap::new()),
             unsaved_volumes: Rc::new(RefCell::new((Vec::new(), None))),
-            pan: RwSignal::new_local(HashMap::new()),
+            pan: RwSignal::new_local(FewMap::new()),
             active_chat: RwSignal::new_local(None),
             chat_open: RwSignal::new_local(false),
             chat_draft,
@@ -2254,8 +2252,8 @@ impl Wall {
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
-            unread: RwSignal::new_local(Rc::new(HashMap::new())),
-            seen_messages: Rc::new(RefCell::new(HashMap::new())),
+            unread: RwSignal::new_local(Rc::new(FewMap::new())),
+            seen_messages: Rc::new(RefCell::new(FewMap::new())),
             bet_outcome: RwSignal::new_local(None),
             poll_pick: RwSignal::new_local(None),
             raids: RaidsUi::new(),
@@ -2265,17 +2263,17 @@ impl Wall {
             chat_away: RwSignal::new_local(false),
             controls_idle: RwSignal::new_local(false),
             keys_used: RwSignal::new_local(false),
-            tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
-            catch_up: RwSignal::new_local(HashMap::new()),
-            quality: RwSignal::new_local(HashMap::new()),
-            playback: RwSignal::new_local(Rc::new(HashMap::new())),
-            readouts: RwSignal::new_local(HashMap::new()),
+            tile_surfaces: Rc::new(RefCell::new(FewMap::new())),
+            catch_up: RwSignal::new_local(FewMap::new()),
+            quality: RwSignal::new_local(FewMap::new()),
+            playback: RwSignal::new_local(Rc::new(FewMap::new())),
+            readouts: RwSignal::new_local(FewMap::new()),
             frame_pulse: RwSignal::new_local(false),
             gpu_stuck: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
             mini_stream: RwSignal::new_local(None),
-            taps: Rc::new(RefCell::new(HashMap::new())),
+            taps: Rc::new(RefCell::new(FewMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
             outputs: Outputs::new(),
             settings,
@@ -2539,7 +2537,7 @@ impl Wall {
 
     fn toggle_mute(&self, id: u64) {
         self.muted
-            .update(|map| *map.entry(id).or_insert(false) ^= true);
+            .update(|map| *map.get_or_insert_with(id, || false) ^= true);
     }
 
     fn is_muted(&self, id: u64) -> bool {
@@ -2602,8 +2600,8 @@ impl Wall {
 
     fn toggle_paused(&self, id: u64) {
         self.paused.update(|paused| {
-            if !paused.remove(&id) {
-                paused.insert(id);
+            if !paused.drop_item(&id) {
+                paused.push(id);
             }
         });
     }
@@ -2898,10 +2896,10 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     // below captures them. The watched lanes and their hardware device
     // live here too: one device for the window's life, one player per
     // wall tile.
-    let video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>> =
+        Arc::new(Mutex::new(FewMap::new()));
+    let video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>> =
+        Arc::new(Mutex::new(FewMap::new()));
     let watch: Rc<RefCell<Option<WatchState>>> = Rc::new(RefCell::new(None));
     let watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>> =
         Rc::new(RefCell::new(None));
@@ -3093,8 +3091,8 @@ fn App(
     intents: IntentSender,
     events: kanal::Receiver<UiEvent>,
     logo_url: String,
-    video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
-    video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
+    video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+    video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>>,
     watch: Rc<RefCell<Option<WatchState>>>,
     watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
     sleeper: Sleeper,

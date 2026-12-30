@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::DropGoal;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
@@ -33,7 +34,6 @@ use crate::http::Client;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::time::parse_iso_ms;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::watchpoints::num_field;
 use crate::watchpoints::push_fields;

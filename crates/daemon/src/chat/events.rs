@@ -5,8 +5,6 @@
 //! frames, and the dispatches chat cares about (`emote_set.update` for live
 //! channel/personal emote changes, `entitlement.create/delete` for chatters'
 //! personal emote sets).
-
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -81,14 +79,14 @@ impl EventSub {
 /// The protocol state of one live `EventAPI` socket.
 pub struct Session {
     pub heartbeat: Duration,
-    pub subscribed: HashSet<EventSub>,
+    pub subscribed: Vec<EventSub>,
 }
 
 impl Session {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             heartbeat: EVENTS_DEFAULT_HEARTBEAT,
-            subscribed: HashSet::new(),
+            subscribed: Vec::new(),
         }
     }
 }

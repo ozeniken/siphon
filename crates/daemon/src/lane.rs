@@ -21,12 +21,12 @@
 //! [`riffle::Conn`]: crate::riffle::Conn
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::LaneState;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::StreamKey;
@@ -515,7 +515,7 @@ impl Lane {
 pub struct Lanes {
     /// At most a handful, and keyed by the wire key so a re-open finds its own
     /// lane. Insertion order is not meaningful: the UI keys its rows.
-    lanes: HashMap<StreamKey, Lane>,
+    lanes: FewMap<StreamKey, Lane>,
 }
 
 impl Lanes {

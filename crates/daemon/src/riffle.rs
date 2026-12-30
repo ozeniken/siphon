@@ -10,7 +10,6 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io;
 use std::rc::Rc;
@@ -19,6 +18,7 @@ use std::time::Instant;
 
 use compio::io::AsyncRead as _;
 use compio::io::AsyncWriteExt as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::FrameDecoder;
 use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::ReadHalf;
@@ -275,15 +275,15 @@ pub struct Conn {
     pub lanes: Lanes,
     /// The lanes with a request that waits for the network. Dropping one ends
     /// its task.
-    pub lane_work: HashMap<StreamKey, LaneWork>,
+    pub lane_work: FewMap<StreamKey, LaneWork>,
     /// What the lanes play that no pipeline feeds.
-    pub past: HashMap<StreamKey, Rc<Past>>,
+    pub past: FewMap<StreamKey, Rc<Past>>,
     carrier: Carrier,
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
     media: Option<MediaSender>,
     /// One producer per attached lane. Dropping a handle stops its producer.
-    producers: HashMap<StreamKey, Producing>,
+    producers: FewMap<StreamKey, Producing>,
     /// How many lane numbers this connection has used, for the disjoint
     /// object-id range each one gets. A producer that is restarted for a seek
     /// keeps the number it already had, so its ids stay in one monotonic range;
@@ -334,11 +334,11 @@ impl Conn {
             },
             confirming: false,
             lanes: Lanes::default(),
-            lane_work: HashMap::new(),
-            past: HashMap::new(),
+            lane_work: FewMap::new(),
+            past: FewMap::new(),
             carrier: stream.carrier,
             media: None,
-            producers: HashMap::new(),
+            producers: FewMap::new(),
             lanes_opened: 0,
             adapt: Adapt::new(Instant::now()),
         }

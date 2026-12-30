@@ -360,10 +360,6 @@ fn VodCard(state: UiState, view: ViewState, card: Card) -> impl IntoView {
     let now = view.now;
     let stream_id = card.stream_id();
     let opening = state.vods.opening;
-    let vods = state.vods.clone();
-    if let Card::Vod(vod) = &card {
-        vods.want_picture(vod, &view.intents);
-    }
     let waiting = Signal::derive_local(move || {
         opening.with(|opening| {
             matches!(opening, Some(VodOpening::Waiting(vod)) if vod.stream_id == stream_id)
@@ -382,7 +378,12 @@ fn VodCard(state: UiState, view: ViewState, card: Card) -> impl IntoView {
     let label = format!("Play {title}");
     let mark = card.mark();
     let length = StoredValue::new_local(card.length_ms().map(format_duration_ms));
-    let picture = Signal::derive_local(move || vods.picture(stream_id));
+    let pictures = state.pictures;
+    let picture = match &card {
+        Card::Vod(vod) => vod.picture,
+        Card::Recording(_) => None,
+    };
+    let picture = Signal::derive_local(move || pictures.path(picture?));
     let play = {
         let card = card.clone();
         let play_vod = view.play_vod;
@@ -583,6 +584,7 @@ mod tests {
             length_ms: Some(3_600_000),
             views: Some(1_200),
             access: VodAccess::Public,
+            picture: None,
         })
     }
 

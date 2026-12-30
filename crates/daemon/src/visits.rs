@@ -4,6 +4,7 @@
 //! registry entry) for as long as a connection has it open. It is never written
 //! to the config, and its transitions are no notifications.
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
@@ -14,7 +15,6 @@ use crate::app::JobDone;
 use crate::gql;
 use crate::gql::ChannelDetail;
 use crate::query::GqlError;
-use crate::utils::Few as _;
 
 /// Which connection has which channel open.
 #[derive(Default)]

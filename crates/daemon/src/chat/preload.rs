@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteScope;
@@ -17,7 +18,6 @@ use super::emote::Provider;
 use super::emote::SetChange;
 use super::image::ImageKey;
 use crate::app::App;
-use crate::utils::Few as _;
 
 /// Preloads running at once. A message's own pictures do not wait for them.
 const AT_ONCE: usize = 8;

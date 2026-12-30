@@ -5,8 +5,6 @@
 //! registry and the snapshot projection. Spawned components (schedulers, disk,
 //! downloaders) publish through the [`Bus`], which the loop drains into every
 //! connection. A snapshot is therefore a plain `&self` function, not a request.
-
-use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
@@ -21,6 +19,8 @@ use std::time::Instant;
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
+use siphon_shared::few::Few as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelRules;
@@ -48,6 +48,7 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
+use siphon_shared::riffle::VodView;
 use siphon_shared::riffle::quic;
 use siphon_shared::riffle::quic::PairingWindow;
 use siphon_shared::riffle::quic::Peers;
@@ -60,6 +61,7 @@ use tracing::warn;
 use crate::adapt::Action;
 use crate::adapt::refit;
 use crate::bus::Bus;
+use crate::chat::image::ImageKey;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::cheers::CheerList;
@@ -93,7 +95,6 @@ use crate::riffle::LaneWork;
 use crate::storage::blocking;
 use crate::time::now_ms;
 use crate::update;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 use crate::vods;
@@ -154,7 +155,7 @@ fn bus_op(bus: Rc<Bus>) -> Op {
 /// The open admin connections, by an id that is never used twice: an operation
 /// of a closed connection can still be in flight, and its result must not land
 /// on a connection that came later.
-type Conns = BTreeMap<usize, riffle::Conn>;
+type Conns = FewMap<usize, riffle::Conn>;
 
 /// Whether an accepted connection may still be served, and the record of when
 /// its key was last seen.
@@ -369,6 +370,8 @@ pub enum JobDone {
         Option<Box<ChatRoomSnapshot>>,
         Option<Vec<crate::chat::ChatMsg>>,
     ),
+    /// A channel's VODs were listed, and the pictures they name.
+    VodsListed(Asker, Result<(Vec<VodView>, Vec<ImageKey>), GqlError>),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -1385,6 +1388,18 @@ impl App {
                 request,
                 result,
             } => self.answer(conns, Asker { conn, request }, result),
+            JobDone::VodsListed(asker, listed) => {
+                let result = listed.map(|(vods, pictures)| {
+                    for picture in &pictures {
+                        self.know_picture(picture);
+                    }
+                    Response::Vods(vods)
+                });
+                let result = result.map_err(|error| {
+                    RpcError::Failed(format!("Couldn't get the VODs from Twitch: {error}"))
+                });
+                self.answer(conns, asker, result);
+            }
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(&login, *result);
             }
@@ -1730,10 +1745,6 @@ impl App {
                 self.open_vod(asker, channel, stream_id)?;
                 return Ok(None);
             }
-            Request::GetVodPicture { channel, stream_id } => {
-                self.get_vod_picture(asker, channel, stream_id);
-                return Ok(None);
-            }
             Request::GetPastChat {
                 channel,
                 stream_id,
@@ -1919,12 +1930,10 @@ impl App {
         let live = self.channels_state.by_id.get(&channel);
         let live = live.and_then(|channel| channel.stream_id);
         let vods = Rc::clone(&self.vods);
-        self.answer_later(asker, async move {
+        self.spawn_job(async move {
             let listed = vods.list(channel, &login, auth.as_ref(), live).await;
             vods.save();
-            listed.map(Response::Vods).map_err(|error| {
-                RpcError::Failed(format!("Couldn't get the VODs from Twitch: {error}"))
-            })
+            JobDone::VodsListed(asker, listed)
         });
         Ok(())
     }
@@ -1944,14 +1953,6 @@ impl App {
                 .map_err(|error| RpcError::Failed(vods::refusal(&error)))
         });
         Ok(())
-    }
-
-    fn get_vod_picture(&self, asker: Asker, channel: u64, stream_id: NonZeroU64) {
-        let vods = Rc::clone(&self.vods);
-        self.answer_later(asker, async move {
-            let picture = vods.picture(channel, stream_id).await;
-            picture.map(Response::Preview).ok_or(RpcError::NotFound)
-        });
     }
 
     /// Opens the past broadcast `key` names, or says what to tell the user.

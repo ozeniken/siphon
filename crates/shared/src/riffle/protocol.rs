@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 59; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 60; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -196,6 +196,7 @@ pub struct VodView {
     pub length_ms: Option<u64>,
     pub views: Option<u64>,
     pub access: VodAccess,
+    pub picture: Option<PictureId>,
 }
 
 /// Who Twitch shows a VOD to.
@@ -2380,11 +2381,6 @@ pub enum Request {
     },
     /// What one of them can be played in, for [`Response::Vod`].
     OpenVod {
-        channel: u64,
-        stream_id: NonZeroU64,
-    },
-    /// A picture of one of them, for [`Response::Preview`].
-    GetVodPicture {
         channel: u64,
         stream_id: NonZeroU64,
     },

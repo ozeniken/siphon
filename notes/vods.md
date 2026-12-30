@@ -3,7 +3,7 @@
 What a channel broadcast before, played in the Watch tab with the chat from then.
 The daemon does all of it: the window asks and shows.
 
-- `crates/daemon/src/vods.rs`: the lists, opening one, its media and pictures.
+- `crates/daemon/src/vods.rs`: the lists, opening one and its media.
 - `crates/daemon/src/media/past.rs`: what is over and can be played, a recording or a
   VOD alike (`notes/riffle.md`, "Past lanes").
 - `crates/daemon/src/chat/past.rs`: the chat at a moment.
@@ -16,6 +16,10 @@ then have a VOD, a recording and saved chat, and a private one has no video ID.
 
 `FilterableVideoTower_Videos` gives the newest 100 past broadcasts. More pages need an
 integrity token, so there are none. The answer names the broadcast of each VOD.
+
+Each entry names its picture by a `PictureId`, so it is fetched, kept and drawn like any
+other (`notes/riffle.md`, "Pictures"). Twitch's placeholder for a VOD it still works on is
+left out.
 
 **Private VODs.** Twitch lists them nowhere, but the files of one stay on its servers,
 in a folder whose name follows from the login, the broadcast's ID and the second it

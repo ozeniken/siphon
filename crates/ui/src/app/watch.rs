@@ -2,10 +2,10 @@
 //! picture, and the chat dock beside it.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Request;
@@ -574,7 +574,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             }
         }
     });
-    let layout = RwSignal::new_local(HashMap::<u64, Place>::new());
+    let layout = RwSignal::new_local(FewMap::<u64, Place>::new());
     let layout_effect = RenderEffect::new({
         let wall = wall.clone();
         move |_previous: Option<()>| {
@@ -583,7 +583,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             let auxiliary = auxiliary(&tiles, &primary);
             let any_primary = !auxiliary.is_empty();
             let kinds: Vec<bool> = tiles.iter().map(|id| primary.contains(id)).collect();
-            let places: HashMap<u64, Place> = tiles
+            let places: FewMap<u64, Place> = tiles
                 .iter()
                 .copied()
                 .zip(arrange(&kinds, area.get()))
@@ -977,7 +977,7 @@ fn WallTile(
     id: u64,
     state: UiState,
     view: ViewState,
-    layout: RwSignal<HashMap<u64, Place>, LocalStorage>,
+    layout: RwSignal<FewMap<u64, Place>, LocalStorage>,
     focus: Signal<Option<u64>, LocalStorage>,
 ) -> impl IntoView {
     let window = use_window();
@@ -1084,7 +1084,7 @@ fn WallTile(
     // Hidden controls keep their last numbers instead of being laid out again
     // for each frame.
     let readout = Signal::derive_local(move || {
-        let of = |readouts: &HashMap<u64, Readout>| readouts.get(&id).copied().unwrap_or_default();
+        let of = |readouts: &FewMap<u64, Readout>| readouts.get(&id).copied().unwrap_or_default();
         if shown.get() {
             readouts.with(of)
         } else {
