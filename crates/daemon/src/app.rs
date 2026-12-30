@@ -347,7 +347,7 @@ pub enum JobDone {
     /// A prediction snapshot fetch finished.
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// The other channels in a room's shared chat, `None` if asking failed.
-    ChatSharedWith(u64, Option<Vec<String>>),
+    ChatSharedWith(u64, Option<Vec<crate::chat::Sharer>>),
     /// Twitch answered joining or leaving this channel's raid.
     RaidAnswered(u64, Result<(), String>),
     /// Twitch answered a vote in this channel's poll.
@@ -1548,9 +1548,9 @@ impl App {
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
             }
-            JobDone::ChatSharedWith(channel, names) => {
-                if let Some(names) = names {
-                    self.set_shared_with(channel, names);
+            JobDone::ChatSharedWith(channel, sharers) => {
+                if let Some(sharers) = sharers {
+                    self.set_shared_with(channel, sharers);
                 }
             }
             JobDone::RaidAnswered(channel, result) => {

@@ -132,7 +132,7 @@ and IRCv3 unescaping (`\:`, `\;`, `\s`, `\\`, `\r`, `\n`); unknown tags/commands
 Read from `PRIVMSG`: `id`, `user-id`, `display-name`, `color`, `badges`, `emotes`, `bits`,
 `first-msg`, `tmi-sent-ts`, `reply-parent-msg-id`, `reply-parent-display-name`,
 `reply-parent-user-login` (fallback), `reply-parent-msg-body` (fallback),
-`reply-thread-parent-msg-id`, `source-room`, `source-room-id`. Ignored: `returning-chatter`,
+`reply-thread-parent-msg-id`, `source-room-id`. Ignored: `returning-chatter`,
 `flags`, `badge-info`, `client-nonce`, `room-id`, `user-type`, `turbo`, `mod`/`subscriber`/`vip`
 (roles come from badges / USERSTATE instead), `source-id`, `source-badges`, `source-badge-info`,
 `source-only`, `gifs`.
@@ -213,8 +213,8 @@ not.
 3. **Badge images.** Fetch Helix global + per-channel badges into the existing `PictureCache`
    pattern (same as emotes/avatars) and replace text chips; surface `badge-info` months and
    click actions. Small, high-visible polish.
-4. **Shared chat completeness.** Read `source-id`, `source-badges/-info` and `source-only`; label
-   copied messages with the source room's badges; consider EventSub shared-chat session topics
+4. **Shared chat completeness.** Read `source-id`, `source-badges/-info` and `source-only`; show
+   the source room's badges on copied messages (its profile picture is drawn); consider EventSub shared-chat session topics
    for session state. Keep the "reply to the room-local id" rule.
 5. **Completeness of the small tags.** `returning-chatter`, `flags`, `GLOBALUSERSTATE`,
    `client-nonce` correlation, and `room-id` sanity-check. Cheap parser work, no protocol change.

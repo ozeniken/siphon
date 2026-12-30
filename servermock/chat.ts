@@ -6,7 +6,7 @@
  * rooms, and sends `PRIVMSG`s. This server answers the greeting, echoes
  * joins with the `ROOMSTATE`/`USERSTATE` pair Twitch sends, replays a small
  * scripted exchange per room (an emote-ranged message, a reply, an action,
- * a sub notice, messages paid with Bits, then a deletion), and answers a client's own `PRIVMSG` as
+ * a sub notice, messages paid with Bits, one from a shared chat, then a deletion), and answers a client's own `PRIVMSG` as
  * Twitch does, after `CHAT_ANSWER_MS`: a `USERSTATE` and a canned reply from a
  * mock fan, a slow-mode `NOTICE` when the text has "refuse" in it, or nothing
  * when it has "ignore".
@@ -21,6 +21,9 @@ interface Client {
 function sendLine(client: Client, line: string): void {
   client.connection.sendText(`${line}\r\n`);
 }
+
+/** The other channel in every room's shared chat. */
+export const SHARED_CHANNEL_ID = "9900";
 
 const ANSWER_MS = Number(process.env.CHAT_ANSWER_MS ?? 0);
 
@@ -74,6 +77,14 @@ function replay(client: Client, channel: string): void {
   ] as const) {
     sendLine(client, privmsg(channel, "mockfan", "MockFan", text).replace("@", `@${tag};`));
   }
+  // Sent in the other channel of a shared chat.
+  sendLine(
+    client,
+    privmsg(channel, "partnerfan", "PartnerFan", "hello from the other chat").replace(
+      "@",
+      `@source-room-id=${SHARED_CHANNEL_ID};`,
+    ),
+  );
   // A gift to the community: the whole of it, then each person's.
   const gift = (kind: string, params: string, text: string) =>
     `@badges=subscriber/18;color=#05F4FE;display-name=MockGiver;id=${msgId()};login=mockgiver;msg-id=${kind};msg-param-community-gift-id=77;msg-param-sub-plan=1000;${params};system-msg=${text.replaceAll(" ", "\\s")};tmi-sent-ts=${now};user-id=888 :tmi.twitch.tv USERNOTICE #${channel}`;

@@ -1509,10 +1509,12 @@ impl ReplyRef {
     }
 }
 
-/// Where a shared-chat message came from: the other room it was sent in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The other channel that a shared-chat message was sent in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSource {
-    pub channel_login: String,
+    pub display_name: String,
+    /// Its profile picture, fetched like an emote; `None` until downloaded.
+    pub picture: Option<u128>,
 }
 
 /// What became of a message sent from here. One from anybody else is `Sent`.
@@ -2716,7 +2718,8 @@ mod tests {
             deleted: false,
             delivery: Delivery::Refused,
             source: Some(SharedSource {
-                channel_login: "other".to_owned(),
+                display_name: "Other".to_owned(),
+                picture: Some(7),
             }),
             mention: true,
         };
