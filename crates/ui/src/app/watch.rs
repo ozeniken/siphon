@@ -721,9 +721,34 @@ fn WallTile(
     // the tick publishes each tile's bounds for the renderer's
     // per-tile video passes.
     let surface_ref = wall.surface_for(id);
+    // The channel may be opened from a list that shows no previews, so the tile
+    // asks for its own.
+    // It is of the live stream: no use offline, or for a recording.
+    let loading = Signal::derive_local(move || !playing.get() && !offline.get() && !recorded.get());
+    let previews = state.previews.clone();
+    let refresh = RenderEffect::new({
+        let previews = previews.clone();
+        let intents = Rc::clone(&view.intents);
+        let conn = state.conn;
+        move |_previous: Option<()>| {
+            conn.track();
+            if loading.get() {
+                previews.refresh(&[id], &intents);
+            }
+        }
+    });
+    let _refresh = StoredValue::new_local(refresh);
+    let preview = Signal::derive_local(move || {
+        if loading.get() {
+            previews.source(id)
+        } else {
+            None
+        }
+    });
     let background = Signal::derive_local(move || {
-        // The decoded frame is under this box, which paints nothing then.
-        if has_picture.get() {
+        // The decoded frame is under this box, which paints nothing then. The
+        // blur is see-through at the tile's edges, where the color would show.
+        if has_picture.get() || preview.get().is_some() {
             "none".to_owned()
         } else {
             tile_gradient(hue.get())
@@ -914,6 +939,9 @@ fn WallTile(
                             }
                             text(class = "tile-note") {"Audio only"}
                         }
+                    }
+                    if move || preview.get().is_some() {
+                        image(class = "wall-preview", src = move || preview.get())
                     }
                     if move || failure.get().is_some() {
                         text(class = "tile-note") {{move || failure.get().unwrap_or_default()}}

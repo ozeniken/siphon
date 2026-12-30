@@ -1759,6 +1759,17 @@ pub const SHEET: &str = css!(
 .wall-video.playing {
     background-color: transparent;
 }
+/* Twitch's preview, until the stream has a picture of its own. It reaches past
+   the tile, to keep most of the blur's soft edge outside. */
+.wall-preview {
+    position: absolute;
+    left: -48px;
+    top: -48px;
+    width: calc(100% + 96px);
+    height: calc(100% + 96px);
+    object-fit: cover;
+    filter: blur(32px);
+}
 /* Which of several streams the keys, the bar and the chat follow. */
 .wall-tile.focused .wall-video {
     box-shadow: inset 0 0 0 2px oklch(0.953 0.003 286.3 / 0.55);
@@ -1779,6 +1790,7 @@ pub const SHEET: &str = css!(
     background-color: oklch(0.05 0 0);
 }
 .tile-note {
+    position: relative;
     font-size: 14px;
     color: var(--ink);
     padding: 6px 12px;

@@ -180,6 +180,10 @@ in `app.rs`.
   while none is live it shows the focused one with a note that it is offline. The
   stream starts again by itself. A tenth channel takes the place of an offline
   one.
+- Until a stream has shown a picture, its tile shows that preview blurred under
+  `Starting <name>…`. The tile asks for it itself, because a channel can be opened
+  from Home, where no preview was fetched. Without one, the tile keeps the
+  gradient of the channel's color.
 - The interface is drawn over the video. The renderer draws every tile's frame,
   then blends the interface on top, so `.app.over-video` and everything between
   it and a playing tile paint no background. `:root` paints none either. A new
