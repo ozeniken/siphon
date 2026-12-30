@@ -15,11 +15,11 @@ use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 
-use super::ActiveRoom;
-use super::ICON_BITS;
-use super::ICON_CLOSE;
-use super::find_channel;
-use super::format_balance;
+use super::channels::find_channel;
+use super::chat::ActiveRoom;
+use super::chat::format_balance;
+use super::icons::ICON_BITS;
+use super::icons::ICON_CLOSE;
 use super::rewards::Purse;
 use super::rewards::RewardArtProps;
 use super::rewards::blocked;

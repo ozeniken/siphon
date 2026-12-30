@@ -10,9 +10,9 @@ use zgui::prelude::*;
 use zgui_ui::prelude::*;
 
 use super::Focus;
-use super::ListThumbProps;
 use super::UiState;
 use super::ViewState;
+use super::home::ListThumbProps;
 use crate::format::format_uptime;
 use crate::notify::open_browser;
 

@@ -15,12 +15,12 @@ use zgui_ui_primitives::Align;
 use zgui_ui_primitives::Placement;
 use zgui_ui_primitives::Side;
 
-use super::ActiveRoom;
-use super::ICON_BITS;
-use super::ICON_CHEVRON;
 use super::ViewState;
-use super::display_name_for;
-use super::format_balance;
+use super::channels::display_name_for;
+use super::chat::ActiveRoom;
+use super::chat::format_balance;
+use super::icons::ICON_BITS;
+use super::icons::ICON_CHEVRON;
 use super::on_enter;
 use super::tray::Tray;
 use crate::riffle::UiState;

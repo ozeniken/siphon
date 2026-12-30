@@ -21,11 +21,11 @@ use zgui_ui_primitives::Align;
 use zgui_ui_primitives::Placement;
 use zgui_ui_primitives::Side;
 
-use super::ActiveRoom;
 use super::ViewState;
-use super::badge_name;
-use super::display_name_for;
-use super::sender_css_color;
+use super::channels::display_name_for;
+use super::chat::ActiveRoom;
+use super::chat_items::badge_name;
+use super::colors::sender_css_color;
 use crate::pictures::Pictures;
 use crate::riffle::Redemption;
 use crate::riffle::UiState;

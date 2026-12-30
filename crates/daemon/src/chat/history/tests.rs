@@ -23,9 +23,9 @@ use siphon_shared::riffle::TopPredictor;
 use siphon_shared::riffle::YourBet;
 
 use super::*;
-use crate::chat::Room;
 use crate::chat::emote::EmoteDef;
 use crate::chat::emote::EmoteSet;
+use crate::chat::room::Room;
 use crate::chat::sets::SetAnswer;
 use crate::chat::sets::SetKey;
 use crate::chat::twitch_art::Badge;

@@ -12,8 +12,8 @@ use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 
-use super::ActiveRoom;
 use super::ViewState;
+use super::chat::ActiveRoom;
 use crate::riffle::Opening;
 use crate::riffle::UiState;
 

@@ -168,8 +168,8 @@ detail: `notes/architecture.md`.
 - Both programs log through `crates/shared/src/logging.rs`, to `daemon.log` and
   `ui.log` in the per-user state dir (`%LOCALAPPDATA%`, `~/.local/state`), rotated
   at 4 MiB.
-- `app.rs`, `bus.rs`, `riffle.rs`, `metrics.rs` — the backend app loop, entity update bus, Riffle control-plane server and telemetry.
-- `chat.rs`, `chat/` — chat (`notes/chat.md`); `chat/history.rs` saves it to SQLite and plays it back (`notes/chat-history.md`).
+- `app.rs`, `app/`, `bus.rs`, `riffle.rs`, `metrics.rs` — the backend app loop, entity update bus, Riffle control-plane server and telemetry.
+- `chat.rs`, `chat/` — chat: the state in `chat.rs`, one file per part of it (`notes/chat.md`); `chat/history.rs` saves it to SQLite and plays it back (`notes/chat-history.md`).
 - `registry.rs` — the stream registry and monitors behind `daemon` mode (`notes/daemon-mode.md`).
 - `vods.rs`, `media/past.rs`, `chat/past.rs` — a channel's VODs, the private ones too, playing what is over, and its chat (`notes/vods.md`).
 - `downloader.rs` — bounded fetch workers streaming into spools.

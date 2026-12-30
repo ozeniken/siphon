@@ -101,15 +101,26 @@ no EventSub socket in v1.
 ## Daemon design
 
 A new subsystem in the established shape: `App.chat: ChatState`, handlers as
-`impl App` blocks in `crates/daemon/src/chat.rs`, completions through the
+`impl App` blocks in `crates/daemon/src/chat/`, completions through the
 central `JobDone`. Direct same-turn calls into Hermes/login/gql — no
 message passing between subsystems.
 
 ```
-crates/daemon/src/chat.rs          ChatState, rooms, lifecycle, publish, send/pin dispatch
-crates/daemon/src/chat/irc.rs      IRC line parser + tag decoding (pure, unit-tested)
-crates/daemon/src/chat/emote.rs    provider structs, set loading/caching, resolution
-crates/daemon/src/chat/hermes.rs   pin/prediction/poll payload decoding (or in chat.rs if small)
+crates/daemon/src/chat.rs              ChatState, the maintain pass, sign-in and sign-out
+crates/daemon/src/chat/room.rs         one room and its ring of messages
+crates/daemon/src/chat/rooms.rs        opening and leaving rooms, publishing what changed in one
+crates/daemon/src/chat/message.rs      one message, and reading it from Hermes and GQL
+crates/daemon/src/chat/socket.rs       the IRC socket and its JOINs
+crates/daemon/src/chat/irc.rs          IRC line parser + tag decoding (pure, unit-tested)
+crates/daemon/src/chat/lines.rs        what each IRC line does
+crates/daemon/src/chat/send.rs         the send gate and sending
+crates/daemon/src/chat/pins.rs         the pinned message
+crates/daemon/src/chat/predictions.rs  predictions and bets
+crates/daemon/src/chat/redemptions.rs  redeemed rewards
+crates/daemon/src/chat/art.rs          badges and cheermotes
+crates/daemon/src/chat/emote.rs        provider structs, set loading/caching, resolution
+crates/daemon/src/chat/events.rs       the 7TV socket
+crates/daemon/src/chat/bttv.rs         the BTTV socket
 ```
 
 ### `ChatState`
@@ -750,10 +761,10 @@ State in `crates/ui/src/riffle.rs` (`UiState`): one
 `ChatRooms` (`chat_rooms.rs`), where each room has its rows apart from the rest
 of its view and shares each row, so a new message copies and compares no other
 one, plus the `Pictures` that everything drawn shares. Wall-local state stays on
-`Wall` in `app.rs`:
+`Wall` in `app/wall.rs`:
 `reply_draft`, `open_thread`, per-channel unread counts, hidden pin id.
 
-Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
+Rendering (Watch dock, `app/chat*.rs` + `css.rs` SHEET additions):
 
 - **Messages**: `ScrollArea` (existing `.chat-messages` becomes one) with a
   keyed `for` over the room's messages. Row: optional timestamp, badge
