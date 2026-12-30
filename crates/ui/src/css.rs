@@ -2537,9 +2537,6 @@ pub const SHEET: &str = css!(
 .tray-problem {
     color: var(--ink-2);
 }
-.tray-problem.refused {
-    color: var(--error-fg);
-}
 /* The menus that open over the message box. */
 .chat-menu.chat-menu {
     width: 316px;
@@ -3328,6 +3325,9 @@ pub const SHEET: &str = css!(
     font-size: 12px;
     line-height: 18px;
     color: #ff8280;
+}
+.chat-undelivered.held {
+    color: var(--warn-fg);
 }
 .chat-msg.action .chat-sender {
     font-style: italic;

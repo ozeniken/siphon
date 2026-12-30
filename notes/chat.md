@@ -253,7 +253,9 @@ Emote range indices count the Unicode code points of the message text;
 
 ### Sending and replies
 
-`Request::ChatSend { channel, text, reply_to }`:
+`Request::ChatSend { channel, nonce, text, how }`. Every message takes this one
+way, and `SendAs` says how it goes out: plain or as a reply, as a cheer, or with
+a reward. Only how it is submitted and how Twitch answers depend on that.
 
 - Validate: signed in, room joined, scope present, 1..=500 chars, no CR/LF
   (`/me …` text passes through as the action form). Synchronous failures are
@@ -268,19 +270,40 @@ Emote range indices count the Unicode code points of the message text;
   added (the tag alone makes it a reply, per Twitch's own example; a
   prepended mention would double-notify). The own message is published
   under id `local:<nonce>`; Reply stays disabled on it
-  (no server id exists to reply to). `NOTICE` `msg-id`s for refused sends
+  while it has that one (no server id exists to reply to). `NOTICE` `msg-id`s for refused sends
   become the composer notice.
 - The window makes the nonce and shows the message itself in the same moment
   (`UiState::show_sent`), under the newest row, and scrolls the chat to it. The
   daemon's copy has the same id and replaces it, with badges and emotes.
-- `Delivery` on the message says what became of it, and the row shows it as
-  "Not sent" and nothing more. The reason stands once, over the message box, in
-  a few words (`notice_text`, "Slow mode 9 seconds"), in place of the room modes.
-  Twitch answers in the order sent: `USERSTATE` with an `id` for a message it
-  took, `NOTICE` for a refused one, without saying which. `chat/answers.rs`
-  matches a refusal to the oldest unanswered message of that room. No answer
-  within 10 s, or a lost connection, makes it `Unconfirmed`. A `msg_rejected`
-  message is held by AutoMod and is not marked.
+- `Delivery` on the message says what became of it, and the row shows it in a few
+  words: "Held by AutoMod", "Not sent", "May not have been sent". The reason
+  stands once, over the message box (`notice_text`, "Slow mode 9 seconds"), in
+  place of the room modes. A refused message goes back into the empty box with
+  the cheer, reward or reply it was written for. One that may have gone out does
+  not, because it may be paid for.
+- `chat/outbox.rs` keeps each room's messages until it is known what became of
+  them:
+
+  | | plain, reply | cheer, reward |
+  | --- | --- | --- |
+  | submitted | IRC, behind the send gate | the mutation that pays for it |
+  | taken | `USERSTATE` with an `id` | an answer without an error |
+  | refused | `NOTICE`, which names no message: the oldest unanswered one | an error code |
+  | no answer | 10 s, or a lost connection | the request fails |
+  | held | `NOTICE` `msg_rejected` | `AUTOMOD_HELD`, `AUTO_MOD_PENDING`, or nothing |
+  | comes back over IRC | never | like anybody's message |
+
+- What comes back takes the place of the row (`Update::ChatEchoed`), so the
+  message has Twitch's id from then on. It is recognized by the account, the
+  reward and the words.
+- `user-moderation-notifications.<account>.<channel>` tells of held messages:
+  `automod_caught_message` with a `message_id` and a `status`. `PENDING` marks a
+  message held, whoever was asked first; `ALLOWED` makes it sent and anything
+  else "Not sent". For a streamer's own reward this is the only sign, because
+  that mutation has no error for it. The topic and statuses were read from
+  Twitch's page script on 2026-12-30; no real payload has been seen yet.
+- Whether a denied message costs its points is not known. The balance is read
+  again after every answer and every decision, and only Twitch's number is shown.
 - Replies render from the tag snapshot, enriched from the ring when the
   parent is present: protocol carries both `parent_id` and the resolved
   parent summary (sender + body), so a quote renders even when the parent
@@ -584,9 +607,6 @@ names the account, answers it, or is written in a followed thread. A thread is
 followed with the button on its panel, or by answering in it. Followed threads
 last until the daemon stops. The window puts each mention in its notification
 list, and shows a toast on Windows when another window is in front.
-
-AutoMod's answer to an own message (`msg_rejected`)
-is a row in the chat, not a refusal: the message may still be let through.
 
 `ui/src/app/chat_rows.rs` decides which rows are shown; the daemon always sends
 all of them. Timeouts of one person within a minute fold into one line with a

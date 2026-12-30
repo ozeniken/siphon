@@ -17,10 +17,10 @@ use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::MessageEffect;
 use siphon_shared::riffle::RewardEmoteView;
 use siphon_shared::riffle::RewardId;
-use siphon_shared::riffle::RewardInput;
 use siphon_shared::riffle::RewardState;
 use siphon_shared::riffle::RewardView;
 use siphon_shared::riffle::RewardsView;
+use siphon_shared::riffle::SendAs;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::Uuid;
 use siphon_shared::riffle::parse_uuid;
@@ -33,6 +33,8 @@ use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 use crate::chat::image::TwitchEmoteId;
+use crate::chat::outbox::Paid;
+use crate::chat::outbox::Unsent;
 use crate::http::Client;
 use crate::http::Replay;
 use crate::persisted::Auth;
@@ -126,6 +128,24 @@ pub struct RewardsRead {
     list: RewardList,
     balance: Option<u64>,
     bits: Option<u64>,
+}
+
+/// What a reward needs from the person who redeems it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RewardInput {
+    Text(String),
+    /// The id of the emote to unlock.
+    Emote(String),
+    GiantEmote {
+        /// The emote's id.
+        emote: String,
+        /// Can be empty.
+        text: String,
+    },
+    Effect {
+        effect: MessageEffect,
+        text: String,
+    },
 }
 
 /// What Twitch answered to a redemption.
@@ -487,30 +507,37 @@ async fn redeem(
     auth: &Auth,
     body: &Value,
     field: &str,
-) -> Result<Redeemed, String> {
+) -> Result<Redeemed, Unsent> {
     // Never sent twice, and an answer that is lost may still have cost points.
     let (status, value) = auth
         .post(client, body, Replay::Never)
         .await
         .map_err(|error| {
             tracing::info!(target: "rewards", "no answer to a redemption: {error}");
-            "Twitch did not answer, so this may be paid already. Check your balance before you \
-             try again."
-                .to_owned()
+            Unsent::Unknown(
+                "Twitch did not answer, so this may be paid already. Check your balance before \
+                 you try again."
+                    .to_owned(),
+            )
         })?;
-    parse_redeemed(answer_data("The redemption", status, &value)?, field)
+    let data = answer_data("The redemption", status, &value).map_err(Unsent::Refused)?;
+    parse_redeemed(data, field)
 }
 
-fn parse_redeemed(data: &Value, field: &str) -> Result<Redeemed, String> {
+fn parse_redeemed(data: &Value, field: &str) -> Result<Redeemed, Unsent> {
     let answer = &data[field];
     if !answer.is_object() {
-        return Err("Twitch refused this reward.".to_owned());
+        return Err(Unsent::Refused("Twitch refused this reward.".to_owned()));
     }
     let error = &answer["error"];
     if !error.is_null() {
         let code = str_field(error, &["code"]).unwrap_or("UNKNOWN");
         tracing::info!(target: "rewards", "{field} was refused: {code}");
-        return Err(refusal(code).to_owned());
+        return Err(if code == "AUTOMOD_HELD" {
+            Unsent::Held
+        } else {
+            Unsent::Refused(refusal(code).to_owned())
+        });
     }
     Ok(Redeemed {
         balance: num_field(answer, &["balance"]),
@@ -540,7 +567,6 @@ fn refusal(code: &str) -> &'static str {
         "CHANNEL_SETTINGS" | "MESSAGE_REJECTED" => {
             "The channel's moderation settings don't allow this message."
         }
-        "AUTOMOD_HELD" => "A moderator has to approve this message first.",
         "MESSAGE_IS_COMMAND" => "A command can't be sent with a reward.",
         "MSG_DUPLICATE" => "You just sent the same message.",
         "SLOW_MODE" => "Chat is in slow mode. Wait a moment.",
@@ -688,10 +714,7 @@ impl App {
         channel: u64,
         reward: RewardId,
     ) -> (Option<String>, Option<u64>) {
-        let listed = self.rewards.channels.get(&channel).and_then(|entry| {
-            let mut rewards = entry.list.rewards.iter();
-            rewards.find(|listed| listed.view.id == reward)
-        });
+        let listed = self.listed_reward(channel, reward);
         let title = match reward {
             RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
             RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
@@ -785,57 +808,121 @@ impl App {
         }
     }
 
-    /// Spends channel points. Whatever comes of it is one
-    /// [`Update::RewardRedeemed`].
+    /// Spends channel points on a reward that takes no message. Whatever comes
+    /// of it is one [`Update::RewardRedeemed`].
     pub(crate) fn redeem_reward(
         &mut self,
         channel: u64,
         reward: RewardId,
         cost: u64,
-        input: Option<&RewardInput>,
+        emote: Option<String>,
     ) {
         if !self.rewards.redeeming.insert((channel, reward)) {
             // The one under way answers for both.
             return;
         }
-        if let Err(error) = self.start_redeeming(channel, reward, cost, input) {
+        let input = emote.map(RewardInput::Emote);
+        let epoch = self.watchpoints.epoch();
+        let started = self
+            .redemption_job(channel, reward, cost, input.as_ref(), rand::random())
+            .map(|job| {
+                self.spawn_job(async move {
+                    let result = job.await.map_err(Unsent::reason);
+                    JobDone::RewardRedeemed(epoch, channel, reward, result)
+                });
+            });
+        if let Err(error) = started {
             self.finish_redeeming(channel, reward, Err(error));
         }
     }
 
-    fn start_redeeming(
+    /// Spends points or Bits on a chat message. What comes of it is the
+    /// message's [`siphon_shared::riffle::Delivery`].
+    pub(crate) fn start_paid_message(
+        &mut self,
+        channel: u64,
+        nonce: u128,
+        text: &str,
+        how: &SendAs,
+    ) -> Result<(), String> {
+        let text = text.to_owned();
+        let (reward, cost, input) = match how {
+            SendAs::Reward { reward, cost } => (*reward, *cost, RewardInput::Text(text)),
+            SendAs::GiantEmote { id, cost, .. } => (
+                RewardId::Automatic(AutomaticReward::GiantEmote),
+                *cost,
+                RewardInput::GiantEmote {
+                    emote: id.clone(),
+                    text,
+                },
+            ),
+            SendAs::Effect { effect, cost } => (
+                RewardId::Automatic(AutomaticReward::MessageEffect),
+                *cost,
+                RewardInput::Effect {
+                    effect: *effect,
+                    text,
+                },
+            ),
+            SendAs::Chat { .. } | SendAs::Cheer { .. } => {
+                return Err("This message has no reward.".to_owned());
+            }
+        };
+        let epoch = self.watchpoints.epoch();
+        let job = self.redemption_job(channel, reward, cost, Some(&input), nonce)?;
+        self.spawn_job(async move {
+            let result = job.await.map(|redeemed| Paid {
+                points: redeemed.balance,
+                bits: None,
+            });
+            JobDone::MessagePaid(epoch, channel, nonce, Some(reward), result)
+        });
+        Ok(())
+    }
+
+    /// What redeems a reward, or why it cannot be tried. Twitch runs one
+    /// `transaction` once at most.
+    fn redemption_job(
         &mut self,
         channel: u64,
         reward: RewardId,
         cost: u64,
         input: Option<&RewardInput>,
-    ) -> Result<(), String> {
+        transaction: u128,
+    ) -> Result<impl Future<Output = Result<Redeemed, Unsent>> + use<>, String> {
         let auth = self
             .auth()
             .ok_or("Sign in to Twitch to use channel points.")?;
         let listed = self
-            .rewards
-            .channels
-            .get(&channel)
-            .and_then(|entry| {
-                entry
-                    .list
-                    .rewards
-                    .iter()
-                    .find(|known| known.view.id == reward)
-            })
+            .listed_reward(channel, reward)
             .ok_or("This reward is no longer available.")?;
         if listed.view.cost != cost {
             return Err(refusal("REWARD_COST_MISMATCH").to_owned());
         }
-        let (body, field) = redemption(channel, listed, input, rand::random())?;
+        let (body, field) = redemption(channel, listed, input, transaction)?;
         let client = Rc::clone(&self.client);
-        let epoch = self.watchpoints.epoch();
-        self.spawn_job(async move {
-            let result = redeem(&client, &auth, &body, field).await;
-            JobDone::RewardRedeemed(epoch, channel, reward, result)
-        });
-        Ok(())
+        Ok(async move { redeem(&client, &auth, &body, field).await })
+    }
+
+    fn listed_reward(&self, channel: u64, reward: RewardId) -> Option<&Reward> {
+        let mut rewards = self.rewards.channels.get(&channel)?.list.rewards.iter();
+        rewards.find(|known| known.view.id == reward)
+    }
+
+    /// Notes in the event log what points or Bits went to: this reward, or a
+    /// cheer.
+    pub(crate) fn log_payment(&self, channel: u64, reward: Option<RewardId>) {
+        let name = self.channel_name(channel);
+        let Some(reward) = reward else {
+            let line = format!("cheered on {name}");
+            self.bus.log(LogLevel::Info, LogSource::Cheers, line);
+            return;
+        };
+        let title = self
+            .listed_reward(channel, reward)
+            .map_or("a reward", |known| known.view.title.as_str());
+        let line = format!("redeemed {title} on {name}");
+        self.bus.log(LogLevel::Info, LogSource::Rewards, line);
     }
 
     pub(crate) fn on_reward_redeemed(
@@ -852,23 +939,7 @@ impl App {
             if let Some(balance) = redeemed.balance {
                 self.set_balance(channel, balance);
             }
-            let title = self
-                .rewards
-                .channels
-                .get(&channel)
-                .and_then(|entry| {
-                    entry
-                        .list
-                        .rewards
-                        .iter()
-                        .find(|known| known.view.id == reward)
-                })
-                .map_or("a reward", |known| known.view.title.as_str());
-            self.bus.log(
-                LogLevel::Info,
-                LogSource::Rewards,
-                format!("redeemed {title} on {}", self.channel_name(channel)),
-            );
+            self.log_payment(channel, Some(reward));
         }
         let redeemed = result.is_ok();
         self.finish_redeeming(channel, reward, result.map(|redeemed| redeemed.emote));
@@ -1156,7 +1227,7 @@ mod tests {
                 r#"{"unlockRandomSubscriberEmote":
                     {"balance": null, "emote": null, "error": {"code": "INSUFFICIENT_POINTS"}}}"#
             ),
-            Err("You don't have enough points.".to_owned())
+            Err(Unsent::Refused("You don't have enough points.".to_owned()))
         );
         // Twitch answers null when it will not run the mutation at all.
         assert!(parse(r#"{"unlockRandomSubscriberEmote": null}"#).is_err());

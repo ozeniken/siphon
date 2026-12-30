@@ -1228,7 +1228,10 @@ struct ChatReplyDraft {
 /// the composer.
 struct SentChat {
     channel: u64,
+    nonce: u128,
     text: String,
+    /// What the message box was used for.
+    tray: Option<tray::Tray>,
     reply: Option<ChatReplyDraft>,
     at: std::time::Instant,
 }
@@ -4861,6 +4864,7 @@ fn ChatSender(
 const fn undelivered(delivery: Delivery) -> Option<&'static str> {
     match delivery {
         Delivery::Sent => None,
+        Delivery::Held => Some("Held by AutoMod"),
         Delivery::Refused => Some("Not sent"),
         Delivery::Unconfirmed => Some("May not have been sent"),
     }
@@ -5018,6 +5022,7 @@ fn ChatMessageRow(
     let deleted = msg.deleted;
     let undelivered = undelivered(msg.delivery);
     let is_undelivered = undelivered.is_some();
+    let held = msg.delivery == Delivery::Held;
     let is_local = msg.id.is_local();
     // The line above the message: what happened, in Twitch's words.
     let (headline, accent) = match &msg.kind {
@@ -5196,7 +5201,7 @@ fn ChatMessageRow(
             }
             }
             if move || is_undelivered {
-                text(class = "chat-undelivered") {{undelivered.unwrap_or_default()}}
+                text(class = "chat-undelivered", class:held = move || held) {{undelivered.unwrap_or_default()}}
             }
             if move || has_text {
                 row(class = "chat-msg-actions", class:below = move || place.below.get()) {

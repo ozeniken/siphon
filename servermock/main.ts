@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
-import { say, startChat } from "./chat.ts";
+import { hold, say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
 import { notifyEmotes, notifyPoints, startHermes } from "./hermes.ts";
 
@@ -721,7 +721,7 @@ function oauthValidate(req: import("node:http").IncomingMessage, res: import("no
       login: "mockuser",
       user_id: "424242",
       expires_in: 3600,
-      scopes: ["channel_read", "chat:read", "user_read"],
+      scopes: ["channel_read", "chat:edit", "chat:read", "user_read"],
     });
   } else {
     oauthJson(res, 401, { status: 401, message: "invalid access token" });
@@ -919,6 +919,43 @@ function mockRedeem(input: any, tooExpensive: string): { code: string } | null {
   return null;
 }
 
+/** Puts a message sent with a reward in the chat. Returns whether AutoMod
+ * holds it first. */
+function mockRewardMessage(input: any, text: unknown, tags: string): boolean {
+  const login = MOCK_USERS.find((c) => c.id === String(input?.channelID))?.login;
+  const held = String(text).includes("hold");
+  if (login) {
+    (held ? hold : say)(login, "mockuser", String(text), `${tags};emotes=`);
+  }
+  return held;
+}
+
+/** One of Twitch's own rewards that take a message: it says when it is held. */
+function mockSpendOnMessage(input: any, tags: string) {
+  if (String(input?.message).includes("hold")) {
+    mockRewardMessage(input, input?.message, tags);
+    return { balance: null, error: { code: "AUTOMOD_HELD" } };
+  }
+  if (String(input?.message).includes("refuse")) {
+    return { balance: null, error: { code: "MSG_DUPLICATE" } };
+  }
+  const answer = mockSpend(input);
+  if (!answer.error) {
+    mockRewardMessage(input, input?.message, tags);
+  }
+  return answer;
+}
+
+/** A streamer's own reward. Twitch has no answer for a held message here, so
+ * only the push tells. */
+function mockCustomReward(input: any) {
+  const error = mockRedeem(input, "NOT_ENOUGH_POINTS");
+  if (!error && input?.textInput) {
+    mockRewardMessage(input, input.textInput, `custom-reward-id=${input.rewardID}`);
+  }
+  return { error };
+}
+
 /** Takes Bits off the mock balance and puts the message in the chat, or answers
  * why not. */
 function mockPaidMessage(
@@ -1080,15 +1117,13 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "RedeemCustomReward":
       return {
         data: {
-          redeemCommunityPointsCustomReward: {
-            error: mockRedeem(variables?.input, "NOT_ENOUGH_POINTS"),
-          },
+          redeemCommunityPointsCustomReward: mockCustomReward(variables?.input),
         },
       };
     case "SendHighlightedChatMessage":
-      return { data: { sendHighlightedChatMessage: mockSpend(variables?.input) } };
+      return { data: { sendHighlightedChatMessage: mockSpendOnMessage(variables?.input, "msg-id=highlighted-message") } };
     case "SendSubsOnlyMessage":
-      return { data: { sendChatMessageThroughSubscriberMode: mockSpend(variables?.input) } };
+      return { data: { sendChatMessageThroughSubscriberMode: mockSpendOnMessage(variables?.input, "msg-id=skip-subs-mode-message") } };
     case "UnlockRandomSubscriberEmote":
       return {
         data: {
@@ -1426,4 +1461,4 @@ server.listen(8000, () => {
 
 startHermes(() => currentContentMs(spark_time_ms) >= streamDuration);
 // The IRC mock on :8002 — the daemon reaches it with SIPHON_CHAT_URL.
-startChat();
+startChat((login) => MOCK_USERS.find((c) => c.login === login)?.id ?? "");

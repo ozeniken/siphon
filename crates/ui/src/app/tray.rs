@@ -9,10 +9,9 @@ use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::CheersView;
 use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::MessageEffect;
-use siphon_shared::riffle::Request;
 use siphon_shared::riffle::RewardId;
-use siphon_shared::riffle::RewardInput;
 use siphon_shared::riffle::RewardView;
+use siphon_shared::riffle::SendAs;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -28,7 +27,6 @@ use super::rewards::RewardArtProps;
 use super::rewards::blocked;
 use super::rewards::effect_name;
 use super::rewards::price;
-use crate::riffle::Redemption;
 use crate::riffle::UiState;
 
 /// The longest message Twitch takes.
@@ -58,14 +56,8 @@ impl Tray {
         }
     }
 
-    /// What the daemon is asked to do, or what is wrong with the message.
-    fn request(
-        &self,
-        channel: u64,
-        offer: &Offer,
-        text: &str,
-        now_ms: i64,
-    ) -> Result<Request, String> {
+    /// How the message goes out, or what is wrong with it.
+    fn send_as(&self, offer: &Offer, text: &str, now_ms: i64) -> Result<SendAs, String> {
         let text = text.trim();
         if text.chars().count() > MAX_MESSAGE {
             return Err("The message is too long".to_owned());
@@ -79,11 +71,7 @@ impl Tray {
             if let Some(have) = offer.purse.bits.filter(|have| *have < u64::from(bits)) {
                 return Err(format!("You have {} Bits", format_balance(have)));
             }
-            return Ok(Request::SendCheer {
-                channel,
-                text: text.to_owned(),
-                bits,
-            });
+            return Ok(SendAs::Cheer { bits });
         }
         let reward = offer
             .reward
@@ -92,25 +80,24 @@ impl Tray {
         if let Some(why) = blocked(reward, offer.purse, offer.subs_only, now_ms) {
             return Err(why);
         }
-        let text = text.to_owned();
         if text.is_empty() && !matches!(self, Self::GiantEmote { .. }) {
             return Err("Write a message".to_owned());
         }
-        Ok(Request::RedeemReward {
-            channel,
-            reward: reward.id,
-            cost: reward.cost,
-            input: Some(match self {
-                Self::GiantEmote { id, .. } => RewardInput::GiantEmote {
-                    emote: id.clone(),
-                    text,
-                },
-                Self::Effect(effect) => RewardInput::Effect {
-                    effect: *effect,
-                    text,
-                },
-                Self::Cheer | Self::Reward(_) => RewardInput::Text(text),
-            }),
+        let cost = reward.cost;
+        Ok(match self {
+            Self::GiantEmote { id, name } => SendAs::GiantEmote {
+                id: id.clone(),
+                name: name.clone(),
+                cost,
+            },
+            Self::Effect(effect) => SendAs::Effect {
+                effect: *effect,
+                cost,
+            },
+            Self::Cheer | Self::Reward(_) => SendAs::Reward {
+                reward: reward.id,
+                cost,
+            },
         })
     }
 }
@@ -147,16 +134,6 @@ impl TrayUi {
         }
     }
 
-    /// Puts the message box to this use. What an earlier one came to is
-    /// forgotten.
-    pub fn open(self, state: &UiState, channel: u64, tray: Tray) {
-        match tray.reward() {
-            Some(reward) => state.forget_redemption(channel, reward),
-            None => state.forget_cheer(channel),
-        }
-        self.tray.set(Some(tray));
-    }
-
     /// The dock shows another room: what was written for this one goes too.
     pub fn leave(self) {
         if self.tray.with_untracked(Option::is_some) {
@@ -183,9 +160,8 @@ impl TrayUi {
 /// What the message box needs to know of its tray.
 #[derive(Clone, Copy)]
 pub(super) struct TraySignals {
-    /// What sending does now, or what is wrong. `None` without a tray.
-    pub request: Signal<Option<Result<Request, String>>, LocalStorage>,
-    pub progress: Signal<Option<Redemption>, LocalStorage>,
+    /// How sending goes now, or what is wrong. `None` without a tray.
+    pub send_as: Signal<Option<Result<SendAs, String>>, LocalStorage>,
     offer: Signal<Offer, LocalStorage>,
 }
 
@@ -221,36 +197,17 @@ impl TraySignals {
                     .unwrap_or_default(),
             }
         });
-        let request = Signal::derive_local(move || {
+        let send_as = Signal::derive_local(move || {
             let tray = ui.tray.get()?;
-            Some(tray.request(active.get()?, &offer.get(), &ui.draft.get(), now.get()))
+            Some(tray.send_as(&offer.get(), &ui.draft.get(), now.get()))
         });
-        let (redemptions, sent) = (state.redemptions, state.sent_cheers);
-        let progress = Signal::derive_local(move || {
-            let channel = active.get()?;
-            ui.tray.get()?.reward().map_or_else(
-                || sent.with(|all| all.get(&channel).cloned()),
-                |reward| redemptions.with(|all| all.get(&(channel, reward)).cloned()),
-            )
-        });
-        Self {
-            request,
-            progress,
-            offer,
-        }
-    }
-
-    pub fn waiting(self) -> bool {
-        self.progress.get() == Some(Redemption::Waiting)
+        Self { send_as, offer }
     }
 
     /// What the button beside the box says while a tray is open.
     pub fn action(self) -> String {
-        if self.waiting() {
-            return "Sending…".to_owned();
-        }
-        match self.request.get() {
-            Some(Ok(Request::SendCheer { bits, .. })) => {
+        match self.send_as.get() {
+            Some(Ok(SendAs::Cheer { bits })) => {
                 format!("Cheer {}", format_balance(u64::from(bits)))
             }
             _ => self.offer.get().reward.map_or_else(
@@ -278,8 +235,8 @@ pub(super) fn TrayStrip(
     let active = room.active;
     let reward = Signal::derive_local(move || offer.with(|offer| offer.reward.clone()));
     let title = Signal::derive_local(move || match ui.tray.get() {
-        Some(Tray::Cheer) => match signals.request.get() {
-            Some(Ok(Request::SendCheer { bits, .. })) => {
+        Some(Tray::Cheer) => match signals.send_as.get() {
+            Some(Ok(SendAs::Cheer { bits })) => {
                 format!("Cheering {} Bits", format_balance(u64::from(bits)))
             }
             _ => "Cheer".to_owned(),
@@ -293,15 +250,7 @@ pub(super) fn TrayStrip(
             .get()
             .map_or_else(String::new, |reward| price(reward.cost, reward.currency))
     });
-    // A refusal says more than what is missing from the next try.
-    let problem = Signal::derive_local(move || match signals.progress.get() {
-        Some(Redemption::Refused(why)) => Some(why),
-        Some(Redemption::Waiting) => None,
-        _ => signals.request.get()?.err(),
-    });
-    let refused = Signal::derive_local(move || {
-        matches!(signals.progress.get(), Some(Redemption::Refused(_)))
-    });
+    let problem = Signal::derive_local(move || signals.send_as.get()?.err());
     let prompt = Signal::derive_local(move || {
         reward
             .get()
@@ -339,7 +288,7 @@ pub(super) fn TrayStrip(
                     text(class = "tray-note") {{move || prompt.get().unwrap_or_default()}}
                 }
                 if move || problem.get().is_some() {
-                    text(class = "tray-problem", class:refused = move || refused.get()) {{move || problem.get().unwrap_or_default()}}
+                    text(class = "tray-problem") {{move || problem.get().unwrap_or_default()}}
                 }
             }
             control(
@@ -393,11 +342,11 @@ mod tests {
 
     #[test]
     fn a_cheer_names_its_price() {
-        let ask = |text: &str| Tray::Cheer.request(7, &offer(), text, 0);
-        assert!(matches!(
+        let ask = |text: &str| Tray::Cheer.send_as(&offer(), text, 0);
+        assert_eq!(
             ask(" gg cheer100 Cheer50 "),
-            Ok(Request::SendCheer { channel: 7, text, bits: 150 }) if text == "gg cheer100 Cheer50"
-        ));
+            Ok(SendAs::Cheer { bits: 150 })
+        );
         assert_eq!(ask("cheer151").unwrap_err(), "You have 150 Bits");
         assert_eq!(ask("gg").unwrap_err(), "Choose an amount");
         assert!(ask("/me cheer100").is_err());
@@ -408,25 +357,21 @@ mod tests {
     fn a_reward_needs_a_message_and_a_giant_emote_does_not() {
         let effect = Tray::Effect(MessageEffect::CosmicAbyss);
         assert_eq!(
-            effect.request(7, &offer(), " ", 0).unwrap_err(),
+            effect.send_as(&offer(), " ", 0).unwrap_err(),
             "Write a message"
         );
-        assert!(matches!(
-            effect.request(7, &offer(), "hi", 0),
-            Ok(Request::RedeemReward {
+        assert_eq!(
+            effect.send_as(&offer(), "hi", 0),
+            Ok(SendAs::Effect {
+                effect: MessageEffect::CosmicAbyss,
                 cost: 20,
-                input: Some(RewardInput::Effect {
-                    effect: MessageEffect::CosmicAbyss,
-                    ..
-                }),
-                ..
             })
-        ));
+        );
         let giant = Tray::GiantEmote {
             id: "25".to_owned(),
             name: "Kappa".to_owned(),
         };
-        assert!(giant.request(7, &offer(), "", 0).is_ok());
+        assert!(giant.send_as(&offer(), "", 0).is_ok());
         let poor = Offer {
             purse: Purse {
                 points: Some(500),
@@ -434,7 +379,7 @@ mod tests {
             },
             ..offer()
         };
-        assert_eq!(giant.request(7, &poor, "", 0).unwrap_err(), "15 Bits short");
+        assert_eq!(giant.send_as(&poor, "", 0).unwrap_err(), "15 Bits short");
     }
 
     #[test]

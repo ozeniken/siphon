@@ -317,6 +317,12 @@ pub enum Topic {
     SharedChat(u64),
     /// Moderation of the signed-in account, in any channel (`chatrooms-user-v1`).
     ChatUser(u64),
+    /// The account's own messages that `AutoMod` holds in a channel, and what a
+    /// moderator makes of them (`user-moderation-notifications`).
+    HeldMessages {
+        account: u64,
+        channel: u64,
+    },
 }
 
 impl Topic {
@@ -339,6 +345,7 @@ impl Topic {
                 | Self::UserEmotes(_)
                 | Self::PredictionsUser(_)
                 | Self::ChatUser(_)
+                | Self::HeldMessages { .. }
         )
     }
 }
@@ -362,6 +369,9 @@ impl core::fmt::Display for Topic {
             Self::HypeTrain(id) => write!(f, "hype-train-events-v2.{id}"),
             Self::SharedChat(id) => write!(f, "shared-chat-channel-v1.{id}"),
             Self::ChatUser(id) => write!(f, "chatrooms-user-v1.{id}"),
+            Self::HeldMessages { account, channel } => {
+                write!(f, "user-moderation-notifications.{account}.{channel}")
+            }
         }
     }
 }
@@ -1734,6 +1744,9 @@ impl App {
             }
             Topic::ChatUser(_) => {
                 self.on_own_moderation(&pubsub);
+            }
+            Topic::HeldMessages { channel, .. } => {
+                self.on_held_message(channel, &pubsub);
             }
         }
     }

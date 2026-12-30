@@ -628,7 +628,7 @@ impl App {
         };
         self.reset_rewards();
         self.reset_identities();
-        self.reset_cheers();
+        self.lose_payments();
         self.own_emotes = crate::own_emotes::OwnEmotes::default();
         self.forget_blocks();
         if !self.config.watchpoints.attempts.is_empty() {

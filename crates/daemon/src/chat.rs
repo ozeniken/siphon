@@ -59,6 +59,7 @@ use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::RpcError;
+use siphon_shared::riffle::SendAs;
 use siphon_shared::riffle::SharedSource;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::YourBet;
@@ -68,6 +69,7 @@ use sonic_rs::JsonValueTrait as _;
 
 use crate::app::App;
 use crate::app::JobDone;
+use crate::chat::outbox::Via;
 use crate::constants::CHAT_JOIN_TIMEOUT;
 use crate::constants::CHAT_JOIN_TIMEOUT_MAX;
 use crate::constants::CHAT_RING_CAP;
@@ -89,9 +91,9 @@ pub mod events;
 pub mod irc;
 mod join;
 pub use join::Joined;
-mod answers;
 mod link;
 mod live;
+pub mod outbox;
 mod preload;
 mod sets;
 mod standing;
@@ -271,7 +273,7 @@ pub struct Room {
     standing_asked: Instant,
     /// The text last sent here, as Twitch got it.
     last_sent: String,
-    unanswered: answers::Unanswered,
+    outbox: outbox::Outbox,
     /// How our own messages look here, from `USERSTATE`: Twitch never sends
     /// them back to us.
     own_look: Option<OwnLook>,
@@ -338,7 +340,7 @@ impl Room {
             standing: OwnStanding::default(),
             standing_asked: Instant::now(),
             last_sent: String::new(),
-            unanswered: answers::Unanswered::default(),
+            outbox: outbox::Outbox::default(),
             own_look: None,
             own_ban: None,
             shared_with: Vec::new(),
@@ -369,6 +371,15 @@ impl Room {
         self.evict();
     }
 
+    /// A message has another name from now on. Its row stays where it is.
+    fn rename(&mut self, from: &MessageId, to: &MessageId) {
+        for row in &mut self.ring {
+            if matches!(row, RingRow::Message(id) if id == from) {
+                *row = RingRow::Message(to.clone());
+            }
+        }
+    }
+
     /// Adds a row that is not a message at the end of the ring.
     fn push(&mut self, row: RingRow) {
         self.ring.push_back(row);
@@ -396,6 +407,34 @@ impl Room {
             RingRow::Moderation(moderation) => moderation.at_ms,
             RingRow::Redemption(redemption) => redemption.at_ms,
         }
+    }
+
+    /// What a reply to this message quotes. The target is the direct parent's
+    /// room-local id: never a thread root, never one Twitch has not named, and
+    /// never a shared-chat `source-id`.
+    fn reply_to(&self, parent_id: &MessageId) -> Result<ReplyRef, RpcError> {
+        let refuse = |why: &str| RpcError::BadRequest(why.to_owned());
+        if parent_id.is_local() {
+            return Err(refuse("cannot reply to a message sent from here"));
+        }
+        let parent = self
+            .messages
+            .get(parent_id)
+            .ok_or_else(|| refuse("that message is no longer in the room"))?;
+        if parent.deleted {
+            return Err(refuse("that message was deleted"));
+        }
+        let thread = parent.reply.as_ref();
+        Ok(ReplyRef {
+            parent_id: parent_id.clone(),
+            thread_root_id: thread
+                .and_then(|reply| reply.thread_root_id.clone())
+                .or_else(|| Some(parent.id.clone())),
+            sender: parent.sender.id,
+            sender_display_name: parent.sender.display_name.clone(),
+            body: parent.text.clone(),
+            sender_blocked: false,
+        })
     }
 
     /// Adds a message from the history where its time puts it.
@@ -884,6 +923,9 @@ impl App {
                     .await;
                 self.register_topic(crate::hermes::Topic::SharedChat(*channel))
                     .await;
+                if let Some(topic) = self.held_topic(*channel) {
+                    self.register_topic(topic).await;
+                }
                 self.start_join_query(*channel);
                 self.spawn_points_context(*channel);
             }
@@ -908,6 +950,12 @@ impl App {
         }
     }
 
+    /// What tells of the account's own messages that `AutoMod` holds in a room.
+    fn held_topic(&self, channel: u64) -> Option<crate::hermes::Topic> {
+        let account = self.chat.account_id?.get();
+        Some(crate::hermes::Topic::HeldMessages { account, channel })
+    }
+
     /// Drops a room's state. The next maintain pass parts it.
     fn chat_drop_room(&mut self, channel: u64) {
         if self.chat.rooms.remove(&channel).is_some() {
@@ -919,6 +967,9 @@ impl App {
             self.unregister_topic(crate::hermes::Topic::Raid(channel));
             self.unregister_topic(crate::hermes::Topic::HypeTrain(channel));
             self.unregister_topic(crate::hermes::Topic::SharedChat(channel));
+            if let Some(topic) = self.held_topic(channel) {
+                self.unregister_topic(topic);
+            }
         }
     }
 
@@ -1231,7 +1282,7 @@ impl App {
         // Rooms that existed while signed out had no token to fetch their
         // history with; ask again now.
         if self.login_state.access.is_some() {
-            for channel in rooms {
+            for &channel in &rooms {
                 self.start_join_query(channel);
             }
         }
@@ -1241,6 +1292,11 @@ impl App {
                 .await;
             self.register_topic(crate::hermes::Topic::ChatUser(account_id))
                 .await;
+            for channel in rooms {
+                if let Some(topic) = self.held_topic(channel) {
+                    self.register_topic(topic).await;
+                }
+            }
         }
         self.read_blocks();
         // Our own 7TV personal emote set (if the account has one) is public:
@@ -1260,6 +1316,11 @@ impl App {
     /// Sign-out teardown: the socket closes, rooms are joined again without an account.
     pub(crate) async fn chat_on_logout(&mut self) {
         self.chat.socket.shut().await;
+        for channel in self.room_ids() {
+            if let Some(topic) = self.held_topic(channel) {
+                self.unregister_topic(topic);
+            }
+        }
         if let Some(account_id) = self.chat.account_id.map(NonZeroU64::get) {
             self.unregister_topic(crate::hermes::Topic::PredictionsUser(account_id));
             self.unregister_topic(crate::hermes::Topic::ChatUser(account_id));
@@ -1281,7 +1342,7 @@ impl App {
                 }
                 room.ring.clear();
                 room.messages.clear();
-                room.unanswered.clear();
+                room.outbox.clear();
                 // Pins, predictions and polls come from public Hermes topics
                 // and unauthenticated snapshots, so they stay visible while
                 // signed out; only the own bet belongs to the signed-out
@@ -1607,114 +1668,116 @@ impl App {
         Ok(Response::Ack)
     }
 
-    /// Sends one chat message (or queues it behind the gate). Synchronous
-    /// validation failures are `BadRequest`; rate-limit queueing is
-    /// internal. The own message is published under a synthetic
-    /// [`MessageId::Local`] with the window's nonce — Twitch never echoes our
-    /// own `PRIVMSG`, so there is no server id to reply to. What Twitch says to
-    /// it changes its [`Delivery`] (`chat/answers.rs`).
+    /// Sends one chat message, however it is submitted: over IRC behind the
+    /// gate, or with the mutation that pays for it. What cannot even be tried
+    /// is `BadRequest`; rate-limit queueing is internal. The own message is
+    /// published under a synthetic [`MessageId::Local`] with the window's
+    /// nonce, which the window shows already. What Twitch says to it changes
+    /// its [`Delivery`] (`chat/outbox.rs`).
     pub(crate) fn handle_chat_send(
         &mut self,
         channel: u64,
         nonce: u128,
         text: &str,
-        reply_to: Option<&MessageId>,
+        how: &SendAs,
     ) -> Result<Response, RpcError> {
+        let refuse = |why: &str| Err(RpcError::BadRequest(why.to_owned()));
         if !self.chat_ready() {
-            return Err(RpcError::BadRequest(
-                "chat needs a sign-in first".to_owned(),
-            ));
+            return refuse("chat needs a sign-in first");
         }
         if !self.chat_can_send() {
-            return Err(RpcError::BadRequest(
-                "chat sending needs a fresh sign-in (the chat:edit scope)".to_owned(),
-            ));
+            return refuse("chat sending needs a fresh sign-in (the chat:edit scope)");
         }
         let text = text.trim();
-        if text.is_empty() {
-            return Err(RpcError::BadRequest("empty message".to_owned()));
+        if text.is_empty() && !matches!(how, SendAs::GiantEmote { .. }) {
+            return refuse("empty message");
         }
         if text.chars().count() > MAX_MESSAGE_CHARS {
-            return Err(RpcError::BadRequest(
-                "message is over 500 characters".to_owned(),
-            ));
+            return refuse("message is over 500 characters");
         }
         if text.contains('\r') || text.contains('\n') {
-            return Err(RpcError::BadRequest(
-                "message contains a line break".to_owned(),
-            ));
+            return refuse("message contains a line break");
         }
         let Some(room) = self.chat.rooms.get(&channel) else {
-            return Err(RpcError::BadRequest("not in that chat room".to_owned()));
+            return refuse("not in that chat room");
         };
         if room.status != ChatRoomStatus::Joined {
-            return Err(RpcError::BadRequest(
-                "chat room is not joined yet".to_owned(),
-            ));
+            return refuse("chat room is not joined yet");
         }
         // `/pin <text>` is the send-and-pin GQL mutation, not an IRC form;
         // the Hermes pin topic then drives the card like any other pin.
-        if let Some(rest) = text.strip_prefix("/pin ") {
-            let rest = rest.trim();
-            if rest.is_empty() || rest.chars().count() > MAX_MESSAGE_CHARS {
-                return Err(RpcError::BadRequest(
-                    "pinned message text is invalid".to_owned(),
-                ));
-            }
-            let query = format!(
-                "mutation {{ sendPinnedChatMessage(input: {{channelID: {}, messageText: {}}}) {{ __typename }} }}",
-                gql_quote(&channel.to_string()),
-                gql_quote(rest),
-            );
-            let auth = self.chat_mutation_auth()?;
-            self.spawn_pin_mutation(channel, auth, "sendPinnedChatMessage", query);
-            return Ok(Response::Ack);
+        if let SendAs::Chat { .. } = how
+            && let Some(rest) = text.strip_prefix("/pin ")
+        {
+            return self.send_pinned(channel, rest.trim());
         }
-        // The reply target is the direct parent's room-local id — never a
-        // thread root, never one of our own, never a
-        // shared-chat `source-id`.
-        let reply = match reply_to {
-            Some(parent_id) => {
-                if parent_id.is_local() {
-                    return Err(RpcError::BadRequest(
-                        "cannot reply to a message sent from here".to_owned(),
-                    ));
-                }
-                let Some(parent) = room.messages.get(parent_id) else {
-                    return Err(RpcError::BadRequest(
-                        "that message is no longer in the room".to_owned(),
-                    ));
-                };
-                if parent.deleted {
-                    return Err(RpcError::BadRequest("that message was deleted".to_owned()));
-                }
-                let thread_root_id = parent
-                    .reply
-                    .as_ref()
-                    .and_then(|parent_reply| parent_reply.thread_root_id.clone())
-                    .or_else(|| Some(parent.id.clone()));
-                Some(ReplyRef {
-                    parent_id: parent_id.clone(),
-                    thread_root_id,
-                    sender: parent.sender.id,
-                    sender_display_name: parent.sender.display_name.clone(),
-                    body: parent.text.clone(),
-                    sender_blocked: false,
-                })
+        let reply = match how {
+            SendAs::Chat {
+                reply_to: Some(parent),
+            } => Some(room.reply_to(parent)?),
+            _ => None,
+        };
+        let (kind, shown) = how.shown(text);
+        let own = ChatMsg {
+            reply,
+            bits: how.bits(),
+            twitch: self.own_emotes.ranges(channel, &shown),
+            ..self.own_message(room, nonce, kind, shown)
+        };
+        match how {
+            SendAs::Chat { reply_to } => {
+                self.queue_line(channel, nonce, &own, reply_to.as_ref())?;
             }
-            None => None,
-        };
-        let Some(login) = self.room_login(channel).map(str::to_owned) else {
-            return Err(RpcError::BadRequest("not in that chat room".to_owned()));
-        };
-        let (kind, msg_text) = ChatKind::of_typed(text);
-        let outgoing = unrepeated(msg_text, &room.last_sent);
-        let body = if kind == ChatKind::Action {
-            format!("\u{1}ACTION {outgoing}\u{1}")
-        } else {
-            outgoing.clone().into_owned()
-        };
-        let line = build_send_line(NanoId::new(nonce), &login, &body, reply_to);
+            SendAs::Cheer { bits } => {
+                self.start_cheer(channel, nonce, text, *bits)
+                    .map_err(RpcError::BadRequest)?;
+            }
+            SendAs::Reward { .. } | SendAs::GiantEmote { .. } | SendAs::Effect { .. } => {
+                self.start_paid_message(channel, nonce, text, how)
+                    .map_err(RpcError::BadRequest)?;
+            }
+        }
+        if self.config.chat_third_party_emotes
+            && let Some(account_id) = self.chat.account_id
+        {
+            self.chat.bttv.request_lookup(channel, account_id);
+        }
+        if let Some(reply) = &own.reply
+            && let Some(room) = self.chat.rooms.get_mut(&channel)
+            && room.followed.insert(reply.root().clone())
+        {
+            self.publish_room_state(channel);
+        }
+        self.kick_message_images(channel, &own);
+        let own_id = own.id.clone();
+        self.insert_chat_msg(channel, own);
+        if !matches!(how, SendAs::Chat { .. })
+            && let Some(room) = self.chat.rooms.get_mut(&channel)
+        {
+            room.expect_answer(nonce, Via::Mutation, Instant::now());
+        }
+        self.publish_chat_message(channel, &own_id);
+        Ok(Response::Ack)
+    }
+
+    fn send_pinned(&mut self, channel: u64, text: &str) -> Result<Response, RpcError> {
+        if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
+            return Err(RpcError::BadRequest(
+                "pinned message text is invalid".to_owned(),
+            ));
+        }
+        let query = format!(
+            "mutation {{ sendPinnedChatMessage(input: {{channelID: {}, messageText: {}}}) {{ __typename }} }}",
+            gql_quote(&channel.to_string()),
+            gql_quote(text),
+        );
+        let auth = self.chat_mutation_auth()?;
+        self.spawn_pin_mutation(channel, auth, "sendPinnedChatMessage", query);
+        Ok(Response::Ack)
+    }
+
+    /// A message of the signed-in account, as it looks in this room.
+    fn own_message(&self, room: &Room, nonce: u128, kind: ChatKind, text: String) -> ChatMsg {
         let account = self.chat.account_login.clone().unwrap_or_default();
         let (display_name, color, badges) = room.own_look.clone().map_or_else(
             || (None, None, Vec::new()),
@@ -1723,55 +1786,53 @@ impl App {
         // Under everything that is here already, also when Twitch's clock is
         // ahead of this one.
         let newest = room.ring.back().map_or(0, |row| room.row_at_ms(row));
-        let own = ChatMsg {
-            reply,
-            twitch: self.own_emotes.ranges(channel, msg_text),
-            ..ChatMsg::plain(
-                MessageId::Local(nonce),
-                ChatUserView {
-                    seven_tv: None,
-                    id: self.chat.account_id,
-                    display_name: display_name.unwrap_or_else(|| account.clone()),
-                    login: account,
-                    color,
-                    badges,
-                    blocked: false,
-                },
-                crate::time::now_ms().max(newest),
-                kind,
-                msg_text.to_owned(),
-            )
-        };
-        let outgoing = outgoing.into_owned();
+        ChatMsg::plain(
+            MessageId::Local(nonce),
+            ChatUserView {
+                seven_tv: None,
+                id: self.chat.account_id,
+                display_name: display_name.unwrap_or_else(|| account.clone()),
+                login: account,
+                color,
+                badges,
+                blocked: false,
+            },
+            crate::time::now_ms().max(newest),
+            kind,
+            text,
+        )
+    }
+
+    /// Puts an ordinary message behind the gate. It goes out on this pass of
+    /// the loop, after the ones before it.
+    fn queue_line(
+        &mut self,
+        channel: u64,
+        nonce: u128,
+        own: &ChatMsg,
+        reply_to: Option<&MessageId>,
+    ) -> Result<(), RpcError> {
+        let not_here = || RpcError::BadRequest("not in that chat room".to_owned());
         if self.chat.send_gate.queue.len() >= crate::constants::CHAT_SEND_QUEUE_CAP {
             return Err(RpcError::BadRequest(
                 "too many messages queued; wait a moment".to_owned(),
             ));
         }
-        // It goes out on this pass of the loop, after the ones before it.
+        let login = self.room_login(channel).ok_or_else(not_here)?.to_owned();
+        let room = self.chat.rooms.get_mut(&channel).ok_or_else(not_here)?;
+        let outgoing = unrepeated(&own.text, &room.last_sent).into_owned();
+        let body = if own.kind == ChatKind::Action {
+            format!("\u{1}ACTION {outgoing}\u{1}")
+        } else {
+            outgoing.clone()
+        };
+        room.last_sent = outgoing;
         self.chat.send_gate.queue.push_back(PendingSend {
             channel,
             nonce,
-            line,
+            line: build_send_line(NanoId::new(nonce), &login, &body, reply_to),
         });
-        if self.config.chat_third_party_emotes
-            && let Some(account_id) = self.chat.account_id
-        {
-            self.chat.bttv.request_lookup(channel, account_id);
-        }
-        if let Some(room) = self.chat.rooms.get_mut(&channel) {
-            room.last_sent = outgoing;
-            if let Some(reply) = &own.reply
-                && room.followed.insert(reply.root().clone())
-            {
-                self.publish_room_state(channel);
-            }
-        }
-        self.kick_message_images(channel, &own);
-        let own_id = own.id.clone();
-        self.insert_chat_msg(channel, own);
-        self.publish_chat_message(channel, &own_id);
-        Ok(Response::Ack)
+        Ok(())
     }
 
     /// Flushes gated sends that have come due.
@@ -1785,7 +1846,7 @@ impl App {
         };
         self.chat.send_gate.last = Some(now);
         if let Some(room) = self.chat.rooms.get_mut(&send.channel) {
-            room.unanswered.sent(send.nonce, now);
+            room.expect_answer(send.nonce, Via::Irc, now);
         }
         // Part of a line that fails may have gone out, so it is not sent again:
         // the disconnect marks the message.
@@ -2886,8 +2947,10 @@ impl App {
         {
             self.chat.bttv.request_lookup(channel, sender);
         }
-        self.insert_chat_msg(channel, msg);
-        self.publish_chat_message(channel, &id);
+        if let Some(msg) = self.take_echo(channel, msg, line.tag("client-nonce")) {
+            self.insert_chat_msg(channel, msg);
+            self.publish_chat_message(channel, &id);
+        }
     }
 
     fn on_clearmsg(&mut self, line: &irc::IrcLine<'_>) {
@@ -3054,15 +3117,8 @@ impl App {
             return;
         };
         self.on_message_refused(channel, msg_id);
-        // AutoMod holds the message: it was not refused, and may still appear.
-        // The row stays under it in the chat.
+        // AutoMod holds the message, and its row says so.
         if msg_id == "msg_rejected" {
-            self.add_line(
-                channel,
-                crate::time::now_ms(),
-                ChatKind::Notice(text),
-                String::new(),
-            );
             return;
         }
         self.bus.publish(Update::ChatNotice {
@@ -3848,6 +3904,8 @@ mod tests {
     use siphon_shared::riffle::Uuid;
 
     use super::*;
+    use crate::chat::outbox::Paid;
+    use crate::chat::outbox::Unsent;
 
     fn has_badge(user: &ChatUserView, set: &str) -> bool {
         user.badges.iter().any(|badge| badge.set == set)
@@ -3999,7 +4057,7 @@ mod tests {
             )
             .await;
 
-            app.handle_chat_send(1, 5, "hello", None).expect("queued");
+            app.handle_chat_send(1, 5, "hello", &PLAIN).expect("queued");
             let room = &app.chat.rooms[&1];
             let own = room.ring_messages().last().expect("message");
             assert_eq!(own.sender.display_name, "Me");
@@ -4133,10 +4191,13 @@ mod tests {
 
     /// Signs the account in, with the right to chat.
     #[cfg(not(miri))]
+    const PLAIN: SendAs = SendAs::Chat { reply_to: None };
+
     fn may_send(app: &mut App) {
         app.login_state.access = Some("token".to_owned());
         app.login_state.scopes = vec!["chat:edit".to_owned()];
         app.chat.account_login = Some("me".to_owned());
+        app.chat.account_id = NonZeroU64::new(9);
     }
 
     /// What became of the messages sent from here, oldest first.
@@ -4157,7 +4218,8 @@ mod tests {
             let (mut app, _server) = chatting().await;
             may_send(&mut app);
             for (nonce, text) in [(1, "one"), (2, "two"), (3, "three"), (4, "four")] {
-                app.handle_chat_send(1, nonce, text, None).expect("queued");
+                app.handle_chat_send(1, nonce, text, &PLAIN)
+                    .expect("queued");
                 app.chat.send_gate.last = None;
                 app.chat_maintain().await;
             }
@@ -4188,7 +4250,7 @@ mod tests {
                 [
                     Delivery::Refused,
                     Delivery::Sent,
-                    Delivery::Sent,
+                    Delivery::Held,
                     Delivery::Unconfirmed
                 ]
             );
@@ -4207,7 +4269,7 @@ mod tests {
                 i64::MAX
             ))
             .await;
-            app.handle_chat_send(1, 1, "hello", None).expect("queued");
+            app.handle_chat_send(1, 1, "hello", &PLAIN).expect("queued");
             let newest = app.chat.rooms[&1]
                 .ring_messages()
                 .last()
@@ -4219,32 +4281,143 @@ mod tests {
         });
     }
 
-    /// A held message is not refused: the composer would take it back.
+    /// Shows a message as sent with a mutation, without sending it.
+    #[cfg(not(miri))]
+    fn paid(app: &mut App, nonce: u128, text: &str, how: &SendAs) {
+        let room = &app.chat.rooms[&1];
+        let (kind, shown) = how.shown(text);
+        let msg = ChatMsg {
+            bits: how.bits(),
+            ..app.own_message(room, nonce, kind, shown)
+        };
+        app.insert_chat_msg(1, msg);
+        let room = app.chat.rooms.get_mut(&1).expect("the room");
+        room.expect_answer(nonce, Via::Mutation, Instant::now());
+    }
+
+    #[cfg(not(miri))]
+    fn held(app: &mut App, id: &str, status: &str) {
+        let push = format!(
+            r#"{{"type": "automod_caught_message", "data": {{"message_id": "{id}", "status": "{status}"}}}}"#
+        );
+        app.on_held_message(1, &sonic_rs::from_str(&push).expect("json"));
+    }
+
+    #[cfg(not(miri))]
+    fn delivery(app: &App, nonce: u128) -> Option<Delivery> {
+        let messages = &app.chat.rooms[&1].messages;
+        messages
+            .get(&MessageId::Local(nonce))
+            .map(|msg| msg.delivery)
+    }
+
+    /// The push and the `NOTICE` come in either order, and mean one message.
     #[cfg(not(miri))]
     #[test]
-    fn a_held_message_is_told_in_the_chat() {
+    fn a_held_message_waits_for_a_moderator() {
         compio::runtime::Runtime::new().unwrap().block_on(async {
             let (mut app, _server) = chatting().await;
-            let _ = app.bus.take_pending();
-            app.handle_chat_text("@msg-id=msg_rejected :tmi.twitch.tv NOTICE #nas :Being checked.")
-                .await;
-            app.handle_chat_text("@msg-id=msg_slowmode :tmi.twitch.tv NOTICE #nas :Slow down.")
-                .await;
-            let updates: Vec<Update> = app
-                .bus
-                .take_pending()
-                .into_iter()
-                .map(|broadcast| broadcast.update)
-                .collect();
-            assert!(
-                matches!(
-                    updates.as_slice(),
-                    [Update::ChatRow(held), Update::ChatNotice { message, .. }]
-                        if held.message().expect("a message").kind == ChatKind::Notice("Your message is being checked by moderators".to_owned())
-                            && message == "Slow mode"
-                ),
-                "{updates:?}"
+            may_send(&mut app);
+            for nonce in 1..=3 {
+                app.handle_chat_send(1, nonce, &format!("no {nonce}"), &PLAIN)
+                    .expect("queued");
+                app.chat.send_gate.last = None;
+                app.chat_flush_sends().await;
+            }
+            let notice = "@msg-id=msg_rejected :tmi.twitch.tv NOTICE #nas :Being checked.";
+            app.handle_chat_text(notice).await;
+            held(&mut app, "a", "PENDING");
+            held(&mut app, "b", "PENDING");
+            app.handle_chat_text(notice).await;
+            assert_eq!(
+                deliveries(&app),
+                [Delivery::Held, Delivery::Held, Delivery::Sent]
             );
+            held(&mut app, "b", "DENIED");
+            held(&mut app, "a", "ALLOWED");
+            held(&mut app, "unknown", "DENIED");
+            assert_eq!(
+                deliveries(&app),
+                [Delivery::Sent, Delivery::Refused, Delivery::Sent]
+            );
+            // Nothing is told twice: the rows say it all.
+            let notices = app.bus.take_pending().into_iter();
+            assert!(
+                notices
+                    .map(|broadcast| broadcast.update)
+                    .all(|update| !matches!(update, Update::ChatNotice { .. }))
+            );
+        });
+    }
+
+    /// A message sent with a reward or as a cheer takes the way of any other,
+    /// and comes back from Twitch besides.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_paid_message_becomes_twitchs_copy_of_it() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut app, _server) = chatting().await;
+            may_send(&mut app);
+            let epoch = app.watchpoints.epoch();
+            let highlight = RewardId::Automatic(AutomaticReward::HighlightMessage);
+            let how = SendAs::Reward {
+                reward: highlight,
+                cost: 100,
+            };
+            paid(&mut app, 1, "look", &how);
+            paid(&mut app, 2, "look", &how);
+            paid(&mut app, 3, "cheer5 gg", &SendAs::Cheer { bits: 5 });
+
+            app.on_message_paid(epoch, 1, 1, Some(highlight), Err(Unsent::Held));
+            held(&mut app, "a", "PENDING");
+            assert_eq!(delivery(&app, 1), Some(Delivery::Held));
+            app.on_message_paid(epoch, 1, 2, Some(highlight), Ok(Paid::default()));
+            app.on_message_paid(
+                epoch,
+                1,
+                3,
+                None,
+                Err(Unsent::Refused("No Bits.".to_owned())),
+            );
+            assert_eq!(delivery(&app, 3), Some(Delivery::Refused));
+
+            let echo = |id: &str, tags: &str| {
+                format!("@id={id};user-id=9{tags} :me!me@me.tmi.twitch.tv PRIVMSG #nas :look")
+            };
+            // The same words without the reward are another message.
+            app.handle_chat_text(&echo("x", "")).await;
+            assert_eq!(delivery(&app, 2), Some(Delivery::Sent));
+            held(&mut app, "a", "ALLOWED");
+            app.handle_chat_text(&echo("a", ";msg-id=highlighted-message"))
+                .await;
+            app.handle_chat_text(&echo("b", ";msg-id=highlighted-message"))
+                .await;
+            let shown: Vec<MessageId> = app.chat.rooms[&1]
+                .ring_messages()
+                .map(|msg| msg.id.clone())
+                .collect();
+            assert_eq!(shown.len(), 4, "{shown:?}");
+            let local = shown.iter().filter(|id| id.is_local()).count();
+            assert_eq!(local, 1, "only the refused cheer: {shown:?}");
+        });
+    }
+
+    /// Twitch takes the points for a custom reward before `AutoMod` has its say.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_paid_message_can_be_held_after_the_answer() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut app, _server) = chatting().await;
+            may_send(&mut app);
+            let epoch = app.watchpoints.epoch();
+            let reward = RewardId::Custom(4);
+            paid(&mut app, 1, "say it", &SendAs::Reward { reward, cost: 10 });
+            app.on_message_paid(epoch, 1, 1, Some(reward), Ok(Paid::default()));
+            assert_eq!(delivery(&app, 1), Some(Delivery::Sent));
+            held(&mut app, "a", "PENDING");
+            assert_eq!(delivery(&app, 1), Some(Delivery::Held));
+            held(&mut app, "a", "EXPIRED");
+            assert_eq!(delivery(&app, 1), Some(Delivery::Refused));
         });
     }
 

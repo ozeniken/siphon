@@ -4,14 +4,11 @@
 //! `notes/points-and-drops.md`.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use futures_util::future::try_join;
 use siphon_shared::riffle::CheermoteView;
 use siphon_shared::riffle::CheersView;
-use siphon_shared::riffle::LogLevel;
-use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -20,6 +17,8 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::image::ImageKey;
+use crate::chat::outbox::Paid;
+use crate::chat::outbox::Unsent;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::Client;
 use crate::http::Replay;
@@ -52,7 +51,6 @@ const PICTURES_PER_UPDATE: usize = 25;
 #[derive(Default)]
 pub struct Cheers {
     channels: HashMap<u64, CheerList>,
-    sending: HashSet<u64>,
 }
 
 /// What one channel offers. The view's pictures stay empty here; they are
@@ -149,32 +147,41 @@ fn mutation(channel: u64, text: &str, bits: u32, transaction: u128) -> Value {
     } }))
 }
 
-async fn send(client: &Client, auth: &Auth, body: &Value) -> Result<Option<u64>, String> {
+async fn send(client: &Client, auth: &Auth, body: &Value) -> Result<Paid, Unsent> {
     // Never sent twice, and an answer that is lost may still have cost Bits.
     let (status, value) = auth
         .post(client, body, Replay::Never)
         .await
         .map_err(|error| {
             tracing::info!(target: "cheers", "no answer to a cheer: {error}");
-            "Twitch did not answer, so the Bits may be spent. Check your Bits before you try \
-             again."
-                .to_owned()
+            Unsent::Unknown(
+                "Twitch did not answer, so the Bits may be spent. Check your Bits before you \
+                 try again."
+                    .to_owned(),
+            )
         })?;
-    parse_sent(answer_data("The cheer", status, &value)?)
+    parse_sent(answer_data("The cheer", status, &value).map_err(Unsent::Refused)?)
 }
 
-fn parse_sent(data: &Value) -> Result<Option<u64>, String> {
+fn parse_sent(data: &Value) -> Result<Paid, Unsent> {
     let answer = &data["sendCheer"];
     if !answer.is_object() {
-        return Err("Twitch refused this cheer.".to_owned());
+        return Err(Unsent::Refused("Twitch refused this cheer.".to_owned()));
     }
     let error = &answer["validationError"];
     if !error.is_null() {
         let code = str_field(error, &["code"]).unwrap_or("UNKNOWN");
         tracing::info!(target: "cheers", "a cheer was refused: {code}");
-        return Err(refusal(code).to_owned());
+        return Err(if code == "AUTO_MOD_PENDING" {
+            Unsent::Held
+        } else {
+            Unsent::Refused(refusal(code).to_owned())
+        });
     }
-    Ok(num_field(&answer["currentUser"], &["bitsBalance"]))
+    Ok(Paid {
+        points: None,
+        bits: num_field(&answer["currentUser"], &["bitsBalance"]),
+    })
 }
 
 fn refusal(code: &str) -> &'static str {
@@ -187,7 +194,6 @@ fn refusal(code: &str) -> &'static str {
         "AUTO_MOD_MESSAGE" | "CHANNEL_BLOCKED_TERMS" => {
             "The channel's moderation settings don't allow this message."
         }
-        "AUTO_MOD_PENDING" => "A moderator has to approve this message first.",
         "CHANNEL_INELIGIBLE" => "This channel can't take Bits.",
         "MESSAGE_LENGTH_EXCEEDED" => "The message is too long.",
         "REQUEST_THROTTLED" => "Too many cheers at once. Wait a moment.",
@@ -198,16 +204,6 @@ fn refusal(code: &str) -> &'static str {
 }
 
 impl App {
-    /// The account is another one, or none.
-    pub(crate) fn reset_cheers(&mut self) {
-        for channel in std::mem::take(&mut self.cheers).sending {
-            self.bus.publish(Update::CheerSent {
-                channel,
-                result: Err("You signed out before Twitch answered.".to_owned()),
-            });
-        }
-    }
-
     pub(crate) fn read_cheers(&mut self, channel: u64) {
         let Some((login, auth)) = self.channel_auth(channel) else {
             self.bus.publish(Update::Cheers {
@@ -289,24 +285,15 @@ impl App {
         }
     }
 
-    /// Spends Bits. Whatever comes of it is one [`Update::CheerSent`].
-    pub(crate) fn send_cheer(&mut self, channel: u64, text: &str, bits: u32) {
-        if self.cheers.sending.contains(&channel) {
-            // The one under way answers for both.
-            return;
-        }
-        match self.start_cheer(channel, text.trim(), bits) {
-            Ok(()) => {
-                self.cheers.sending.insert(channel);
-            }
-            Err(error) => self.bus.publish(Update::CheerSent {
-                channel,
-                result: Err(error),
-            }),
-        }
-    }
-
-    fn start_cheer(&mut self, channel: u64, text: &str, bits: u32) -> Result<(), String> {
+    /// Spends Bits on a chat message. What comes of it is the message's
+    /// [`siphon_shared::riffle::Delivery`].
+    pub(crate) fn start_cheer(
+        &mut self,
+        channel: u64,
+        nonce: u128,
+        text: &str,
+        bits: u32,
+    ) -> Result<(), String> {
         let auth = self.auth().ok_or("Sign in to Twitch to cheer.")?;
         let list = self.cheers.channels.get(&channel);
         let list = list.ok_or("Open the cheer menu again first.")?;
@@ -316,38 +303,14 @@ impl App {
         if text.chars().count() > MAX_MESSAGE_CHARS {
             return Err(refusal("MESSAGE_LENGTH_EXCEEDED").to_owned());
         }
-        let body = mutation(channel, text, bits, rand::random());
+        let body = mutation(channel, text, bits, nonce);
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch();
         self.spawn_job(async move {
-            JobDone::CheerSent(epoch, channel, send(&client, &auth, &body).await)
+            let result = send(&client, &auth, &body).await;
+            JobDone::MessagePaid(epoch, channel, nonce, None, result)
         });
         Ok(())
-    }
-
-    pub(crate) fn on_cheer_sent(
-        &mut self,
-        epoch: Generation,
-        channel: u64,
-        result: Result<Option<u64>, String>,
-    ) {
-        if epoch != self.watchpoints.epoch() {
-            return;
-        }
-        self.cheers.sending.remove(&channel);
-        if let Ok(left) = result {
-            self.set_bits(left);
-            let name = self.channel_name(channel);
-            self.bus.log(
-                LogLevel::Info,
-                LogSource::Cheers,
-                format!("cheered on {name}"),
-            );
-        }
-        self.bus.publish(Update::CheerSent {
-            channel,
-            result: result.map(drop),
-        });
     }
 }
 
@@ -414,32 +377,17 @@ mod tests {
             parse_sent(&value(
                 r#"{"sendCheer": {"currentUser": {"bitsBalance": 12}, "validationError": null}}"#
             )),
-            Ok(Some(12))
+            Ok(Paid {
+                points: None,
+                bits: Some(12),
+            })
         );
         assert_eq!(
             parse_sent(&value(
                 r#"{"sendCheer": {"validationError": {"code": "INSUFFICIENT_BALANCE"}}}"#
             )),
-            Err("You don't have enough Bits.".to_owned())
+            Err(Unsent::Refused("You don't have enough Bits.".to_owned()))
         );
         assert!(parse_sent(&value(r#"{"sendCheer": null}"#)).is_err());
-    }
-
-    #[cfg(not(miri))]
-    #[test]
-    fn a_cheer_that_cannot_start_is_answered() {
-        let mut app = crate::app::tests::app();
-        app.send_cheer(7, "cheer100", 100);
-        let answered = app.bus.take_pending().into_iter().any(|broadcast| {
-            matches!(
-                broadcast.update,
-                Update::CheerSent {
-                    channel: 7,
-                    result: Err(_)
-                }
-            )
-        });
-        assert!(answered);
-        assert!(app.cheers.sending.is_empty());
     }
 }

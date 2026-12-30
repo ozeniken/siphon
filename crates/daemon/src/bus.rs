@@ -211,7 +211,7 @@ impl Key {
             | Update::ChatNotice { .. }
             | Update::RewardRedeemed { .. }
             | Update::IdentityChanged { .. }
-            | Update::CheerSent { .. }
+            | Update::ChatEchoed { .. }
             | Update::EmotePictures(_)
             | Update::LaneRemove(_)
             | Update::StreamConfig { .. } => None,
