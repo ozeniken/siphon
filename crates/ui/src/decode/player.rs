@@ -658,6 +658,9 @@ struct Counters {
     /// `i64::MIN`. Then nothing is put to the slot, and the consumed position is
     /// the clock's.
     sound_origin_ms: AtomicI64,
+    /// The same while there is a picture that is closed. Until it has a frame
+    /// again, the consumed position is the clock's too.
+    heard_origin_ms: AtomicI64,
     /// Where a seek starts, while the decode thread has not taken it yet, else
     /// `i64::MIN`. The playhead still shows the old position until then, and
     /// the daemon would take that for the client being ahead of the replay.
@@ -682,6 +685,7 @@ impl Default for Counters {
             last_put_pts: AtomicI64::new(i64::MIN),
             newest_ms: AtomicI64::new(0),
             sound_origin_ms: AtomicI64::new(i64::MIN),
+            heard_origin_ms: AtomicI64::new(i64::MIN),
             seeking_to: AtomicI64::new(i64::MIN),
         }
     }
@@ -1035,7 +1039,11 @@ impl Player {
     #[must_use]
     pub fn last_put_pts(&self) -> Option<u64> {
         let seeking_to = self.counters.seeking_to.load(Ordering::Relaxed);
-        let sound_origin_ms = self.counters.sound_origin_ms.load(Ordering::Relaxed);
+        let sound_origin_ms = self
+            .counters
+            .sound_origin_ms
+            .load(Ordering::Relaxed)
+            .max(self.counters.heard_origin_ms.load(Ordering::Relaxed));
         let pts = if seeking_to != i64::MIN {
             seeking_to
         } else if sound_origin_ms != i64::MIN
@@ -2264,6 +2272,9 @@ impl Runner {
             self.note_consumed(frame.pts_ms);
             self.slot.put(frame);
             self.counters.pictured.store(true, Ordering::Relaxed);
+            self.counters
+                .heard_origin_ms
+                .store(i64::MIN, Ordering::Relaxed);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
             if self.flow == Flow::Previewing {
                 self.flow = Flow::Paused;
@@ -2275,31 +2286,35 @@ impl Runner {
         }
     }
 
+    /// What turns the picture's milliseconds into broadcast ones while no seek
+    /// has anchored the clock. `None` without a picture.
+    fn picture_origin_ms(&self) -> Option<i64> {
+        let video = self.config.as_ref()?.video.as_ref()?;
+        Some(video.origin_ms.unwrap_or_default())
+    }
+
     /// Notes the position consumed, `pts_ms` being on the timeline of the media
     /// pushed.
     fn note_consumed(&self, pts_ms: i64) {
         let origin_ms = match self.clock.offset_ms() {
             Some(_) => 0,
-            None => self
-                .config
-                .as_ref()
-                .and_then(|config| config.video.as_ref())
-                .and_then(|video| video.origin_ms)
-                .unwrap_or_default(),
+            None => self.picture_origin_ms().unwrap_or_default(),
         };
         self.counters
             .last_put_pts
             .store(pts_ms.saturating_add(origin_ms), Ordering::Relaxed);
     }
 
-    /// While the picture is closed, what is consumed is what is heard.
+    /// While the picture is closed, what is consumed is what is heard. That is
+    /// asked of the clock, which goes on while this thread waits for media.
     fn note_heard(&self) {
-        let has_picture = self
-            .config
-            .as_ref()
-            .is_some_and(|config| config.video.is_some());
-        if has_picture && let Some(now_ms) = self.clock.now_ms(&self.ring) {
+        if let Some(origin_ms) = self.picture_origin_ms()
+            && let Some(now_ms) = self.clock.now_ms(&self.ring)
+        {
             self.note_consumed(now_ms);
+            self.counters
+                .heard_origin_ms
+                .store(origin_ms, Ordering::Relaxed);
         }
     }
 
