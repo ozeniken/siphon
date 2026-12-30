@@ -347,7 +347,7 @@ pub const SHEET: &str = css!(
 }
 @media (max-width: 1050px) {
     /* "Log in" needs its place. They are still there with nothing on the wall. */
-    .open-recordings.signed-out {
+    .open-channels.signed-out {
         display: none;
     }
 }
@@ -2231,7 +2231,7 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 4px;
 }
-.open-recordings {
+.open-channels {
     display: flex;
 }
 .bar-btn .icon {
@@ -2555,6 +2555,77 @@ pub const SHEET: &str = css!(
     font-size: 12px;
     background-color: oklch(0 0 0 / 0.6);
 }
+.pick-watch {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    width: 100%;
+    padding: 0;
+    border: 0;
+    background-color: transparent;
+    color: var(--ink);
+}
+.pick-watch:hover .pick-art {
+    border-color: var(--ink);
+}
+.pick-open {
+    display: flex;
+    gap: 6px;
+    margin-top: 6px;
+}
+.pick-open.under-text {
+    padding-left: 44px;
+}
+.vod-mark {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 12px;
+    background-color: oklch(0 0 0 / 0.6);
+}
+.vod-opening {
+    position: relative;
+    padding: 4px 10px;
+    border-radius: 4px;
+    font-size: 13px;
+    background-color: oklch(0 0 0 / 0.7);
+}
+.vods-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+.vods-failed {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+.vods-problem {
+    font-size: 13px;
+    color: var(--error-fg);
+}
+.vods-note {
+    font-size: 12.5px;
+    color: var(--ink-3);
+}
+.offline-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+}
+.offline-channel {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 380px;
+    padding: 6px 10px;
+}
+.past-chat .chat-msg-actions {
+    display: none;
+}
 .pick-name,
 .pick-line {
     display: block;
@@ -2581,9 +2652,6 @@ pub const SHEET: &str = css!(
 }
 .app.immersive.chat-open .chat-dock {
     display: flex;
-}
-.app .watch-wrap.recorded .chat-dock {
-    display: none;
 }
 /* The mini player is the focused stream alone. */
 .app.mini .topbar,

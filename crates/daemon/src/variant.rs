@@ -406,7 +406,7 @@ pub enum VariantKind {
     Audio,
     ERmtp, // ertmpaudio1, don't know how to access it as it's always unavailable
 }
-fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> VariantKind {
+pub fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> VariantKind {
     // `RESOLUTION` is the only stable signal: Twitch names a portrait source by
     // its long edge in the live master ("1920p" at 1080x1920) and by its short
     // edge with a suffix in the archive ("1080p-portrait"), so the id alone
@@ -649,7 +649,7 @@ pub const fn mock_dvr_url(_: &Variant) -> Option<String> {
     None
 }
 
-fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
+pub fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>) {
     let mut stream_inf: Option<&str> = None;
 
     let mut var_vec = Vec::with_capacity(2); // always at least 2 tracks (source and audio_only)

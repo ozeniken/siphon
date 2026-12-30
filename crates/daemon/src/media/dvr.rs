@@ -29,16 +29,20 @@ use std::time::Instant;
 
 use sonic_rs::JsonValueTrait;
 use sonic_rs::pointer;
+use thiserror::Error;
 use tracing::debug;
 
 use crate::constants::MAX_VOD_MANIFEST;
 use crate::gql;
 use crate::http::Client;
+use crate::http::StatusCode;
 use crate::media::SegmentMeta;
 use crate::playlist::Event;
 use crate::playlist::InitMap;
 use crate::playlist::Playlist;
 use crate::query;
+use crate::query::Auth;
+use crate::query::GqlError;
 use crate::query::Operation;
 use crate::sha1;
 use crate::spool::ConsumerWake;
@@ -62,7 +66,7 @@ const RECENT_BROADCASTS: Operation = Operation::new(
 );
 
 /// Twitch's VOD edge hosts. A private DVR lives on exactly one of them.
-const VOD_DOMAINS: [&str; 12] = [
+pub const VOD_DOMAINS: [&str; 12] = [
     "https://ds0h3roq6wcgc.cloudfront.net",
     "https://d2nvs31859zcd8.cloudfront.net",
     "https://d2aba1wr3818hz.cloudfront.net",
@@ -477,28 +481,55 @@ async fn public_vod(
         return None;
     }
 
-    let data = ask(
-        client,
-        &PLAYBACK_TOKEN,
-        &sonic_rs::json!({
-            "isLive": false,
-            "login": "",
-            "isVod": true,
-            "vodID": broadcast_id,
-            "playerType": "site",
-            "platform": "web"
-        }),
-    )
-    .await?;
+    let master = vod_master(client, None, &owner.login, &broadcast_id)
+        .await
+        .inspect_err(|error| debug!(%error, "dvr: no archive master"))
+        .ok()?;
+    let variants = parse_master(&master);
+    (!variants.is_empty()).then_some(variants)
+}
 
-    let token = data.pointer(pointer!["videoPlaybackAccessToken"])?;
-    let value = token.pointer(pointer!["value"])?.as_str()?.to_owned();
-    let signature = token.pointer(pointer!["signature"])?.as_str()?.to_owned();
+/// Why Twitch gives no master for a VOD.
+#[derive(Debug, Error)]
+pub enum VodError {
+    #[error("the token: {0}")]
+    Token(#[from] GqlError),
+    #[error("http: {0}")]
+    Http(#[from] crate::http::Error),
+    /// Only subscribers may watch it, or nobody in this country.
+    #[error("Twitch does not let this account watch it")]
+    Restricted,
+    #[error("it is gone from Twitch")]
+    Gone,
+    #[error("Twitch answered {0}")]
+    Status(StatusCode),
+}
+
+/// The master of the VOD with this id, of the channel with this login.
+pub async fn vod_master(
+    client: &Client,
+    auth: Option<&Auth>,
+    login: &str,
+    video_id: &str,
+) -> Result<String, VodError> {
+    let body = PLAYBACK_TOKEN.body(&sonic_rs::json!({
+        "isLive": false,
+        "login": "",
+        "isVod": true,
+        "vodID": video_id,
+        "playerType": "site",
+        "platform": "web"
+    }));
+    let data = query::answer_data(&query::ask(client, auth, &body).await?)?;
+    let token = &data["videoPlaybackAccessToken"];
+    let (Some(value), Some(signature)) = (token["value"].as_str(), token["signature"].as_str())
+    else {
+        return Err(VodError::Gone);
+    };
     let session_id = random_id();
     let acmb = base64_encode(
         format!(
-            "{{\"AppVersion\":\"5a991ac6-7509-43f9-a4cb-3cc978734936\",\"ClientApp\":\"twilight\",\"URL\":\"https://www.twitch.tv/{}\"}}",
-            owner.login
+            "{{\"AppVersion\":\"5a991ac6-7509-43f9-a4cb-3cc978734936\",\"ClientApp\":\"twilight\",\"URL\":\"https://www.twitch.tv/{login}\"}}"
         )
         .as_bytes(),
     );
@@ -531,19 +562,28 @@ async fn public_vod(
         ("player_version", "1.59.0-rc.1"),
         ("playlist_include_framerate", "true"),
         ("reassignments_supported", "true"),
-        ("sig", signature.as_str()),
+        ("sig", signature),
         ("supported_codecs", "av1,h265,h264"),
-        ("token", value.as_str()),
+        ("token", value),
         ("transcode_mode", "cbr_v1"),
     ];
 
     let url = format!(
-        "https://usher.ttvnw.net/vod/v2/{broadcast_id}.m3u8?{}",
+        "https://usher.ttvnw.net/vod/v2/{video_id}.m3u8?{}",
         query_string(&params)
     );
-    let master = fetch_text(client, &url, MAX_VOD_MANIFEST).await?;
-    let variants = parse_master(&master);
-    (!variants.is_empty()).then_some(variants)
+    let mut response = client.get(&url).await?;
+    if response.status == StatusCode::FORBIDDEN {
+        return Err(VodError::Restricted);
+    }
+    if response.status == StatusCode::NOT_FOUND {
+        return Err(VodError::Gone);
+    }
+    if !response.status.is_success() {
+        return Err(VodError::Status(response.status));
+    }
+    let master = response.body.read_to_end(MAX_VOD_MANIFEST).await?;
+    String::from_utf8(master).map_err(|_| VodError::Gone)
 }
 
 /// Parse the media playlists out of a VOD master. The v2 endpoint publishes
@@ -599,7 +639,12 @@ async fn private_dvr(
 
 /// Twitch's private DVR object name: the first 20 hex digits of the SHA-1 of
 /// `{login}_{stream_id}_{start}`, plus the unhashed path.
-fn dvr_path(login: &str, stream_id: NonZeroU64, start_secs: i64, offset: i64) -> (String, String) {
+pub fn dvr_path(
+    login: &str,
+    stream_id: NonZeroU64,
+    start_secs: i64,
+    offset: i64,
+) -> (String, String) {
     let vod_path = format!("{login}_{stream_id}_{}", start_secs + offset);
     let hash = hex(&sha1::digest(vod_path.as_bytes())[..10]);
     (hash, vod_path)
@@ -615,7 +660,7 @@ async fn ask(
     answer.ok()?.pointer(pointer!["data"]).cloned()
 }
 
-async fn fetch_text(client: &Client, url: &str, limit: usize) -> Option<String> {
+pub async fn fetch_text(client: &Client, url: &str, limit: usize) -> Option<String> {
     let mut response = client.get(url).await.ok()?;
     if !response.status.is_success() {
         return None;

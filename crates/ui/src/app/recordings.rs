@@ -23,6 +23,7 @@ use super::fallback_hue;
 use super::find_channel;
 use super::initials;
 use super::recording_count;
+use super::vods::What;
 use crate::format::format_ago;
 use crate::format::format_bytes;
 use crate::format::format_duration_ms;
@@ -31,7 +32,7 @@ use crate::riffle::UiState;
 /// How many rows the list gets, and how many more with each press.
 const PAGE: usize = 50;
 
-type Channels = RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>;
+pub(super) type Channels = RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>;
 
 /// Whose recording it is: the channel's name today, or what it was called then,
 /// or its ID where only the folder says whose it is.
@@ -39,40 +40,49 @@ pub(super) fn recording_name(channels: Channels, recording: &RecordingView) -> S
     let Some(source) = &recording.source else {
         return "Unknown channel".to_owned();
     };
-    find_channel(channels, source.id).map_or_else(
-        || match &*source.login {
-            "" => format!("Channel {}", source.id),
+    channel_name(channels, source.id, &source.login)
+}
+
+/// A channel's name today, or else its login from then, or else its ID.
+pub(super) fn channel_name(channels: Channels, id: u64, login: &str) -> String {
+    find_channel(channels, id).map_or_else(
+        || match login {
+            "" => format!("Channel {id}"),
             login => login.to_owned(),
         },
         |channel| channel.with(channel_display_name),
     )
 }
 
+/// What a recording's quality is called.
+pub(super) fn quality_label(variant: &str) -> &str {
+    match variant.trim_end_matches("-portrait") {
+        "chunked" => "source",
+        quality => quality,
+    }
+}
+
 /// When it was on air, how long it is, its size and its quality.
 pub(super) fn recording_facts(recording: &RecordingView, now_ms: i64) -> String {
-    let quality = recording.variant.trim_end_matches("-portrait");
-    let quality = if quality == "chunked" {
-        "source"
-    } else {
-        quality
-    };
     [
         &format_ago(recording.recorded_at_ms, now_ms),
         &format_duration_ms(recording.end_ms - recording.start_ms),
         &format_bytes(recording.bytes),
-        quality,
+        quality_label(&recording.variant),
     ]
     .join(" · ")
 }
 
-/// The picture of a recording's channel, or the initials of its name.
+/// The picture of a past broadcast's channel, or the initials of its name.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-pub(super) fn RecordingAvatar(state: UiState, recording: Rc<RecordingView>) -> impl IntoView {
+pub(super) fn PastAvatar(
+    state: UiState,
+    id: u64,
+    name: Signal<String, LocalStorage>,
+) -> impl IntoView {
     let channels = state.channels;
-    let id = recording.key().channel;
     let known = Signal::derive_local(move || find_channel(channels, id));
-    let name = Signal::derive_local(move || recording_name(channels, &recording));
     let state = StoredValue::new_local(state);
     view! {
         for channel in move || known.get(), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
@@ -241,7 +251,7 @@ fn PastRecording(
 ) -> impl IntoView {
     let channels = state.channels;
     let now = view.now;
-    let playing_sig = view.wall.recording;
+    let playing_sig = view.wall.past;
     let title = recording
         .source
         .as_ref()
@@ -250,8 +260,12 @@ fn PastRecording(
     let row = StoredValue::new_local(Rc::clone(&recording));
     let name = Signal::derive_local(move || recording_name(channels, &row.get_value()));
     let facts = Signal::derive_local(move || recording_facts(&row.get_value(), now.get()));
-    let playing =
-        Signal::derive_local(move || playing_sig.with(|playing| *playing == Some(row.get_value())));
+    let playing = Signal::derive_local(move || {
+        playing_sig.with(|playing| {
+            let what = playing.as_ref().map(|playing| &playing.what);
+            matches!(what, Some(What::Recording(playing)) if *playing == row.get_value())
+        })
+    });
 
     view! {
         control(
@@ -261,7 +275,7 @@ fn PastRecording(
             a11y:label = move || format!("Play {}, {}", name.get(), facts.get()),
             on:click = move |_| play.run(row.get_value())
         ) {
-            RecordingAvatar(state = state, recording = recording)
+            PastAvatar(state = state, id = recording.key().channel, name = name)
             column(class = "rec-main") {
                 text(class = "rec-title") {{move || name.get()}}
                 if move || title.with_value(|title| !title.is_empty()) {

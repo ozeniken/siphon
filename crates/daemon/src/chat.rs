@@ -96,6 +96,7 @@ pub use live::Sharer;
 mod link;
 mod live;
 pub mod outbox;
+pub mod past;
 pub mod poll;
 mod preload;
 mod sets;

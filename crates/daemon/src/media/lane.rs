@@ -77,13 +77,13 @@ use crate::adapt::PROBE_TIME;
 use crate::adapt::Probe;
 use crate::arena::ArenaSet;
 use crate::constants::DVR_SLOTS_MAX;
-use crate::disk::library::Recording;
 use crate::downloader::FetchRequest;
 use crate::http::Client;
 use crate::lane::LaneHandle;
 use crate::lane::Start;
 use crate::lane::slot;
 use crate::media::dvr::Dvr;
+use crate::media::past::Past;
 use crate::media::wire::AccessUnit;
 use crate::media::wire::AccessUnits;
 use crate::media::wire::Container;
@@ -1272,7 +1272,7 @@ pub struct LaneProducer<S: Sink> {
     /// The producer is replaying the VOD. It is behind by request, so nothing
     /// is superseded, and the live registration's messages are dropped.
     replaying: bool,
-    /// What a recording lacks before the segment being fed. The lane is paced
+    /// What a past broadcast lacks before the segment being fed. The lane is paced
     /// without it: nothing plays while the client crosses a gap.
     missing_ms: u64,
     /// Live segments that end by here were already served from the VOD.
@@ -1343,12 +1343,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
         Some(stopper)
     }
 
-    /// Starts the producer for a lane that plays a recording. The lane has been
+    /// Starts the producer for a lane that plays a past broadcast. The lane has been
     /// placed at a [`Start`] whose sequence is the number of a piece.
-    pub fn spawn_recorded(
+    pub fn spawn_past(
         key: StreamKey,
         handle: LaneHandle,
-        recording: Rc<Recording>,
+        past: Rc<Past>,
         sink: Rc<S>,
         lane: u64,
         ids: Rc<Cell<u64>>,
@@ -1361,7 +1361,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // It is behind by request, for good, and it has been placed.
         producer.replaying = true;
         producer.live_anchored = true;
-        compio::runtime::spawn(producer.run_recorded(recording, start)).detach();
+        compio::runtime::spawn(producer.run_past(past, start)).detach();
         stopper
     }
 
@@ -1422,31 +1422,32 @@ impl<S: Sink + 'static> LaneProducer<S> {
         (producer, stopper)
     }
 
-    /// Plays a recording from `start` to its end, and then waits to be stopped:
+    /// Plays a past broadcast from `start` to its end, and then waits to be stopped:
     /// the client may still seek back.
-    async fn run_recorded(mut self, recording: Rc<Recording>, start: Option<Start>) {
+    async fn run_past(mut self, past: Rc<Past>, start: Option<Start>) {
         let first = start.map_or(0, |start| start.sequence);
         let mut align = start.map(|start| start.pts_ms);
         let mut init = None;
-        for (sequence, piece) in (0..).zip(recording.pieces()) {
+        for (at, piece) in past.pieces().iter().enumerate() {
+            let sequence = at as u64;
             if sequence < first {
                 continue;
             }
             if piece.init != init
                 && let Some(wanted) = piece.init
             {
-                match or_stop(&self.stop, recording.read_init(wanted)).await {
+                match or_stop(&self.stop, past.read_init(wanted)).await {
                     Some(Ok(bytes)) => self.demux.set_init(bytes),
-                    Some(Err(error)) => warn!(%error, "media: cannot read a recorded init"),
+                    Some(Err(error)) => warn!(%error, "media: cannot read a past init"),
                     None => return,
                 }
                 init = piece.init;
             }
-            match or_stop(&self.stop, recording.read_media(piece)).await {
+            match or_stop(&self.stop, past.read_media(at)).await {
                 Some(Ok(bytes)) => self.segment = bytes,
                 // The rest may still be readable.
                 Some(Err(error)) => {
-                    warn!(%error, sequence, "media: cannot read a recorded segment");
+                    warn!(%error, sequence, "media: cannot read a past segment");
                     continue;
                 }
                 None => return,
@@ -1471,7 +1472,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
             // Only the piece a seek landed in starts at a keyframe inside it.
             align = None;
         }
-        debug!(channel = self.key.channel, "media: the recording was sent");
+        debug!(
+            channel = self.key.channel,
+            "media: the past broadcast was sent"
+        );
         or_stop(&self.stop, std::future::pending::<()>()).await;
     }
 

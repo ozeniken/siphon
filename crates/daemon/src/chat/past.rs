@@ -1,0 +1,505 @@
+//! The chat of a past broadcast, as it was at one moment of it: what Siphon saved
+//! then (`history`), and what Twitch kept with the VOD. A message has the same id
+//! in both, so they are one list, and Siphon's own copy says more.
+
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::collections::VecDeque;
+use std::num::NonZeroU64;
+use std::rc::Rc;
+
+use siphon_shared::riffle::ChatBadge;
+use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatRoomStatus;
+use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatRow;
+use siphon_shared::riffle::ChatUserView;
+use siphon_shared::riffle::MessageId;
+use siphon_shared::riffle::OwnStanding;
+use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RoomModes;
+use siphon_shared::riffle::RpcError;
+use sonic_rs::JsonContainerTrait as _;
+use sonic_rs::JsonValueTrait as _;
+use sonic_rs::Value;
+use sonic_rs::json;
+use tracing::debug;
+
+use super::ChatMsg;
+use super::Room;
+use super::image::ImageKey;
+use super::irc;
+use super::iso_ms;
+use crate::app::App;
+use crate::app::Asker;
+use crate::app::JobDone;
+use crate::constants::CHAT_SNAPSHOT_RECENT;
+use crate::http::Client;
+use crate::query;
+use crate::query::GqlError;
+use crate::query::Operation;
+
+/// One page of a VOD's chat: the 60 or so messages around an offset. Going on by
+/// the page's cursor is refused without the browser's integrity token.
+const COMMENTS: Operation = Operation::new(
+    "VideoCommentsByOffsetOrCursor",
+    "b70a3591ff0f4e0313d126c6a1502d79a1c02baebb288227c582044aa76adf6a",
+);
+
+/// How far ahead of the moment asked for the chat is read.
+const AHEAD_MS: u64 = 10_000;
+/// How far before a moment it is read after a seek, so that it is not empty.
+const BEFORE_MS: u64 = 8_000;
+/// A moment this far past what was read is a seek.
+const SEEK_MS: u64 = 30_000;
+/// What is asked for at once: a page of a very busy chat is about 2 s.
+const PAGES: usize = 6;
+/// How long nothing is asked for after the last message there is. A broadcast
+/// that is still going on gets more.
+const REST_MS: u64 = 60_000;
+/// The messages kept of a VOD's chat before the moment that is watched.
+const KEPT: usize = 1_000;
+
+/// The chat Twitch keeps with one VOD, around the moment that is watched.
+pub struct Comments {
+    client: Rc<Client>,
+    video: String,
+    window: RefCell<Window>,
+    fetching: Cell<bool>,
+}
+
+/// A stretch of a chat with nothing missing in it.
+#[derive(Default)]
+struct Window {
+    /// Counts the seeks, so that an answer from before one is thrown away.
+    epoch: u32,
+    from_ms: u64,
+    to_ms: u64,
+    /// By where in the VOD they are.
+    messages: VecDeque<(u64, ChatMsg)>,
+}
+
+struct Page {
+    messages: Vec<(u64, ChatMsg)>,
+    more: bool,
+}
+
+impl Window {
+    /// Starts over for a moment that is not in it.
+    fn seek(&mut self, position_ms: u64) {
+        let from_ms = position_ms.saturating_sub(BEFORE_MS);
+        *self = Self {
+            epoch: self.epoch.wrapping_add(1),
+            from_ms,
+            to_ms: from_ms,
+            messages: VecDeque::new(),
+        };
+    }
+
+    fn reaches(&self, position_ms: u64) -> bool {
+        (self.from_ms..=self.to_ms.saturating_add(SEEK_MS)).contains(&position_ms) && self.epoch > 0
+    }
+
+    /// Adds the page around the end of the window.
+    fn add(&mut self, page: Page) {
+        let asked_ms = self.to_ms;
+        for (at_ms, msg) in page.messages {
+            if !self.messages.iter().any(|(_, known)| known.id == msg.id) {
+                self.messages.push_back((at_ms, msg));
+            }
+        }
+        let last_ms = self.messages.back().map_or(0, |(at_ms, _)| *at_ms);
+        self.to_ms = if page.more {
+            // The rest of that second may be on the next page.
+            last_ms.max(asked_ms + 1_000)
+        } else {
+            last_ms.max(asked_ms) + REST_MS
+        };
+        if let Some((first_ms, _)) = self.messages.front() {
+            self.from_ms = self.from_ms.min(*first_ms);
+        }
+    }
+
+    /// The newest messages at a moment. Forgets what is long past.
+    fn at(&mut self, position_ms: u64) -> Vec<ChatMsg> {
+        let shown = self
+            .messages
+            .partition_point(|(at_ms, _)| *at_ms <= position_ms);
+        let old = shown.saturating_sub(KEPT);
+        if old > 0 {
+            self.messages.drain(..old);
+            self.from_ms = self.messages[0].0;
+        }
+        let shown = shown - old;
+        self.messages
+            .range(shown.saturating_sub(CHAT_SNAPSHOT_RECENT)..shown)
+            .map(|(_, msg)| msg.clone())
+            .collect()
+    }
+}
+
+impl Comments {
+    #[must_use]
+    pub fn new(client: Rc<Client>, video: String) -> Rc<Self> {
+        Rc::new(Self {
+            client,
+            video,
+            window: RefCell::default(),
+            fetching: Cell::new(false),
+        })
+    }
+
+    /// The newest messages at this moment of the VOD.
+    pub async fn at(self: &Rc<Self>, position_ms: u64) -> Vec<ChatMsg> {
+        let to_ms = {
+            let mut window = self.window.borrow_mut();
+            if !window.reaches(position_ms) {
+                window.seek(position_ms);
+            }
+            window.to_ms
+        };
+        if to_ms < position_ms {
+            self.read_to(position_ms).await;
+        }
+        if self.window.borrow().to_ms < position_ms.saturating_add(AHEAD_MS) {
+            let comments = Rc::clone(self);
+            compio::runtime::spawn(async move {
+                comments.read_to(position_ms.saturating_add(AHEAD_MS)).await;
+            })
+            .detach();
+        }
+        self.window.borrow_mut().at(position_ms)
+    }
+
+    /// Reads on until the window holds `until_ms`, unless that already goes on.
+    async fn read_to(&self, until_ms: u64) {
+        if self.fetching.replace(true) {
+            return;
+        }
+        let epoch = self.window.borrow().epoch;
+        for _ in 0..PAGES {
+            let next_ms = self.window.borrow().to_ms;
+            if next_ms >= until_ms {
+                break;
+            }
+            let page = self.page(next_ms.div_ceil(1_000)).await;
+            let mut window = self.window.borrow_mut();
+            if window.epoch != epoch {
+                break;
+            }
+            match page {
+                Ok(page) => window.add(page),
+                Err(error) => {
+                    debug!(%error, "chat: a page of a VOD's chat did not come");
+                    break;
+                }
+            }
+        }
+        self.fetching.set(false);
+    }
+
+    async fn page(&self, offset_secs: u64) -> Result<Page, GqlError> {
+        let body = COMMENTS.body(&json!({
+            "videoID": self.video,
+            "contentOffsetSeconds": offset_secs,
+        }));
+        let data = query::answer_data(&query::ask(&self.client, None, &body).await?)?;
+        Ok(read_page(&data["video"]["comments"]))
+    }
+}
+
+/// Reads one page. It is null past the end of the VOD.
+fn read_page(comments: &Value) -> Page {
+    let edges = comments["edges"].as_array();
+    Page {
+        messages: edges
+            .into_iter()
+            .flatten()
+            .filter_map(|edge| read_comment(&edge["node"]))
+            .collect(),
+        more: comments["pageInfo"]["hasNextPage"].as_bool() == Some(true),
+    }
+}
+
+/// One message, and where in the VOD it is.
+fn read_comment(node: &Value) -> Option<(u64, ChatMsg)> {
+    let message = &node["message"];
+    let mut text = String::new();
+    let mut twitch = Vec::new();
+    for fragment in message["fragments"].as_array()? {
+        let start = text.len();
+        text.push_str(fragment["text"].as_str().unwrap_or_default());
+        if let Some(emote) = fragment["emote"]["emoteID"].as_str() {
+            twitch.push((start, text.len(), emote.into()));
+        }
+    }
+    let badges = message["userBadges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|badge| {
+            Some(ChatBadge {
+                set: badge["setID"]
+                    .as_str()
+                    .filter(|set| !set.is_empty())?
+                    .to_owned(),
+                version: badge["version"].as_str().unwrap_or_default().to_owned(),
+                title: None,
+                image: None,
+            })
+        })
+        .collect();
+    // Nobody, when the account was deleted.
+    let commenter = &node["commenter"];
+    let login = commenter["login"].as_str().unwrap_or_default().to_owned();
+    let sender = ChatUserView {
+        id: commenter["id"].as_str().and_then(|id| id.parse().ok()),
+        display_name: commenter["displayName"]
+            .as_str()
+            .unwrap_or(&login)
+            .to_owned(),
+        login,
+        color: message["userColor"].as_str().and_then(irc::parse_color),
+        badges,
+        seven_tv: None,
+        blocked: false,
+    };
+    let msg = ChatMsg {
+        twitch,
+        ..ChatMsg::plain(
+            MessageId::from_twitch(node["id"].as_str()?),
+            sender,
+            iso_ms(&node["createdAt"])?,
+            ChatKind::Normal,
+            text,
+        )
+    };
+    let at_ms = node["contentOffsetSeconds"].as_u64()? * 1_000;
+    Some((at_ms, msg))
+}
+
+const fn row_at_ms(row: &ChatRow) -> i64 {
+    match row {
+        ChatRow::Message(message) => message.sent_at_ms,
+        ChatRow::Moderation(moderation) => moderation.at_ms,
+        ChatRow::Redemption(redemption) => redemption.at_ms,
+    }
+}
+
+/// The messages that Siphon has not saved itself.
+fn unsaved(saved: &[ChatRow], comments: Vec<ChatMsg>) -> Vec<ChatMsg> {
+    let saved: Vec<_> = saved
+        .iter()
+        .filter_map(|row| match row {
+            ChatRow::Message(message) => Some(message),
+            ChatRow::Moderation(_) | ChatRow::Redemption(_) => None,
+        })
+        .collect();
+    let ids: HashSet<&MessageId> = saved.iter().map(|message| &message.id).collect();
+    comments
+        .into_iter()
+        .filter(|msg| {
+            // The account's own messages were saved without Twitch's id.
+            let own = saved.iter().any(|message| {
+                message.id.is_local()
+                    && message.sender.id == msg.sender.id
+                    && message.text == msg.text
+                    && message.sent_at_ms.abs_diff(msg.sent_at_ms) < 30_000
+            });
+            !own && !ids.contains(&msg.id)
+        })
+        .collect()
+}
+
+impl App {
+    /// Reads the chat of a past broadcast at one moment, from everywhere.
+    pub(crate) fn get_past_chat(
+        &mut self,
+        asker: Asker,
+        channel: u64,
+        stream_id: NonZeroU64,
+        position_ms: u64,
+    ) -> Result<(), RpcError> {
+        let (login, auth) = self.vod_channel(channel)?;
+        let vods = Rc::clone(&self.vods);
+        self.spawn_job(async move {
+            let comments = vods
+                .comments(channel, &login, auth.as_ref(), stream_id)
+                .await;
+            let comments = match comments {
+                Some(comments) => Some(comments.at(position_ms).await),
+                None => None,
+            };
+            JobDone::PastChat(asker, channel, None, comments)
+        });
+        Ok(())
+    }
+
+    /// Draws what was found with the emotes and badges the channel has now.
+    pub(crate) fn past_chat(
+        &mut self,
+        channel: u64,
+        saved: Option<Box<ChatRoomView>>,
+        comments: Option<Vec<ChatMsg>>,
+    ) -> Response {
+        if saved.is_none() && comments.is_none() {
+            return Response::PastChat(None);
+        }
+        let mut view = saved.unwrap_or_else(|| Box::new(empty(channel)));
+        let comments = unsaved(&view.recent, comments.unwrap_or_default());
+        for sender in comments.iter().filter_map(|msg| msg.sender.id) {
+            self.want_cosmetic(sender);
+        }
+        let closed = Room::new(ChatRoomStatus::Joining);
+        let mut images: HashSet<ImageKey> = HashSet::new();
+        {
+            let room = self.chat.rooms.get(&channel).unwrap_or(&closed);
+            let viewer = self.viewer();
+            for msg in &comments {
+                viewer.draws(room, msg, |image| {
+                    images.insert(image.clone());
+                    false
+                });
+                let message = viewer.view_of(channel, room, msg);
+                view.recent.push(ChatRow::Message(message));
+            }
+        }
+        for image in &images {
+            self.kick_emote_image(image);
+        }
+        view.recent.sort_by_key(row_at_ms);
+        let old = view.recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);
+        view.recent.drain(..old);
+        Response::PastChat(Some(view))
+    }
+}
+
+/// A room with nothing in it.
+fn empty(channel: u64) -> ChatRoomView {
+    ChatRoomView {
+        channel,
+        status: ChatRoomStatus::Joined,
+        room_state: RoomModes::default(),
+        own_mod: false,
+        own_vip: false,
+        own_standing: OwnStanding::default(),
+        own_ban: None,
+        shared_with: Vec::new(),
+        followed: Vec::new(),
+        points_icon: None,
+        pinned: None,
+        prediction: None,
+        poll: None,
+        raid: None,
+        train: None,
+        recent: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message(id: u128, at_secs: u64) -> (u64, ChatMsg) {
+        let sender = ChatUserView {
+            id: NonZeroU64::new(7),
+            login: "someone".to_owned(),
+            display_name: "Someone".to_owned(),
+            color: None,
+            badges: Vec::new(),
+            seven_tv: None,
+            blocked: false,
+        };
+        let at_ms = at_secs * 1_000;
+        let msg = ChatMsg::plain(
+            MessageId::Twitch(id),
+            sender,
+            at_ms.cast_signed(),
+            ChatKind::Normal,
+            format!("message {id}"),
+        );
+        (at_ms, msg)
+    }
+
+    fn page(messages: impl IntoIterator<Item = (u128, u64)>, more: bool) -> Page {
+        Page {
+            messages: messages
+                .into_iter()
+                .map(|(id, at_secs)| message(id, at_secs))
+                .collect(),
+            more,
+        }
+    }
+
+    fn ids(messages: &[ChatMsg]) -> Vec<MessageId> {
+        messages.iter().map(|msg| msg.id.clone()).collect()
+    }
+
+    #[test]
+    fn a_comment_is_a_message_with_its_emotes_and_badges() {
+        let node = sonic_rs::from_str(
+            r##"{"id":"3b14ff05-47e3-40af-8280-a83060bacd01","contentOffsetSeconds":998,
+            "commenter":{"id":"7","login":"someone","displayName":"Someone"},
+            "createdAt":"2026-12-29T03:16:46.709Z",
+            "message":{"userColor":"#FF0000",
+              "userBadges":[{"setID":"","version":""},{"setID":"subscriber","version":"3"}],
+              "fragments":[{"emote":null,"text":"hé "},
+                {"emote":{"id":"25;3;7","emoteID":"25","from":3},"text":"Kappa"}]}}"##,
+        )
+        .expect("json");
+        let (at_ms, msg) = read_comment(&node).expect("a message");
+        assert_eq!(at_ms, 998_000);
+        assert_eq!(msg.text, "hé Kappa");
+        assert_eq!(msg.twitch, [(4, 9, "25".into())]);
+        assert_eq!(msg.sender.badges.len(), 1);
+        assert_eq!(msg.sender.id, NonZeroU64::new(7));
+    }
+
+    #[test]
+    fn pages_that_overlap_are_one_chat() {
+        let mut window = Window::default();
+        window.seek(100_000);
+        assert_eq!((window.from_ms, window.to_ms), (92_000, 92_000));
+        window.add(page([(1, 90), (2, 95)], true));
+        window.add(page([(2, 95), (3, 96), (4, 101)], true));
+        assert!(window.reaches(100_000));
+        let shown = window.at(100_000);
+        let expected = [1, 2, 3].map(MessageId::Twitch);
+        assert_eq!(ids(&shown), expected);
+    }
+
+    /// Everything on a page can be of the second that was asked for.
+    #[test]
+    fn a_page_with_nothing_new_is_passed() {
+        let mut window = Window::default();
+        window.seek(20_000);
+        window.add(page([(1, 12)], true));
+        window.add(page([(1, 12)], true));
+        assert_eq!(window.to_ms, 14_000);
+    }
+
+    #[test]
+    fn the_end_of_the_chat_is_not_asked_for_again_and_again() {
+        let mut window = Window::default();
+        window.seek(20_000);
+        window.add(page([(1, 15)], false));
+        assert_eq!(window.to_ms, 75_000);
+        assert!(!window.reaches(200_000), "a seek");
+        assert!(!window.reaches(1_000), "a seek back");
+    }
+
+    #[test]
+    fn a_saved_message_is_not_shown_twice() {
+        let app = crate::app::tests::app();
+        let room = Room::new(ChatRoomStatus::Joined);
+        let (_, mut own) = message(3, 10);
+        own.id = MessageId::Local(5);
+        let saved: Vec<ChatRow> = [message(1, 9).1, own]
+            .iter()
+            .map(|msg| ChatRow::Message(app.viewer().view_of(1, &room, msg)))
+            .collect();
+        let comments = vec![message(1, 9).1, message(2, 9).1, message(3, 11).1];
+        assert_eq!(ids(&unsaved(&saved, comments)), [MessageId::Twitch(2)]);
+    }
+}

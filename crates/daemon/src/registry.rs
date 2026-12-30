@@ -387,7 +387,7 @@ impl StreamRuntime {
     /// Whether `key` means this pipeline. A key that names no broadcast means
     /// any, and two qualities that come out as one variant are one download.
     fn serves(&self, key: &StreamKey) -> bool {
-        !key.recorded
+        !key.is_past()
             && self.key.channel == key.channel
             && key
                 .stream_id
