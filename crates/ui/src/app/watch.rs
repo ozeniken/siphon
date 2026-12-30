@@ -226,14 +226,15 @@ impl Readout {
     /// The catch-up button: how fast it plays while it does, and the time of day at
     /// which it is live again.
     fn catch_up_label(&self, catching_up: bool) -> String {
-        let mut label = "Catch up".to_owned();
-        if catching_up {
-            label.push_str(&format!(" {:.2}×", self.speed));
-        }
-        if let Some((minute, _)) = self.caught_up {
-            label.push_str(&format!(" ({})", clock(minute * 60_000)));
-        }
-        label
+        let speed = if catching_up {
+            format!(" {:.2}×", self.speed)
+        } else {
+            String::new()
+        };
+        let time = self.caught_up.map_or_else(String::new, |(minute, _)| {
+            format!(" ({})", clock(minute * 60_000))
+        });
+        format!("Catch up{speed}{time}")
     }
 
     /// What the button says when the pointer rests on it.

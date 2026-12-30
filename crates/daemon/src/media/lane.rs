@@ -1830,8 +1830,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
     fn ahead_ms(&self) -> u32 {
         let buffer = self.handle.buffer_ms();
         if self.replaying {
-            let faster = self.handle.rate().max(1.0);
-            buffer.max((VOD_AHEAD_MS as f32 * faster) as u32)
+            buffer.max(self.handle.media_in_ms(VOD_AHEAD_MS))
         } else {
             buffer
         }
@@ -2389,7 +2388,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         loop {
             // Both follow the rate, which can change while this waits.
             let buffer = u64::from(self.ahead_ms());
-            let margin = (2_000.0 * self.handle.rate().max(1.0)) as u64;
+            let margin = u64::from(self.handle.media_in_ms(2_000));
             let resume_below = buffer.saturating_sub((buffer / 4).min(margin));
             let now = Instant::now();
             if self.handle.buffered_ahead_ms(now) < resume_below {

@@ -291,6 +291,18 @@ impl LaneHandle {
             .map_or(1.0, |playback| playback.rate())
     }
 
+    /// The media that the client plays in `time_ms`, by its last report, and never
+    /// less than plays at normal speed.
+    #[must_use]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss,
+        clippy::cast_sign_loss
+    )] // some seconds, at a rate between 1 and `MAX_RATE`
+    pub fn media_in_ms(&self, time_ms: u32) -> u32 {
+        (time_ms as f32 * self.rate().max(1.0)) as u32
+    }
+
     /// The time this lane's producer waited for the carrier, less the time that
     /// the media it sent since plays for, and never less than zero. A carrier that takes media as fast
     /// as it plays leaves none, however long a burst waits for room.

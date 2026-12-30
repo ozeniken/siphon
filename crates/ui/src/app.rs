@@ -821,7 +821,10 @@ impl CatchUp {
         };
         let highest = match pace {
             Pace::UpTo(_) => {
-                self.ramp.max(1.0) * (since_last.as_secs_f64() * CATCH_UP_RISE_PER_SECOND + 1.0)
+                self.ramp.max(1.0)
+                    * since_last
+                        .as_secs_f64()
+                        .mul_add(CATCH_UP_RISE_PER_SECOND, 1.0)
             }
             Pace::Picked(_) => f64::INFINITY,
         };
@@ -2609,10 +2612,9 @@ impl Wall {
     /// Puts a past broadcast in the place of the streams, or takes it away. A speed
     /// picked for what played before does not go for it.
     fn set_past(&self, past: Option<PastBroadcast>) {
-        let old = self.past.with_untracked(|past| {
-            let channel = past.as_ref().map(PastBroadcast::channel);
-            channel
-        });
+        let old = self
+            .past
+            .with_untracked(|past| past.as_ref().map(PastBroadcast::channel));
         for id in [old, past.as_ref().map(PastBroadcast::channel)]
             .into_iter()
             .flatten()
