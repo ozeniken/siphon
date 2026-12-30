@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 55; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 56; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -2442,7 +2442,7 @@ pub enum Response {
     /// The room, with its newest rows, or `None` when its chat was not open
     /// then. What only concerned the account is left out, except for its bets
     /// and votes.
-    ChatAt(Option<Box<ChatRoomView>>),
+    ChatAt(Option<Box<ChatRoomSnapshot>>),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].

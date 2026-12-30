@@ -14,6 +14,7 @@ use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
@@ -104,7 +105,7 @@ pub fn room_at(
     room: u64,
     at_ms: i64,
     third_party: bool,
-) -> QueryResult<Option<ChatRoomView>> {
+) -> QueryResult<Option<ChatRoomSnapshot>> {
     let at = Moment::end_of_ms(at_ms);
     let visit: Option<(i64, Option<i64>)> = visit::table
         .filter(visit::room.eq(int(room)))
@@ -849,7 +850,7 @@ impl Reader<'_> {
         Ok(())
     }
 
-    fn view(&mut self, state: &ChatState, third_party: bool) -> QueryResult<ChatRoomView> {
+    fn view(&mut self, state: &ChatState, third_party: bool) -> QueryResult<ChatRoomSnapshot> {
         let viewer = Viewer {
             chat: state,
             third_party,
@@ -878,7 +879,7 @@ impl Reader<'_> {
                 (*title, *cost) = self.reward_label(*reward)?;
             }
         }
-        Ok(ChatRoomView {
+        let view = ChatRoomView {
             channel: self.room,
             status: room.status.clone(),
             room_state: room.modes,
@@ -894,8 +895,8 @@ impl Reader<'_> {
             poll: cards::poll_at(self.db, self.room, self.at)?,
             raid: cards::raid_at(self.db, self.room, self.at)?,
             train: cards::hype_train_at(self.db, self.room, self.at)?,
-            recent,
-        })
+        };
+        Ok(ChatRoomSnapshot { view, recent })
     }
 
     /// What a reward was called and cost at that moment.
