@@ -49,9 +49,6 @@ pub(super) fn PlayerMenu(
     alone: Signal<bool, LocalStorage>,
     /// Whether it is not an auxiliary stream: those have a preset of their own.
     main: Signal<bool, LocalStorage>,
-    /// Whether the picture is too small for every button, so that the menu has
-    /// what is left out.
-    tiny: Signal<bool, LocalStorage>,
     open: RwSignal<bool, LocalStorage>,
 ) -> impl IntoView {
     let state = StoredValue::new_local(state);
@@ -62,7 +59,7 @@ pub(super) fn PlayerMenu(
                 vector(class = "icon", prop:svg = ICON_GEAR)
             }
             PopoverContent(class = "player-menu", placement = Placement::new(Side::Top, Align::End)) {
-                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone, main = main, tiny = tiny)
+                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone, main = main)
             }
         }
     }
@@ -78,7 +75,6 @@ fn MenuPages(
     view: ViewState,
     alone: Signal<bool, LocalStorage>,
     main: Signal<bool, LocalStorage>,
-    tiny: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
     // A recording has one quality, and no live edge to keep up with.
@@ -186,7 +182,6 @@ fn MenuPages(
             wall.with_value(|wall| wall.set_quality(id, quality.clone()));
         })
     };
-    let catching_up = view.wall.catching_up(id);
 
     let color = Signal::derive_local(move || groups.with(|groups| sync_color_of(groups, id)));
     let status = Signal::derive_local(move || {
@@ -256,18 +251,6 @@ fn MenuPages(
                     main = main,
                     open = UnsyncCallback::new(move |()| page.set(Page::Preset))
                 )
-                if move || tiny.get() && live.get() {
-                    control(
-                        class = "menu-row",
-                        tabindex = Focus::Sequential,
-                        on:click = move |_| wall.with_value(|wall| wall.toggle_catch_up(id))
-                    ) {
-                        text(class = "menu-label") {"Catch up"}
-                        box(class = "menu-value") {
-                            text {{move || if catching_up.get() { "On" } else { "Off" }}}
-                        }
-                    }
-                }
                 SoundRow(
                     settings = settings,
                     open = UnsyncCallback::new(move |()| page.set(Page::Sound))

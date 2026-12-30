@@ -1952,30 +1952,46 @@ pub const SHEET: &str = css!(
     color: var(--paper);
 }
 .wall-tile.compact .tile-volume.tile-volume,
-.wall-tile.tiny .tile-solo,
-.wall-tile.tiny .tile-catch-up,
-.wall-tile.tiny .tile-live__word,
-.wall-tile.mite .tile-extra,
-.wall-tile.mite .tile-behind,
-.wall-tile.mite .tile-live,
-.wall-tile.mite .tile-controls .text-btn,
+.wall-tile.snug .tile-solo,
+.wall-tile.snug .tile-live__word,
+.wall-tile.tiny .tile-extra,
+.wall-tile.tiny .tile-live,
 .wall-tile.mite .stream-title {
     display: none;
 }
-.wall-tile.tiny .tile-primary {
+.wall-tile.tiny .tile-primary,
+.wall-tile.compact .tile-skip,
+.wall-tile.compact .tile-catch-up {
     width: 32px;
     padding: 0;
     justify-content: center;
 }
+.tile-skip .icon,
+.tile-catch-up .icon {
+    width: 16px;
+    height: 16px;
+}
 .wall-tile.mite .icon-btn,
 .wall-tile.mite .tile-menu-btn,
-.wall-tile.mite .tile-primary {
+.wall-tile.mite .tile-primary,
+.wall-tile.mite .tile-skip,
+.wall-tile.mite .tile-catch-up {
     width: 26px;
     height: 26px;
+}
+.wall-tile.tiny .tile-controls {
+    gap: 0;
 }
 .wall-tile.mite .tile-controls {
     height: 26px;
 }
+.wall-tile.mite .tile-behind {
+    font-size: 11px;
+    margin: 0 2px;
+}
+.wall-tile.mite .tile-skip .icon,
+.wall-tile.mite .tile-catch-up .icon,
+.wall-tile.mite .tile-menu-btn .icon,
 .wall-tile.mite .icon-btn .icon {
     width: 14px;
     height: 14px;

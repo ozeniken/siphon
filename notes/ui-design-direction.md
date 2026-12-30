@@ -217,11 +217,11 @@ in `app.rs`.
 - Everything that belongs to one stream is on that stream's picture, shown while
   the pointer is there: profile picture, title, name, game, viewers and uptime,
   Follow, `Primary` and remove on top; seek bar, pause, mute, volume, Solo,
-  time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
-  at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
-  the volume slider, then Solo, the word LIVE and `Catch up`, which the settings
-  menu has then. The time behind live is always
-  there; it is measured against an edge that moves on between Twitch's segment
+  time behind live, `Skip to live`, `Catch up`, settings and full screen
+  at the bottom. They fade 2.5 s after the last pointer move or key. On small tiles
+  `Skip to live` and `Catch up` become icons, and the volume slider, Solo, the
+  mini player button and at last mute go, so that the row always fits. Pause, catch up, settings and the time behind live are on every
+  tile, however small. That time is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
 - The numbers that move all the time (time behind live, catch-up speed, place on
   the seek bar) are in their own signal, `Wall.readouts`, and change with each
@@ -292,7 +292,9 @@ in `app.rs`.
   Escape goes one step back. The chat opens beside both.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
-  the wall alone. The chat button brings the dock back beside it. On Windows,
+  the wall alone. `Show chat` at the top of the selected video, there while
+  the chat is hidden, in the window too, brings the dock back beside it; the dock's
+  own button hides it. On Windows,
   winit keeps an undecorated window that is maximized inside the work area also
   in full screen, so the taskbar's strip stays uncovered. The window is restored
   first and maximized again on the way out.
