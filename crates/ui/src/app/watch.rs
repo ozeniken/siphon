@@ -1089,9 +1089,10 @@ fn WallTile(
     let toggle_solo = move |_: &mut EventCx<'_, events::Click>| {
         stored_wall.with_value(|wall| wall.toggle_solo(id));
     };
-    let toggle_catch_up = {
-        let wall = wall.clone();
-        move |_: &mut EventCx<'_, events::Click>| wall.toggle_catch_up(id)
+    // Shared, because a tooltip's content is made by a closure of its own.
+    let catch_up_wall = StoredValue::new_local(wall.clone());
+    let toggle_catch_up = move |_: &mut EventCx<'_, events::Click>| {
+        catch_up_wall.with_value(|wall| wall.toggle_catch_up(id));
     };
     let immersive = Signal::derive_local({
         let window = window.clone();
@@ -1423,7 +1424,7 @@ fn WallTile(
                                     class:on = move || catching_up.get(),
                                     tabindex = Focus::Sequential,
                                     a11y:label = "Catch up: play faster to stay at the live edge",
-                                    on:click = toggle_catch_up.clone()
+                                    on:click = toggle_catch_up
                                 ) {
                                     if move || compact.get() {
                                         vector(class = "icon", prop:svg = ICON_CATCH_UP)
