@@ -299,14 +299,26 @@ high queue, and the sender drains high before low.
 ### Tempo catch-up (WSOLA)
 
 The Watch controls carry a **Catch up** toggle for the anchor player. Audio runs
-through a real-time WSOLA stretcher (adapted from the removed `syncprobe` crate,
-the scirc/mpv `scaletempo2` family: 8 ms synthesis hop, 16 ms Hann window with
-50% overlap, similarity search of the new frame's overlap against the previous
-frame's continuation, overlap-add normalised by window weight). The search radius
-is bounded by the tempo deviation itself so it cannot snap to the previous
-frame's exact continuation and silently play at 1×. At unity speed the
-overlap-add reproduces the input; above 1× it consumes source faster without
-shifting pitch.
+through `decode/tempo.rs`, which changes the tempo in two ways:
+
+- **Within 5% of normal speed it only resamples.** The pitch follows the speed, by
+  less than a semitone. This is most of the time spent close to live, where the
+  speed moves all the time, and it leaves no splices.
+- **Beyond that it is WSOLA**, with the lengths of mpv's `scaletempo2`: 6 ms chunks
+  and crossfades, 12 ms compared, a search of 20 ms to each side. The source plays
+  on untouched until it is 20 ms from the wanted position; then it jumps to the
+  most similar place around that position.
+
+The resampling rate moves by at most 0.1 a second and WSOLA makes up the
+difference, so passing 1.05× is not a step in pitch. At normal speed it is a plain
+copy of the source. The reported time is the wanted position, so the picture runs
+evenly and the sound is within 20 ms of it; back near normal speed the two meet
+within a second.
+
+The search was once bounded by the tempo (under 1 ms at 1.2×), out of fear that it
+would find the previous frame's continuation and play at 1×. It cannot: the wanted
+position moves on by itself. That bound made nearly every 8 ms crossfade join
+sounds out of phase, heard as a rough, hollow voice at all speeds but 1×.
 
 A backlog waits decoded in front of the stretcher and only 300 ms of stretched
 audio waits in the ring (`RING_AHEAD`), or two of the largest buffers the output
@@ -322,39 +334,42 @@ playback. While speeding up, video frames are kept near the audio clock (stale
 pending frames dropped and slot frames trimmed) so the display does not build a
 backlog it would have to play through at 1× afterwards.
 
-The speed controller started as the MPV prototype (`mpv.ts`): a moving average
-of remaining time-to-live-edge, a decision with every 16 ms tick, 0.03 s outer /
-0.015 s inner hysteresis deadzones, and 0.01 step deadband. The curve is its own:
-`1 + 0.5 * error / (error + 2)`, so 1.17× at 1 s too far behind, 1.36× at 5 s,
-1.42× at 10 s and never above 1.5×. It is tuned to take about 30 s from 10 s
-behind; 5 s takes about 20 s, 30 s about 75 s and a minute over 2 minutes (in
-simulation), and `Skip to live` is there for more. Too close to the edge it
-slows down, to 0.9× at most. The speed climbs by at most 0.25× a second but may
-fall at once.
+The speed controller decides with every 16 ms tick. It steers by the **least media
+there was to play in the last 4 s**, and wants that near a floor. Media comes in
+pieces: about 0.1 s at a time where the daemon can fetch prefetch segments as they
+are made, and a whole 2 s segment at once on channels that list none. How much
+there is saws up and down with it, but the least of it holds still, and is what the
+sound would run dry by. Samples have the seconds gained since taken off, so that
+those from before a change of speed count as well.
+
+- The target is the floor plus a fifth of the up and down: about 0.2 s of media
+  at least with small pieces, 0.55 s with segments.
+- The floor starts at 0.15 s, rises 0.1 s each time the audio underruns (cap 1.5 s),
+  and comes back 0.05 s after 20 s without one.
+- The first change of speed waits for 2 s of samples. The hysteresis deadzones are
+  0.08 s outer (plus a tenth of the up and down, as no two segments are equally
+  late) and 0.02 s inner, the speed moves in steps of at least 0.01.
+- The media is what was received. Listed media counts only when it is more than 3 s
+  past that, as after going back.
+
+The curve is `1 + 0.5 * error / (error + 2)`, so 1.17× at 1 s too far behind, 1.36×
+at 5 s, 1.42× at 10 s and never above 1.5×. It is tuned to take about 30 s from
+10 s behind, and `Skip to live` is there for more. Too close to the edge it slows
+down, to 0.9× at most. The speed climbs by at most 0.25× a second but may fall at
+once.
+
+It used to steer by an average, with a target of 0.15 s or 1.5 s by whether the
+newest video was past the listed edge. That changed many times a segment: with whole
+segments, each is there before it is listed, and with small pieces the listing
+sometimes gets ahead. On a live channel without prefetch segments the speed swung
+between 0.9× and 1.2× every 2 s for as long as it played. Replaying what arrived
+there, the rule above holds 1× from about 25 s on, with no underrun in 6 minutes.
 
 Every stream is caught up by itself (`CatchUpWish`). It holds at 1× after the
 user goes back, or when the stream stays more than 30 s behind, until
 `Skip to live` or `Catch up` is pressed; a stream whose catch-up was turned off
 stays off. A stream in a sync group with others also plays at 1×, because the
 group measures and delays its members at normal speed and catch-up would undo that.
-
-Two adaptations for this daemon: the edge is
-the daemon's reported segment edge with no wall-clock extrapolation between
-updates (extrapolating overstates available media and drains the ring), and the
-target is 1.5 s rather than 0.5 s because HLS lists ~1.5–2 s segments in steps
-and a 0.5 s target runs past the newest segment and waits for the next listing
-(measured: 22 put/frame gaps and underruns climbing to 173 at 0.5 s; 0 gaps,
-underruns unchanged, 60 fps at 1.5 s).
-
-The average is over 2 s there, about one segment: over 1 s the speed swung with
-each listing. That is the fallback. While the player holds video newer than the
-listed edge, segments are arriving as they download (the lane producer sends prefetch
-segments piece by piece), so "remaining" is measured to the newest video
-received and the target is a floor that starts at 0.15 s, rises 0.1 s each time
-the audio underruns (cap 1.5 s), and comes back 0.05 s after 20 s without one;
-the average is over 1 s. Measured, with the earlier and steeper curve, on a
-co-located stream: ~0.65 s behind the OBS preview, no new underruns or late frames over four minutes, ahead of
-`twitch-hls-client` + mpv.
 
 ### Wall mixer and sync groups
 
@@ -1351,6 +1366,37 @@ resident is mostly driver code and first-frame work it never touches again: the
 measured private working set goes from 134 MB to about 1 MB while hidden, and only
 ~2-5 MB faults back when the tray shows the window. Only a hidden window asks: on
 a visible one the same call would turn the next pointer move into faults.
+
+A window in the tray also closes its graphics device (`window_renderer.rs`),
+because what the device holds (the window's buffers, the interface's textures,
+shaders) is video memory another program could use. The tray's Open builds it
+again before it shows the window.
+
+A stream that is open there plays on as sound alone (`Player::set_picture`). Its
+decoder closes at the next keyframe, and from there on the player only keeps the
+compressed packets, always from the last keyframe that the clock has passed: two
+seconds on Twitch, 1 to 4 MB. Open starts a decoder on them, and drops the frames
+before the clock, so the picture returns after one such stretch is decoded, in
+step with the sound. Closing at a keyframe is what makes that possible: earlier
+ones are decoded already and gone. A paused stream closes at once and is sought to
+where it is on Open, since its packets are held. Until a frame is there, the tile
+shows its blurred preview.
+
+No frame runs the watch tick in the tray, so every two seconds the tray's timer
+thread asks the UI thread to look (`tick_in_tray`): it steers and reports the
+streams like the tick does, and closes those that have ended. It opens none.
+
+ZGUI never learns of this. It holds a stand-in for the renderer, and its glyphs
+and pictures are read back into memory (`atlas_copy.rs`), since ZGUI rasterises
+them once and would draw from an empty atlas otherwise. Uploads made while there
+is no device go to that copy. The first frame on the new device answers
+`Recovered`, which makes ZGUI draw everything again.
+
+The decoder's own D3D12 device closes with the last picture, also in an open
+window.
+
+Not covered: a minimized window, and one that is covered by another, keep the
+device.
 
 Tray actions run in the tray's window procedure, not through a channel, for the
 same no-frames reason: an action queued for a frame would wait for the window it

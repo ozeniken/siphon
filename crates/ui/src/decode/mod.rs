@@ -42,7 +42,6 @@ pub use tap::AudioTap;
 pub use tap::CAPTURE_RATE;
 
 /// Commands from the UI thread to a lane's decode thread.
-#[derive(Debug)]
 #[allow(variant_size_differences)]
 pub enum PlayerCmd {
     /// A seek went to the daemon: flush, and hold the feed for its answer.
@@ -66,6 +65,8 @@ pub enum PlayerCmd {
     OutputLost(u32),
     /// Stops where playback is, sound and picture, or goes on from there.
     Pause(bool),
+    /// Decodes the picture on this device, or closes it with `None`.
+    SetPicture(Option<std::sync::Arc<HwDevice>>),
 }
 
 /// What a lane's decode thread has done, for the Watch tab (and for

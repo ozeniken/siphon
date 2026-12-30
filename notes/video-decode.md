@@ -129,6 +129,13 @@ So there is one path for every vendor: one GPU copy per frame. A side effect is
 that decoder surfaces return to `FFmpeg` at once, so queued frames pin pool
 textures (grown on demand, at most 96) and not the decoder's.
 
+A pair of textures is 3.1 MB at 1080p, and a playing 60 fps stream uses about 28
+of them (`DEFER_BOUND` waiting for the clock, a few in the slot, one mapped).
+A stream that is not drawn (Settings is open, the window is hidden) used to fill
+the slot, which more than doubled that for good. The slot now keeps only the
+newest frame once nothing was drawn for 250 ms, and the pool lets go of a pair
+that 240 frames went by without.
+
 The decoder reuses surfaces as references on its own queue, so `push` waits for
 outstanding copies before sending the next packet. At live pace they are long
 done.
@@ -278,7 +285,7 @@ above:
   succeeds: passing the inner wgpu renderer's `Skipped` outcome through
   asks zgui for an immediate retry frame, doubling draws (~123/s on a
   16 ms tick) and GPU composite work on the shared iGPU.
-- The slot is a bounded queue (40) the renderer pops one frame per
+- The slot is a bounded queue (56) the renderer pops one frame per
   draw, not one-deep latest-wins: bursts absorbed there instead of
   overwriting unseen frames between draws (presented ≈ puts at 60/s
   sustained once queued; see the measured paragraph above).

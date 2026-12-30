@@ -139,6 +139,7 @@ use crate::spool::ConsumerWake;
 use crate::spool::SlotView;
 use crate::spool::WakeSet;
 use crate::storage::About;
+use crate::storage::broadcast_folder;
 use crate::utils::Generation;
 
 /// A jump larger than this between consecutive live records is a gap (an ad or
@@ -212,8 +213,9 @@ impl DiskOutputError {
 pub struct DiskOptions {
     pub output: PathBuf,
     pub broadcast_id: u64,
-    /// Whose broadcast it is, left beside the recording. Without it the
-    /// recording is never deleted for its age.
+    /// Whose broadcast it is: the folder it goes to, and left beside the
+    /// recording. Without it the recording is in no channel's folder and never
+    /// deleted for its age.
     pub about: Option<About>,
     /// The variant being recorded, and the last path component: one broadcast
     /// can be recorded in both orientations, so the broadcast directory alone is
@@ -680,7 +682,13 @@ async fn run_disk(
     downloaders: &AsyncSender<FetchRequest>,
     live_wake: Rc<ConsumerWake>,
 ) -> Result<(), DiskOutputError> {
-    let broadcast = options.output.join(options.broadcast_id.to_string());
+    let broadcast = options.about.as_ref().map_or_else(
+        || options.output.join(options.broadcast_id.to_string()),
+        |about| {
+            let (output, id) = (&options.output, options.broadcast_id);
+            broadcast_folder(output, about.channel, id, &options.variant)
+        },
+    );
     let dir = broadcast.join(&*options.variant);
     compio::fs::create_dir_all(&dir).await?;
     if let Some(about) = &options.about {

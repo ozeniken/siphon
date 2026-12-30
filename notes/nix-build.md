@@ -208,6 +208,12 @@ and vendor their crates from it too, so the layer is keyed on the dependency
 and `.#linux-deps.drvPath` across a version change: identical, while `.#default`
 and `.#windows-installer` move.
 
+`nix/patches/vello-buffer-sizes.patch` is applied to the vendored
+`vello_encoding`: upstream reserves 165 MiB of video memory as soon as a window
+draws one icon, and the patch sizes those buffers by the scene (25 MiB for
+Siphon's). Only Nix builds have it, so a plain `cargo build` holds 140 MiB more.
+When Vello moves, check that the patch still applies and still makes sense.
+
 For editing code, use the dev shell: it has the same toolchain, CRT/SDK and
 libplacebo, and `cargo build` is an ordinary incremental build against
 `./target`. The shipped profile knobs (`CARGO_PROFILE_RELEASE_LTO=fat`,
