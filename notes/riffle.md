@@ -310,7 +310,8 @@ overlap-add reproduces the input; above 1× it consumes source faster without
 shifting pitch.
 
 A backlog waits decoded in front of the stretcher and only 300 ms of stretched
-audio waits in the ring (`RING_AHEAD`). With the whole backlog stretched on
+audio waits in the ring (`RING_AHEAD`), or two of the largest buffers the output
+asked for: ALSA's null device takes 2 s at once. With the whole backlog stretched on
 arrival, a new speed was heard only once all of it had played at the old one:
 12 s later when 12 s behind.
 
