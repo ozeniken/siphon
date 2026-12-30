@@ -1228,11 +1228,11 @@ impl Demux {
         })
     }
 
-    /// The video track's offset, once a unit has set it.
-    const fn video_offset(&self, container: Container) -> Option<i64> {
+    /// The offset of `track`'s clock, once a unit has set it.
+    const fn offset_of(&self, track: Track, container: Container) -> Option<i64> {
         match container {
             Container::Ts => self.shared_anchor,
-            Container::Fmp4 => self.anchor[0],
+            Container::Fmp4 => self.anchor[slot(track)],
         }
     }
 }
@@ -1352,8 +1352,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
         let wake = ConsumerWake::new();
         let start = handle.take_start();
         let stream = SegmentStream::detached(&wake);
-        let (mut producer, stopper) =
-            Self::new(key, handle, stream, wake, sink, lane, ids, config);
+        let (mut producer, stopper) = Self::new(key, handle, stream, wake, sink, lane, ids, config);
         // It is behind by request, for good, and it has been placed.
         producer.replaying = true;
         producer.live_anchored = true;
@@ -2077,13 +2076,19 @@ impl<S: Sink + 'static> LaneProducer<S> {
         // the units it still offers are held by the client until the
         // segment that completes the config.
         //
-        // The origin is this producer's anchor offset, so the client can
+        // The origin is this producer's anchor offset, the sound's where there is
+        // no picture, so the client can
         // report consumed positions in broadcast ms. The client keeps its
         // decoders when only the origin changes.
         let (video, audio) = source.configs();
+        let track = if video.is_some() {
+            Track::Video
+        } else {
+            Track::Audio
+        };
         let origin_ms = self
             .demux
-            .video_offset(container)
+            .offset_of(track, container)
             .or_else(|| self.sent_config.as_ref().and_then(|(_, origin)| *origin));
         let unchanged = self.sent_config.as_ref().is_some_and(|(sent, origin)| {
             sent.video.as_ref() == video && sent.audio.as_ref() == audio && *origin == origin_ms
@@ -2099,9 +2104,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 audio: audio.cloned(),
             };
             self.sent_config = Some((config.clone(), origin_ms));
-            if let Some(video) = &mut config.video {
-                video.origin_ms = origin_ms;
-            }
+            config.set_origin_ms(origin_ms);
             self.config.send(&config);
         }
         // The carrier's budget is per path and moves with PMTU discovery, so it

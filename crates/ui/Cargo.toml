@@ -44,9 +44,13 @@ zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf7
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 
-# Audio output for the `video` feature (ALSA on Linux, WASAPI on Windows).
-[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
-cpal = { version = "0.15", optional = true }
+# Audio output for the `video` feature: WASAPI, or on Linux the sound server
+# (PipeWire answers as one too), which names its devices for people, and else ALSA.
+[target.'cfg(target_os = "windows")'.dependencies]
+cpal = { version = "0.18", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cpal = { version = "0.18", optional = true, features = ["pulseaudio"] }
 
 # Local time and the locale's clock format.
 [target.'cfg(unix)'.dependencies]

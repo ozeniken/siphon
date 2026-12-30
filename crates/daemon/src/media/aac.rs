@@ -101,6 +101,7 @@ pub fn parse_adts(frame: &[u8]) -> Option<AdtsFrame> {
             timescale: sample_rate,
             sample_rate,
             channels,
+            origin_ms: None,
         },
     })
 }
@@ -145,6 +146,7 @@ pub fn parse_asc(asc: &[u8]) -> Option<AudioConfig> {
         timescale: sample_rate,
         sample_rate,
         channels: u8::try_from(channels).ok()?,
+        origin_ms: None,
     })
 }
 

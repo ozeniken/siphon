@@ -1781,6 +1781,21 @@ pub const SHEET: &str = css!(
     border-radius: 6px;
     background-color: oklch(0 0 0 / 0.6);
 }
+/* What a stream shows that plays without its picture. */
+.tile-sound {
+    align-items: center;
+    gap: 10px;
+}
+.tile-sound .avatar {
+    width: 72px;
+    height: 72px;
+    font-size: 26px;
+}
+.wall-tile.tiny .tile-sound .avatar {
+    width: 40px;
+    height: 40px;
+    font-size: 15px;
+}
 
 /* The controls on a stream's picture. */
 .tile-top,

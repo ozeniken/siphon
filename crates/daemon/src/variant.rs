@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 
+use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::QualityView;
 use sonic_rs::JsonContainerTrait;
@@ -424,7 +425,7 @@ fn parse_kind(variant_id: &str, res: Option<(NonZeroU16, NonZeroU16)>) -> Varian
     match variant_id {
         "ertmpaudio1" => VariantKind::ERmtp,
         s if s.ends_with("-portrait") => VariantKind::Portrait,
-        "audio_only" => VariantKind::Audio,
+        AUDIO_ONLY => VariantKind::Audio,
         _ => VariantKind::Landscape,
     }
 }
@@ -480,6 +481,14 @@ pub fn has_video(variants: &[Variant]) -> bool {
     variants
         .iter()
         .any(|variant| matches!(variant.kind, VariantKind::Landscape | VariantKind::Portrait))
+}
+
+/// Whether a master offers the sound without a picture.
+#[must_use]
+pub fn has_audio_only(variants: &[Variant]) -> bool {
+    variants
+        .iter()
+        .any(|variant| variant.kind == VariantKind::Audio)
 }
 
 /// What a viewer can pick between, best first: the pictures in the same
@@ -1011,6 +1020,7 @@ https://example/720p60.m3u8
         assert_eq!(ids, ["1080p", "480p30"]);
         assert_eq!(offered[1].bandwidth, Some(1_427_999));
         assert!(offered[0].source && !offered[1].source);
+        assert!(has_audio_only(&variants) && !has_audio_only(&variants[..3]));
     }
 
     #[test]

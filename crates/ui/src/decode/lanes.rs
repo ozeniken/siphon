@@ -106,6 +106,7 @@ mod tests {
                 timescale: 90_000,
                 sample_rate,
                 channels: 2,
+                origin_ms: None,
             }),
         }
     }

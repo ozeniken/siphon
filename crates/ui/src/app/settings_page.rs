@@ -44,6 +44,8 @@ use super::priorities::standing;
 use super::quit;
 use super::recording_count;
 use super::send;
+use super::sound::Outputs;
+use super::sound::SoundSelectProps;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
 use crate::presets::Library;
@@ -80,7 +82,7 @@ impl Page {
             Self::Channels => "Channels",
             Self::Recording => "Recording",
             Self::Notifications => "Notifications",
-            Self::Video => "Video",
+            Self::Video => "Video and sound",
             Self::Chat => "Chat",
             Self::Connections => "Connections",
         }
@@ -317,7 +319,7 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
                     {match page {
                         Page::Recording => AnyView::new(view! { RecordingSettings(state = state, view = view) }),
                         Page::Notifications => AnyView::new(view! { NotificationSettings(state = state, view = view) }),
-                        Page::Video => AnyView::new(video_settings(&state)),
+                        Page::Video => AnyView::new(video_settings(&state, view.wall.outputs)),
                         Page::Chat => AnyView::new(view! { ChatSettings(state = state, view = view) }),
                         _ => AnyView::new(view! {
                             Subhead(name = "Twitch account", place = Place::Daemon)
@@ -1169,7 +1171,7 @@ fn PresetSelect(
     }
 }
 
-fn video_settings(state: &UiState) -> impl IntoView {
+fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
     let settings = state.settings;
     let hdr_value = Binding::controlled(
         Signal::derive_local(move || settings.with(|settings| settings.hdr.label().to_owned())),
@@ -1254,7 +1256,7 @@ fn video_settings(state: &UiState) -> impl IntoView {
             read = |settings: &ClientSettings| &settings.tile_preset,
             write = |settings: &mut ClientSettings, preset: PresetRef| settings.tile_preset = preset,
         )
-        row(class = "setting-row last") {
+        row(class = "setting-row") {
             column(class = "s-label") {
                 text(class = "s-label__name") {"Your own presets"}
                 text(class = "s-sub") {"One .conf file each, with mpv's option names. Saving a file updates the picture."}
@@ -1270,6 +1272,7 @@ fn video_settings(state: &UiState) -> impl IntoView {
                 on:click = click(&open_folder)
             ) {"Open folder"}
         }
+        SoundSelect(settings = settings, outputs = outputs)
     }
 }
 
