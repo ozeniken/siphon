@@ -12,7 +12,9 @@ the remote listeners.
 
 A `config.json` that cannot be read, or that a newer Siphon wrote, is moved to
 `config.json.bad` and the UI shows where it went. The daemon then runs on a new
-one. `daemon.log` moves to `daemon.log.old` when it passes 4 MiB, at startup and
+one. `config/file.rs` holds every form the file has had and turns it into the
+`Config` the rest of the code knows; the hex spelling of ids, zeros that mean
+"none" and missing fields stay in there. `daemon.log` moves to `daemon.log.old` when it passes 4 MiB, at startup and
 while running.
 
 ## CLI
@@ -22,8 +24,7 @@ while running.
 no address to bind: a remote listener exists only when `network.listen` is set in
 the config, and it is empty — no network surface — by default. There is no stream
 limit (`--max-streams` went with RTSP). `pair` opens the window that approves a
-remote client's certificate; `record <login>` is the one-channel recorder with no
-control plane at all.
+remote client's certificate.
 
 ## Stream key
 

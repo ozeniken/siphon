@@ -2256,7 +2256,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             }
             // An access unit the playhead has passed is superseded whole.
             if !self.replaying && self.handle.superseded(media_ms, now) {
-                self.handle.note_drop(unit.track, now);
+                self.handle.note_drop(unit.track);
                 // Deliberately dropped for good (the playhead never goes
                 // back): advance the frontier so replays skip it by index
                 // instead of re-counting it as superseded every cycle.
@@ -2273,7 +2273,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 if unit.keyframe {
                     self.video_gap = false;
                 } else {
-                    self.handle.note_drop(unit.track, now);
+                    self.handle.note_drop(unit.track);
                     self.sent_through[slot] = Some((sequence, idx));
                     continue;
                 }
@@ -2892,8 +2892,11 @@ mod tests {
                 .view(&StreamKey::new(1, None), Instant::now(), None)
                 .expect("lane");
             assert!(view.dropped_video > 0);
-            assert!(view.recovering, "a video drop now is a smear now");
-            assert_eq!(view.buffered_ahead_ms, 0, "nothing was pushed");
+            assert_eq!(
+                handle.buffered_ahead_ms(Instant::now()),
+                0,
+                "nothing was pushed"
+            );
             harness.stop();
         });
     }
@@ -3150,7 +3153,7 @@ mod tests {
                 .find_map(|(_, datagram)| {
                     let object = Object::decode_datagram(datagram).expect("a valid object header");
                     (object.class == Class::Video && object.frag_offset == 0)
-                        .then(|| crate::media::wire::timestamps(object.payload))
+                        .then(|| siphon_shared::riffle::object::timestamps(object.payload))
                         .flatten()
                 })
                 .expect("the restarted producer offers video");

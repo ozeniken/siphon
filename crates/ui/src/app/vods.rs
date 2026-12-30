@@ -24,6 +24,7 @@ use zgui::reactive::StoredValue;
 use zgui_ui::prelude::*;
 
 use super::ActiveRoom;
+use super::AvatarOfProps;
 use super::Browse;
 use super::ChannelAvatarProps;
 use super::ChatItem;
@@ -36,7 +37,6 @@ use super::chat_row_items;
 use super::find_channel;
 use super::hover::Hover;
 use super::name_signal;
-use super::recordings::PastAvatarProps;
 use super::recordings::keep_recordings_listed;
 use super::recordings::quality_label;
 use super::recordings::recording_facts;
@@ -464,7 +464,7 @@ pub(super) fn PastInfo(
         })
     };
     view! {
-        PastAvatar(state = state, id = id, name = name)
+        AvatarOf(state = state, id = id, name = name)
         column(class = "stream-info") {
             box(class = "stream-title") {
                 text {{title}}

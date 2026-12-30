@@ -47,7 +47,7 @@ jobs:
           - name: Linux
             target: linux
             key: nix-clippy-linux
-            lints: .#linux-clippy .#linux-clippy-no-video .#checks.x86_64-linux.format
+            lints: .#linux-clippy .#checks.x86_64-linux.format
           - name: Windows x64
             target: windows
             key: nix-deps

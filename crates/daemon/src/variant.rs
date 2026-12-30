@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 
@@ -7,11 +6,9 @@ use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::QualityView;
 use sonic_rs::JsonContainerTrait;
 use sonic_rs::JsonValueTrait;
-use sonic_rs::pointer;
 use thiserror::Error;
 
 use crate::adapt::Rung;
-use crate::constants::DEFAULT_CLIENT_ID;
 use crate::constants::MAX_JSON;
 use crate::constants::MAX_MANIFEST;
 use crate::constants::PLAYER_VERSION;
@@ -238,9 +235,6 @@ pub enum VariantPlaylistError {
     #[error("token value is not valid JSON: {0}")]
     TokenJsonInvalid(#[from] sonic_rs::Error),
 
-    #[error("the token's client id is missing")]
-    ClientIdMissing,
-
     #[error("channel field is missing from token")]
     ChannelMissing,
 
@@ -317,16 +311,16 @@ impl PlaybackToken {
     }
 }
 
-/// The live master of the channel `login` names, and that channel's id. The
-/// query takes no id, so `channel` is what the token is checked against.
+/// The live master of the channel `login` names. The query takes no id, so
+/// `channel` is what the token is checked against.
 async fn fetch_variant_playlist(
     client: &Client,
     login: &str,
-    channel: Option<u64>,
+    channel: u64,
     client_id: &str,
     auth_token: Option<&str>,
     device_id: Option<u128>,
-) -> Result<(u64, String), VariantPlaylistError> {
+) -> Result<String, VariantPlaylistError> {
     let body = PLAYBACK_TOKEN.body(&sonic_rs::json!({
         "isLive": true,
         "isVod": false,
@@ -337,8 +331,7 @@ async fn fetch_variant_playlist(
     }));
 
     // A stable per-install device id when the caller has one (farm
-    // sessions must keep one); none keeps the old per-fetch random id
-    // the CLI paths use.
+    // sessions must keep one), else a random one.
     let device_id = device_id.map_or_else(random_id, |id| format!("{id:032x}"));
     let authorization = auth_token.map(|token| format!("OAuth {token}"));
     let mut headers: Vec<(&str, &str)> = vec![("Device-ID", &device_id), ("Client-ID", client_id)];
@@ -350,7 +343,7 @@ async fn fetch_variant_playlist(
     let payload = query::post(client, url, &headers, &body, MAX_JSON, Replay::Safe).await?;
 
     let token = PlaybackToken::read(&payload)?;
-    if channel.is_some_and(|channel| channel != token.channel_id) {
+    if channel != token.channel_id {
         return Err(VariantPlaylistError::WrongChannel(token.channel_id));
     }
 
@@ -395,8 +388,7 @@ async fn fetch_variant_playlist(
     }
     let body = response.body.read_to_end(MAX_MANIFEST).await?;
 
-    let playlist = String::from_utf8(body).map_err(|_| VariantPlaylistError::Utf8)?;
-    Ok((token.channel_id, playlist))
+    String::from_utf8(body).map_err(|_| VariantPlaylistError::Utf8)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -595,10 +587,7 @@ pub fn choose_variant<'a>(
 ///
 /// The score must beat the portrait track's: a channel's primary recording is the landscape source, the
 /// portrait one is the optional second recording.
-///
-/// Dev builds only (`test` keeps it for the release-profile test binary).
-#[cfg(any(test, debug_assertions))]
-#[must_use]
+#[cfg(test)]
 pub fn debug_variant(base: &str) -> Variant {
     Variant {
         score: NonZeroU16::new(6),
@@ -613,10 +602,7 @@ pub fn debug_variant(base: &str) -> Variant {
 
 /// The portrait track of a dual-format broadcast, which the mock offers as a
 /// second group (`IVS-GROUPS="portrait"`).
-///
-/// Dev builds only (`test` keeps it for the release-profile test binary).
-#[cfg(any(test, debug_assertions))]
-#[must_use]
+#[cfg(test)]
 pub fn debug_portrait_variant(base: &str) -> Variant {
     Variant {
         score: NonZeroU16::new(5),
@@ -682,38 +668,9 @@ pub fn parse_variant_playlist(buffer: &str) -> (Vec<Variant>, Option<NonZeroU64>
     (var_vec, stream_id)
 }
 
-async fn choose_client_id<'a>(
-    client: &Client,
-    client_id: Option<&'a str>,
-    auth_token: Option<&str>,
-) -> Result<Cow<'a, str>, VariantPlaylistError> {
-    match (client_id, auth_token) {
-        (None, None) => Ok(DEFAULT_CLIENT_ID.into()),
-        (Some(client_id), _) => Ok(client_id.into()),
-        (None, Some(auth_token)) => {
-            let authorization = format!("OAuth {auth_token}");
-            let mut response = client
-                .get_with(
-                    crate::constants::public_endpoint(),
-                    &[("Authorization", &authorization)],
-                )
-                .await?;
-            if !response.status.is_success() {
-                return Err(VariantPlaylistError::Status(response.status));
-            }
-            let body = response.body.read_to_end(MAX_JSON).await?;
-            sonic_rs::get(body.as_slice(), pointer!["client_id"])?
-                .as_str()
-                .map(|client_id| client_id.to_owned().into())
-                .ok_or(VariantPlaylistError::ClientIdMissing)
-        }
-    }
-}
-
 /// What a channel is broadcasting.
 #[derive(Debug)]
 pub struct Master {
-    pub channel_id: u64,
     pub variants: Vec<Variant>,
     pub broadcast_id: NonZeroU64,
     /// What the master withheld (`com.amazon.ivs.unavailable-media`). A
@@ -722,20 +679,18 @@ pub struct Master {
     pub unavailable: Vec<Unavailable>,
 }
 
-/// Resolve a channel's live master by its login. With `channel`, a login that
-/// names another channel is refused. Parsing logs the withheld list at warn.
+/// Resolve a channel's live master by its login. A login that names
+/// another channel than `channel` is refused. Parsing logs the withheld list at warn.
 pub async fn resolve_variants(
     client: &Client,
-    client_id: Option<&str>,
+    client_id: &str,
     auth_token: Option<&str>,
     device_id: Option<u128>,
     login: &str,
-    channel: Option<u64>,
+    channel: u64,
 ) -> Result<Master, VariantPlaylistError> {
-    let client_id = choose_client_id(client, client_id, auth_token).await?;
-
-    let (channel_id, variant_playlist) =
-        fetch_variant_playlist(client, login, channel, &client_id, auth_token, device_id).await?;
+    let variant_playlist =
+        fetch_variant_playlist(client, login, channel, client_id, auth_token, device_id).await?;
     let unavailable = unavailable_media(&variant_playlist);
     log_unavailable_media(&unavailable, "live");
 
@@ -752,7 +707,6 @@ pub async fn resolve_variants(
     });
 
     Ok(Master {
-        channel_id,
         variants,
         broadcast_id,
         unavailable,

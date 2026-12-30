@@ -5,7 +5,7 @@
 # `CARGO_BUILD_TARGET` is set here, so `cargo build`/`clippy` cross-compile
 # without a `--target`:
 #
-#   nix develop .#windows -c cargo clippy --workspace --all-targets --features siphon-ui/video
+#   nix develop .#windows -c cargo clippy --workspace --all-targets
 #   nix develop .#windows -c cargo build --release --workspace --bin siphon
 {
   mkShell,

@@ -369,13 +369,7 @@ pub struct LaneView {
     pub state: LaneState,
     /// Where the client says it is.
     pub position_ms: u64,
-    /// Where the daemon thinks it is, after rate and elapsed time.
-    pub playhead_ms: u64,
-    /// How far ahead of the playhead the daemon has pushed.
-    pub buffered_ahead_ms: u64,
     pub dropped_video: u32,
-    /// True while the picture is smeared and waiting for the next IDR.
-    pub recovering: bool,
     /// The `STABLE-VARIANT-ID` served instead of what `key` asks for. Only an
     /// adaptive lane has one.
     pub lowered: Option<Box<str>>,
@@ -518,80 +512,17 @@ pub enum Presence {
     Kept,
 }
 
-/// Reads what [`ser_opt_u128_id`] writes. A JSON file may also carry a plain
-/// number.
-fn de_opt_u128_id<'de, D>(deserializer: D) -> Result<Option<u128>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Id {
-        Hex(String),
-        Number(u64),
-    }
-    if !deserializer.is_human_readable() {
-        return Option::deserialize(deserializer);
-    }
-    Option::<Id>::deserialize(deserializer)?
-        .map(|id| match id {
-            Id::Number(id) => Ok(u128::from(id)),
-            Id::Hex(text) => {
-                let text = text.trim();
-                u128::from_str_radix(text.strip_prefix("0x").unwrap_or(text), 16)
-                    .map_err(|_| serde::de::Error::custom("the id is not a 128-bit hex string"))
-            }
-        })
-        .transpose()
-}
-
-/// Writes an optional `u128` id: as the integer itself on the wire, as
-/// zero-padded hex in human-readable formats (the JSON config files
-/// existing installs already carry).
-#[allow(
-    clippy::ref_option,
-    reason = "serde's serialize_with passes &Option<T> by convention"
-)]
-fn ser_opt_u128_id<S>(id: &Option<u128>, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    match id {
-        Some(id) if serializer.is_human_readable() => {
-            serializer.serialize_some(&format!("{id:032x}"))
-        }
-        Some(id) => serializer.serialize_some(id),
-        None => serializer.serialize_none(),
-    }
-}
-
-/// Reads an optional ms-epoch timestamp. Older config files wrote `0` for
-/// "none".
-fn de_opt_i64_zero_none<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Option::<i64>::deserialize(deserializer)?.filter(|at| *at != 0))
-}
-
 /// Who this daemon is acting as, cached from the token.
 ///
 /// Not a credential: the token itself is in `auth.json` and is authoritative.
 /// The id is here because a few queries need the authenticated user's id, and
 /// reading it out of the token would be a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct Account {
     pub login: String,
     pub user_id: u64,
     /// The avatar cache content id, resolved at enrollment; `None` until
-    /// the account's picture has been fetched (or after an upgrade whose
-    /// older files never recorded one).
-    #[serde(
-        default,
-        deserialize_with = "de_opt_u128_id",
-        serialize_with = "ser_opt_u128_id"
-    )]
+    /// the account's picture has been fetched.
     pub avatar: Option<u128>,
 }
 
@@ -641,47 +572,6 @@ pub struct AuthView {
 
 /// One watch-streak attempt's persisted progress.
 ///
-/// Heartbeats sent toward counting this channel's streak on one
-/// broadcast, the round/rest state machine over them (rounds of 15
-/// events, 30 min rests, at most 3 rounds), and the last streak stamp
-/// Twitch confirmed, against which a newer stamp restarts the attempt
-/// instead of settling it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct StreakAttempt {
-    pub channel_id: u64,
-    /// The broadcast this attempt belongs to; a different live broadcast
-    /// restarts it. `None` before the first heartbeat names one.
-    pub broadcast_id: Option<u64>,
-    /// Minute-watched events sent in the current round.
-    pub events_in_round: u32,
-    /// Rounds already completed on this broadcast (0-based count).
-    pub round: u32,
-    /// Ms epoch until which this channel rests; `None` = not resting.
-    #[serde(default, deserialize_with = "de_opt_i64_zero_none")]
-    pub rest_until_ms: Option<i64>,
-    /// Ms epoch of the last heartbeat sent for this attempt.
-    #[serde(default, deserialize_with = "de_opt_i64_zero_none")]
-    pub last_event_ms: Option<i64>,
-    /// The last streak value Twitch confirmed for this channel.
-    pub last_value: u32,
-    /// Its `achievedAt`, ms epoch; `None` = never confirmed.
-    #[serde(default, deserialize_with = "de_opt_i64_zero_none")]
-    pub last_achieved_ms: Option<i64>,
-}
-
-/// Persisted watchpoints state.
-///
-/// Streak attempts in flight and bonus claim ids already redeemed (a
-/// claim is one-shot; the id set is what stops a catch-up read from
-/// claiming the same chest twice).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WatchpointsState {
-    pub attempts: Vec<StreakAttempt>,
-    pub claimed: Vec<String>,
-}
-
 /// How the admin surface may be reached beyond the local pipe/socket.
 ///
 /// `listen` is empty by default: a local install has no network surface at all.
@@ -695,13 +585,13 @@ pub struct Network {
     pub listen: Vec<String>,
 }
 
-/// The persisted daemon configuration.
+/// The daemon's configuration. Its file is the daemon's own business: `config.json`
+/// spells some of this differently.
 ///
 /// Only what makes the daemon act belongs here. What the client shows and says
 /// — the notification switches, the word filter, the channel order — is in the
 /// client's own settings file, so two clients on one daemon can differ.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct Config {
     pub version: u64,
@@ -726,17 +616,6 @@ pub struct Config {
     pub account: Option<Account>,
     /// How the admin surface may be reached beyond the local pipe/socket.
     pub network: Network,
-    /// One stable device id per install, sent as `X-Device-Id` on authed
-    /// points/playback requests. Generated on first load when absent.
-    #[serde(
-        default,
-        deserialize_with = "de_opt_u128_id",
-        serialize_with = "ser_opt_u128_id"
-    )]
-    pub device_id: Option<u128>,
-    /// Watch-streak attempts and redeemed claim ids (see
-    /// [`WatchpointsState`]).
-    pub watchpoints: WatchpointsState,
     /// Send minute-watched heartbeats for channels nobody watches, work streak
     /// attempts, and claim bonus chests on the user's behalf. Off still reads
     /// the streak list and points balance for display, and still sends the
@@ -764,8 +643,6 @@ impl Default for Config {
             chat_third_party_emotes: true,
             account: None,
             network: Network::default(),
-            device_id: None,
-            watchpoints: WatchpointsState::default(),
             watchpoints_active: true,
             claim_drops: true,
         }
@@ -1808,8 +1685,6 @@ impl ChatRow {
 /// `GetPinnedChat` GQL snapshot on join).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedChatView {
-    /// The pin's own id (distinct from the pinned message's id).
-    pub pin_id: String,
     pub message: ChatMessageView,
     pub pinned_by_display_name: String,
     /// When the pin expires; `None` for an until-stream-end pin.
@@ -1941,7 +1816,6 @@ pub struct RaidView {
     pub id: String,
     /// The channel being raided.
     pub target: u64,
-    pub target_login: String,
     pub target_display_name: String,
     pub viewers: u32,
     /// When it leaves, or left. The streamer can send it off early.
@@ -2743,34 +2617,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_legacy_hex_avatar_id_reads_as_u128() {
-        let legacy: Account = sonic_rs::from_slice(
-            br#"{"login":"alice","userId":7,"avatar":"4d66c2cf3c5383c8341af79f30529c3a"}"#,
-        )
-        .expect("parse legacy account");
-        assert_eq!(
-            legacy.avatar,
-            Some(0x4d66_c2cf_3c53_83c8_341a_f79f_3052_9c3a)
-        );
-        let numeric: Account =
-            sonic_rs::from_slice(br#"{"login":"alice","userId":7,"avatar":12345}"#)
-                .expect("parse numeric account");
-        assert_eq!(numeric.avatar, Some(12345));
-    }
-
-    #[test]
-    fn a_u128_avatar_id_round_trips_through_json() {
-        let account = Account {
-            login: "alice".to_owned(),
-            user_id: 7,
-            avatar: Some(u128::MAX),
-        };
-        let json = sonic_rs::to_string_pretty(&account).expect("serialize");
-        let back: Account = sonic_rs::from_slice(json.as_bytes()).expect("parse");
-        assert_eq!(back, account);
-    }
-
-    #[test]
     fn a_u128_avatar_id_round_trips_over_postcard() {
         let account = Account {
             login: "alice".to_owned(),
@@ -2780,21 +2626,6 @@ mod tests {
         let bytes = postcard::to_allocvec(&account).expect("encode");
         let back: Account = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, account);
-    }
-
-    #[test]
-    fn legacy_zero_streak_timestamps_read_as_none() {
-        let attempt: StreakAttempt = sonic_rs::from_slice(
-            br#"{"channelId":7,"restUntilMs":0,"lastEventMs":123,"lastAchievedMs":0}"#,
-        )
-        .expect("parse legacy attempt");
-        assert_eq!(attempt.rest_until_ms, None);
-        assert_eq!(attempt.last_event_ms, Some(123));
-        assert_eq!(attempt.last_achieved_ms, None);
-
-        let bytes = postcard::to_allocvec(&attempt).expect("encode");
-        let back: StreakAttempt = postcard::from_bytes(&bytes).expect("decode");
-        assert_eq!(back, attempt);
     }
 
     #[test]
@@ -2901,7 +2732,6 @@ mod tests {
             followed: vec![MessageId::from_twitch("root")],
             points_icon: None,
             pinned: Some(PinnedChatView {
-                pin_id: "pin".to_owned(),
                 message: message.clone(),
                 pinned_by_display_name: "Mod".to_owned(),
                 ends_at_ms: Some(2),
@@ -2952,7 +2782,6 @@ mod tests {
             raid: Some(RaidView {
                 id: "raid".to_owned(),
                 target: 8,
-                target_login: "other".to_owned(),
                 target_display_name: "Other".to_owned(),
                 viewers: 3,
                 goes_at_ms: 4,

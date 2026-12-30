@@ -697,8 +697,7 @@ impl Registry {
 
     /// Pushes the current TV access token (or `None` on logout/revoke):
     /// enrolled playback is user-bound under the TV client id, anything
-    /// else stays anonymous under the configured web client id. The
-    /// legacy web token is never used here.
+    /// else stays anonymous under the configured web client id.
     ///
     /// A change drops what was resolved with the old one: the master lists what
     /// that account may watch.
@@ -1067,11 +1066,11 @@ impl Registry {
             let master = async |login: &str| {
                 resolve_variants(
                     &client,
-                    Some(client_id.as_str()),
+                    &client_id,
                     auth_token.as_deref(),
                     device_id,
                     login,
-                    Some(channel),
+                    channel,
                 )
                 .await
             };
@@ -1274,11 +1273,10 @@ impl Registry {
                 dvr: Rc::clone(&runtime.dvr),
                 client: Rc::clone(&runtime.client),
                 metrics: Rc::clone(&metrics),
-                live: true,
             },
             &runtime.wakes,
             &self.downloaders,
-            Some(&registration),
+            &registration,
         ));
 
         let jobs = self.jobs.clone();

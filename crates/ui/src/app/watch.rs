@@ -464,8 +464,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let past_plays = Signal::derive_local(move || past.with(Option::is_some));
     let past_chat_on = wall.past_chat;
     let past_chat = Signal::derive_local(move || past_plays.get() && past_chat_on.get());
-    let pill_active =
-        Signal::derive_local(move || active_chat.get().filter(|_| !past_chat.get()));
+    let pill_active = Signal::derive_local(move || active_chat.get().filter(|_| !past_chat.get()));
     // The mini player has room for one alone.
     let mini_stream = wall.mini_stream;
     let filled = wall.filled;

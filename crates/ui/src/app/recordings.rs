@@ -15,13 +15,11 @@ use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
 
-use super::ChannelAvatarProps;
+use super::AvatarOfProps;
 use super::ICON_PLAY;
 use super::ViewState;
 use super::channel_display_name;
-use super::fallback_hue;
 use super::find_channel;
-use super::initials;
 use super::recording_count;
 use super::vods::What;
 use crate::format::format_ago;
@@ -71,32 +69,6 @@ pub(super) fn recording_facts(recording: &RecordingView, now_ms: i64) -> String 
         quality_label(&recording.variant),
     ]
     .join(" · ")
-}
-
-/// The picture of a past broadcast's channel, or the initials of its name.
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-pub(super) fn PastAvatar(
-    state: UiState,
-    id: u64,
-    name: Signal<String, LocalStorage>,
-) -> impl IntoView {
-    let channels = state.channels;
-    let known = Signal::derive_local(move || find_channel(channels, id));
-    let state = StoredValue::new_local(state);
-    view! {
-        for channel in move || known.get(), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
-            ChannelAvatar(state = state.get_value(), channel = channel)
-        }
-        if move || known.get().is_none() {
-            box(
-                class = "avatar avatar-small",
-                style:background-color = Some(format!("oklch(0.540 0.110 {:.1})", fallback_hue(id)))
-            ) {
-                text {{move || initials(&name.get())}}
-            }
-        }
-    }
 }
 
 /// Asks for the recordings on connecting and whenever one starts or stops, which
@@ -275,7 +247,7 @@ fn PastRecording(
             a11y:label = move || format!("Play {}, {}", name.get(), facts.get()),
             on:click = move |_| play.run(row.get_value())
         ) {
-            PastAvatar(state = state, id = recording.key().channel, name = name)
+            AvatarOf(state = state, id = recording.key().channel, name = name)
             column(class = "rec-main") {
                 text(class = "rec-title") {{move || name.get()}}
                 if move || title.with_value(|title| !title.is_empty()) {

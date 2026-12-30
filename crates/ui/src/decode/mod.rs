@@ -12,59 +12,36 @@
 //! packet feed in `media` to the audio it plays.
 
 pub mod align;
-#[cfg(all(video_backend, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 mod d3d12;
-#[cfg(video_backend)]
 mod ffmpeg;
-#[cfg(video_backend)]
 mod lanes;
-#[cfg(all(video_backend, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod linux;
-#[cfg(video_backend)]
 mod output;
-#[cfg(video_backend)]
 mod player;
-#[cfg(video_backend)]
 mod slot;
-#[cfg(video_backend)]
 mod sys;
-#[cfg_attr(not(video_backend), allow(dead_code))]
 mod tap;
-#[cfg(video_backend)]
 mod tempo;
-#[cfg(video_backend)]
 pub use backend::HwDevice;
-#[cfg(video_backend)]
 pub use backend::Mapper;
-#[cfg(all(video_backend, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 use d3d12 as backend;
-#[cfg(all(video_backend, target_os = "windows"))]
+#[cfg(target_os = "windows")]
 pub use d3d12::Picture as DecodedFrame;
-#[cfg(all(video_backend, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use linux as backend;
-#[cfg(all(video_backend, target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub use linux::Frame as DecodedFrame;
-#[cfg(video_backend)]
 pub use output::list as sound_outputs;
-#[cfg(video_backend)]
 pub use player::Player;
-#[cfg(video_backend)]
 use siphon_shared::settings::SoundOutput;
-#[cfg(video_backend)]
 pub use slot::VideoSlot;
-#[cfg(not(video_backend))]
-pub use stub::HwDevice;
-#[cfg(not(video_backend))]
-pub use stub::Player;
-#[cfg(not(video_backend))]
-pub use stub::VideoSlot;
-#[cfg(not(video_backend))]
-pub use stub::sound_outputs;
 pub use tap::AudioTap;
 pub use tap::CAPTURE_RATE;
 
 /// Commands from the UI thread to a lane's decode thread.
-#[cfg(video_backend)]
 #[allow(variant_size_differences)]
 pub enum PlayerCmd {
     /// A seek went to the daemon: flush, and hold the feed for its answer.
@@ -115,147 +92,4 @@ pub struct Stats {
     pub underruns: u64,
     /// Decoder reopens after an error.
     pub resyncs: u64,
-}
-
-#[cfg(not(video_backend))]
-mod stub {
-    //! No backend is linked on this build: the `video` feature is off, or the
-    //! platform has none.
-
-    use siphon_shared::settings::SoundOutput;
-
-    use super::AudioTap;
-
-    pub const fn sound_outputs() -> Vec<SoundOutput> {
-        Vec::new()
-    }
-
-    /// The stub's device handle: unconstructible, because there is no
-    /// device to open. Kept so callers are written once against the real
-    /// signature.
-    pub struct HwDevice;
-
-    impl HwDevice {
-        pub fn open() -> eros::Result<Self> {
-            eros::bail!("video decoding is not available in this build")
-        }
-    }
-
-    /// The stub's video slot: no frames, ever.
-    pub struct VideoSlot;
-
-    impl VideoSlot {
-        #[must_use]
-        pub const fn new() -> Self {
-            Self
-        }
-
-        #[allow(clippy::unused_self)]
-        pub const fn keep_newest(&self) {}
-
-        #[must_use]
-        #[allow(clippy::unused_self)]
-        pub const fn is_waiting(&self) -> bool {
-            false
-        }
-    }
-
-    impl Default for VideoSlot {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    /// The stub's player: starting one is an error.
-    pub struct Player {
-        slot: std::sync::Arc<VideoSlot>,
-    }
-
-    #[allow(
-        clippy::unused_self,
-        clippy::missing_const_for_fn,
-        clippy::unnecessary_wraps,
-        clippy::needless_pass_by_ref_mut
-    )]
-    impl Player {
-        pub fn start(
-            _feed: kanal::Receiver<crate::media::FeedMsg>,
-            _key: siphon_shared::riffle::StreamKey,
-            _device: std::sync::Arc<HwDevice>,
-            _audible: bool,
-            _output: Option<SoundOutput>,
-        ) -> eros::Result<Self> {
-            eros::bail!("video decoding is not available in this build")
-        }
-
-        #[must_use]
-        pub const fn is_sound_only(&self) -> bool {
-            false
-        }
-
-        #[must_use]
-        pub const fn has_started(&self) -> bool {
-            false
-        }
-
-        #[must_use]
-        pub const fn newest_pts(&self) -> Option<u64> {
-            None
-        }
-
-        pub const fn seek_sent(&self, _target_ms: Option<u64>) {}
-
-        pub const fn seek(&self, _target_ms: u64, _start_pts_ms: u64) {}
-
-        pub const fn set_audible(&self, _audible: bool) {}
-
-        pub const fn set_speed(&self, _speed: f32) {}
-
-        pub const fn set_paused(&self, _paused: bool) {}
-
-        #[allow(clippy::needless_pass_by_value)]
-        pub fn set_picture(&self, _device: Option<std::sync::Arc<HwDevice>>) {}
-
-        pub fn set_output(&mut self, _output: Option<&SoundOutput>) {}
-
-        pub const fn set_gain(&self, _gain: f32) {}
-
-        pub const fn set_pan(&self, _pan: f32) {}
-
-        #[must_use]
-        pub fn tap(&self) -> std::sync::Arc<AudioTap> {
-            std::sync::Arc::new(AudioTap::new(48_000))
-        }
-
-        #[must_use]
-        pub const fn last_put_pts(&self) -> Option<u64> {
-            None
-        }
-
-        pub fn close(&mut self) {}
-
-        #[must_use]
-        pub const fn is_finished(&self) -> bool {
-            true
-        }
-
-        #[must_use]
-        pub const fn position(&self) -> Option<i64> {
-            None
-        }
-
-        #[must_use]
-        pub fn error(&self) -> Option<String> {
-            Some("video decoding is not available in this build".to_owned())
-        }
-
-        #[must_use]
-        pub fn stats(&self) -> super::Stats {
-            super::Stats::default()
-        }
-
-        pub fn slot(&self) -> &std::sync::Arc<VideoSlot> {
-            &self.slot
-        }
-    }
 }

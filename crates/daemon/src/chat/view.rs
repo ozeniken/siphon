@@ -191,7 +191,6 @@ impl Viewer<'_> {
         let pin = room.pinned.as_ref()?;
         let msg = room.messages.get(&pin.message.id).unwrap_or(&pin.message);
         Some(PinnedChatView {
-            pin_id: pin.id.clone(),
             message: self.view_of(channel, room, msg),
             pinned_by_display_name: pin.by_display_name.clone(),
             ends_at_ms: pin.ends_at_ms,
