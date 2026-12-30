@@ -2015,6 +2015,7 @@ pub const SHEET: &str = css!(
 }
 .tile-behind {
     font-size: 13px;
+    line-height: 14px;
     color: var(--ink);
     margin: 0 4px;
     white-space: nowrap;
@@ -2071,6 +2072,9 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     color: var(--ink);
     font-size: 13px;
+    /* Archivo's own line is 14.14px high. That fraction is rounded away twice, which
+       put the text more than a pixel too high in the button. */
+    line-height: 14px;
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     white-space: nowrap;
