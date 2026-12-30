@@ -45,6 +45,10 @@ use super::find_channel;
 use super::focused;
 use super::grid_dims;
 use super::hue_signal;
+use super::mini::ICON_MINI;
+use super::mini::ICON_MINI_LEAVE;
+use super::mini::MiniPlayer;
+use super::mini::RESTORE;
 use super::name_signal;
 use super::player_menu::PlayerMenuProps;
 use super::seek_target;
@@ -178,6 +182,17 @@ fn lag_label(lag_ms: u64) -> String {
 /// full screen, which leaves the taskbar's strip uncovered. So it is restored
 /// first, and maximized again on the way out.
 pub(super) fn toggle_fullscreen(window: &WindowHandle, wall: &Wall) {
+    if wall.mini.on().get_untracked() {
+        wall.restore_maximized.set(wall.mini.restore(window));
+        // Leaving full screen goes back to the size the window has now, so it
+        // needs its normal one first.
+        let handle = set_timeout(RESTORE, {
+            let window = window.clone();
+            move || window.set_fullscreen(Some(FullscreenMode::Borderless))
+        });
+        std::mem::forget(handle);
+        return;
+    }
     if window.fullscreen().get_untracked().is_some() {
         window.set_fullscreen(None);
         if wall.restore_maximized.take() {
@@ -189,6 +204,15 @@ pub(super) fn toggle_fullscreen(window: &WindowHandle, wall: &Wall) {
             window.set_maximized(false);
         }
         window.set_fullscreen(Some(FullscreenMode::Borderless));
+    }
+}
+
+/// Makes the window the mini player, or gives it its size back.
+fn toggle_mini(window: &WindowHandle, wall: &Wall) {
+    if wall.mini.on().get_untracked() {
+        wall.mini.leave(window);
+    } else {
+        wall.mini.enter(window, wall.restore_maximized.take());
     }
 }
 
@@ -222,6 +246,7 @@ pub(super) fn player_key(
             "l" => view.seek_by.run((id, LONG_SEEK_MS)),
             "m" => wall.toggle_mute(id),
             "f" => toggle_fullscreen(window, wall),
+            "i" => toggle_mini(window, wall),
             _ => return,
         },
         Key::Character(key) if key.eq_ignore_ascii_case("p") => next_preset(state, toasts),
@@ -283,6 +308,14 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             .or_else(|| focus.get())
     });
     let empty = Signal::derive_local(move || members.get().is_empty());
+    let mini_on = wall.mini.on();
+    let tiles = Signal::derive_local(move || {
+        if mini_on.get() {
+            focus.get().into_iter().collect()
+        } else {
+            members.get()
+        }
+    });
 
     let wall_ref = NodeRef::new();
     let wall_size = wall_ref.observe_border_size();
@@ -291,7 +324,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         Signal::derive_local(move || window.size().get())
     };
     let layout = Signal::derive_local(move || {
-        let count = members.get().len().clamp(1, WALL_CAP);
+        let count = tiles.get().len().clamp(1, WALL_CAP);
         let (cols, rows) = grid_dims(count);
         let measured = wall_size.get().map(|size| {
             let scale = wall_ref.scale();
@@ -428,8 +461,8 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let row_view = StoredValue::new_local(view.clone());
     let bar_state = state.clone();
     let bar_view = view.clone();
-    let pick_state = state.clone();
-    let pick_view = view.clone();
+    let pick_state = StoredValue::new_local(state.clone());
+    let pick_view = StoredValue::new_local(view.clone());
     let chat_pill = TabPill::new();
     let pill_state = StoredValue::new_local(state.clone());
     let pill_view = StoredValue::new_local(view.clone());
@@ -442,7 +475,11 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         row(class = "watch-wrap", class:picking = move || empty.get(), on:pointer_move = poke) {
             column(class = "video-col") {
                 if move || empty.get() {
-                    StreamPicker(state = pick_state.clone(), view = pick_view.clone(), members = members)
+                    if move || mini_on.get() {
+                        { mini_ended(pick_view.with_value(|view| view.wall.mini.clone())) }
+                    } else {
+                        StreamPicker(state = pick_state.get_value(), view = pick_view.get_value(), members = members)
+                    }
                 } else {
                     box(class = "wall-wrap", node_ref = wall_ref) {
                         column(class = "wall-grid", a11y:label = "Streams") {
@@ -450,7 +487,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                             // tiles, which binds their surface nodes again. A tile
                             // kept across a rebuild lost its node, and its video.
                             for row_ids in move || {
-                                let list = members.get();
+                                let list = tiles.get();
                                 let cols = layout.get().cols.max(1);
                                 list.chunks(cols).map(<[u64]>::to_vec).collect::<Vec<_>>()
                             }, key = |row_ids: &Vec<u64>| row_ids.clone() {
@@ -592,12 +629,13 @@ fn WallTile(
 
     let hovered = RwSignal::new_local(false);
     let menu_open = RwSignal::new_local(false);
+    let mini_on = wall.mini.on();
     let tiny = Signal::derive_local(move || layout.get().tile_w < 380.0);
     let shown = Signal::derive_local({
         let idle = wall.controls_idle;
         let keys = wall.keys_used;
         move || {
-            menu_open.get()
+            menu_open.get() && !mini_on.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
         }
     });
@@ -679,6 +717,20 @@ fn WallTile(
         move || toggle_fullscreen(&window, &wall)
     };
     let fullscreen_button = fullscreen.clone();
+    let mini = StoredValue::new_local(wall.mini.clone());
+    let drag_window = window.clone();
+    let mini_button = {
+        let wall = wall.clone();
+        move |_: &mut EventCx<'_, events::Click>| toggle_mini(&window, &wall)
+    };
+    let mini_leave = mini_button.clone();
+    let picture_window = use_window();
+    // A press on a control is not one on the picture, which moves the mini player.
+    let hold = move |ev: &mut EventCx<'_, events::PointerDown>| {
+        if mini_on.get_untracked() {
+            ev.stop_propagation();
+        }
+    };
     let wall_pointer = wall.clone();
     let bar_view = view.clone();
     let menu_view = view.clone();
@@ -698,14 +750,27 @@ fn WallTile(
                 hovered.set(true);
                 wall_pointer.controls_idle.set(false);
             },
-            on:pointer_leave = move |_| hovered.set(false)
+            on:pointer_leave = move |_| hovered.set(false),
+            on:pointer_down = move |ev: &mut EventCx<'_, events::PointerDown>| {
+                mini.with_value(|mini| mini.press(ev));
+            },
+            on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
+                mini.with_value(|mini| mini.drag(ev, &drag_window));
+            },
+            on:pointer_up = move |_| mini.with_value(MiniPlayer::release)
         ) {
             control(
                 class = "wall-body",
                 tabindex = Focus::Sequential,
                 a11y:label = move || format!("Focus {}", display_name.get()),
                 on:click = move |_| start_watch.run(id),
-                on:double_click = move |_| fullscreen()
+                on:double_click = move |_| {
+                    if mini_on.get_untracked() {
+                        mini.with_value(|mini| mini.leave(&picture_window));
+                    } else {
+                        fullscreen();
+                    }
+                }
             ) {
                 box(
                     class = "wall-video",
@@ -732,16 +797,28 @@ fn WallTile(
                     text {{move || display_name.get()}}
                 }
                 spacer()
-                control(
-                    class = "icon-btn",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("Stop watching {}", display_name.get()),
-                    on:click = move |_| remove_stream.run(id)
-                ) {
-                    vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
+                if move || mini_on.get() {
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Back to the full window",
+                        on:pointer_down = hold,
+                        on:click = mini_leave.clone()
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_MINI_LEAVE)
+                    }
+                } else {
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || format!("Stop watching {}", display_name.get()),
+                        on:click = move |_| remove_stream.run(id)
+                    ) {
+                        vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
+                    }
                 }
             }
-            column(class = "tile-bottom") {
+            column(class = "tile-bottom", on:pointer_down = hold) {
                 SeekBar(id = id, view = bar_view, playback = playback, readout = readout)
                 row(class = "tile-controls") {
                     control(
@@ -805,7 +882,7 @@ fn WallTile(
                             "Catch up".to_owned()
                         }}}
                     }
-                    if move || focus.get() == Some(id) {
+                    if move || focus.get() == Some(id) && !mini_on.get() {
                         control(
                             class = "icon-btn",
                             class:on = move || chat_shown.get(),
@@ -816,7 +893,19 @@ fn WallTile(
                             vector(class = "icon", prop:svg = ICON_CHAT)
                         }
                     }
-                    PlayerMenu(id = id, state = menu_state, view = menu_view, alone = alone, main = main, tiny = tiny, open = menu_open)
+                    if move || !mini_on.get() {
+                        PlayerMenu(id = id, state = menu_state.clone(), view = menu_view.clone(), alone = alone, main = main, tiny = tiny, open = menu_open)
+                    }
+                    if move || focus.get() == Some(id) && !mini_on.get() {
+                        control(
+                            class = "icon-btn",
+                            tabindex = Focus::Sequential,
+                            a11y:label = "Mini player",
+                            on:click = mini_button.clone()
+                        ) {
+                            vector(class = "icon", prop:svg = ICON_MINI)
+                        }
+                    }
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,
@@ -828,6 +917,26 @@ fn WallTile(
                     }
                 }
             }
+        }
+    }
+}
+
+/// What the mini player shows once its stream is over: the window stays small,
+/// so that it does not cover what somebody is doing.
+fn mini_ended(mini: MiniPlayer) -> impl IntoView {
+    let window = use_window();
+    let move_drag = window.move_drag_handler();
+    let no_drag = window.no_drag_handler();
+
+    view! {
+        column(class = "mini-ended", on:pointer_down = move_drag) {
+            text {"The stream has ended"}
+            control(
+                class = "btn",
+                tabindex = Focus::Sequential,
+                on:pointer_down = no_drag,
+                on:click = move |_| mini.leave(&window)
+            ) {"Open Siphon"}
         }
     }
 }

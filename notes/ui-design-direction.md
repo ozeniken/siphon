@@ -207,8 +207,8 @@ in `app.rs`.
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
   of the edge goes live.
 - Keys, for the focused stream: Left and Right 5 s, J and L 10 s, Up and Down
-  volume, End live, M mute, F full screen, Shift+P the next video
-  preset, Escape out of it. Text fields keep
+  volume, End live, M mute, F full screen, I the mini player, Shift+P the next
+  video preset, Escape out of full screen and the mini player. Text fields keep
   their keys. Other letters with Shift are left free.
 - The stream bar names the focused stream and holds `Add stream`, the live
   channels that are not on the wall.
@@ -239,6 +239,27 @@ in `app.rs`.
   winit keeps an undecorated window that is maximized inside the work area also
   in full screen, so the taskbar's strip stays uncovered. The window is restored
   first and maximized again on the way out.
+
+### Mini player
+
+`crates/ui/src/app/mini.rs`. The button beside full screen, or I, turns the window
+itself into a small one above all others: the focused stream, its seek bar, mute,
+volume and time behind live. It is not a second window, so there is one renderer
+and one swap chain, and the stream plays on without a break.
+
+- The others on the wall play on without sound and are there again afterwards. The
+  same happens to them as to the whole wall while Home is open.
+- Dragging the picture moves it, its edges resize it, and a double click, Escape, I
+  or the button at the top right gives the full window back, with the size, the
+  place and the maximized state it had. F goes on to full screen.
+- `ui.json` remembers its size and place. The place is in physical pixels, because a
+  CSS position means something else on a screen with another scale. A place on a
+  screen that is gone is not used. The first time it opens at the bottom right.
+- The desktop may maximize a window dragged to the top edge. The mini player undoes
+  that.
+- When the last stream ends it stays small and says so, instead of opening the
+  picker over what somebody is doing.
+- Wayland lets no window choose its level or its place, so there it only gets small.
 
 ## ZGUI notes for this window
 
