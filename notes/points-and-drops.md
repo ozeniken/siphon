@@ -223,6 +223,7 @@ stays on Twitch's website.
 A reward that takes only a message is written in the chat box itself: the
 window shows a strip above the box (`ui/src/app/tray.rs`), and sending redeems.
 Cheers, a gigantified emote and the message effects go through the same strip.
+It is then a chat message like any other: see "Sending and replies" in `chat.md`.
 The strip works out the price or what is wrong; the daemon checks it again.
 On-screen celebrations are neither offered nor drawn.
 

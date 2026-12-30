@@ -14,6 +14,7 @@ use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::OwnStanding;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::RpcError;
+use siphon_shared::riffle::SendAs;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
@@ -44,7 +45,6 @@ use super::tray::TraySignals;
 use super::tray::TrayStripProps;
 use super::truncate;
 use crate::highlights::countdown;
-use crate::riffle::Redemption;
 use crate::riffle::UiState;
 
 /// Sent messages kept for the Up key.
@@ -219,7 +219,7 @@ pub(super) fn ChatComposer(
         status.get() != Some(ChatRoomStatus::Joined) || !chat_edit.get() || own_ban.get().is_some()
     });
     let tray = wall.tray;
-    let (wall_draft, wall_reply) = (wall.chat_draft, wall.reply_draft);
+    let wall_reply = wall.reply_draft;
     let trays = TraySignals::new(tray, &state, room, now);
     let send_chat: Rc<dyn Fn(bool)> = {
         let wall = wall.clone();
@@ -228,48 +228,50 @@ pub(super) fn ChatComposer(
             let Some(channel) = active.get_untracked() else {
                 return;
             };
-            if tray.tray.with_untracked(Option::is_some) {
-                // The daemon answers a cheer or a redemption by itself.
-                let ready = !disabled.get_untracked()
-                    && trays.progress.get_untracked() != Some(Redemption::Waiting);
-                if ready
-                    && let Some(Ok(request)) = trays.request.get_untracked()
-                    && intents.send(request)
-                {
-                    match tray.tray.get_untracked().and_then(|tray| tray.reward()) {
-                        Some(reward) => state.redemption_sent(channel, reward),
-                        None => state.cheer_sent(channel),
-                    }
-                }
+            if disabled.get_untracked() {
                 return;
             }
             let draft = wall.chat_draft.get_untracked();
             let text = draft.trim();
-            if text.is_empty() || disabled.get_untracked() || wait.get_untracked().is_some() {
-                return;
-            }
+            let used_for = tray.tray.get_untracked();
             let reply = wall.reply_draft.get_untracked();
+            let how = if used_for.is_some() {
+                match trays.send_as.get_untracked() {
+                    Some(Ok(how)) => how,
+                    _ => return,
+                }
+            } else if text.is_empty() || wait.get_untracked().is_some() {
+                return;
+            } else {
+                SendAs::Chat {
+                    reply_to: reply.as_ref().map(|reply| reply.parent_id.clone()),
+                }
+            };
+            // What is paid for goes out once.
+            let keep = keep && used_for.is_none();
             state.clear_chat_notice(channel);
             let nonce = rand::random();
-            let reply_to = reply.as_ref().map(|reply| reply.parent_id.clone());
-            state.show_sent(channel, nonce, text, reply_to.as_ref());
+            state.show_sent(channel, nonce, text, &how);
             wall.chat_following.set(true);
             let queued = intents.send(Request::ChatSend {
                 channel,
                 nonce,
                 text: text.to_owned(),
-                reply_to,
+                how,
             });
             wall.sent_history.borrow_mut().push(text);
             if !keep {
                 *wall.sent_chat.borrow_mut() = Some(SentChat {
                     channel,
+                    nonce,
                     text: text.to_owned(),
+                    tray: used_for,
                     reply,
                     at: std::time::Instant::now(),
                 });
                 wall.chat_draft.set(String::new());
                 wall.reply_draft.set(None);
+                tray.tray.set(None);
             }
             // Last, so that the text goes back into the empty box.
             if !queued {
@@ -277,17 +279,6 @@ pub(super) fn ChatComposer(
             }
         })
     };
-    // What was paid for is out, so the box is for plain messages again. A
-    // refused one stays as it was written.
-    let paid_effect = RenderEffect::new(move |waited: Option<bool>| {
-        let progress = trays.progress.get();
-        if waited == Some(true) && matches!(progress, Some(Redemption::Done(_))) {
-            tray.tray.set(None);
-            wall_draft.set(String::new());
-        }
-        progress == Some(Redemption::Waiting)
-    });
-    let _paid_effect = StoredValue::new_local(paid_effect);
     // A tray and a reply are two uses of the one box: the later one stands.
     let one_use = RenderEffect::new(move |before: Option<(bool, Option<MessageId>)>| {
         let tray_open = tray.tray.with(Option::is_some);
@@ -309,28 +300,37 @@ pub(super) fn ChatComposer(
     });
     let _one_use = StoredValue::new_local(one_use);
     // A refused message goes back into the composer, unless something else is
-    // being written there by now.
+    // being written there by now. One that may have gone out does not: it may
+    // be paid for.
     let refused_effect = RenderEffect::new({
         let wall = wall.clone();
         let notices = state.chat_notices;
         move |_previous: Option<()>| {
-            let notices = notices.get();
+            let complaint =
+                notices.with(|notices| active.get().is_some_and(|id| notices.contains_key(&id)));
+            let refused = |nonce: u128| {
+                let id = MessageId::Local(nonce);
+                room.with(|room| {
+                    let mut messages = room.recent.iter().rev().filter_map(ChatRow::message);
+                    messages.any(|msg| msg.id == id && msg.delivery == Delivery::Refused)
+                })
+                .unwrap_or_default()
+            };
             let mut sent = wall.sent_chat.borrow_mut();
-            if !sent
-                .as_ref()
-                .is_some_and(|sent| notices.contains_key(&sent.channel))
-            {
-                return;
-            }
-            // Any chat action raises a notice, so this one may be about
-            // something else.
-            if let Some(sent) = sent.take()
+            let back = sent.as_ref().is_some_and(|sent| {
+                // A pin has no row to mark.
+                (complaint && sent.text.starts_with("/pin ")) || refused(sent.nonce)
+            });
+            if back
+                && let Some(sent) = sent.take()
                 && sent.at.elapsed() < CHAT_ANSWER
                 && active.get_untracked() == Some(sent.channel)
                 && wall.chat_draft.with_untracked(String::is_empty)
+                && tray.tray.with_untracked(Option::is_none)
             {
                 wall.chat_draft.set(sent.text);
                 wall.reply_draft.set(sent.reply);
+                tray.tray.set(sent.tray);
             }
         }
     });
@@ -492,9 +492,8 @@ pub(super) fn ChatComposer(
         write(field, draft, text);
         field.focus();
     });
-    let blocked = Signal::derive_local(move || {
-        disabled.get() || trays.waiting() || matches!(trays.request.get(), Some(Err(_)))
-    });
+    let blocked =
+        Signal::derive_local(move || disabled.get() || matches!(trays.send_as.get(), Some(Err(_))));
     let strip_state = state.clone();
 
     view! {

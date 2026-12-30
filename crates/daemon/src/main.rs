@@ -39,6 +39,7 @@ mod rewards;
 mod riffle;
 mod scheduler;
 mod sha1;
+mod spending;
 mod spool;
 mod storage;
 #[cfg(test)]

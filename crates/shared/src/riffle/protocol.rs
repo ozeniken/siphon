@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 50; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 53; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -868,24 +868,6 @@ pub enum MessageEffect {
     CosmicAbyss,
 }
 
-/// What a reward needs from the person who redeems it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum RewardInput {
-    Text(String),
-    /// The id of the emote to unlock.
-    Emote(String),
-    GiantEmote {
-        /// The emote's id.
-        emote: String,
-        /// Can be empty.
-        text: String,
-    },
-    Effect {
-        effect: MessageEffect,
-        text: String,
-    },
-}
-
 /// Whether a reward can be redeemed, as far as Twitch's list says. Twitch
 /// decides when one is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1517,12 +1499,97 @@ pub struct SharedSource {
     pub picture: Option<u128>,
 }
 
+/// How a message leaves the message box. All of them are shown, held, refused
+/// and confirmed the same way; see [`Delivery`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SendAs {
+    /// An ordinary message. `reply_to` is the direct parent's room-local id: a
+    /// reply to a reply still names that reply.
+    Chat {
+        reply_to: Option<MessageId>,
+    },
+    /// With cheermotes in it. `bits` is the price the person agreed to, as
+    /// `cost` is below: another one refuses the message.
+    Cheer {
+        bits: u32,
+    },
+    /// With a reward that takes nothing but a message.
+    Reward {
+        reward: RewardId,
+        cost: u64,
+    },
+    /// With one Twitch emote, large, after the words. There can be none.
+    GiantEmote {
+        id: String,
+        name: String,
+        cost: u64,
+    },
+    Effect {
+        effect: MessageEffect,
+        cost: u64,
+    },
+}
+
+impl SendAs {
+    /// The reward it spends points or Bits on. A cheer is none.
+    #[must_use]
+    pub const fn reward(&self) -> Option<RewardId> {
+        match self {
+            Self::Chat { .. } | Self::Cheer { .. } => None,
+            Self::Reward { reward, .. } => Some(*reward),
+            Self::GiantEmote { .. } => Some(RewardId::Automatic(AutomaticReward::GiantEmote)),
+            Self::Effect { .. } => Some(RewardId::Automatic(AutomaticReward::MessageEffect)),
+        }
+    }
+
+    #[must_use]
+    pub const fn bits(&self) -> Option<u32> {
+        match self {
+            Self::Cheer { bits } => Some(*bits),
+            _ => None,
+        }
+    }
+
+    /// The chat row it makes of a typed text, before Twitch has seen it.
+    #[must_use]
+    pub fn shown(&self, text: &str) -> (ChatKind, String) {
+        match self {
+            Self::Chat { .. } => {
+                let (kind, text) = ChatKind::of_typed(text);
+                (kind, text.to_owned())
+            }
+            Self::Cheer { .. } => (ChatKind::Normal, text.to_owned()),
+            Self::Reward { reward, .. } => (
+                ChatKind::Redeemed {
+                    reward: *reward,
+                    title: None,
+                    cost: None,
+                },
+                text.to_owned(),
+            ),
+            Self::GiantEmote { name, .. } => (
+                ChatKind::GiantEmote,
+                format!("{text} {name}").trim_start().to_owned(),
+            ),
+            Self::Effect { effect, .. } => (
+                ChatKind::Effect {
+                    effect: *effect,
+                    falling: Vec::new(),
+                },
+                text.to_owned(),
+            ),
+        }
+    }
+}
+
 /// What became of a message sent from here. One from anybody else is `Sent`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Delivery {
     /// Also while Twitch has not answered yet: it takes nearly every message.
     #[default]
     Sent,
+    /// `AutoMod` keeps it back until a moderator allows or denies it.
+    Held,
     /// The reason goes to the composer, as [`Update::ChatNotice`].
     Refused,
     /// The answer never came, so nobody here can tell.
@@ -2122,6 +2189,12 @@ pub enum Update {
     /// One row of one room, upserted by its channel and [`ChatRow::id`]: an
     /// enrich republish or a deletion replaces the row in place.
     ChatRow(Box<ChatRow>),
+    /// A message sent from here came back from Twitch. It takes the place of
+    /// the row that [`MessageId::Local`] with this nonce names.
+    ChatEchoed {
+        nonce: u128,
+        message: Box<ChatMessageView>,
+    },
     /// A room's pinned message moved (`None` = unpinned).
     ChatPin {
         channel: u64,
@@ -2217,11 +2290,6 @@ pub enum Update {
         channel: u64,
         cheers: Result<CheersView, String>,
     },
-    /// A [`Request::SendCheer`] is over. The error is for the person to read.
-    CheerSent {
-        channel: u64,
-        result: Result<(), String>,
-    },
     /// The Twitch emotes the account can use in a channel somebody asked for
     /// with [`Request::GetOwnEmotes`], or why they could not be read.
     OwnEmotes {
@@ -2291,14 +2359,15 @@ pub enum Request {
     GetRewards {
         channel: u64,
     },
-    /// Spend channel points on a reward. The outcome is
+    /// Spend channel points on a reward that takes no message. The outcome is
     /// [`Update::RewardRedeemed`], also when it is refused here.
     RedeemReward {
         channel: u64,
         reward: RewardId,
         /// The price the person agreed to. Another one refuses the request.
         cost: u64,
-        input: Option<RewardInput>,
+        /// The id of the emote to unlock, for a reward that asks for one.
+        emote: Option<String>,
     },
     /// Read how the account looks in a channel's chat. It arrives as
     /// [`Update::Identity`].
@@ -2325,14 +2394,6 @@ pub enum Request {
     /// Read a channel's cheermotes. They arrive as [`Update::Cheers`].
     GetCheers {
         channel: u64,
-    },
-    /// Spend Bits on a message with cheermotes. The outcome is
-    /// [`Update::CheerSent`], also when it is refused here.
-    SendCheer {
-        channel: u64,
-        text: String,
-        /// The price the person agreed to. Another one refuses the request.
-        bits: u32,
     },
     /// Read the Twitch emotes the account can use in a channel. They arrive
     /// as [`Update::OwnEmotes`].
@@ -2394,14 +2455,13 @@ pub enum Request {
     /// daemon unions every connection's set and joins the union; idempotent
     /// and self-healing on reconnect.
     ChatSetRooms(Vec<u64>),
-    /// Send one chat message. `reply_to` is the direct parent's room-local
-    /// message id when replying; a reply to a reply still names that reply.
-    /// The window already shows it, as [`MessageId::Local`] with this nonce.
+    /// Send one chat message. The window already shows it, as
+    /// [`MessageId::Local`] with this nonce.
     ChatSend {
         channel: u64,
         nonce: u128,
         text: String,
-        reply_to: Option<MessageId>,
+        how: SendAs,
     },
     /// Pin one message in a room (moderator/broadcaster, server-enforced).
     ChatPin {

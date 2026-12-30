@@ -16,7 +16,6 @@ use siphon_shared::riffle::OwnEmoteView;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::RewardEmoteView;
 use siphon_shared::riffle::RewardId;
-use siphon_shared::riffle::RewardInput;
 use siphon_shared::riffle::RewardState;
 use siphon_shared::riffle::RewardView;
 use zgui::prelude::*;
@@ -173,10 +172,10 @@ fn reward_input(
     reward: &RewardView,
     emote: Option<&RewardEmoteView>,
     modifier: Option<EmoteModifier>,
-) -> Result<Option<RewardInput>, &'static str> {
+) -> Result<Option<String>, &'static str> {
     match reward.id {
         RewardId::Automatic(AutomaticReward::ChooseEmote) => emote
-            .map(|emote| Some(RewardInput::Emote(emote.id.clone())))
+            .map(|emote| Some(emote.id.clone()))
             .ok_or("Choose an emote"),
         RewardId::Automatic(AutomaticReward::ModifyEmote) => {
             let emote = emote.ok_or("Choose an emote")?;
@@ -184,7 +183,7 @@ fn reward_input(
                 .modified
                 .iter()
                 .find(|(own, _)| Some(*own) == modifier)
-                .map(|(_, id)| Some(RewardInput::Emote(id.clone())))
+                .map(|(_, id)| Some(id.clone()))
                 .ok_or("Choose how to change it")
         }
         _ => Ok(None),
@@ -286,11 +285,8 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
             subs_only.get_untracked(),
             now.get_untracked(),
         );
-        if let Some(channel) = active.get_untracked()
-            && reward.needs_text
-            && why.is_none()
-        {
-            tile_state.with_value(|state| tray.open(state, channel, Tray::Reward(reward.id)));
+        if reward.needs_text && why.is_none() {
+            tray.tray.set(Some(Tray::Reward(reward.id)));
             ui.close();
         } else {
             ui.choose(Some(reward.id));
@@ -517,10 +513,11 @@ fn RewardDetail(
         !waiting.get() && blocked.get().is_none() && matches!(input.get(), Some(Ok(_)))
     });
     let action = Signal::derive_local(move || {
-        if waiting.get() {
-            return "Redeeming…".to_owned();
-        }
-        if let Some(why) = blocked.get() {
+        // The points are off the balance by now, which may leave too few for
+        // another one.
+        if !waiting.get()
+            && let Some(why) = blocked.get()
+        {
             return why;
         }
         match input.get() {
@@ -547,7 +544,7 @@ fn RewardDetail(
                 channel,
                 reward: reward.id,
                 cost: reward.cost,
-                input,
+                emote: input,
             }) {
                 state.redemption_sent(channel, reward.id);
             }
@@ -583,7 +580,7 @@ fn RewardDetail(
                 GiantEmotes(state = emote_state.get_value(), view = emote_view.get_value(), room = room, blocked = blocked)
             }
             if move || kind.get() == Some(AutomaticReward::MessageEffect) {
-                MessageEffects(state = emote_state.get_value(), view = emote_view.get_value(), room = room, blocked = blocked)
+                MessageEffects(view = emote_view.get_value(), blocked = blocked)
             }
             if move || picks_emote.get() && emotes.get().is_empty() {
                 text(class = "rewards-empty") {"This channel has no emote left to unlock."}
@@ -617,7 +614,8 @@ fn RewardDetail(
                     _ => String::new(),
                 }}}
             }
-            if move || matches!(progress.get(), Some(Redemption::Done(_))) {
+            // Said at once. A refusal takes its place.
+            if move || matches!(progress.get(), Some(Redemption::Waiting | Redemption::Done(_))) {
                 text(class = "reward-done") {{move || match progress.get() {
                     Some(Redemption::Done(Some(emote))) => format!("Redeemed. You can use {emote} for 24 hours."),
                     _ => "Redeemed.".to_owned(),
@@ -722,7 +720,6 @@ fn GiantEmotes(
         })
     });
     let ask = RenderEffect::new({
-        let state = state.clone();
         move |_previous: Option<()>| {
             if let Some(emotes) = shown.get() {
                 state.want_emote_pictures(emotes.into_iter().map(|emote| emote.id));
@@ -730,11 +727,7 @@ fn GiantEmotes(
         }
     });
     let _ask = StoredValue::new_local(ask);
-    let state = StoredValue::new_local(state);
     let choose = UnsyncCallback::new(move |emote: OwnEmoteView| {
-        let Some(channel) = active.get_untracked() else {
-            return;
-        };
         if blocked.get_untracked().is_some() {
             return;
         }
@@ -742,7 +735,7 @@ fn GiantEmotes(
             id: emote.id,
             name: emote.name,
         };
-        state.with_value(|state| tray.open(state, channel, picked));
+        tray.tray.set(Some(picked));
         ui.close();
     });
     view! {
@@ -793,21 +786,12 @@ fn OwnEmote(
 /// The looks a message can be sent with.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn MessageEffects(
-    state: UiState,
-    view: ViewState,
-    room: ActiveRoom,
-    blocked: Signal<Option<String>, LocalStorage>,
-) -> impl IntoView {
-    let active = room.active;
+fn MessageEffects(view: ViewState, blocked: Signal<Option<String>, LocalStorage>) -> impl IntoView {
     let ui = view.wall.rewards;
     let tray = view.wall.tray;
-    let state = StoredValue::new_local(state);
     let choose = UnsyncCallback::new(move |effect: MessageEffect| {
-        if let Some(channel) = active.get_untracked()
-            && blocked.get_untracked().is_none()
-        {
-            state.with_value(|state| tray.open(state, channel, Tray::Effect(effect)));
+        if blocked.get_untracked().is_none() {
+            tray.tray.set(Some(Tray::Effect(effect)));
             ui.close();
         }
     });
@@ -909,7 +893,7 @@ mod tests {
         assert!(reward_input(&choose, None, None).is_err());
         assert_eq!(
             reward_input(&choose, Some(&emote), None),
-            Ok(Some(RewardInput::Emote("e1".to_owned())))
+            Ok(Some("e1".to_owned()))
         );
         let modify = reward(
             RewardId::Automatic(AutomaticReward::ModifyEmote),
@@ -918,7 +902,7 @@ mod tests {
         assert!(reward_input(&modify, Some(&emote), None).is_err());
         assert_eq!(
             reward_input(&modify, Some(&emote), Some(EmoteModifier::Flipped)),
-            Ok(Some(RewardInput::Emote("e1_HF".to_owned())))
+            Ok(Some("e1_HF".to_owned()))
         );
     }
     #[test]

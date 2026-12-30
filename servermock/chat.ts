@@ -9,8 +9,10 @@
  * a sub notice, messages paid with Bits, one from a shared chat, then a deletion), and answers a client's own `PRIVMSG` as
  * Twitch does, after `CHAT_ANSWER_MS`: a `USERSTATE` and a canned reply from a
  * mock fan, a slow-mode `NOTICE` when the text has "refuse" in it, or nothing
- * when it has "ignore".
+ * when it has "ignore". With "hold" in it, AutoMod holds the message until a
+ * moderator lets it through, or denies it if it has "deny" too.
  */
+import { notifyHeld } from "./hermes.ts";
 import { type Connection, serveWebSocket } from "./ws.ts";
 
 interface Client {
@@ -26,6 +28,11 @@ function sendLine(client: Client, line: string): void {
 export const SHARED_CHANNEL_ID = "9900";
 
 const ANSWER_MS = Number(process.env.CHAT_ANSWER_MS ?? 0);
+/** How long a moderator thinks about a held message. */
+const REVIEW_MS = Number(process.env.CHAT_REVIEW_MS ?? 5000);
+
+/** Finds a channel's ID by its name. */
+let roomId: (login: string) => string = () => "";
 
 let seq = 0;
 function msgId(): string {
@@ -129,6 +136,21 @@ function replay(client: Client, channel: string): void {
 
 const clients = new Set<Client>();
 
+/** AutoMod holds a message of the mock account, and a moderator decides on it. */
+export function hold(channel: string, user: string, text: string, tags: string): void {
+  const id = msgId();
+  const room = roomId(channel);
+  notifyHeld(room, id, "PENDING");
+  setTimeout(() => {
+    if (text.includes("deny")) {
+      notifyHeld(room, id, "DENIED");
+      return;
+    }
+    notifyHeld(room, id, "ALLOWED");
+    say(channel, user, text, tags);
+  }, REVIEW_MS);
+}
+
 /** Shows a message in a room of every client. */
 export function say(channel: string, user: string, text: string, tags: string): void {
   for (const client of clients) {
@@ -200,6 +222,14 @@ function handleLine(client: Client, line: string): void {
         );
         return;
       }
+      if (text!.includes("hold")) {
+        sendLine(
+          client,
+          `@msg-id=msg_rejected :tmi.twitch.tv NOTICE #${channel} :Hey! Your message is being checked by mods and has not been sent.`,
+        );
+        hold(channel!, client.nick, text!, "emotes=");
+        return;
+      }
       sendLine(
         client,
         `@client-nonce=${nonce};color=#FFFFFF;display-name=${client.nick};id=${msgId()};mod=1;user-type= :tmi.twitch.tv USERSTATE #${channel}`,
@@ -210,7 +240,8 @@ function handleLine(client: Client, line: string): void {
 }
 
 /** Starts the IRC-over-WebSocket mock on 127.0.0.1:8002. */
-export function startChat(): void {
+export function startChat(ids: (login: string) => string): void {
+  roomId = ids;
   const onOpen = (connection: Connection) => {
     const client: Client = { connection, nick: "mockuser" };
     clients.add(client);

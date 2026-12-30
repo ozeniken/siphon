@@ -59,6 +59,8 @@ use tracing::warn;
 use crate::adapt::Action;
 use crate::adapt::refit;
 use crate::bus::Bus;
+use crate::chat::outbox::Paid;
+use crate::chat::outbox::Unsent;
 use crate::disk::library;
 use crate::disk::library::Recording;
 use crate::gql;
@@ -264,6 +266,7 @@ pub enum JobDone {
         Generation,
         u64,
         RewardId,
+        u128,
         Result<crate::rewards::Redeemed, String>,
     ),
     /// How the account looks in one channel was read.
@@ -283,8 +286,15 @@ pub enum JobDone {
     FollowChanged(Generation, u64, bool, Result<(), String>),
     /// One channel's cheermotes were read.
     CheersRead(Generation, u64, Result<crate::cheers::CheerList, String>),
-    /// Twitch answered to a cheer: the Bits that are left, when it says so.
-    CheerSent(Generation, u64, Result<Option<u64>, String>),
+    /// Twitch answered to a chat message (its channel and nonce) that was paid
+    /// for, with this reward or as a cheer.
+    MessagePaid(
+        Generation,
+        u64,
+        u128,
+        Option<RewardId>,
+        Result<Paid, Unsent>,
+    ),
     /// The emotes the account can use in one channel were read.
     OwnEmotesRead(Generation, u64, Result<Vec<EmoteSetView>, String>),
     OwnEmotesReread(Generation, u64, Result<Vec<EmoteSetView>, String>),
@@ -358,7 +368,7 @@ pub enum JobDone {
         Result<Vec<siphon_shared::riffle::PollVote>, crate::chat::poll::VoteRefused>,
     ),
     /// A `makePrediction` bet finished.
-    ChatPredictionBetDone(u64, Result<(), String>),
+    ChatPredictionBetDone(u64, u128, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
     ChatEventsConnectFinished(Generation, Option<Box<WsStream>>),
     /// Our own account's 7TV personal set ids lookup finished.
@@ -1444,8 +1454,8 @@ impl App {
             JobDone::RewardsRead(epoch, channel, result) => {
                 self.on_rewards_read(epoch, channel, result);
             }
-            JobDone::RewardRedeemed(epoch, channel, reward, result) => {
-                self.on_reward_redeemed(epoch, channel, reward, result);
+            JobDone::RewardRedeemed(epoch, channel, reward, transaction, result) => {
+                self.on_reward_redeemed(epoch, channel, reward, transaction, result);
             }
             JobDone::IdentityRead(epoch, channel, result) => {
                 self.on_identity_read(epoch, channel, result);
@@ -1462,8 +1472,8 @@ impl App {
             JobDone::CheersRead(epoch, channel, result) => {
                 self.on_cheers_read(epoch, channel, result);
             }
-            JobDone::CheerSent(epoch, channel, result) => {
-                self.on_cheer_sent(epoch, channel, result);
+            JobDone::MessagePaid(epoch, channel, nonce, reward, result) => {
+                self.on_message_paid(epoch, channel, nonce, reward, result);
             }
             JobDone::OwnEmotesRead(epoch, channel, result) => {
                 self.on_own_emotes_read(epoch, channel, result);
@@ -1561,16 +1571,18 @@ impl App {
             JobDone::PollVoted(epoch, channel, poll_id, result) => {
                 self.on_poll_voted(epoch, channel, &poll_id, result);
             }
-            JobDone::ChatPredictionBetDone(channel, result) => match result {
-                Ok(()) => {
-                    // Refresh the snapshot so the card shows the own bet
-                    // even if the user-topic event has not arrived yet.
-                    self.start_prediction_snapshot(channel);
+            JobDone::ChatPredictionBetDone(channel, transaction, result) => {
+                match result {
+                    Ok(()) => self.spent(transaction, None),
+                    Err(error) => {
+                        self.not_spent(transaction);
+                        self.chat_notice(channel, "bet", error);
+                        // The answer may be lost and the bet placed.
+                        self.spawn_points_context(channel);
+                    }
                 }
-                Err(error) => {
-                    self.chat_notice(channel, "bet", error);
-                }
-            },
+                self.start_prediction_snapshot(channel);
+            }
             JobDone::ChatPinActionDone(channel, result) => {
                 if let Err(error) = result {
                     self.chat_notice(channel, "pin action", error);
@@ -1683,9 +1695,9 @@ impl App {
                 channel,
                 reward,
                 cost,
-                input,
+                emote,
             } => {
-                self.redeem_reward(channel, reward, cost, input.as_ref());
+                self.redeem_reward(channel, reward, cost, emote);
                 Ok(Response::Ack)
             }
             Request::GetIdentity { channel } => {
@@ -1706,14 +1718,6 @@ impl App {
             }
             Request::GetCheers { channel } => {
                 self.read_cheers(channel);
-                Ok(Response::Ack)
-            }
-            Request::SendCheer {
-                channel,
-                text,
-                bits,
-            } => {
-                self.send_cheer(channel, &text, bits);
                 Ok(Response::Ack)
             }
             Request::GetOwnEmotes { channel } => {
@@ -1763,8 +1767,8 @@ impl App {
                 channel,
                 nonce,
                 text,
-                reply_to,
-            } => self.handle_chat_send(channel, nonce, &text, reply_to.as_ref()),
+                how,
+            } => self.handle_chat_send(channel, nonce, &text, &how),
             Request::ChatPin {
                 channel,
                 message_id,

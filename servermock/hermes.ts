@@ -313,6 +313,18 @@ export function votePoll(input: any, pay: (points: number) => boolean) {
   return { voter: { id: "mock-voter", choices }, error: null };
 }
 
+/** Pushes what became of a held message of whichever account listens. */
+export function notifyHeld(room: string, id: string, status: string): void {
+  const payload = { type: "automod_caught_message", data: { message_id: id, status } };
+  for (const client of liveClients) {
+    for (const sub of client.subs.values()) {
+      if (sub.topic.startsWith("user-moderation-notifications.") && sub.topic.endsWith(`.${room}`)) {
+        notifyPayload(client, sub, payload);
+      }
+    }
+  }
+}
+
 function pushToTopic(topic: string, payload: object): void {
   for (const client of liveClients) {
     for (const sub of client.subs.values()) {

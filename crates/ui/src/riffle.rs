@@ -29,6 +29,7 @@ use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
+use siphon_shared::riffle::ChatRowId;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::CheersView;
@@ -36,6 +37,7 @@ use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
@@ -54,6 +56,7 @@ use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::RpcError;
+use siphon_shared::riffle::SendAs;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -1269,8 +1272,6 @@ pub struct UiState {
     pub follow_changes: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
     /// Each channel's cheermotes, or why they could not be read.
     pub cheers: RwSignal<Rc<PerChannel<CheersView>>, LocalStorage>,
-    /// How the last cheer in each channel went.
-    pub sent_cheers: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
     /// The Twitch emotes the account can use in each channel, or why they
     /// could not be read.
     pub own_emotes: RwSignal<Rc<PerChannel<Vec<EmoteSetView>>>, LocalStorage>,
@@ -1706,7 +1707,6 @@ impl UiState {
             follows: RwSignal::new_local(Rc::new(HashMap::new())),
             follow_changes: RwSignal::new_local(Rc::new(HashMap::new())),
             cheers: RwSignal::new_local(Rc::new(HashMap::new())),
-            sent_cheers: RwSignal::new_local(Rc::new(HashMap::new())),
             own_emotes: RwSignal::new_local(Rc::new(HashMap::new())),
             emote_pictures: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
@@ -1741,7 +1741,6 @@ impl UiState {
         // redemption the old one had under way.
         self.rewards.set(Rc::new(HashMap::new()));
         update_map(self.redemptions, |all| lose(all.values_mut()));
-        update_map(self.sent_cheers, |all| lose(all.values_mut()));
         self.identities.set(Rc::new(HashMap::new()));
         self.identity_change.set(None);
         self.follows.set(Rc::new(HashMap::new()));
@@ -1769,19 +1768,6 @@ impl UiState {
     pub fn set_follow_change(&self, channel: u64, how: Redemption) {
         update_map(self.follow_changes, |all| {
             all.insert(channel, how);
-        });
-    }
-
-    pub fn cheer_sent(&self, channel: u64) {
-        update_map(self.sent_cheers, |all| {
-            all.insert(channel, Redemption::Waiting);
-        });
-    }
-
-    /// As [`Self::forget_redemption`], for a cheer.
-    pub fn forget_cheer(&self, channel: u64) {
-        update_map(self.sent_cheers, |all| {
-            all.retain(|room, how| *room != channel || *how == Redemption::Waiting);
         });
     }
 
@@ -2104,9 +2090,9 @@ impl UiState {
 
     /// Shows a message at once, before the daemon has it. The daemon's own copy
     /// has the same id and replaces it, with the emotes and badges drawn.
-    pub fn show_sent(&self, channel: u64, nonce: u128, text: &str, reply_to: Option<&MessageId>) {
+    pub fn show_sent(&self, channel: u64, nonce: u128, text: &str, how: &SendAs) {
         // `/pin` goes out as a pin, not as a message.
-        if text.starts_with("/pin ") {
+        if matches!(how, SendAs::Chat { .. }) && text.starts_with("/pin ") {
             return;
         }
         let account = self.auth.with_untracked(|auth| auth.account.clone());
@@ -2123,7 +2109,26 @@ impl UiState {
         else {
             return;
         };
-        let (kind, text) = ChatKind::of_typed(text);
+        let (mut kind, text) = how.shown(text);
+        if let ChatKind::Redeemed {
+            reward,
+            title,
+            cost,
+        } = &mut kind
+        {
+            let known = self.rewards.with_untracked(|all| {
+                let offered = &all.get(&channel)?.as_ref().ok()?.rewards;
+                offered.iter().find(|known| known.id == *reward).cloned()
+            });
+            if let Some(known) = known {
+                *cost = (known.currency == Currency::Points).then_some(known.cost);
+                *title = Some(known.title);
+            }
+        }
+        let reply_to = match how {
+            SendAs::Chat { reply_to } => reply_to.as_ref(),
+            _ => None,
+        };
         let message = row.with_untracked(|room| {
             let messages = || room.recent.iter().rev().filter_map(ChatRow::message);
             let sender = messages()
@@ -2164,10 +2169,10 @@ impl UiState {
                 // Under everything that is here already.
                 sent_at_ms: crate::format::now_ms().max(newest),
                 kind,
-                text: text.to_owned(),
-                segments: vec![ChatSegment::Text(text.to_owned())],
+                segments: vec![ChatSegment::Text(text.clone())],
+                text,
                 reply,
-                bits: None,
+                bits: how.bits(),
                 first_msg: false,
                 deleted: false,
                 delivery: Delivery::Sent,
@@ -2176,6 +2181,19 @@ impl UiState {
             }
         });
         self.apply_chat_row(ChatRow::Message(message));
+    }
+
+    /// Twitch's own copy of a message shown by [`Self::show_sent`] is here.
+    fn replace_sent(&self, nonce: u128, message: ChatMessageView) {
+        let row = ChatRow::Message(message);
+        let id = ChatRowId::Message(MessageId::Local(nonce));
+        self.upsert_chat_room(row.channel(), |room| {
+            // The row keeps its place; only its name changes.
+            if let Some(sent) = room.recent.iter_mut().find(|known| known.id() == id) {
+                *sent = row.clone();
+            }
+        });
+        self.apply_chat_row(row);
     }
 
     /// Marks a message shown by [`Self::show_sent`] that the daemon did not
@@ -2581,6 +2599,7 @@ impl UiState {
                 all.insert(channel, rewards);
                 self.rewards.set(Rc::new(all));
             }
+            Update::ChatEchoed { nonce, message } => self.replace_sent(nonce, *message),
             Update::RewardRedeemed {
                 channel,
                 reward,
@@ -2630,12 +2649,6 @@ impl UiState {
                 }
                 update_map(self.cheers, |all| {
                     all.insert(channel, cheers);
-                });
-            }
-            Update::CheerSent { channel, result } => {
-                let cheer = result.map_or_else(Redemption::Refused, |()| Redemption::Done(None));
-                update_map(self.sent_cheers, |all| {
-                    all.insert(channel, cheer);
                 });
             }
             Update::OwnEmotes { channel, sets } => update_map(self.own_emotes, |all| {
@@ -3180,8 +3193,11 @@ mod tests {
             let mut parent = chat_msg("parent", "a question", 7);
             parent.sent_at_ms = i64::MAX;
             state.apply(Update::ChatRow(Box::new(ChatRow::Message(parent.clone()))));
-            state.show_sent(7, 5, "/me waves", Some(&parent.id));
-            state.show_sent(7, 6, "/pin this", None);
+            let reply = SendAs::Chat {
+                reply_to: Some(parent.id.clone()),
+            };
+            state.show_sent(7, 5, "/me waves", &reply);
+            state.show_sent(7, 6, "/pin this", &SendAs::Chat { reply_to: None });
             let shown = room_row(&state, 7).recent;
             assert_eq!(shown.len(), 2);
             let sent = shown[1].message().expect("under the newest").clone();
@@ -3207,6 +3223,33 @@ mod tests {
                 [Delivery::Sent, Delivery::Refused]
             );
             assert!(state.chat_notices.get_untracked().contains_key(&7));
+        });
+    }
+
+    /// Twitch's copy has another id, but it is the same row.
+    #[test]
+    fn an_echo_takes_the_place_of_the_sent_message() {
+        mounted(|| {
+            let state = state();
+            let mut sent = chat_msg("x", "hello", 7);
+            sent.id = MessageId::Local(5);
+            let after = chat_msg("after", "hi", 7);
+            for message in [sent, after.clone()] {
+                state.apply(Update::ChatRow(Box::new(ChatRow::Message(message))));
+            }
+            let echo = chat_msg("echo", "hello", 7);
+            for nonce in [5, 6] {
+                state.apply(Update::ChatEchoed {
+                    nonce,
+                    message: Box::new(echo.clone()),
+                });
+            }
+            let room = room_row(&state, 7);
+            let ids: Vec<_> = room.recent.iter().map(ChatRow::id).collect();
+            assert_eq!(
+                ids,
+                [ChatRowId::Message(echo.id), ChatRowId::Message(after.id)]
+            );
         });
     }
 
@@ -3509,7 +3552,7 @@ mod tests {
             channel: 7,
             nonce: 5,
             text: "hello".to_owned(),
-            reply_to: None,
+            how: SendAs::Chat { reply_to: None },
         });
         intents.pair_confirm(siphon_shared::riffle::quic::Sas::parse("7K4Q-2M").expect("code"));
         compio::runtime::Runtime::new()

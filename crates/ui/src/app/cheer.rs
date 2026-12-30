@@ -127,13 +127,12 @@ fn CheerPages(
             .get()
             .map_or_else(String::new, |id| display_name_for(&channels.get(), id))
     });
-    let tray_state = StoredValue::new_local(state);
     let add = UnsyncCallback::new(move |bits: u32| {
-        let (Some(channel), Some(theme)) = (active.get_untracked(), theme.get_untracked()) else {
+        let Some(theme) = theme.get_untracked() else {
             return;
         };
         if tray.tray.with_untracked(|tray| *tray != Some(Tray::Cheer)) {
-            tray_state.with_value(|state| tray.open(state, channel, Tray::Cheer));
+            tray.tray.set(Some(Tray::Cheer));
         }
         write.run(draft.with_untracked(|text| with_cheer(text, &theme.prefix, bits)));
         open.set(false);
