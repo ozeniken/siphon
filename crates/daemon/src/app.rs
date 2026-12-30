@@ -171,6 +171,9 @@ type Conns = BTreeMap<usize, riffle::Conn>;
 pub struct AppInit {
     pub config: Config,
     pub config_path: PathBuf,
+    /// The database chat is saved in. `None` saves none, whatever the config
+    /// says.
+    pub chat_history_path: Option<PathBuf>,
     pub client: Rc<Client>,
     pub registry: Registry,
     pub bus: Rc<Bus>,
@@ -516,6 +519,9 @@ pub struct App {
     /// The chat subsystem's state (IRC socket, rooms, emote images); its
     /// handlers live in `chat.rs`.
     pub(crate) chat: crate::chat::ChatState,
+    /// The chat that is being saved, while it is (`chat/history.rs`), and where.
+    pub(crate) chat_history: Option<crate::chat::history::History>,
+    pub(crate) chat_history_path: Option<PathBuf>,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
     /// attempts/claims live in `config.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
@@ -553,6 +559,7 @@ impl App {
         let AppInit {
             config,
             config_path,
+            chat_history_path,
             client,
             registry,
             bus,
@@ -666,6 +673,8 @@ impl App {
                 scopes: Vec::new(),
             },
             chat: crate::chat::ChatState::new(chat_account_login, chat_account_id),
+            chat_history: None,
+            chat_history_path,
             watchpoints: crate::watchpoints::Watchpoints::default(),
             drops: crate::drops::Drops::default(),
             rewards: crate::rewards::Rewards::default(),
@@ -686,6 +695,7 @@ impl App {
     }
 
     pub async fn run(mut self) {
+        self.sync_chat_history();
         let mut conns = Conns::new();
         let mut ops: FuturesUnordered<Op> = FuturesUnordered::new();
         ops.push(accept_op(&self.accept));
@@ -1809,6 +1819,24 @@ impl App {
                 self.queue_save();
                 self.chat_third_party_toggled(on);
                 Ok(Response::Ack)
+            }
+            Request::SetSaveChat(on) => {
+                self.config.save_chat = on;
+                self.publish_config();
+                self.queue_save();
+                self.sync_chat_history();
+                Ok(Response::Ack)
+            }
+            Request::GetChatAt { channel, at_ms } => {
+                let room = self.chat_at(channel, at_ms)?;
+                self.spawn_job(async move {
+                    JobDone::Answer {
+                        conn: asker.conn,
+                        request: asker.request,
+                        result: room.await,
+                    }
+                });
+                return Ok(None);
             }
             Request::SetWatchpointsActive(on) => {
                 self.set_watchpoints_active(on);
@@ -3130,6 +3158,7 @@ pub mod tests {
         App::new(AppInit {
             config: Config::default(),
             config_path: std::env::temp_dir().join("siphon-test-config.json"),
+            chat_history_path: None,
             client: Rc::new(Client::new()),
             registry: Registry::new(
                 Rc::new(Client::new()),

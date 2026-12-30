@@ -199,6 +199,19 @@ impl PictureCache {
         Ok(id)
     }
 
+    /// Puts back a picture whose file is gone. This blocks.
+    pub fn restore(&self, id: u128, bytes: &[u8]) -> std::io::Result<()> {
+        let path = self
+            .path_for(id)
+            .ok_or_else(|| std::io::Error::other("there is no cache directory"))?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let temporary = path.with_extension(format!("{:016x}.tmp", rand::random::<u64>()));
+        std::fs::write(&temporary, bytes)?;
+        std::fs::rename(&temporary, &path)
+    }
+
     /// Returns the content id of a picture, downloading it first when the
     /// URL is not in the cache. `None` is a failed or impossible download.
     /// `limit` is the byte cap the picture is served under.

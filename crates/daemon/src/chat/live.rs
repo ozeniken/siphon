@@ -42,7 +42,7 @@ pub(super) const SHARED_FIELDS: &str = "status participants { status channel { i
 /// A channel in a shared chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sharer {
-    id: u64,
+    pub(super) id: u64,
     pub(super) name: String,
     pub(super) picture: Option<ImageKey>,
 }
@@ -335,6 +335,7 @@ impl App {
     }
 
     pub(crate) fn set_shared_with(&mut self, channel: u64, sharers: Vec<Sharer>) {
+        self.record_shared_with(channel, &sharers);
         let names = sharers.iter().map(|sharer| sharer.name.clone()).collect();
         self.change_room_state(channel, |room| room.shared_with = names);
         let mut changed: HashSet<u64> = HashSet::new();

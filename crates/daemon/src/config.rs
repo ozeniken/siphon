@@ -55,6 +55,7 @@ struct RawConfig {
     recording: Option<RecordingRules>,
     priorities: Option<Priorities>,
     chat_third_party_emotes: Option<bool>,
+    save_chat: Option<bool>,
     account: Option<Account>,
     network: Option<Network>,
     device_id: Option<String>,
@@ -177,6 +178,7 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
         recording: raw.recording.unwrap_or_default(),
         priorities: raw.priorities.unwrap_or_default(),
         chat_third_party_emotes: raw.chat_third_party_emotes.unwrap_or(true),
+        save_chat: raw.save_chat.unwrap_or(true),
         account: raw.account,
         network: raw.network.unwrap_or_default(),
         // The persisted form is the legacy hex string (see RawConfig);

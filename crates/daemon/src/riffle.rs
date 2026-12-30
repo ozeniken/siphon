@@ -1282,6 +1282,7 @@ mod tests {
                 ..Config::default()
             },
             config_path: dir.join("config.json"),
+            chat_history_path: None,
             client: Rc::clone(&http),
             registry,
             bus,
