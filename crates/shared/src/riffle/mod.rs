@@ -45,6 +45,7 @@ pub use object::Flags;
 pub use object::Object;
 pub use object::ObjectError;
 pub use object::fragment_count;
+pub use protocol::AUDIO_ONLY;
 pub use protocol::Account;
 pub use protocol::AudioConfig;
 pub use protocol::AuthView;

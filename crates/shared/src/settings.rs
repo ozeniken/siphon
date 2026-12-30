@@ -442,6 +442,15 @@ pub struct MiniFrame {
     pub height: u16,
 }
 
+/// A device that plays sound.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SoundOutput {
+    /// What the system calls it, also after it was unplugged.
+    pub id: String,
+    /// What people call it, kept to name it while it is not connected.
+    pub name: String,
+}
+
 /// What a client persists for itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -464,6 +473,8 @@ pub struct ClientSettings {
     /// How loud a channel plays that has no volume of its own, in percent: the
     /// volume last set on any stream, at most 100.
     pub volume: u16,
+    /// Where streams are heard. `None` is wherever the system plays sound.
+    pub sound_output: Option<SoundOutput>,
     /// How the main stream is drawn.
     pub video_preset: PresetRef,
     /// How the other tiles of a wall are drawn. A cheap one by default: there
@@ -632,6 +643,7 @@ impl Default for ClientSettings {
             preferred_quality: PreferredQuality::default(),
             watch_quality: PreferredQuality::default(),
             volume: 100,
+            sound_output: None,
             video_preset: PresetRef::Default,
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
@@ -757,6 +769,10 @@ mod tests {
             watch_quality: PreferredQuality::P480,
             video_preset: PresetRef::File("sharp".to_owned()),
             tile_preset: PresetRef::HighQuality,
+            sound_output: Some(SoundOutput {
+                id: "wasapi:{0.0.0.00000000}.{5a3c}".to_owned(),
+                name: "Headphones (USB)".to_owned(),
+            }),
             ..ClientSettings::default()
         };
         written.chat.bar_collapsed = true;

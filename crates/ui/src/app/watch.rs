@@ -103,8 +103,10 @@ const VOLUME_STEP: f32 = 0.05;
 /// ones.
 #[derive(Clone, Default, PartialEq)]
 pub(super) struct Playback {
-    /// Whether it has shown a picture yet.
+    /// Whether it has shown a picture yet, or is heard where there is none.
     pub(super) playing: bool,
+    /// Whether it plays without a picture.
+    sound_only: bool,
     edge_ms: Option<u64>,
     /// How far behind live it is.
     lag_ms: Option<u64>,
@@ -125,6 +127,7 @@ impl Playback {
         let round = |ms: u64| ms / 500 * 500;
         Self {
             playing,
+            sound_only: false,
             edge_ms: edge_ms.max(position_ms).map(round),
             lag_ms: lag_ms.map(round),
             failure,
@@ -136,6 +139,15 @@ impl Playback {
     pub(super) const fn recorded_from(mut self, start_ms: Option<u64>) -> Self {
         self.recorded_from_ms = start_ms;
         self
+    }
+
+    pub(super) const fn sound_only(mut self, sound_only: bool) -> Self {
+        self.sound_only = sound_only;
+        self
+    }
+
+    pub(super) const fn has_picture(&self) -> bool {
+        self.playing && !self.sound_only
     }
 
     /// The part of the broadcast that the seek bar covers: all of it so far, or
@@ -695,6 +707,8 @@ fn WallTile(
         playback_sig.with(|playback| playback.get(&id).cloned().unwrap_or_default())
     });
     let playing = Signal::derive_local(move || playback.with(|playback| playback.playing));
+    let has_picture = Signal::derive_local(move || playback.with(Playback::has_picture));
+    let channel = Signal::derive_local(move || find_channel(channels, id));
     let failure = Signal::derive_local(move || playback.with(|playback| playback.failure.clone()));
     // None too while a recording that can't be played is all there is to show.
     let recorded_from =
@@ -709,7 +723,7 @@ fn WallTile(
     let surface_ref = wall.surface_for(id);
     let background = Signal::derive_local(move || {
         // The decoded frame is under this box, which paints nothing then.
-        if playing.get() {
+        if has_picture.get() {
             "none".to_owned()
         } else {
             tile_gradient(hue.get())
@@ -848,6 +862,7 @@ fn WallTile(
     let bar_view = view.clone();
     let menu_view = view.clone();
     let menu_state = state.clone();
+    let sound_state = StoredValue::new_local(state.clone());
 
     view! {
         column(
@@ -888,10 +903,18 @@ fn WallTile(
             ) {
                 box(
                     class = "wall-video",
-                    class:playing = move || playing.get(),
+                    class:playing = move || has_picture.get(),
                     node_ref = surface_ref,
                     style:background-image = move || Some(background.get())
                 ) {
+                    if move || playing.get() && !has_picture.get() {
+                        column(class = "tile-sound") {
+                            for channel in move || channel.get(), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
+                                ChannelAvatar(state = sound_state.get_value(), channel = channel)
+                            }
+                            text(class = "tile-note") {"Audio only"}
+                        }
+                    }
                     if move || failure.get().is_some() {
                         text(class = "tile-note") {{move || failure.get().unwrap_or_default()}}
                     }

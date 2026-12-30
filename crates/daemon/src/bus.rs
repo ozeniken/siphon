@@ -274,6 +274,7 @@ mod tests {
         let started = |id| {
             Update::PipelineUpsert(PipelineView {
                 qualities: Vec::new(),
+                audio_only: false,
                 key: broadcast(id),
                 title: String::new(),
                 variant: None,

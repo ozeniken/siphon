@@ -127,7 +127,7 @@ plain tool labels, no explanatory narration.
 
 - A third page beside Home and Watch (`crates/ui/src/app/settings_page.rs`):
   a 150px list of sections on the left, one section on the right. Sections:
-  Priorities, Channels, then Recording, Notifications, Video, Chat, then
+  Priorities, Channels, then Recording, Notifications, Video and sound, Chat, then
   Connections (Twitch account and remote daemon pairing).
 - A setting that is not built yet has no row.
 - **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that send
@@ -154,7 +154,8 @@ plain tool labels, no explanatory narration.
   the free space to stop at (`SetRecordingRules`), and the Record button's own
   quality. **Notifications**: title and game changes, mentions in chat, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
-  words. **Video**: HDR Off/Auto/On, and the watch quality, which is
+  words. **Video and sound**: HDR Off/Auto/On, the sound output (the
+  system's default or one device, for every stream), and the watch quality, which is
   the most a stream on Auto plays in until its player picks another
   (`watchQuality`, never the recording's). **Chat**: third-party
   emotes, 7TV badges and paints, timestamps, and which rows are folded or left
@@ -216,8 +217,10 @@ in `app.rs`.
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
   that several can be compared. The controls stay on screen while it is open. It
   holds the quality, the sync group (from two streams on), volume up to 150% and
-  balance. Quality lists what Twitch offers for this broadcast and lasts until the
-  window closes. Auto comes first and is what a stream starts in: it goes lower
+  balance, and the sound output, which is the one from Settings and so the same for
+  every stream. Quality lists what Twitch offers for this broadcast and lasts until the
+  window closes. Its last entry is Audio only: the tile then shows the channel's
+  picture and "Audio only". Auto comes first and is what a stream starts in: it goes lower
   while the connection to a remote daemon is too slow, without a break, and the row
   then reads "Auto (480p)". Any other choice is kept however slow it is. A change by
   hand keeps the place in the broadcast and shows the starting picture for a moment.

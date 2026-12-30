@@ -82,6 +82,7 @@ use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::VariantPlaylistError;
 use crate::variant::choose_variant;
+use crate::variant::has_audio_only;
 use crate::variant::has_video;
 use crate::variant::ladder;
 use crate::variant::mock_dvr_url;
@@ -1862,6 +1863,7 @@ impl Registry {
             title: runtime.data.title.clone(),
             variant: metrics.variant.clone(),
             qualities: qualities(&runtime.data.variants),
+            audio_only: has_audio_only(&runtime.data.variants),
             state,
             recording: recording.is_some(),
             live_edge_ms,

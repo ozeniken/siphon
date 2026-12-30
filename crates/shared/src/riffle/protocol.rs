@@ -235,12 +235,41 @@ pub struct AudioConfig {
     pub timescale: u32,
     pub sample_rate: u32,
     pub channels: u8,
+    /// [`VideoConfig::origin_ms`] for a stream that has no picture to carry it.
+    pub origin_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamConfig {
     pub video: Option<VideoConfig>,
     pub audio: Option<AudioConfig>,
+}
+
+impl StreamConfig {
+    /// The origin of the clock that playback is measured on: the picture's, or
+    /// the sound's where that is all there is.
+    #[must_use]
+    pub fn origin_ms(&self) -> Option<i64> {
+        self.video.as_ref().map_or_else(
+            || self.audio.as_ref().and_then(|audio| audio.origin_ms),
+            |video| video.origin_ms,
+        )
+    }
+
+    /// Replaces what [`origin_ms`](Self::origin_ms) returns.
+    pub const fn set_origin_ms(&mut self, origin_ms: Option<i64>) {
+        if let Some(video) = &mut self.video {
+            video.origin_ms = origin_ms;
+        } else if let Some(audio) = &mut self.audio {
+            audio.origin_ms = origin_ms;
+        }
+    }
+
+    /// Whether there is sound and no picture.
+    #[must_use]
+    pub const fn is_sound_only(&self) -> bool {
+        self.video.is_none() && self.audio.is_some()
+    }
 }
 
 /// Where the daemon actually started.
@@ -1051,6 +1080,9 @@ pub enum PipelineState {
     Failed,
 }
 
+/// Twitch's `STABLE-VARIANT-ID` for the sound without a picture.
+pub const AUDIO_ONLY: &str = "audio_only";
+
 /// One quality a broadcast is offered in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QualityView {
@@ -1071,6 +1103,8 @@ pub struct PipelineView {
     pub variant: Option<String>,
     /// What a viewer of this broadcast can pick between, best first.
     pub qualities: Vec<QualityView>,
+    /// Whether it is offered without a picture too, as [`AUDIO_ONLY`].
+    pub audio_only: bool,
     pub state: PipelineState,
     pub recording: bool,
     pub live_edge_ms: Option<u64>,

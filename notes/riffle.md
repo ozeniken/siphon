@@ -427,6 +427,37 @@ does not trim late ones or stretch tempo), so synced streams trade some live
 latency for a common playback point. Because the tap records pre-fader samples,
 a muted member still has a running audio callback and takes part normally.
 
+### Which device plays it
+
+One choice for every stream, kept by the client (`ClientSettings::sound_output`):
+a device by the id its driver gives it, or the system's default. It is in
+Settings and in each stream's menu (`crates/ui/src/app/sound.rs`).
+
+- The player keeps the channels and the rate of the device it started on. The
+  ring, the resampler and the clock are built on them, so another device only
+  needs a new output stream: what is in the ring goes on there, and WASAPI or
+  the sound server converts it to what that device wants.
+- cpal reports when a stream is lost, and on Windows also when the system's
+  default becomes another device. Both open the output again.
+- While the chosen device is missing, the sound is on the system's default, and
+  the player looks for the chosen one every two seconds.
+- Without any device the ring is emptied at the pace it would play at, so that
+  the clock, and the picture with it, goes on.
+- On Linux cpal uses the PulseAudio protocol (PipeWire speaks it too), whose
+  devices have names for people, and ALSA only when nothing answers.
+
+### Sound without a picture
+
+"Audio only" is one more entry in a stream's quality menu. It opens Twitch's
+`audio_only` rendition, about 160 kbit/s, so neither the daemon nor the client
+downloads or decodes a picture. `PipelineView::audio_only` says that a broadcast
+has it. Auto never picks it.
+
+What a picture otherwise carries falls to the sound: the origin of the clock is
+in `AudioConfig::origin_ms`, a seek starts at the audio unit that holds its target
+instead of at a keyframe, and the player reports the clock as its position. Such
+a stream takes no place among the four that get a video decoder.
+
 ## Seek, join and the window
 
 - **Seek** is GOP-aligned by the daemon and precise by the client. `StreamSeek {

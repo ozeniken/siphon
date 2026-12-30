@@ -319,7 +319,8 @@ impl SegmentSource {
     /// The last video keyframe at or before `target_ms`, on the broadcast
     /// timeline where this segment starts at `segment_ms`; the segment's first
     /// keyframe when the target precedes them all, and `None` when the segment
-    /// carries no video keyframe at all.
+    /// carries nothing at all. A segment without a picture starts at any of its
+    /// audio units.
     ///
     /// This is the same mapping the lane producer uses: the container's clock is
     /// offset by the difference between the playlist's segment start and the
@@ -332,17 +333,22 @@ impl SegmentSource {
     /// from the playlist.
     #[must_use]
     pub fn seek_keyframe(&self, segment_ms: u64, target_ms: u64) -> Option<u64> {
+        let track = if self.access_units().any(|unit| unit.track == Track::Video) {
+            Track::Video
+        } else {
+            Track::Audio
+        };
         let mut anchor: Option<i64> = None;
         let mut first = None;
         let mut last_before = None;
         for unit in self.access_units() {
-            if unit.track != Track::Video && self.container() == Container::Fmp4 {
+            if unit.track != track && self.container() == Container::Fmp4 {
                 continue;
             }
             let container_ms = i64::try_from(unit.pts_ms()).unwrap_or(0);
             let offset = *anchor
                 .get_or_insert_with(|| i64::try_from(segment_ms).unwrap_or(0) - container_ms);
-            if unit.track != Track::Video || !unit.keyframe {
+            if unit.track != track || (track == Track::Video && !unit.keyframe) {
                 continue;
             }
             let media = u64::try_from(container_ms.saturating_add(offset)).unwrap_or(0);
@@ -1073,15 +1079,38 @@ mod tests {
         );
     }
 
-    /// A segment with no video access unit has no keyframe to align to, so a
-    /// seek cannot invent one.
+    /// A segment with no access unit has nothing to align to, so a seek cannot
+    /// invent a place.
     #[test]
-    fn a_seek_point_needs_a_video_keyframe() {
+    fn a_seek_point_needs_an_access_unit() {
         // Two whole MPEG-TS packets with no PAT, PMT or PES: valid framing,
         // no samples.
         let source = SegmentSource::open(&[0x47; 376], None).expect("whole packets demux");
         assert_eq!(source.access_units().len(), 0);
         assert_eq!(source.seek_keyframe(0, 5_000), None);
+    }
+
+    /// Sound without a picture is cut anywhere, so a seek lands on the unit that
+    /// holds its target.
+    #[test]
+    fn a_seek_without_a_picture_lands_on_the_audio_before_its_target() {
+        let mut source = SegmentSource::new(Container::Ts, None).unwrap();
+        for pts in [9_000, 10_920, 12_840] {
+            source.store.push(Sample {
+                video: false,
+                timescale: TS_TIMESCALE,
+                pts,
+                dts: pts,
+                keyframe: false,
+                data_start: 0,
+                data_end: 0,
+                nals_start: 0,
+                nals_end: 0,
+            });
+        }
+        assert_eq!(source.seek_keyframe(10_000, 10_030), Some(10_021));
+        assert_eq!(source.seek_keyframe(10_000, 9_000), Some(10_000));
+        assert_eq!(source.seek_keyframe(10_000, 11_000), Some(10_042));
     }
 
     /// MPEG-TS has one clock, and the producer anchors it at the first access

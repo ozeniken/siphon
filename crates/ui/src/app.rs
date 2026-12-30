@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChannelRef;
@@ -125,6 +126,7 @@ mod recording;
 mod recordings;
 mod rewards;
 mod settings_page;
+mod sound;
 mod sync;
 mod tabs;
 mod tray;
@@ -151,6 +153,7 @@ use self::rewards::RewardsUi;
 use self::rewards::effect_class;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
+use self::sound::Outputs;
 use self::sync::SYNC_COLORS;
 use self::sync::SyncGroup;
 use self::sync::in_sync_group;
@@ -296,7 +299,7 @@ impl Tile {
             && self.pending_seek.is_none()
             && self.pause.is_none()
             && (self.catch_up.current_speed - 1.0).abs() <= f32::EPSILON
-            && self.player.stats().video_frames > 0
+            && self.player.has_started()
     }
 
     /// Where it is playing, in broadcast milliseconds.
@@ -750,12 +753,15 @@ impl WatchContext {
             .state
             .register_feed(key)
             .ok_or_else(|| "not connected to a backend".to_owned())?;
-        let player = crate::decode::Player::start(feed, key.clone(), device, audible).map_err(
-            |failure| {
+        let output = self
+            .wall
+            .settings
+            .with_untracked(|settings| settings.sound_output.clone());
+        let player = crate::decode::Player::start(feed, key.clone(), device, audible, output)
+            .map_err(|failure| {
                 self.state.unregister_feed(key);
                 failure.to_string()
-            },
-        )?;
+            })?;
         lock(&self.video_slot).insert(key.clone(), Arc::clone(player.slot()));
         self.wall
             .taps
@@ -1132,6 +1138,7 @@ impl WatchContext {
             self.wall.recall_volume(*id);
         }
         self.wall.save_rested_volumes();
+        self.wall.outputs.refresh();
         self.publish_rects(&shown);
         self.state.presets.refresh();
         self.state
@@ -1227,7 +1234,7 @@ impl WatchContext {
                 .cloned()
                 .unwrap_or_else(|| self.wall.stream_key(id))
         };
-        let desired: Vec<StreamKey> = decoded(shown, anchor)
+        let desired: Vec<StreamKey> = decoded(shown, anchor, |id| self.wall.is_sound_only(id))
             .into_iter()
             .map(|id| key_of(current, id))
             .collect();
@@ -1308,7 +1315,10 @@ impl WatchContext {
                     Err(failure) => current.fail(key, failure),
                 }
             }
-            if let Some(tile) = current.tiles.get(key) {
+            if let Some(tile) = current.tiles.get_mut(key) {
+                self.wall.settings.with_untracked(|settings| {
+                    tile.player.set_output(settings.sound_output.as_ref());
+                });
                 tile.player.set_audible(audible && !tile.arriving);
                 tile.player.set_gain(self.wall.gain_for(key.channel));
                 tile.player.set_pan(self.wall.pan_for(key.channel));
@@ -1495,7 +1505,7 @@ impl WatchContext {
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
             let id = key.channel;
-            let playing = tile.player.stats().video_frames > 0;
+            let playing = tile.player.has_started();
             if playing {
                 current.failures.remove(&id);
             }
@@ -1545,7 +1555,8 @@ impl WatchContext {
                 .sought_back(tile.wanted_seek.map_or(tile.sought_back, |wanted| {
                     wanted.target != PendingSeek::LiveEdge
                 }))
-                .recorded_from(start_ms),
+                .recorded_from(start_ms)
+                .sound_only(tile.player.is_sound_only()),
             );
         }
         for (id, failure) in &current.failures {
@@ -1604,13 +1615,18 @@ fn focused(members: &[u64], anchor: Option<u64>) -> Option<u64> {
         .or_else(|| members.first().copied())
 }
 
-/// The members that get a decoder: the focused one, then the first others.
-fn decoded(members: &[u64], focused: Option<u64>) -> Vec<u64> {
+/// The members that play: the focused one, then the first others. Those without
+/// a picture need no decoder, so they all do.
+fn decoded(members: &[u64], focused: Option<u64>, sound_only: impl Fn(u64) -> bool) -> Vec<u64> {
     let others = members.iter().copied().filter(|id| Some(*id) != focused);
+    let mut pictures = 0;
     focused
         .into_iter()
         .chain(others)
-        .take(MAX_DECODERS)
+        .filter(|id| {
+            pictures += usize::from(!sound_only(*id));
+            sound_only(*id) || pictures <= MAX_DECODERS
+        })
         .collect()
 }
 
@@ -1849,6 +1865,8 @@ struct Wall {
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
     listen_seq: Rc<Cell<u64>>,
+    /// The devices sound can go to.
+    outputs: Outputs,
     settings: RwSignal<ClientSettings, LocalStorage>,
 }
 
@@ -1900,6 +1918,7 @@ impl Wall {
             mini: mini::MiniPlayer::new(settings),
             taps: Rc::new(RefCell::new(HashMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
+            outputs: Outputs::new(),
             settings,
         }
     }
@@ -2125,6 +2144,15 @@ impl Wall {
                 None => picked.remove(&id),
             };
         });
+    }
+
+    /// Whether a stream was asked for without its picture.
+    fn is_sound_only(&self, id: u64) -> bool {
+        self.quality.with_untracked(|picked| {
+            picked
+                .get(&id)
+                .is_some_and(|quality| **quality == *AUDIO_ONLY)
+        })
     }
 
     fn toggle_catch_up(&self, id: u64) {
@@ -2798,7 +2826,7 @@ fn App(
         let mode = view_state.mode;
         move || {
             mode.get() == Mode::Watch
-                && playback.with(|playback| playback.values().any(|stream| stream.playing))
+                && playback.with(|playback| playback.values().any(Playback::has_picture))
         }
     });
     let toasts = use_toaster();
@@ -6997,8 +7025,12 @@ mod tests {
     #[test]
     fn the_focused_stream_always_gets_a_decoder() {
         let wall = [1, 2, 3, 4, 5, 6];
-        assert_eq!(decoded(&wall, Some(6)), [6, 1, 2, 3]);
-        assert_eq!(decoded(&wall, Some(2)), [2, 1, 3, 4]);
+        assert_eq!(decoded(&wall, Some(6), |_| false), [6, 1, 2, 3]);
+        assert_eq!(decoded(&wall, Some(2), |_| false), [2, 1, 3, 4]);
+        assert_eq!(
+            decoded(&wall, Some(1), |id| id == 2 || id == 6),
+            [1, 2, 3, 4, 5, 6]
+        );
         assert_eq!(focused(&wall, Some(9)), Some(1), "the anchor went offline");
         assert_eq!(focused(&[], Some(9)), None);
     }
