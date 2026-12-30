@@ -26,6 +26,7 @@ use siphon_shared::riffle::Update;
 use sonic_rs::json;
 
 use crate::app::App;
+use crate::app::InOrder;
 use crate::app::JobDone;
 use crate::auth;
 use crate::gql;
@@ -88,12 +89,23 @@ impl LoginFlow {
     }
 }
 
+/// Why the stored credentials were written again.
+#[derive(Debug, Clone, Copy)]
+pub enum CredentialChange {
+    SignedIn,
+    SignedOut,
+    Refreshed,
+    /// Twitch no longer takes them.
+    Rejected,
+}
+
 /// The login subsystem's state, owned by `App` as one field: the
 /// device-flow attempt, both halves of the TV credential (runtime
 /// mirrors of `auth.json`, seeded once at startup), the startup dues,
 /// and the published auth view cached for snapshots.
-#[derive(Debug, Clone)]
 pub struct LoginState {
+    /// The jobs that write `auth.json`.
+    pub files: InOrder,
     /// The TV device-flow login attempt in progress, if any.
     pub flow: LoginFlow,
     /// Epoch source for login attempts: bumped per start/cancel so a
@@ -224,7 +236,7 @@ impl App {
     /// drops the Hermes socket so the server-side authenticated
     /// session ends with it (the reconnect that follows is public-only
     /// until the next login).
-    pub(crate) async fn logout(&mut self) {
+    pub(crate) fn logout(&mut self) {
         self.login_state.epoch.bump();
         self.login_state.flow = LoginFlow::Idle;
         self.login_state.access = None;
@@ -235,21 +247,41 @@ impl App {
         self.login_state.view.account = None;
         self.login_state.scopes.clear();
         self.config.account = None;
-        self.chat_on_logout().await;
+        self.chat_on_logout();
         self.drop_oauth_subs();
         self.reset_watchpoints();
         self.reset_drops();
-        if let Err(error) = auth::clear().await {
-            self.set_error(format!(
-                "Signed out, but the stored login could not be deleted ({error}). \
-                 The next start may sign in again."
-            ));
-        }
+        self.store_credentials(CredentialChange::SignedOut, auth::clear());
         self.publish_auth();
         self.publish_config();
         self.queue_save();
         self.bus.log(LogLevel::Info, LogSource::Auth, "signed out");
-        self.end_session("logout").await;
+        self.end_session("logout");
+    }
+
+    /// The running daemon goes on with the credentials it holds: only the next
+    /// start sees the file.
+    pub(crate) fn on_credentials_not_stored(
+        &mut self,
+        change: CredentialChange,
+        error: &auth::StoreError,
+    ) {
+        match change {
+            CredentialChange::SignedIn => self.set_error(format!(
+                "Signed in, but the login could not be stored ({error}). \
+                 The next start will ask for it again."
+            )),
+            CredentialChange::SignedOut => self.set_error(format!(
+                "Signed out, but the stored login could not be deleted ({error}). \
+                 The next start may sign in again."
+            )),
+            CredentialChange::Refreshed => {
+                tracing::error!(target: "auth", "could not store the refreshed TV token: {error}");
+            }
+            CredentialChange::Rejected => {
+                tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
+            }
+        }
     }
 
     /// Ends every check of the credential held so far; its successor, if there
@@ -392,7 +424,7 @@ impl App {
 
     /// The exchange landed: store the refresh token, adopt the account,
     /// and authenticate the live Hermes socket with the new credential.
-    pub(crate) async fn on_login_exchange_finished(
+    pub(crate) fn on_login_exchange_finished(
         &mut self,
         epoch: Generation,
         result: Result<Enrollment, String>,
@@ -403,10 +435,10 @@ impl App {
         }
         match result {
             Ok(enrollment) => {
-                if let Err(error) = auth::save_tv(&enrollment.access, &enrollment.refresh).await {
-                    self.fail_login(format!("could not store the login credential: {error}"));
-                    return;
-                }
+                let (access, refresh) = (enrollment.access.clone(), enrollment.refresh.clone());
+                self.store_credentials(CredentialChange::SignedIn, async move {
+                    auth::save_tv(&access, &refresh).await
+                });
                 self.replace_credential();
                 self.login_state.access = Some(enrollment.access.clone());
                 self.login_state.refresh = Some(enrollment.refresh);
@@ -427,9 +459,9 @@ impl App {
                     LogSource::Auth,
                     format!("signed in as {login}"),
                 );
-                self.chat_on_login().await;
+                self.chat_on_login();
                 self.ensure_oauth_subs();
-                self.send_authenticate().await;
+                self.send_authenticate();
             }
             Err(error) => self.fail_login(format!("login failed: {error}")),
         }
@@ -530,7 +562,7 @@ impl App {
     /// an enrollment would. A rejection means the stored access token is
     /// dead: try the refresh grant when one is stored, else sign out and
     /// clear. No answer keeps the stored credentials and asks again.
-    pub(crate) async fn on_tv_access_validated(
+    pub(crate) fn on_tv_access_validated(
         &mut self,
         credential: Generation,
         access: String,
@@ -568,9 +600,9 @@ impl App {
                     self.publish_config();
                     self.queue_save();
                 }
-                self.chat_on_login().await;
+                self.chat_on_login();
                 self.ensure_oauth_subs();
-                self.send_authenticate().await;
+                self.send_authenticate();
                 self.request_account_avatar_backfill();
             }
             Err(auth::TokenError::Dead(error)) => {
@@ -579,7 +611,7 @@ impl App {
                     self.login_state.access = None;
                     self.request_tv_refresh();
                 } else {
-                    self.mark_login_again(&error, true).await;
+                    self.mark_login_again(&error, true);
                 }
             }
             Err(error) => {
@@ -615,7 +647,7 @@ impl App {
     /// when Twitch issued a new one and re-authenticates Hermes;
     /// a refusal is the one-way transition into "log in again", and no answer
     /// is asked for again later.
-    pub(crate) async fn on_tv_refreshed(
+    pub(crate) fn on_tv_refreshed(
         &mut self,
         credential: Generation,
         result: Result<auth::TokenGrant, auth::TokenError>,
@@ -630,16 +662,13 @@ impl App {
                 // Persist the minted pair either way: the access token is
                 // what startup reuses, and a rotated refresh replaces the
                 // stored one when Twitch issues it.
-                let stored = match &grant.refresh_token {
-                    Some(rotated) => auth::save_tv(&grant.access_token, rotated).await,
-                    None => auth::save_tv_access(&grant.access_token).await,
-                };
-                if let Err(error) = stored {
-                    tracing::error!(
-                        target: "auth",
-                        "could not store the refreshed TV token: {error}"
-                    );
-                }
+                let (access, rotated) = (grant.access_token.clone(), grant.refresh_token.clone());
+                self.store_credentials(CredentialChange::Refreshed, async move {
+                    match rotated {
+                        Some(rotated) => auth::save_tv(&access, &rotated).await,
+                        None => auth::save_tv_access(&access).await,
+                    }
+                });
                 if let Some(rotated) = &grant.refresh_token {
                     self.login_state.refresh = Some(rotated.clone());
                 }
@@ -655,9 +684,9 @@ impl App {
                     .clone_from(&self.config.account);
                 self.publish_auth();
                 // The rotated token is the one chat's `PASS` must carry.
-                self.chat_on_login().await;
+                self.chat_on_login();
                 self.ensure_oauth_subs();
-                self.send_authenticate().await;
+                self.send_authenticate();
             }
             Err(auth::TokenError::Unanswered(error)) => {
                 tracing::warn!(
@@ -668,7 +697,7 @@ impl App {
             }
             Err(error) => {
                 let dead = matches!(error, auth::TokenError::Dead(_));
-                self.mark_login_again(&error.to_string(), dead).await;
+                self.mark_login_again(&error.to_string(), dead);
             }
         }
     }
@@ -682,16 +711,14 @@ impl App {
     /// for a fresh login forever. The notice goes to both the tracing
     /// file and the UI log bus: living only in the bus made this failure
     /// invisible in `daemon.log`, where it was debugged from.
-    pub(crate) async fn mark_login_again(&mut self, reason: &str, clear_tokens: bool) {
+    pub(crate) fn mark_login_again(&mut self, reason: &str, clear_tokens: bool) {
         self.login_state.access = None;
         self.registry.set_playback_auth(None);
         // Before the return below: Hermes may already have caused the
         // transition without knowing that the stored tokens are dead too.
         if clear_tokens {
             self.login_state.refresh = None;
-            if let Err(error) = auth::clear().await {
-                tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
-            }
+            self.store_credentials(CredentialChange::Rejected, auth::clear());
         }
         if self.login_state.view.login_again {
             return;
@@ -699,7 +726,7 @@ impl App {
         self.login_state.view.login_again = true;
         self.login_state.view.account = None;
         self.login_state.scopes.clear();
-        self.chat_on_logout().await;
+        self.chat_on_logout();
         self.drop_oauth_subs();
         self.reset_watchpoints();
         self.reset_drops();
@@ -707,14 +734,14 @@ impl App {
         let message = format!("TV login no longer works ({reason}); log in again");
         tracing::error!(target: "auth", "{message}");
         self.bus.log(LogLevel::Error, LogSource::Auth, message);
-        self.end_session("tv-revoked").await;
+        self.end_session("tv-revoked");
     }
 
     /// Sends the Hermes `authenticate` frame for the current TV access
     /// token, when a socket is welcomed and a token is held. The server
     /// answers `authenticateResponse`; a resumed session is already
     /// authenticated server-side, so callers gate on a fresh session.
-    pub(crate) async fn send_authenticate(&mut self) {
+    pub(crate) fn send_authenticate(&mut self) {
         let Some(token) = self.login_state.access.clone() else {
             return;
         };
@@ -727,7 +754,7 @@ impl App {
             "authenticate": { "token": token },
             "timestamp": now_iso(),
         });
-        self.send_message(&message).await;
+        self.send_message(&message);
     }
 
     fn schedule_login_poll(&self, epoch: Generation, interval_secs: u64) {

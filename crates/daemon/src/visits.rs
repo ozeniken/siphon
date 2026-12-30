@@ -110,7 +110,7 @@ impl App {
 
     /// Goes on with a visit once Twitch has answered. Meanwhile the channel may
     /// have been followed, or opened by another connection.
-    pub(crate) async fn complete_visit(
+    pub(crate) fn complete_visit(
         &mut self,
         conn: usize,
         channel: &ChannelRef,
@@ -134,7 +134,7 @@ impl App {
         self.sync_channels();
         self.ensure_subs(id);
         if self.hermes_state.socket.welcomed() {
-            self.subscribe_channel(id).await;
+            self.subscribe_channel(id);
         }
         self.open_known(conn, id).ok_or(RpcError::NotFound)
     }
@@ -173,17 +173,15 @@ mod tests {
     use crate::app::tests::channel;
     use crate::app::tests::following;
 
-    async fn visit(app: &mut App, conn: usize, id: u64, login: &str) {
-        let answer = app
-            .complete_visit(
-                conn,
-                &ChannelRef::Login(login.to_owned()),
-                Ok(gql::FetchedChannel {
-                    user: Some(channel(id, login)),
-                    impossibles: Vec::new(),
-                }),
-            )
-            .await;
+    fn visit(app: &mut App, conn: usize, id: u64, login: &str) {
+        let answer = app.complete_visit(
+            conn,
+            &ChannelRef::Login(login.to_owned()),
+            Ok(gql::FetchedChannel {
+                user: Some(channel(id, login)),
+                impossibles: Vec::new(),
+            }),
+        );
         let Ok(Response::Channel(view)) = answer else {
             panic!("the channel opens");
         };
@@ -204,7 +202,7 @@ mod tests {
     fn a_visited_channel_has_a_row_but_is_never_followed() {
         run(async {
             let mut app = following("one", false);
-            visit(&mut app, 7, 2, "two").await;
+            visit(&mut app, 7, 2, "two");
             assert_eq!(rows(&app), [(1, true), (2, false)]);
             assert_eq!(app.config.channels.len(), 1, "the config is not touched");
 
@@ -217,7 +215,7 @@ mod tests {
     fn a_channel_stays_until_the_last_connection_leaves() {
         run(async {
             let mut app = following("one", false);
-            visit(&mut app, 7, 2, "two").await;
+            visit(&mut app, 7, 2, "two");
             let known = app.visit_channel(8, 1, ChannelRef::Login("TWO".to_owned()));
             assert!(matches!(known, Some(Response::Channel(_))), "no new lookup");
             app.visits_closed(7);
@@ -239,7 +237,7 @@ mod tests {
             app.leave_channel(7, 1);
 
             // Followed while it was open.
-            visit(&mut app, 7, 2, "two").await;
+            visit(&mut app, 7, 2, "two");
             let followed = siphon_shared::riffle::Channel {
                 id: 2,
                 login: "two".to_owned(),
@@ -255,16 +253,14 @@ mod tests {
     fn a_name_nobody_has_is_refused() {
         run(async {
             let mut app = following("one", false);
-            let answer = app
-                .complete_visit(
-                    7,
-                    &ChannelRef::Login("nobody".to_owned()),
-                    Ok(gql::FetchedChannel {
-                        user: None,
-                        impossibles: Vec::new(),
-                    }),
-                )
-                .await;
+            let answer = app.complete_visit(
+                7,
+                &ChannelRef::Login("nobody".to_owned()),
+                Ok(gql::FetchedChannel {
+                    user: None,
+                    impossibles: Vec::new(),
+                }),
+            );
             assert!(matches!(answer, Err(RpcError::Failed(why)) if why.contains("nobody")));
             assert_eq!(rows(&app), [(1, true)]);
         });

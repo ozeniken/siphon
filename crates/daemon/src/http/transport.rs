@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use compio::buf::BufResult;
 use compio::io::AsyncRead;
@@ -67,7 +68,8 @@ pub struct Socket {
     read: Option<SocketOp>,
     /// Reused staging buffer for the next read.
     read_buf: Vec<u8>,
-    write: Option<SocketOp>,
+    /// The write in flight, and when the peer has to have taken it.
+    write: Option<(SocketOp, Instant)>,
     /// Bytes accepted by [`Self::queue`] that no write covers yet.
     queued: Vec<u8>,
     /// Per-read deadline. `None` waits indefinitely, which is what a WebSocket
@@ -124,16 +126,20 @@ impl Socket {
                 }
                 let mut stream = self.stream.clone();
                 let data = std::mem::take(&mut self.queued);
-                self.write = Some(Box::pin(async move {
+                let write = Box::pin(async move {
                     let len = data.len();
                     let BufResult(result, data) = stream.write_all(data).await;
                     BufResult(result.map(|()| len), data)
-                }));
+                });
+                self.write = Some((write, Instant::now() + IO_TIMEOUT));
             }
-            let Some(write) = &mut self.write else {
+            let Some((write, due)) = &mut self.write else {
                 return Ok(());
             };
-            let BufResult(result, _) = timeout(IO_TIMEOUT, write).await?;
+            // The daemon loop drops this future on every pass, so the limit
+            // counts from when the write began and not from this call.
+            let left = due.saturating_duration_since(Instant::now());
+            let BufResult(result, _) = timeout(left, write).await?;
             self.write = None;
             result?;
         }

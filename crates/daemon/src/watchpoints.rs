@@ -1308,7 +1308,7 @@ impl App {
 
     /// Sends the registered OAuth subscriptions that have not been sent
     /// on this session yet (auth gate opened).
-    pub(crate) async fn subscribe_oauth_pending(&mut self) {
+    pub(crate) fn subscribe_oauth_pending(&mut self) {
         let pairs: Vec<(crate::utils::NanoId, crate::hermes::Topic)> = self
             .hermes_state
             .sub_ids
@@ -1316,7 +1316,7 @@ impl App {
             .filter(|(topic, entry)| topic.is_oauth() && entry.attempt == Generation::default())
             .map(|(topic, entry)| (entry.sub_id, *topic))
             .collect();
-        self.subscribe(&pairs).await;
+        self.subscribe(&pairs);
     }
 
     /// Drops one account's OAuth subscriptions (logout/revoke): the

@@ -763,7 +763,7 @@ impl App {
     /// Sets one connection's desired rooms. Rooms gaining their first
     /// watcher are created (and their join-side tasks started); rooms losing
     /// their last watcher are parted and dropped.
-    pub(crate) async fn handle_chat_set_rooms(&mut self, conn_id: usize, channels: &[u64]) {
+    pub(crate) fn handle_chat_set_rooms(&mut self, conn_id: usize, channels: &[u64]) {
         let before = self.chat.desired();
         let wanted: HashSet<u64> = channels.iter().copied().collect();
         if wanted.is_empty() {
@@ -800,22 +800,15 @@ impl App {
                 self.start_room_emote_loads(*channel);
             }
             if !over_limit {
-                self.register_topic(crate::hermes::Topic::PinnedChatUpdates(*channel))
-                    .await;
-                self.register_topic(crate::hermes::Topic::PredictionsChannel(*channel))
-                    .await;
-                self.register_topic(crate::hermes::Topic::Polls(*channel))
-                    .await;
-                self.register_topic(crate::hermes::Topic::PointsChannel(*channel))
-                    .await;
-                self.register_topic(crate::hermes::Topic::Raid(*channel))
-                    .await;
-                self.register_topic(crate::hermes::Topic::HypeTrain(*channel))
-                    .await;
-                self.register_topic(crate::hermes::Topic::SharedChat(*channel))
-                    .await;
+                self.register_topic(crate::hermes::Topic::PinnedChatUpdates(*channel));
+                self.register_topic(crate::hermes::Topic::PredictionsChannel(*channel));
+                self.register_topic(crate::hermes::Topic::Polls(*channel));
+                self.register_topic(crate::hermes::Topic::PointsChannel(*channel));
+                self.register_topic(crate::hermes::Topic::Raid(*channel));
+                self.register_topic(crate::hermes::Topic::HypeTrain(*channel));
+                self.register_topic(crate::hermes::Topic::SharedChat(*channel));
                 if let Some(topic) = self.held_topic(*channel) {
-                    self.register_topic(topic).await;
+                    self.register_topic(topic);
                 }
                 self.start_join_query(*channel);
                 self.spawn_points_context(*channel);
@@ -867,10 +860,10 @@ impl App {
 
     /// Called on every loop pass: keeps each chat socket in step with the open
     /// rooms and its deadlines, and retries failed emote set loads.
-    pub(crate) async fn chat_maintain(&mut self) {
-        self.chat_irc_maintain().await;
-        self.chat_events_maintain().await;
-        self.chat_bttv_maintain().await;
+    pub(crate) fn chat_maintain(&mut self) {
+        self.chat_irc_maintain();
+        self.chat_events_maintain();
+        self.chat_bttv_maintain();
         if self.third_party_wanted() {
             self.retry_set_loads(Instant::now());
         }
@@ -919,11 +912,11 @@ impl App {
             .min()
     }
 
-    async fn chat_irc_maintain(&mut self) {
+    fn chat_irc_maintain(&mut self) {
         let now = Instant::now();
         if self.chat.rooms.is_empty() {
             if !self.chat.socket.is_down() {
-                self.chat.socket.shut().await;
+                self.chat.socket.shut();
             }
             return;
         }
@@ -936,12 +929,12 @@ impl App {
         };
         if !open.state.welcomed {
             if now >= open.since + CHAT_WELCOME_TIMEOUT {
-                self.chat_disconnect("chat-no-welcome").await;
+                self.chat_disconnect("chat-no-welcome");
             }
             return;
         }
         if open.dead(now) {
-            self.chat_disconnect("chat-idle").await;
+            self.chat_disconnect("chat-idle");
             return;
         }
         self.expire_answers(now);
@@ -950,24 +943,18 @@ impl App {
         };
         // Twitch pings only every few minutes, so a quiet room looks like a
         // dead connection until something asks for an answer.
-        if open.take_ping(now) && !self.chat_send_line("PING :siphon").await {
-            return;
+        if open.take_ping(now) {
+            open.socket.send_text("PING :siphon");
         }
-        self.chat_sync_joins(now).await;
-        self.chat_flush_sends().await;
+        self.chat_sync_joins(now);
+        self.chat_flush_sends();
     }
 
-    /// Sends one IRC line. False when that failed, which drops the socket.
-    async fn chat_send_line(&mut self, line: &str) -> bool {
-        let Some(socket) = self.chat.socket.socket_mut() else {
-            return false;
-        };
-        let Err(error) = socket.send_text(line).await else {
-            return true;
-        };
-        tracing::info!(target: "chat", "send failed: {error}");
-        self.chat_disconnect("chat-send-failed").await;
-        false
+    /// Sends one IRC line, if there is a socket.
+    fn chat_send_line(&mut self, line: &str) {
+        if let Some(socket) = self.chat.socket.socket_mut() {
+            socket.send_text(line);
+        }
     }
 
     /// The `JOIN`s Twitch has not answered yet.
@@ -1000,7 +987,7 @@ impl App {
     /// rooms. A renamed channel's room is left for the new one. A room whose
     /// `JOIN` went unanswered is parted and joined again: Twitch may ignore
     /// a second `JOIN` for a room it thinks we are in.
-    async fn chat_sync_joins(&mut self, now: Instant) {
+    fn chat_sync_joins(&mut self, now: Instant) {
         let Some(open) = self.chat.socket.open() else {
             return;
         };
@@ -1046,17 +1033,13 @@ impl App {
             self.publish_room_state(channel);
         }
         for (channel, login) in parts {
-            if !self.chat_send_line(&format!("PART #{login}")).await {
-                return;
-            }
+            self.chat_send_line(&format!("PART #{login}"));
             if let Some(open) = self.chat.socket.open_mut() {
                 open.state.joined.remove(&channel);
             }
         }
         for (channel, (login, unanswered)) in joins {
-            if !self.chat_send_line(&format!("JOIN #{login}")).await {
-                return;
-            }
+            self.chat_send_line(&format!("JOIN #{login}"));
             if let Some(open) = self.chat.socket.open_mut() {
                 let join = Join::new(login, unanswered, now);
                 open.state.joined.insert(channel, join);
@@ -1091,7 +1074,7 @@ impl App {
             let greet = async {
                 let mut socket = WsStream::connect(&endpoint).await?;
                 for line in login {
-                    socket.send_text(&line).await?;
+                    socket.send_text(&line);
                 }
                 Ok::<_, crate::http::Error>(socket)
             };
@@ -1117,9 +1100,9 @@ impl App {
 
     /// Drops the chat socket and backs off; joined rooms fall back to
     /// `Joining` (they rejoin on the next welcome).
-    pub(crate) async fn chat_disconnect(&mut self, cause: &'static str) {
+    pub(crate) fn chat_disconnect(&mut self, cause: &'static str) {
         tracing::info!(target: "chat", cause, "chat disconnect");
-        self.chat.socket.drop_and_retry().await;
+        self.chat.socket.drop_and_retry();
         self.lose_answers();
         for channel in self.room_ids() {
             if let Some(room) = self.chat.rooms.get_mut(&channel)
@@ -1142,7 +1125,7 @@ impl App {
 
     /// A sign-in landed: adopt the login, and reconnect the socket so the
     /// new token is the one `PASS` carries.
-    pub(crate) async fn chat_on_login(&mut self) {
+    pub(crate) fn chat_on_login(&mut self) {
         self.chat.account_login = self
             .config
             .account
@@ -1154,7 +1137,7 @@ impl App {
             .as_ref()
             .and_then(|account| NonZeroU64::new(account.user_id));
         self.chat.personal.own = self.chat.account_id;
-        self.chat.socket.shut().await;
+        self.chat.socket.shut();
         self.lose_answers();
         let rooms: Vec<u64> = self
             .chat
@@ -1179,17 +1162,13 @@ impl App {
         // Own bets, timeouts, bans, follows and subscriptions ride OAuth-gated
         // user topics.
         if let Some(account_id) = self.chat.account_id.map(NonZeroU64::get) {
-            self.register_topic(crate::hermes::Topic::PredictionsUser(account_id))
-                .await;
-            self.register_topic(crate::hermes::Topic::ChatUser(account_id))
-                .await;
-            self.register_topic(crate::hermes::Topic::Follows(account_id))
-                .await;
-            self.register_topic(crate::hermes::Topic::Subscriptions(account_id))
-                .await;
+            self.register_topic(crate::hermes::Topic::PredictionsUser(account_id));
+            self.register_topic(crate::hermes::Topic::ChatUser(account_id));
+            self.register_topic(crate::hermes::Topic::Follows(account_id));
+            self.register_topic(crate::hermes::Topic::Subscriptions(account_id));
             for channel in rooms {
                 if let Some(topic) = self.held_topic(channel) {
-                    self.register_topic(topic).await;
+                    self.register_topic(topic);
                 }
             }
         }
@@ -1209,8 +1188,8 @@ impl App {
     }
 
     /// Sign-out teardown: the socket closes, rooms are joined again without an account.
-    pub(crate) async fn chat_on_logout(&mut self) {
-        self.chat.socket.shut().await;
+    pub(crate) fn chat_on_logout(&mut self) {
+        self.chat.socket.shut();
         for channel in self.room_ids() {
             if let Some(topic) = self.held_topic(channel) {
                 self.unregister_topic(topic);
@@ -1736,7 +1715,7 @@ impl App {
     }
 
     /// Flushes gated sends that have come due.
-    async fn chat_flush_sends(&mut self) {
+    fn chat_flush_sends(&mut self) {
         let now = Instant::now();
         if !self.chat.send_gate.due(now) {
             return;
@@ -1750,7 +1729,7 @@ impl App {
         }
         // Part of a line that fails may have gone out, so it is not sent again:
         // the disconnect marks the message.
-        self.chat_send_line(&send.line).await;
+        self.chat_send_line(&send.line);
     }
 
     fn publish_pinned(&self, channel: u64) {
@@ -2188,11 +2167,11 @@ impl App {
 
     /// Connects/reconnects the BTTV live-updates socket and keeps its joins
     /// in step with the open rooms.
-    async fn chat_bttv_maintain(&mut self) {
+    fn chat_bttv_maintain(&mut self) {
         let now = Instant::now();
         if !self.third_party_wanted() {
             if !self.chat.bttv.socket.is_down() {
-                self.chat.bttv.socket.shut().await;
+                self.chat.bttv.socket.shut();
             }
             return;
         }
@@ -2207,39 +2186,29 @@ impl App {
             return;
         };
         if open.dead(now) {
-            self.chat_bttv_disconnect("bttv-idle").await;
+            self.chat_bttv_disconnect("bttv-idle");
             return;
         }
         // The server has no heartbeat of its own, so a half-open connection
         // looks like a quiet room until something asks for an answer.
-        if open.take_ping(now)
-            && let Err(error) = open.socket.ping().await
-        {
-            tracing::info!(target: "chat", "BTTV ping failed: {error}");
-            self.chat_bttv_disconnect("bttv-send-failed").await;
-            return;
+        if open.take_ping(now) {
+            open.socket.ping();
         }
-        self.chat_bttv_sync_joins().await;
-        self.chat_bttv_flush_lookups().await;
+        self.chat_bttv_sync_joins();
+        self.chat_bttv_flush_lookups();
     }
 
-    /// Sends one BTTV frame. False when that failed, which drops the socket.
-    async fn chat_bttv_send(&mut self, frame: &str) -> bool {
-        let Some(socket) = self.chat.bttv.socket.socket_mut() else {
-            return false;
-        };
-        let Err(error) = socket.send_text(frame).await else {
-            return true;
-        };
-        tracing::info!(target: "chat", "BTTV send failed: {error}");
-        self.chat_bttv_disconnect("bttv-send-failed").await;
-        false
+    /// Sends one BTTV frame, if there is a socket.
+    fn chat_bttv_send(&mut self, frame: &str) {
+        if let Some(socket) = self.chat.bttv.socket.socket_mut() {
+            socket.send_text(frame);
+        }
     }
 
     /// Sends one queued `broadcast_me` when the BTTV server's five-second
     /// budget allows, so `lookup_user` announces that chatter's personal
     /// emotes to us.
-    async fn chat_bttv_flush_lookups(&mut self) {
+    fn chat_bttv_flush_lookups(&mut self) {
         if self
             .chat
             .bttv
@@ -2259,11 +2228,8 @@ impl App {
                 .socket
                 .open()
                 .is_some_and(|open| open.state.contains(&channel));
-            if joined
-                && self
-                    .chat_bttv_send(&bttv::broadcast_frame(channel, twitch_id))
-                    .await
-            {
+            if joined {
+                self.chat_bttv_send(&bttv::broadcast_frame(channel, twitch_id));
                 self.chat.bttv.last_broadcast = Some(Instant::now());
             } else {
                 self.chat.bttv.lookup_queue.push_front((channel, twitch_id));
@@ -2297,30 +2263,26 @@ impl App {
         }
     }
 
-    pub(crate) async fn chat_bttv_disconnect(&mut self, cause: &'static str) {
+    pub(crate) fn chat_bttv_disconnect(&mut self, cause: &'static str) {
         tracing::info!(target: "chat", cause, "BTTV live updates disconnect");
-        self.chat.bttv.socket.drop_and_retry().await;
+        self.chat.bttv.socket.drop_and_retry();
     }
 
-    async fn chat_bttv_sync_joins(&mut self) {
+    fn chat_bttv_sync_joins(&mut self) {
         let Some(open) = self.chat.bttv.socket.open() else {
             return;
         };
         let rooms: BTreeSet<u64> = self.chat.rooms.keys().copied().collect();
         let joined: BTreeSet<u64> = open.state.iter().copied().collect();
         for &channel in joined.difference(&rooms) {
-            if !self.chat_bttv_send(&bttv::part_frame(channel)).await {
-                return;
-            }
+            self.chat_bttv_send(&bttv::part_frame(channel));
             if let Some(open) = self.chat.bttv.socket.open_mut() {
                 open.state.remove(&channel);
             }
         }
         let account_id = self.chat.account_id;
         for &channel in rooms.difference(&joined) {
-            if !self.chat_bttv_send(&bttv::join_frame(channel)).await {
-                return;
-            }
+            self.chat_bttv_send(&bttv::join_frame(channel));
             if let Some(open) = self.chat.bttv.socket.open_mut() {
                 open.state.insert(channel);
             }
@@ -2387,11 +2349,11 @@ impl App {
 
     /// Connects/reconnects the 7TV `EventAPI` socket, enforces its deadlines,
     /// and keeps its subscriptions in step with the desired ones.
-    async fn chat_events_maintain(&mut self) {
+    fn chat_events_maintain(&mut self) {
         let now = Instant::now();
         if !self.third_party_wanted() {
             if !self.chat.events.is_down() {
-                self.chat.events.shut().await;
+                self.chat.events.shut();
             }
             return;
         }
@@ -2406,9 +2368,9 @@ impl App {
             return;
         };
         if now >= open.deadline() {
-            self.chat_events_disconnect("events-idle").await;
+            self.chat_events_disconnect("events-idle");
         } else if open.state.welcomed {
-            self.chat_events_sync_subs().await;
+            self.chat_events_sync_subs();
         }
     }
 
@@ -2426,26 +2388,19 @@ impl App {
         }
     }
 
-    pub(crate) async fn chat_events_disconnect(&mut self, cause: &'static str) {
+    pub(crate) fn chat_events_disconnect(&mut self, cause: &'static str) {
         tracing::info!(target: "chat", cause, "7TV EventAPI disconnect");
-        self.chat.events.drop_and_retry().await;
+        self.chat.events.drop_and_retry();
     }
 
-    /// Sends one `EventAPI` frame. False when that failed, which drops the
-    /// socket.
-    async fn chat_events_send(&mut self, frame: &str) -> bool {
-        let Some(socket) = self.chat.events.socket_mut() else {
-            return false;
-        };
-        let Err(error) = socket.send_text(frame).await else {
-            return true;
-        };
-        tracing::info!(target: "chat", "7TV EventAPI send failed: {error}");
-        self.chat_events_disconnect("events-send-failed").await;
-        false
+    /// Sends one `EventAPI` frame, if there is a socket.
+    fn chat_events_send(&mut self, frame: &str) {
+        if let Some(socket) = self.chat.events.socket_mut() {
+            socket.send_text(frame);
+        }
     }
 
-    async fn chat_events_sync_subs(&mut self) {
+    fn chat_events_sync_subs(&mut self) {
         let Some(open) = self.chat.events.open() else {
             return;
         };
@@ -2463,17 +2418,13 @@ impl App {
         to_sub.dedup();
         to_unsub.sort();
         for sub in to_unsub {
-            if !self.chat_events_send(&sub.unsubscribe_frame()).await {
-                return;
-            }
+            self.chat_events_send(&sub.unsubscribe_frame());
             if let Some(open) = self.chat.events.open_mut() {
                 open.state.subscribed.remove(&sub);
             }
         }
         for sub in to_sub {
-            if !self.chat_events_send(&sub.subscribe_frame()).await {
-                return;
-            }
+            self.chat_events_send(&sub.subscribe_frame());
             if let Some(open) = self.chat.events.open_mut() {
                 open.state.subscribed.insert(sub);
             }
@@ -2481,7 +2432,7 @@ impl App {
     }
 
     /// Handles one 7TV `EventAPI` text frame.
-    pub(crate) async fn handle_chat_events_text(&mut self, text: &str) {
+    pub(crate) fn handle_chat_events_text(&mut self, text: &str) {
         let Some(frame) = events::parse_frame(text) else {
             tracing::info!(target: "chat", "unparseable 7TV EventAPI frame: {text}");
             return;
@@ -2500,15 +2451,15 @@ impl App {
                     "7TV EventAPI welcomed (heartbeat {:?})",
                     heartbeat
                 );
-                self.chat_events_sync_subs().await;
+                self.chat_events_sync_subs();
                 self.refresh_all_seven_tv_sets();
             }
             events::Frame::Heartbeat | events::Frame::Ack | events::Frame::Other => {}
-            events::Frame::Reconnect => self.chat_events_disconnect("events-reconnect").await,
+            events::Frame::Reconnect => self.chat_events_disconnect("events-reconnect"),
             events::Frame::Error(message) => {
                 tracing::info!(target: "chat", "7TV EventAPI error: {message}");
             }
-            events::Frame::EndOfStream => self.chat_events_disconnect("events-eos").await,
+            events::Frame::EndOfStream => self.chat_events_disconnect("events-eos"),
             events::Frame::Dispatch(dispatch) => self.handle_seven_tv_dispatch(dispatch),
         }
     }
@@ -2612,20 +2563,20 @@ impl App {
     }
 
     /// Handles one text frame: many CRLF lines, in order.
-    pub(crate) async fn handle_chat_text(&mut self, text: &str) {
+    pub(crate) fn handle_chat_text(&mut self, text: &str) {
         for line in irc::split_frames(text) {
             let Some(parsed) = irc::parse_line(line) else {
                 continue;
             };
-            self.handle_irc_line(&parsed).await;
+            self.handle_irc_line(&parsed);
         }
     }
 
-    async fn handle_irc_line(&mut self, line: &irc::IrcLine<'_>) {
+    fn handle_irc_line(&mut self, line: &irc::IrcLine<'_>) {
         match line.command {
             "PING" => {
                 let arg = line.trailing.unwrap_or("tmi.twitch.tv");
-                self.chat_send_line(&format!("PONG :{arg}")).await;
+                self.chat_send_line(&format!("PONG :{arg}"));
             }
             "001" => {
                 if let Some(open) = self.chat.socket.open_mut() {
@@ -2643,7 +2594,7 @@ impl App {
             "NOTICE" => self.on_notice(line),
             "RECONNECT" => {
                 tracing::info!(target: "chat", "server asked for a reconnect");
-                self.chat_disconnect("chat-reconnect").await;
+                self.chat_disconnect("chat-reconnect");
             }
             "JOIN" => {
                 if let Some(channel) = self.irc_channel(line) {
@@ -3724,9 +3675,10 @@ mod tests {
 
     /// The lines the client sent, one per frame. They are all short.
     #[cfg(not(miri))]
-    async fn sent_lines(server: &mut compio::net::TcpStream) -> Vec<String> {
+    async fn sent_lines(app: &mut App, server: &mut compio::net::TcpStream) -> Vec<String> {
         use compio::io::AsyncRead as _;
 
+        app.chat.socket.socket_mut().expect("open").flush().await;
         let compio::buf::BufResult(read, bytes) = server.read(Vec::with_capacity(4096)).await;
         let mut bytes = &bytes[..read.expect("read")];
         let mut lines = Vec::new();
@@ -3766,19 +3718,21 @@ mod tests {
             let generation = app.chat.socket.begin(Instant::now()).expect("due");
             let (socket, mut server) = crate::http::ws::test_loopback().await;
             app.complete_chat_connect(generation, Some(Box::new(socket)));
-            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
+            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
 
             let now = Instant::now();
-            app.chat_sync_joins(now).await;
-            assert_eq!(sent_lines(&mut server).await, ["JOIN #nas", "JOIN #sunny"]);
-            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas")
-                .await;
+            app.chat_sync_joins(now);
+            assert_eq!(
+                sent_lines(&mut app, &mut server).await,
+                ["JOIN #nas", "JOIN #sunny"]
+            );
+            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas");
             let due = now + CHAT_JOIN_TIMEOUT;
             assert_eq!(app.chat_deadline(), Some(due), "the loop wakes for it");
 
-            app.chat_sync_joins(due).await;
+            app.chat_sync_joins(due);
             assert_eq!(
-                sent_lines(&mut server).await,
+                sent_lines(&mut app, &mut server).await,
                 ["PART #sunny", "JOIN #sunny"]
             );
             assert_eq!(
@@ -3786,8 +3740,7 @@ mod tests {
                 due + CHAT_JOIN_TIMEOUT * 2
             );
 
-            app.handle_chat_text("@id=m1;user-id=7 :a!a@a.tmi.twitch.tv PRIVMSG #sunny :hi")
-                .await;
+            app.handle_chat_text("@id=m1;user-id=7 :a!a@a.tmi.twitch.tv PRIVMSG #sunny :hi");
             assert_eq!(app.chat.rooms[&2].status, ChatRoomStatus::Joined);
             assert!(app.chat_deadline().expect("quiet check") > due + CHAT_JOIN_TIMEOUT * 2);
         });
@@ -3813,13 +3766,12 @@ mod tests {
             let generation = app.chat.socket.begin(Instant::now()).expect("due");
             let (socket, _server) = crate::http::ws::test_loopback().await;
             app.complete_chat_connect(generation, Some(Box::new(socket)));
-            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
-            app.chat_sync_joins(Instant::now()).await;
+            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
+            app.chat_sync_joins(Instant::now());
             app.handle_chat_text(
                 "@badges=subscriber/6;color=#008000;display-name=Me;mod=0 \
                  :tmi.twitch.tv USERSTATE #nas",
-            )
-            .await;
+            );
 
             app.handle_chat_send(1, 5, "hello", &PLAIN).expect("queued");
             let room = &app.chat.rooms[&1];
@@ -3842,8 +3794,7 @@ mod tests {
                  @room-id=1;target-user-id=7;ban-duration=600;tmi-sent-ts=3 :tmi.twitch.tv CLEARCHAT #nas :bob\r\n\
                  @room-id=1;target-user-id=7;tmi-sent-ts=4 :tmi.twitch.tv CLEARCHAT #nas :bob\r\n\
                  @room-id=1;target-user-id=;tmi-sent-ts=5 :tmi.twitch.tv CLEARCHAT #nas :bob",
-            )
-            .await;
+            );
             let rows = app.chat_snapshot_rooms().remove(0).recent;
             let deleted = |row: &ChatRow| row.message().map(|message| message.deleted);
             assert_eq!(
@@ -3872,8 +3823,7 @@ mod tests {
 
             app.handle_chat_text(
                 "@room-id=1;tmi-sent-ts=6 :tmi.twitch.tv CLEARCHAT #nas",
-            )
-            .await;
+            );
             let rows = app.chat_snapshot_rooms().remove(0).recent;
             assert_eq!(rows.iter().filter_map(deleted).filter(|gone| *gone).count(), 2);
             assert_eq!(rows[4], row(6, ModerationAction::Clear));
@@ -3904,8 +3854,8 @@ mod tests {
         let generation = app.chat.socket.begin(Instant::now()).expect("due");
         let (socket, server) = crate::http::ws::test_loopback().await;
         app.complete_chat_connect(generation, Some(Box::new(socket)));
-        app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
-        app.chat_sync_joins(Instant::now()).await;
+        app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
+        app.chat_sync_joins(Instant::now());
         (app, server)
     }
 
@@ -3942,7 +3892,7 @@ mod tests {
                     true,
                 ),
             ] {
-                app.handle_chat_text(&privmsg(id, user, tags, text)).await;
+                app.handle_chat_text(&privmsg(id, user, tags, text));
                 let room = &app.chat.rooms[&1];
                 assert_eq!(
                     app.viewer()
@@ -3986,7 +3936,7 @@ mod tests {
                 app.handle_chat_send(1, nonce, text, &PLAIN)
                     .expect("queued");
                 app.chat.send_gate.last = None;
-                app.chat_maintain().await;
+                app.chat_maintain();
             }
             assert_eq!(deliveries(&app), vec![Delivery::Sent; 4], "shown at once");
             let second = NanoId::new(2);
@@ -3994,8 +3944,7 @@ mod tests {
                 "@id=x;client-nonce={second} :tmi.twitch.tv USERSTATE #nas\r\n\
                  @msg-id=slow_on :tmi.twitch.tv NOTICE #nas :Slow mode.\r\n\
                  @msg-id=msg_slowmode :tmi.twitch.tv NOTICE #nas :Slow down."
-            ))
-            .await;
+            ));
             assert_eq!(
                 deliveries(&app),
                 [
@@ -4006,8 +3955,7 @@ mod tests {
                 ]
             );
             // Held by AutoMod, which may still let it through.
-            app.handle_chat_text("@msg-id=msg_rejected :tmi.twitch.tv NOTICE #nas :Checking.")
-                .await;
+            app.handle_chat_text("@msg-id=msg_rejected :tmi.twitch.tv NOTICE #nas :Checking.");
             let due = app.answer_deadline().expect("one is left");
             app.expire_answers(due);
             assert_eq!(
@@ -4032,16 +3980,15 @@ mod tests {
             app.handle_chat_text(&format!(
                 "@id=m1;user-id=7;tmi-sent-ts={} :a!a@a.tmi.twitch.tv PRIVMSG #nas :hi",
                 i64::MAX
-            ))
-            .await;
+            ));
             app.handle_chat_send(1, 1, "hello", &PLAIN).expect("queued");
             let newest = app.chat.rooms[&1]
                 .ring_messages()
                 .last()
                 .expect("a message");
             assert_eq!(newest.sent_at_ms, i64::MAX, "never above what is there");
-            app.chat_maintain().await;
-            app.chat_disconnect("test").await;
+            app.chat_maintain();
+            app.chat_disconnect("test");
             assert_eq!(deliveries(&app), [Delivery::Unconfirmed]);
         });
     }
@@ -4087,13 +4034,13 @@ mod tests {
                 app.handle_chat_send(1, nonce, &format!("no {nonce}"), &PLAIN)
                     .expect("queued");
                 app.chat.send_gate.last = None;
-                app.chat_flush_sends().await;
+                app.chat_flush_sends();
             }
             let notice = "@msg-id=msg_rejected :tmi.twitch.tv NOTICE #nas :Being checked.";
-            app.handle_chat_text(notice).await;
+            app.handle_chat_text(notice);
             held(&mut app, "a", "PENDING");
             held(&mut app, "b", "PENDING");
-            app.handle_chat_text(notice).await;
+            app.handle_chat_text(notice);
             assert_eq!(
                 deliveries(&app),
                 [Delivery::Held, Delivery::Held, Delivery::Sent]
@@ -4150,13 +4097,11 @@ mod tests {
                 format!("@id={id};user-id=9{tags} :me!me@me.tmi.twitch.tv PRIVMSG #nas :look")
             };
             // The same words without the reward are another message.
-            app.handle_chat_text(&echo("x", "")).await;
+            app.handle_chat_text(&echo("x", ""));
             assert_eq!(delivery(&app, 2), Some(Delivery::Sent));
             held(&mut app, "a", "ALLOWED");
-            app.handle_chat_text(&echo("a", ";msg-id=highlighted-message"))
-                .await;
-            app.handle_chat_text(&echo("b", ";msg-id=highlighted-message"))
-                .await;
+            app.handle_chat_text(&echo("a", ";msg-id=highlighted-message"));
+            app.handle_chat_text(&echo("b", ";msg-id=highlighted-message"));
             let shown: Vec<MessageId> = app.chat.rooms[&1]
                 .ring_messages()
                 .map(|msg| msg.id.clone())
@@ -4202,25 +4147,25 @@ mod tests {
             let generation = app.chat.socket.begin(Instant::now()).expect("due");
             let (socket, mut server) = crate::http::ws::test_loopback().await;
             app.complete_chat_connect(generation, Some(Box::new(socket)));
-            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome").await;
-            app.chat_sync_joins(Instant::now()).await;
-            assert_eq!(sent_lines(&mut server).await, ["JOIN #nas"]);
-            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas")
-                .await;
+            app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
+            app.chat_sync_joins(Instant::now());
+            assert_eq!(sent_lines(&mut app, &mut server).await, ["JOIN #nas"]);
+            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas");
 
             app.config.channels[0].login = "nas2".to_owned();
             // The room's id says whose line it is, whatever the login.
             app.handle_chat_text(
                 "@id=m1;room-id=1;user-id=7 :a!a@a.tmi.twitch.tv PRIVMSG #nas2 :hi",
-            )
-            .await;
+            );
             assert_eq!(app.chat.rooms[&1].ring.len(), 1);
 
-            app.chat_sync_joins(Instant::now()).await;
-            assert_eq!(sent_lines(&mut server).await, ["PART #nas", "JOIN #nas2"]);
+            app.chat_sync_joins(Instant::now());
+            assert_eq!(
+                sent_lines(&mut app, &mut server).await,
+                ["PART #nas", "JOIN #nas2"]
+            );
             assert_eq!(app.chat.rooms[&1].status, ChatRoomStatus::Joining);
-            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas2")
-                .await;
+            app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas2");
             assert_eq!(app.chat.rooms[&1].status, ChatRoomStatus::Joined);
         });
     }
