@@ -20,8 +20,7 @@
 //! so nothing is downloaded here.
 
 #[cfg(windows)]
-use std::collections::HashMap;
-
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
@@ -196,7 +195,7 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
         .name("notify".to_owned())
         .spawn(move || {
             let apartment = init_apartment();
-            let mut muted: HashMap<u64, i64> = HashMap::new();
+            let mut muted: FewMap<u64, i64> = FewMap::new();
             while let Ok(event) = rx.recv() {
                 match event {
                     NotifyEvent::Stream(event) => {

@@ -9,6 +9,7 @@
 
 use std::rc::Rc;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::Followed;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonValueTrait as _;
@@ -21,7 +22,6 @@ use crate::http::Client;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::time::parse_iso_ms;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::watchpoints::num_field;
 use crate::watchpoints::push_fields;

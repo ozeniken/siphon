@@ -1,13 +1,12 @@
 //! The watch tick: opens, steers and closes the streams on the wall.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
@@ -48,8 +47,8 @@ pub(super) struct WatchContext {
     pub(super) state: UiState,
     pub(super) intents: Rc<IntentSender>,
     pub(super) watch: Rc<RefCell<Option<WatchState>>>,
-    pub(super) video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
-    pub(super) video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
+    pub(super) video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+    pub(super) video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>>,
     pub(super) mode: RwSignal<Mode, LocalStorage>,
     pub(super) wall: Wall,
     pub(super) device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
@@ -248,8 +247,8 @@ impl WatchContext {
             }
         }
         *self.device.borrow_mut() = None;
-        self.wall.paused.set(HashSet::new());
-        self.wall.playback.set(Rc::new(HashMap::new()));
+        self.wall.paused.set(Vec::new());
+        self.wall.playback.set(Rc::new(FewMap::new()));
     }
 
     /// Takes a stream off the wall, or closes the recording that plays in its
@@ -429,13 +428,13 @@ impl WatchContext {
     }
 
     /// The live edge the daemon reports of each channel it fetches.
-    fn listed_edges(&self) -> HashMap<u64, u64> {
-        let mut edges = HashMap::new();
+    fn listed_edges(&self) -> FewMap<u64, u64> {
+        let mut edges = FewMap::new();
         self.state.pipelines.with_untracked(|pipelines| {
             for pipeline in pipelines.iter() {
                 pipeline.with_untracked(|pipeline| {
                     if let Some(edge_ms) = pipeline.live_edge_ms {
-                        edges.entry(pipeline.key.channel).or_insert(edge_ms);
+                        edges.get_or_insert_with(pipeline.key.channel, || edge_ms);
                     }
                 });
             }
@@ -446,7 +445,7 @@ impl WatchContext {
     /// The newest broadcast position there is to play. Media received can be
     /// ahead of what the playlist lists, which is in `edges` (see
     /// [`Self::listed_edges`]). A recording has an end instead.
-    fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &HashMap<u64, u64>) -> Option<u64> {
+    fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &FewMap<u64, u64>) -> Option<u64> {
         if key.is_past() {
             let recording = self.wall.past.get_untracked()?;
             return Some(recording.end_ms);
@@ -575,7 +574,7 @@ impl WatchContext {
     /// Outside the Watch workspace no tile is on screen, so the rects clear
     /// and the underlays rest (players keep decoding and sounding).
     fn publish_rects(&self, live: &[u64]) {
-        let mut rects = HashMap::new();
+        let mut rects = FewMap::new();
         if self.mode.get_untracked() == Mode::Watch {
             for (id, node) in self.wall.tile_surfaces() {
                 if live.contains(&id)
@@ -971,7 +970,7 @@ impl WatchContext {
 
     /// Takes the chat of a live stream that is behind to the moment on screen.
     /// `behind` has every one of them, with how far that is.
-    fn follow_rewound_chat(&self, behind: &HashMap<u64, u64>) {
+    fn follow_rewound_chat(&self, behind: &FewMap<u64, u64>) {
         let hidden = self.wall.chat_closed.get_untracked() && !self.wall.chat_open.get_untracked();
         let of = self
             .wall
@@ -1003,9 +1002,9 @@ impl WatchContext {
     /// with the frames, as `drawing` says one is about to be drawn: on their own
     /// they would keep the window redrawing.
     fn report(&self, current: &mut WatchState, look: &Look, drawing: bool) {
-        let mut playback = HashMap::new();
-        let mut readouts = HashMap::new();
-        let mut behind = HashMap::new();
+        let mut playback = FewMap::new();
+        let mut readouts = FewMap::new();
+        let mut behind = FewMap::new();
         let mut refresh = drawing;
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
@@ -1081,10 +1080,7 @@ impl WatchContext {
             self.follow_rewound_chat(&behind);
         }
         for (id, failure) in &current.failures {
-            playback
-                .entry(*id)
-                .or_insert_with(Playback::default)
-                .failure = Some(failure.clone());
+            playback.get_or_insert_with(*id, Playback::default).failure = Some(failure.clone());
         }
         if self
             .wall

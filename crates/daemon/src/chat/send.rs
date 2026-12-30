@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatUserView;
@@ -19,7 +20,6 @@ use crate::app::App;
 use crate::chat::outbox::Via;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::query::Operation;
-use crate::utils::Few as _;
 use crate::utils::NanoId;
 
 const SEND_PINNED: Operation = Operation::new(

@@ -5,7 +5,6 @@ use std::cell::Cell;
 #[cfg(windows)]
 use std::cell::OnceCell;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -15,6 +14,7 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::APP_NAME;
 use siphon_shared::riffle::ChannelRef;
@@ -257,10 +257,10 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     // below captures them. The watched lanes and their hardware device
     // live here too: one device for the window's life, one player per
     // wall tile.
-    let video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    let video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    let video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>> =
+        Arc::new(Mutex::new(FewMap::new()));
+    let video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>> =
+        Arc::new(Mutex::new(FewMap::new()));
     let watch: Rc<RefCell<Option<WatchState>>> = Rc::new(RefCell::new(None));
     let watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>> =
         Rc::new(RefCell::new(None));
@@ -452,8 +452,8 @@ fn App(
     intents: IntentSender,
     events: kanal::Receiver<UiEvent>,
     logo_url: String,
-    video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
-    video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
+    video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
+    video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>>,
     watch: Rc<RefCell<Option<WatchState>>>,
     watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
     sleeper: Sleeper,

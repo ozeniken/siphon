@@ -16,6 +16,7 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::VodView;
 use siphon_shared::riffle::quic;
 use siphon_shared::store::StoreError;
 use tracing::info;
@@ -26,6 +27,7 @@ use super::Op;
 use super::conns::Conns;
 use super::lanes::LaneFound;
 use super::requests::Asker;
+use crate::chat::image::ImageKey;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::cheers::CheerList;
@@ -161,6 +163,8 @@ pub enum JobDone {
         Option<Box<ChatRoomSnapshot>>,
         Option<Vec<crate::chat::ChatMsg>>,
     ),
+    /// A channel's VODs were listed, and the pictures they name.
+    VodsListed(Asker, Result<(Vec<VodView>, Vec<ImageKey>), GqlError>),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -307,6 +311,18 @@ impl App {
                 request,
                 result,
             } => self.answer(conns, Asker { conn, request }, result),
+            JobDone::VodsListed(asker, listed) => {
+                let result = listed.map(|(vods, pictures)| {
+                    for picture in &pictures {
+                        self.know_picture(picture);
+                    }
+                    Response::Vods(vods)
+                });
+                let result = result.map_err(|error| {
+                    RpcError::Failed(format!("Couldn't get the VODs from Twitch: {error}"))
+                });
+                self.answer(conns, asker, result);
+            }
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(&login, *result);
             }

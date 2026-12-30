@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::LogLevel;
@@ -20,7 +21,6 @@ use crate::gql;
 use crate::gql::ChannelDetail;
 use crate::query::GqlError;
 use crate::time::now_ms;
-use crate::utils::Few as _;
 
 impl App {
     /// The row of a followed channel, also before Twitch has described it.

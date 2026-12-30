@@ -2,14 +2,14 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use siphon_shared::few::Few as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatRowId;
 use siphon_shared::riffle::MessageId;
@@ -107,19 +107,19 @@ pub(super) struct Wall {
     /// Where the pointer is during that, in the window.
     pub(super) drag_at: RwSignal<(f32, f32), LocalStorage>,
     /// How many lines of picture each stream's tile has a use for.
-    pub(super) lines: Rc<RefCell<HashMap<u64, Option<NonZeroU16>>>>,
+    pub(super) lines: Rc<RefCell<FewMap<u64, Option<NonZeroU16>>>>,
     /// The audio sync groups, one for each color (see [`sync`]).
     pub(super) groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
     /// The paused streams. The tick pauses their players.
-    pub(super) paused: RwSignal<HashSet<u64>, LocalStorage>,
-    pub(super) muted: RwSignal<HashMap<u64, bool>, LocalStorage>,
-    pub(super) solo: RwSignal<HashMap<u64, bool>, LocalStorage>,
+    pub(super) paused: RwSignal<Vec<u64>, LocalStorage>,
+    pub(super) muted: RwSignal<FewMap<u64, bool>, LocalStorage>,
+    pub(super) solo: RwSignal<FewMap<u64, bool>, LocalStorage>,
     /// The volume of each stream that is or was on the wall.
-    pub(super) gain: RwSignal<HashMap<u64, f32>, LocalStorage>,
+    pub(super) gain: RwSignal<FewMap<u64, f32>, LocalStorage>,
     /// The volumes set by hand that are not in the settings file yet, in the
     /// order they were set, and when the last one was.
     unsaved_volumes: Rc<RefCell<(Vec<u64>, Option<std::time::Instant>)>>,
-    pub(super) pan: RwSignal<HashMap<u64, f32>, LocalStorage>,
+    pub(super) pan: RwSignal<FewMap<u64, f32>, LocalStorage>,
     pub(super) active_chat: RwSignal<Option<u64>, LocalStorage>,
     pub(super) chat_open: RwSignal<bool, LocalStorage>,
     /// The composer's text.
@@ -140,9 +140,9 @@ pub(super) struct Wall {
     /// Pin message id hidden for yourself (client-local; a new pin shows).
     pub(super) hidden_pin: RwSignal<Option<MessageId>, LocalStorage>,
     /// Unread counts per non-active chat channel.
-    pub(super) unread: RwSignal<Rc<HashMap<u64, u32>>, LocalStorage>,
+    pub(super) unread: RwSignal<Rc<FewMap<u64, u32>>, LocalStorage>,
     /// The newest message seen per channel (id and time), for the unread effect.
-    pub(super) seen_messages: Rc<RefCell<HashMap<u64, (ChatRowId, i64)>>>,
+    pub(super) seen_messages: Rc<RefCell<FewMap<u64, (ChatRowId, i64)>>>,
     /// The outcome a bet is being placed on: `(prediction_id, outcome_id)`.
     pub(super) bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The choice a vote is about to go to: `(poll_id, choice_id)`.
@@ -167,18 +167,18 @@ pub(super) struct Wall {
     /// wherever the pointer is.
     pub(super) keys_used: RwSignal<bool, LocalStorage>,
     /// Per-tile surface nodes, by channel id (created at tile mount).
-    tile_surfaces: Rc<RefCell<HashMap<u64, NodeRef>>>,
+    tile_surfaces: Rc<RefCell<FewMap<u64, NodeRef>>>,
     /// The streams whose catch-up is not [`CatchUpWish::Auto`].
-    pub(super) catch_up: RwSignal<HashMap<u64, CatchUpWish>, LocalStorage>,
+    pub(super) catch_up: RwSignal<FewMap<u64, CatchUpWish>, LocalStorage>,
     /// The quality picked for each stream, by its id at Twitch. One without an
     /// entry is on Auto: the default watch quality, or a lower one while the
     /// connection to the daemon is too slow.
-    pub(super) quality: RwSignal<HashMap<u64, Box<str>>, LocalStorage>,
+    pub(super) quality: RwSignal<FewMap<u64, Box<str>>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
-    pub(super) playback: RwSignal<Rc<HashMap<u64, Playback>>, LocalStorage>,
+    pub(super) playback: RwSignal<Rc<FewMap<u64, Playback>>, LocalStorage>,
     /// The numbers in them that change with every frame, by channel id.
-    pub(super) readouts: RwSignal<HashMap<u64, Readout>, LocalStorage>,
+    pub(super) readouts: RwSignal<FewMap<u64, Readout>, LocalStorage>,
     /// Flips for every frame there is to draw (see [`arm_watch`]).
     pub(super) frame_pulse: RwSignal<bool, LocalStorage>,
     /// Whether the graphics card stopped answering, and the videos stand still.
@@ -190,7 +190,7 @@ pub(super) struct Wall {
     /// The stream it shows.
     pub(super) mini_stream: RwSignal<Option<u64>, LocalStorage>,
     /// Per-stream audio output taps, for sync-group listening and delays.
-    pub(super) taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
+    pub(super) taps: Rc<RefCell<FewMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
     pub(super) listen_seq: Rc<Cell<u64>>,
     /// The devices sound can go to.
@@ -220,12 +220,12 @@ impl Wall {
             drag_at: RwSignal::new_local((0.0, 0.0)),
             lines: Rc::default(),
             groups: RwSignal::new_local(Default::default()),
-            paused: RwSignal::new_local(HashSet::new()),
-            muted: RwSignal::new_local(HashMap::new()),
-            solo: RwSignal::new_local(HashMap::new()),
-            gain: RwSignal::new_local(HashMap::new()),
+            paused: RwSignal::new_local(Vec::new()),
+            muted: RwSignal::new_local(FewMap::new()),
+            solo: RwSignal::new_local(FewMap::new()),
+            gain: RwSignal::new_local(FewMap::new()),
             unsaved_volumes: Rc::new(RefCell::new((Vec::new(), None))),
-            pan: RwSignal::new_local(HashMap::new()),
+            pan: RwSignal::new_local(FewMap::new()),
             active_chat: RwSignal::new_local(None),
             chat_open: RwSignal::new_local(false),
             chat_draft,
@@ -238,8 +238,8 @@ impl Wall {
             dock_room: Rc::new(Cell::new(None)),
             open_thread: RwSignal::new_local(None),
             hidden_pin: RwSignal::new_local(None),
-            unread: RwSignal::new_local(Rc::new(HashMap::new())),
-            seen_messages: Rc::new(RefCell::new(HashMap::new())),
+            unread: RwSignal::new_local(Rc::new(FewMap::new())),
+            seen_messages: Rc::new(RefCell::new(FewMap::new())),
             bet_outcome: RwSignal::new_local(None),
             poll_pick: RwSignal::new_local(None),
             raids: RaidsUi::new(),
@@ -249,17 +249,17 @@ impl Wall {
             chat_away: RwSignal::new_local(false),
             controls_idle: RwSignal::new_local(false),
             keys_used: RwSignal::new_local(false),
-            tile_surfaces: Rc::new(RefCell::new(HashMap::new())),
-            catch_up: RwSignal::new_local(HashMap::new()),
-            quality: RwSignal::new_local(HashMap::new()),
-            playback: RwSignal::new_local(Rc::new(HashMap::new())),
-            readouts: RwSignal::new_local(HashMap::new()),
+            tile_surfaces: Rc::new(RefCell::new(FewMap::new())),
+            catch_up: RwSignal::new_local(FewMap::new()),
+            quality: RwSignal::new_local(FewMap::new()),
+            playback: RwSignal::new_local(Rc::new(FewMap::new())),
+            readouts: RwSignal::new_local(FewMap::new()),
             frame_pulse: RwSignal::new_local(false),
             gpu_stuck: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
             mini_stream: RwSignal::new_local(None),
-            taps: Rc::new(RefCell::new(HashMap::new())),
+            taps: Rc::new(RefCell::new(FewMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
             outputs: Outputs::new(),
             settings,
@@ -526,7 +526,7 @@ impl Wall {
 
     pub(super) fn toggle_mute(&self, id: u64) {
         self.muted
-            .update(|map| *map.entry(id).or_insert(false) ^= true);
+            .update(|map| *map.get_or_insert_with(id, || false) ^= true);
     }
 
     fn is_muted(&self, id: u64) -> bool {
@@ -589,8 +589,8 @@ impl Wall {
 
     pub(super) fn toggle_paused(&self, id: u64) {
         self.paused.update(|paused| {
-            if !paused.remove(&id) {
-                paused.insert(id);
+            if !paused.drop_item(&id) {
+                paused.push(id);
             }
         });
     }

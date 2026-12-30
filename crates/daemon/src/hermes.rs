@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Presence;
@@ -38,7 +39,6 @@ use crate::link::Side;
 use crate::link::Step;
 use crate::query::GqlError;
 use crate::time::now_iso;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 use crate::utils::encode_component;

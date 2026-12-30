@@ -9,6 +9,7 @@ use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 use sonic_rs::json;
@@ -26,7 +27,6 @@ use crate::link::Link;
 use crate::link::Peer;
 use crate::link::Ping;
 use crate::link::Step;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 
 pub const SOCKET_URL: &str = "wss://sockets.betterttv.net/ws";

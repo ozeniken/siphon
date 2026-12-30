@@ -4,13 +4,13 @@
 //! The protocol shapes are opcodes, subscription frames, and the dispatches chat cares about (`emote_set.update` for live
 //! channel/personal emote changes, `entitlement.create/delete` for chatters'
 //! personal emote sets).
-use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -91,14 +91,14 @@ impl EventSub {
 /// The protocol state of one live `EventAPI` socket.
 pub struct Session {
     pub heartbeat: Duration,
-    pub subscribed: HashSet<EventSub>,
+    pub subscribed: Vec<EventSub>,
 }
 
 impl Session {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             heartbeat: EVENTS_DEFAULT_HEARTBEAT,
-            subscribed: HashSet::new(),
+            subscribed: Vec::new(),
         }
     }
 }
@@ -294,11 +294,11 @@ impl App {
         };
         for sub in to_unsub {
             open.socket.send_text(&sub.unsubscribe_frame());
-            open.state.subscribed.remove(&sub);
+            open.state.subscribed.drop_item(&sub);
         }
         for sub in to_sub {
             open.socket.send_text(&sub.subscribe_frame());
-            open.state.subscribed.insert(sub);
+            open.state.subscribed.add(sub);
         }
     }
 
@@ -322,7 +322,7 @@ impl App {
                 if let Some(open) = self.chat.events.open_mut() {
                     open.state = Session {
                         heartbeat,
-                        subscribed: HashSet::new(),
+                        subscribed: Vec::new(),
                     };
                 }
                 self.chat.events.welcome(Side::Current);

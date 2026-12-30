@@ -1,9 +1,8 @@
 //! One stream being decoded, and where in it the user wants to be.
-
-use std::collections::HashMap;
 use std::num::NonZeroU16;
 use std::time::Duration;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
@@ -15,22 +14,22 @@ use super::catch_up::CatchUp;
 /// wall player is rendered; audibility follows the per-stream Mute/Solo
 /// mixer toggles (mute zeroes output but keeps the transport running).
 pub(super) struct WatchState {
-    pub(super) tiles: HashMap<StreamKey, Tile>,
+    pub(super) tiles: FewMap<StreamKey, Tile>,
     /// Where the streams that closed while paused go on.
-    pub(super) paused_at: HashMap<u64, WantedSeek>,
+    pub(super) paused_at: FewMap<u64, WantedSeek>,
     /// When a stream that just failed may be opened again.
-    pub(super) retry_at: HashMap<StreamKey, std::time::Instant>,
+    pub(super) retry_at: FewMap<StreamKey, std::time::Instant>,
     /// Why a stream last failed, shown on its tile until its next frame.
-    pub(super) failures: HashMap<u64, String>,
+    pub(super) failures: FewMap<u64, String>,
 }
 
 impl WatchState {
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
-            tiles: HashMap::new(),
-            paused_at: HashMap::new(),
-            retry_at: HashMap::new(),
-            failures: HashMap::new(),
+            tiles: FewMap::new(),
+            paused_at: FewMap::new(),
+            retry_at: FewMap::new(),
+            failures: FewMap::new(),
         }
     }
 
@@ -58,7 +57,7 @@ pub(super) struct Look {
     /// The one of them that comes before the others.
     pub(super) main: Option<u64>,
     /// The live edge the daemon reports of each channel, in milliseconds.
-    pub(super) edges: HashMap<u64, u64>,
+    pub(super) edges: FewMap<u64, u64>,
 }
 
 /// One stream being decoded.

@@ -1,11 +1,10 @@
 //! The admin connections: letting them in, pairing, and reading and writing their
 //! frames.
-
-use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Instant;
 
 use futures_util::stream::FuturesUnordered;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::ServerMessage;
@@ -41,7 +40,7 @@ fn write_op(conn: usize, writer: riffle::AdminWriter, buf: Vec<u8>) -> Op {
 /// The open admin connections, by an id that is never used twice: an operation
 /// of a closed connection can still be in flight, and its result must not land
 /// on a connection that came later.
-pub(super) type Conns = BTreeMap<usize, riffle::Conn>;
+pub(super) type Conns = FewMap<usize, riffle::Conn>;
 
 /// What the loop keeps to serve the connections.
 #[derive(Default)]

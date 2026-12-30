@@ -336,7 +336,6 @@ variant rather than grow a second path.
   folder was in `recordDir` itself.  What was recorded there stays there, is
   listed, played and deleted for its age like the rest, and a broadcast that
   began there goes on there (`storage.rs`, `broadcasts` and `broadcast_folder`).
-  The `record` command still writes `<output>/<broadcast id>/<variant>/`.
 - Changing `recordDir` affects the next recording only, so one broadcast is never
   split across two directories.  A channel's `rules.folder` takes its place for
   that channel.

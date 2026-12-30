@@ -5,13 +5,12 @@
 //! The daemon owns the joins (the UI owns the wall and sends its desired
 //! set); message rows are published as `Update::ChatRow` keyed by
 //! `(channel, id)`, so an enrich republish or a deletion replaces in place.
-
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
 use history::Event;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::OwnStanding;
@@ -71,7 +70,7 @@ pub struct ChatState {
     /// The IRC socket.
     pub socket: Link<Irc>,
     /// Desired rooms only, by channel id.
-    pub rooms: HashMap<u64, Room>,
+    pub rooms: FewMap<u64, Room>,
     /// Pictures of listed emotes to download before somebody uses them.
     preload: preload::Preload,
     /// The global third-party sets, loaded once for every room.
@@ -102,7 +101,7 @@ impl ChatState {
             blocks: blocks::Blocks::default(),
             cosmetics: cosmetics::Cosmetics::default(),
             socket: Link::new(Duration::from_secs(15)),
-            rooms: HashMap::new(),
+            rooms: FewMap::new(),
             preload: preload::Preload::default(),
             globals: emote::GlobalEmotes::default(),
             globals_requested: false,
@@ -137,7 +136,7 @@ impl App {
     }
 
     /// Whether the third-party providers have anything to serve.
-    fn third_party_wanted(&self) -> bool {
+    const fn third_party_wanted(&self) -> bool {
         self.config.chat_third_party_emotes && !self.chat.rooms.is_empty()
     }
 

@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::num::NonZeroU64;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
@@ -24,7 +25,6 @@ use crate::app::App;
 use crate::constants::CHAT_ROOM_LIMIT;
 use crate::constants::CHAT_SNAPSHOT_RECENT;
 use crate::hermes::Topic;
-use crate::utils::Few as _;
 
 impl App {
     /// One channel's login, from the config or the tracked detail.

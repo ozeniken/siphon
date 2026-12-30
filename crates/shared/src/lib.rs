@@ -2,8 +2,9 @@
 //!
 //! [`build`] is the commit the binaries were compiled from. [`riffle`] is
 //! the typed protocol they speak, [`settings`] the per-client settings a UI
-//! persists for itself, [`picture`] the picture folder they share, [`store`] the file layer both that and the daemon's own
-//! config are read and written through, [`logging`] where their logs go,
+//! persists for itself, [`picture`] the picture folder they share, [`store`] the file layer both that
+//! and the daemon's own config are read and written through, [`logging`] where
+//! their logs go, [`few`] collections of a few things,
 //! [`time`] the clock and calendar, and [`wake`] the task wakes both use.
 //!
 //! Backend state and client state are deliberately separate: a daemon has one
@@ -11,6 +12,7 @@
 //! one day — and each of those clients keeps its own display settings.
 
 pub mod build;
+pub mod few;
 pub mod logging;
 pub mod picture;
 pub mod riffle;

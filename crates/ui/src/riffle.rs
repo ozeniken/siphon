@@ -8,7 +8,6 @@
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::future::poll_fn;
@@ -21,6 +20,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::build::version_with_commit;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelView;
@@ -144,11 +144,6 @@ pub enum UiEvent {
     VodOpened {
         stream_id: NonZeroU64,
         result: Result<VodDetail, String>,
-    },
-    /// The picture of a VOD, or `None` when there is none.
-    VodPicture {
-        stream_id: NonZeroU64,
-        picture: Option<Vec<u8>>,
     },
     /// The chat of a past broadcast at the moment asked for. `None` when nobody
     /// has it.
@@ -452,7 +447,7 @@ pub async fn run(
     // The per-stream feed registry the media task routes through: created
     // once for the window's life (players register/unregister against it),
     // announced before the first connect so a watch start can use it.
-    let feed_sinks: crate::media::FeedSinks = Arc::new(Mutex::new(HashMap::new()));
+    let feed_sinks: crate::media::FeedSinks = Arc::new(Mutex::new(FewMap::new()));
     if !send_event(&events, UiEvent::FeedSinks(Arc::clone(&feed_sinks))).await {
         return;
     }
@@ -618,7 +613,6 @@ impl Worker {
             }
             request @ (Request::GetVods { .. }
             | Request::OpenVod { .. }
-            | Request::GetVodPicture { .. }
             | Request::GetPastChat { .. }) => {
                 let refused = Err(RpcError::Failed(OFFLINE.to_owned()));
                 if let Some(event) = vod_answer(request, refused) {
@@ -851,7 +845,6 @@ impl Worker {
                     Intent::Rpc(
                         request @ (Request::GetVods { .. }
                         | Request::OpenVod { .. }
-                        | Request::GetVodPicture { .. }
                         | Request::GetPastChat { .. }),
                     ) => {
                         let client = Rc::clone(client);
@@ -1232,14 +1225,14 @@ pub struct UiState {
     pub lanes: RwSignal<Rc<Vec<RwSignal<LaneView, LocalStorage>>>, LocalStorage>,
     /// The last `StreamStarted` the daemon answered each lane with. Its real
     /// start is the daemon's to decide, not the target the client asked for.
-    pub started: Rc<RefCell<HashMap<StreamKey, StreamStarted>>>,
+    pub started: Rc<RefCell<FewMap<StreamKey, StreamStarted>>>,
     /// The recordings that can be played, newest first; `None` until the daemon
     /// has said.
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
     /// The VODs of the channels whose page was opened, and what is asked of them.
     pub vods: Vods,
     /// The past broadcasts that could not be opened, and why.
-    pub unplayable: Rc<RefCell<HashMap<StreamKey, String>>>,
+    pub unplayable: Rc<RefCell<FewMap<StreamKey, String>>>,
     /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
     /// shared with the media task. Not a signal: handles, not state the
     /// view renders.
@@ -1262,9 +1255,9 @@ pub struct UiState {
     pub chat_rooms: ChatRooms,
     pub previews: Previews,
     /// The latest refused-send notice per channel, for the composer line.
-    pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
+    pub chat_notices: RwSignal<Rc<FewMap<u64, String>>, LocalStorage>,
     /// The emotes that can be typed in each chat that was opened.
-    pub chat_emotes: RwSignal<HashMap<u64, Rc<Vec<EmoteGroup>>>, LocalStorage>,
+    pub chat_emotes: RwSignal<FewMap<u64, Rc<Vec<EmoteGroup>>>, LocalStorage>,
     /// The account's Bits, once read.
     pub bits: RwSignal<Option<u64>, LocalStorage>,
     /// What each channel offers for its points, or why it could not be read.
@@ -1278,9 +1271,9 @@ pub struct UiState {
     pub identity_change: RwSignal<Option<Redemption>, LocalStorage>,
     /// Whether the account follows each channel on Twitch. `None` when that is
     /// not known, or when it cannot follow the channel.
-    pub follows: RwSignal<Rc<HashMap<u64, Option<bool>>>, LocalStorage>,
+    pub follows: RwSignal<Rc<FewMap<u64, Option<bool>>>, LocalStorage>,
     /// How the last follow or unfollow of each channel went.
-    pub follow_changes: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
+    pub follow_changes: RwSignal<Rc<FewMap<u64, Redemption>>, LocalStorage>,
     /// Each channel's cheermotes, or why they could not be read.
     pub cheers: RwSignal<Rc<PerChannel<CheersView>>, LocalStorage>,
     /// The Twitch emotes the account can use in each channel, or why they
@@ -1290,7 +1283,7 @@ pub struct UiState {
     /// for it without the frame loop waiting.
     intents: IntentSender,
     /// When each channel was last seen going offline, for the title/game mute.
-    muted: Rc<RefCell<HashMap<u64, i64>>>,
+    muted: Rc<RefCell<FewMap<u64, i64>>>,
     /// The next notification-center id.
     notice_seq: Rc<Cell<u64>>,
 }
@@ -1308,15 +1301,15 @@ pub enum Opening {
 type ChannelRewards = PerChannel<RewardsView>;
 
 /// What was read for each channel, or why it could not be.
-type PerChannel<T> = HashMap<u64, Result<T, String>>;
+type PerChannel<T> = FewMap<u64, Result<T, String>>;
 
 /// The last redemption of each channel's rewards.
-type Redemptions = HashMap<(u64, RewardId), Redemption>;
+type Redemptions = FewMap<(u64, RewardId), Redemption>;
 
 /// Changes a map that a signal holds.
 fn update_map<K: Clone + 'static, V: Clone + 'static>(
-    signal: RwSignal<Rc<HashMap<K, V>>, LocalStorage>,
-    change: impl FnOnce(&mut HashMap<K, V>),
+    signal: RwSignal<Rc<FewMap<K, V>>, LocalStorage>,
+    change: impl FnOnce(&mut FewMap<K, V>),
 ) {
     let mut map = signal.get_untracked();
     change(Rc::make_mut(&mut map));
@@ -1355,15 +1348,15 @@ const PREVIEW_RETRY: Duration = Duration::from_mins(1);
 /// asks for these.
 #[derive(Clone)]
 pub struct Previews {
-    images: RwSignal<Rc<HashMap<u64, ImageBytes>>, LocalStorage>,
+    images: RwSignal<Rc<FewMap<u64, ImageBytes>>, LocalStorage>,
     /// When each channel is asked about next.
-    due: Rc<RefCell<HashMap<u64, Instant>>>,
+    due: Rc<RefCell<FewMap<u64, Instant>>>,
 }
 
 impl Previews {
     fn new() -> Self {
         Self {
-            images: RwSignal::new_local(Rc::new(HashMap::new())),
+            images: RwSignal::new_local(Rc::new(FewMap::new())),
             due: Rc::default(),
         }
     }
@@ -1439,13 +1432,6 @@ fn vod_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<U
                 other => Err(reason(other)),
             },
         },
-        Request::GetVodPicture { stream_id, .. } => UiEvent::VodPicture {
-            stream_id,
-            picture: match answer {
-                Ok(Response::Preview(picture)) => Some(picture),
-                _ => None,
-            },
-        },
         Request::GetPastChat { stream_id, .. } => UiEvent::PastChat {
             stream_id,
             room: match answer {
@@ -1477,11 +1463,8 @@ pub enum VodOpening {
 /// The VODs of the channels whose page was opened.
 #[derive(Clone)]
 pub struct Vods {
-    pub lists: RwSignal<Rc<HashMap<u64, VodList>>, LocalStorage>,
+    pub lists: RwSignal<Rc<FewMap<u64, VodList>>, LocalStorage>,
     pub opening: RwSignal<Option<VodOpening>, LocalStorage>,
-    pictures: RwSignal<Rc<HashMap<NonZeroU64, ImageBytes>>, LocalStorage>,
-    /// The pictures that were asked for.
-    asked: Rc<RefCell<HashSet<NonZeroU64>>>,
     pub chat: PastChat,
 }
 
@@ -1490,8 +1473,6 @@ impl Vods {
         Self {
             lists: RwSignal::new_local(Rc::default()),
             opening: RwSignal::new_local(None),
-            pictures: RwSignal::new_local(Rc::default()),
-            asked: Rc::default(),
             chat: PastChat {
                 rooms: ChatRooms::new(),
                 missing: RwSignal::new_local(false),
@@ -1556,25 +1537,8 @@ impl Vods {
         }));
     }
 
-    /// Asks for the picture of a VOD once.
-    pub fn want_picture(&self, vod: &VodView, intents: &IntentSender) {
-        if self.asked.borrow_mut().insert(vod.stream_id) {
-            intents.send(Request::GetVodPicture {
-                channel: vod.channel,
-                stream_id: vod.stream_id,
-            });
-        }
-    }
-
-    /// The source for the image element that shows a VOD's picture.
-    pub fn picture(&self, stream_id: NonZeroU64) -> Option<String> {
-        self.pictures
-            .with(|pictures| pictures.get(&stream_id).map(ImageBytes::url))
-    }
-
     /// Whatever was asked is not answered any more.
     fn forget(&self) {
-        self.asked.borrow_mut().clear();
         self.lists.set(Rc::default());
         if self
             .opening
@@ -1889,19 +1853,19 @@ impl UiState {
             app_id: Some(crate::service::APP_ID),
             chat_rooms: ChatRooms::new(),
             previews: Previews::new(),
-            chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
-            chat_emotes: RwSignal::new_local(HashMap::new()),
+            chat_notices: RwSignal::new_local(Rc::new(FewMap::new())),
+            chat_emotes: RwSignal::new_local(FewMap::new()),
             bits: RwSignal::new_local(state.bits),
-            rewards: RwSignal::new_local(Rc::new(HashMap::new())),
-            redemptions: RwSignal::new_local(Rc::new(HashMap::new())),
-            identities: RwSignal::new_local(Rc::new(HashMap::new())),
+            rewards: RwSignal::new_local(Rc::new(FewMap::new())),
+            redemptions: RwSignal::new_local(Rc::new(FewMap::new())),
+            identities: RwSignal::new_local(Rc::new(FewMap::new())),
             identity_change: RwSignal::new_local(None),
-            follows: RwSignal::new_local(Rc::new(HashMap::new())),
-            follow_changes: RwSignal::new_local(Rc::new(HashMap::new())),
-            cheers: RwSignal::new_local(Rc::new(HashMap::new())),
-            own_emotes: RwSignal::new_local(Rc::new(HashMap::new())),
+            follows: RwSignal::new_local(Rc::new(FewMap::new())),
+            follow_changes: RwSignal::new_local(Rc::new(FewMap::new())),
+            cheers: RwSignal::new_local(Rc::new(FewMap::new())),
+            own_emotes: RwSignal::new_local(Rc::new(FewMap::new())),
             intents,
-            muted: Rc::new(RefCell::new(HashMap::new())),
+            muted: Rc::new(RefCell::new(FewMap::new())),
             notice_seq: Rc::new(Cell::new(1)),
         }
     }
@@ -1909,7 +1873,7 @@ impl UiState {
     /// Drops what belonged to the connection before this one.
     fn forget_connection(&self) {
         // Another daemon may know other emotes.
-        self.chat_emotes.update(HashMap::clear);
+        self.chat_emotes.update(FewMap::clear);
         // And another disk has other recordings.
         self.recordings.set(None);
         self.unplayable.borrow_mut().clear();
@@ -1928,14 +1892,14 @@ impl UiState {
         self.previews.forget_requests();
         // The new daemon has read no rewards yet, and says nothing about a
         // redemption the old one had under way.
-        self.rewards.set(Rc::new(HashMap::new()));
+        self.rewards.set(Rc::new(FewMap::new()));
         update_map(self.redemptions, |all| lose(all.values_mut()));
-        self.identities.set(Rc::new(HashMap::new()));
+        self.identities.set(Rc::new(FewMap::new()));
         self.identity_change.set(None);
-        self.follows.set(Rc::new(HashMap::new()));
-        self.follow_changes.set(Rc::new(HashMap::new()));
-        self.cheers.set(Rc::new(HashMap::new()));
-        self.own_emotes.set(Rc::new(HashMap::new()));
+        self.follows.set(Rc::new(FewMap::new()));
+        self.follow_changes.set(Rc::new(FewMap::new()));
+        self.cheers.set(Rc::new(FewMap::new()));
+        self.own_emotes.set(Rc::new(FewMap::new()));
     }
 
     /// How an earlier redemption of this reward went is no longer of
@@ -2667,13 +2631,6 @@ impl UiState {
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
-            UiEvent::VodPicture { stream_id, picture } => {
-                if let Some(picture) = picture {
-                    let mut pictures = (*self.vods.pictures.get_untracked()).clone();
-                    pictures.insert(stream_id, ImageBytes::new(picture));
-                    self.vods.pictures.set(Rc::new(pictures));
-                }
-            }
             UiEvent::PastChat { stream_id, room } => {
                 self.vods.chat.answer(stream_id, room.map(|room| *room));
             }

@@ -16,6 +16,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::EmotePicture;
 pub use siphon_shared::riffle::EmoteProvider as Provider;
@@ -42,7 +43,6 @@ use crate::http::Replay;
 use crate::query;
 use crate::query::GqlError;
 use crate::query::Operation;
-use crate::utils::Few as _;
 
 /// Emotes by code. The merged maps hold the same emotes again, so copying an
 /// entry copies no text.

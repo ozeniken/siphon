@@ -2,10 +2,11 @@
 //! signed-in account's own timeouts and bans there. Hermes tells all of it;
 //! the join query says what was already under way.
 
-use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use siphon_shared::few::Few as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::RaidView;
@@ -28,7 +29,6 @@ use crate::gql::ChannelDetail;
 use crate::gql::fetch_channels;
 use crate::query::Operation;
 use crate::rewards::array;
-use crate::utils::Few as _;
 
 const JOIN_RAID: Operation = Operation::new(
     "JoinRaid",
@@ -201,7 +201,7 @@ fn sharing_change(pubsub: &sonic_rs::Value, channel: u64) -> Option<Vec<u64>> {
 pub(super) struct Sharers {
     /// By channel ID. Kept when a shared chat ends, for the messages that came
     /// from it.
-    pub(super) known: HashMap<u64, Sharer>,
+    pub(super) known: FewMap<u64, Sharer>,
     /// The senders of shared messages that Twitch was asked about.
     asked: Vec<u64>,
 }

@@ -16,7 +16,6 @@
 //! everything else here is runtime-only and rebuilds from reads.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::io::Write as _;
 use std::num::NonZeroU64;
 use std::rc::Rc;
@@ -25,6 +24,7 @@ use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
+use siphon_shared::few::Few as _;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::Priorities;
@@ -43,7 +43,6 @@ use crate::http::Client;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::spending::Spending;
-use crate::utils::Few as _;
 use crate::utils::Generation;
 
 const SLOT_GATE_MS: i64 = 55_000;
@@ -139,7 +138,7 @@ pub struct Watchpoints {
     balances: HashMap<u64, u64>,
     pub(crate) spending: Spending,
     rows: HashMap<u64, StreakRow>,
-    due: HashSet<u64>,
+    due: Vec<u64>,
     slots: Vec<Slot>,
     /// Channels whose chest the user asked for, whatever their rules say, until
     /// Twitch has answered. It is shown as claimed.
@@ -161,7 +160,7 @@ impl Default for Watchpoints {
             balances: HashMap::new(),
             spending: Spending::default(),
             rows: HashMap::new(),
-            due: HashSet::new(),
+            due: Vec::new(),
             slots: Vec::new(),
             claims_asked: Vec::new(),
             claim_channels: Vec::new(),
@@ -908,12 +907,6 @@ impl App {
             .map(|(channel_id, _)| *channel_id)
             .collect();
         self.watchpoints.rows = data.all.into_iter().chain(data.needs_progress).collect();
-        let logins: HashMap<u64, String> = self
-            .channels_state
-            .by_id
-            .iter()
-            .map(|(id, detail)| (*id, detail.login.clone()))
-            .collect();
         let mut attempts_changed = false;
         let mut settled: Vec<u64> = Vec::new();
         let mut achieved_logins: Vec<String> = Vec::new();
@@ -934,10 +927,13 @@ impl App {
                 Settle::Achieved => {
                     settled.push(attempt.channel_id);
                     achieved_logins.push(
-                        logins
+                        self.channels_state
+                            .by_id
                             .get(&attempt.channel_id)
-                            .cloned()
-                            .unwrap_or_else(|| attempt.channel_id.to_string()),
+                            .map_or_else(
+                                || attempt.channel_id.to_string(),
+                                |detail| detail.login.clone(),
+                            ),
                     );
                 }
                 Settle::Dead => settled.push(attempt.channel_id),
@@ -1226,7 +1222,7 @@ impl App {
     /// channel stops being due with it, or the next heartbeat would start
     /// another attempt at the streak it just counted.
     fn confirm_attempt(&mut self, channel_id: u64, source: &str) {
-        self.watchpoints.due.remove(&channel_id);
+        self.watchpoints.due.drop_item(&channel_id);
         let before = self.private.watchpoints.attempts.len();
         self.private
             .watchpoints

@@ -35,8 +35,6 @@
 // whole worker on one thread. This is the same deliberate exception `riffle`
 // takes.
 #![allow(clippy::future_not_send)]
-
-use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Condvar;
@@ -44,6 +42,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::Class;
 use siphon_shared::riffle::Flags;
 use siphon_shared::riffle::PipeMedia;
@@ -317,7 +316,7 @@ pub fn feed(cap: usize) -> (FeedSender, Feed) {
 /// player to player) is what makes multi-player fan-out structural: a
 /// player can only ever receive its own stream's messages, and a player
 /// stopping cannot strand the next one's feed.
-pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, Arc<FeedSender>>>>;
+pub type FeedSinks = Arc<Mutex<FewMap<StreamKey, Arc<FeedSender>>>>;
 
 /// The production sink: completed access units, copied into [`Packet`]s and
 /// forwarded to the decoder — but per lane, only behind that lane's
@@ -330,19 +329,19 @@ pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, Arc<FeedSender>>>>;
 /// until its queue is full loses the queue, and resumes at a keyframe.
 pub struct FeedSink {
     sinks: FeedSinks,
-    queues: HashMap<StreamKey, StreamQueue>,
-    lanes: HashMap<u16, LaneFeed>,
+    queues: FewMap<StreamKey, StreamQueue>,
+    lanes: FewMap<u16, LaneFeed>,
     dropped_video: u64,
     dropped_audio: u64,
 }
 
 impl FeedSink {
     #[must_use]
-    pub fn new(sinks: FeedSinks) -> Self {
+    pub const fn new(sinks: FeedSinks) -> Self {
         Self {
             sinks,
-            queues: HashMap::new(),
-            lanes: HashMap::new(),
+            queues: FewMap::new(),
+            lanes: FewMap::new(),
             dropped_video: 0,
             dropped_audio: 0,
         }
@@ -367,7 +366,9 @@ impl FeedSink {
         else {
             return;
         };
-        let queue = self.queues.entry(key.clone()).or_default();
+        let queue = self
+            .queues
+            .get_or_insert_with(key.clone(), Default::default);
         let mut dropped = Vec::new();
         if queue.messages.len() >= QUEUED_PACKETS
             || queue.bytes.saturating_add(packet.bytes.len()) > QUEUED_BYTES
@@ -423,8 +424,7 @@ impl FeedSink {
             seamless,
         } = config;
         self.queues
-            .entry(key.clone())
-            .or_default()
+            .get_or_insert_with(key.clone(), Default::default)
             .messages
             .push_back(FeedMsg::Config {
                 lane,
@@ -433,7 +433,7 @@ impl FeedSink {
                 seamless,
             });
         let pending = {
-            let feed = self.lanes.entry(lane).or_default();
+            let feed = self.lanes.get_or_insert_with(lane, Default::default);
             feed.key = Some(key.clone());
             feed.pending_bytes = 0;
             std::mem::take(&mut feed.pending)
@@ -467,7 +467,7 @@ impl Sink for FeedSink {
         // audio frame but never the other way round — a held keyframe is
         // worth more than the newest non-keyframe, and audio is short and
         // clock-bearing besides.
-        let feed = self.lanes.entry(packet.lane).or_default();
+        let feed = self.lanes.get_or_insert_with(packet.lane, Default::default);
         if !feed.has_room(packet.bytes.len()) {
             if packet.class != Class::Audio || !feed.evict_video() {
                 self.note_dropped(packet.class);
@@ -609,7 +609,7 @@ impl Default for LaneState {
 /// Turns the connection's datagrams back into whole access units.
 pub struct MediaReceiver<S: Sink> {
     sink: S,
-    lanes: HashMap<u16, LaneState>,
+    lanes: FewMap<u16, LaneState>,
     pool: Pool,
     stats: MediaStats,
 }
@@ -619,7 +619,7 @@ impl<S: Sink> MediaReceiver<S> {
     pub fn new(sink: S) -> Self {
         Self {
             sink,
-            lanes: HashMap::new(),
+            lanes: FewMap::new(),
             pool: Pool::default(),
             stats: MediaStats::default(),
         }
@@ -656,7 +656,7 @@ impl<S: Sink> MediaReceiver<S> {
             pool,
             stats,
         } = self;
-        let lane = lanes.entry(object.lane).or_default();
+        let lane = lanes.get_or_insert_with(object.lane, Default::default);
         // A completed object is its class's high-water mark. Anything at
         // or below it is either a duplicate of what was delivered or an
         // object whose moment has passed. (Per class, not per lane: a
@@ -1175,7 +1175,7 @@ mod tests {
         cap: usize,
     ) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
         let (tx, feed) = feed(cap);
-        let sinks = HashMap::from([(StreamKey::new(channel, None), Arc::new(tx))]);
+        let sinks = std::iter::once((StreamKey::new(channel, None), Arc::new(tx))).collect();
         let sink = FeedSink::new(Arc::new(Mutex::new(sinks)));
         (MediaReceiver::new(sink), feed.messages)
     }

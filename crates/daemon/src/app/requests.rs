@@ -179,10 +179,6 @@ impl App {
                 self.open_vod(asker, channel, stream_id)?;
                 return Ok(None);
             }
-            Request::GetVodPicture { channel, stream_id } => {
-                self.get_vod_picture(asker, channel, stream_id);
-                return Ok(None);
-            }
             Request::GetPastChat {
                 channel,
                 stream_id,
@@ -343,12 +339,10 @@ impl App {
         let live = self.channels_state.by_id.get(&channel);
         let live = live.and_then(|channel| channel.stream_id);
         let vods = Rc::clone(&self.vods);
-        self.answer_later(asker, async move {
+        self.spawn_job(async move {
             let listed = vods.list(channel, &login, auth.as_ref(), live).await;
             vods.save();
-            listed.map(Response::Vods).map_err(|error| {
-                RpcError::Failed(format!("Couldn't get the VODs from Twitch: {error}"))
-            })
+            JobDone::VodsListed(asker, listed)
         });
         Ok(())
     }
@@ -368,14 +362,6 @@ impl App {
                 .map_err(|error| RpcError::Failed(vods::refusal(&error)))
         });
         Ok(())
-    }
-
-    fn get_vod_picture(&self, asker: Asker, channel: u64, stream_id: NonZeroU64) {
-        let vods = Rc::clone(&self.vods);
-        self.answer_later(asker, async move {
-            let picture = vods.picture(channel, stream_id).await;
-            picture.map(Response::Preview).ok_or(RpcError::NotFound)
-        });
     }
 
     /// Looks through the recordings on a thread of its own.

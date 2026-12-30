@@ -7,7 +7,6 @@
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,6 +17,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use libplacebo_sys as pl;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::StreamKey;
 use zgui::atlas::TextureId;
 use zgui::atlas::TextureSink;
@@ -82,18 +82,18 @@ pub struct UiRenderer {
     height: u32,
     /// Every watched lane's frame slot, by stream (set by the app when
     /// a lane's player starts, removed when it stops).
-    video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
+    video: Arc<Mutex<FewMap<StreamKey, Arc<VideoSlot>>>>,
     /// Where each wall tile sits, by channel id, re-read every present.
-    video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
+    video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
     /// The frame currently mapped for presenting, per stream.
-    mapped: HashMap<StreamKey, MappedVideo>,
+    mapped: FewMap<StreamKey, MappedVideo>,
     /// The slot each mapped frame came from: a new player brings a new slot,
     /// and the old one's last picture must not stay up in its place.
-    mapped_slots: HashMap<StreamKey, Arc<VideoSlot>>,
+    mapped_slots: FewMap<StreamKey, Arc<VideoSlot>>,
     /// The decoder backend's frame-to-libplacebo bridge.
     mapper: crate::decode::Mapper,
     /// What each stream is drawn with, kept while its frame is mapped.
-    renderers: HashMap<StreamKey, StreamRenderer>,
+    renderers: FewMap<StreamKey, StreamRenderer>,
     /// The presets in use, loaded for this GPU: the main stream's and the
     /// other tiles'.
     main_preset: Option<LoadedPreset>,
@@ -255,8 +255,8 @@ impl UiRenderer {
         ui_texture: wgpu::Texture,
         graphics: SharedGraphics,
         gpu: Arc<Gpu>,
-        video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
-        video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
+        video: Arc<Mutex<FewMap<StreamKey, Arc<VideoSlot>>>>,
+        video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
         target: RenderTarget,
     ) -> eros::Result<Self> {
         let ui = placebo.wrap_wgpu(&ui_texture)?;
@@ -286,10 +286,10 @@ impl UiRenderer {
             height,
             video,
             video_rect,
-            mapped: HashMap::new(),
-            mapped_slots: HashMap::new(),
+            mapped: FewMap::new(),
+            mapped_slots: FewMap::new(),
             mapper: crate::decode::Mapper::new(),
-            renderers: HashMap::new(),
+            renderers: FewMap::new(),
             main_preset: None,
             tile_preset: None,
             frames_mapped: 0,
