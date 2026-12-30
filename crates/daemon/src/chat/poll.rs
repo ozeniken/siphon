@@ -13,6 +13,7 @@ use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 use sonic_rs::json;
 
+use super::Room;
 use super::num_any;
 use super::ts_any;
 use crate::app::App;
@@ -170,13 +171,30 @@ fn parse_vote(data: &Value) -> Result<Vec<PollVote>, VoteRefused> {
     })
 }
 
+impl Room {
+    /// The poll with the vote that Twitch has yet to answer.
+    pub(super) fn shown_poll(&self) -> Option<PollView> {
+        let mut poll = self.poll.clone()?;
+        let Some((_, choice)) = &self.voting else {
+            return Some(poll);
+        };
+        let mut votes = poll.your_votes.iter_mut();
+        if let Some(vote) = votes.find(|vote| vote.choice_id == *choice) {
+            vote.votes += 1;
+        } else if poll.choices.iter().any(|known| known.id == *choice) {
+            poll.your_votes.push(PollVote {
+                choice_id: choice.clone(),
+                votes: 1,
+            });
+        }
+        Some(poll)
+    }
+}
+
 impl App {
     fn publish_poll(&self, channel: u64) {
-        let poll = self
-            .chat
-            .rooms
-            .get(&channel)
-            .and_then(|room| room.poll.clone());
+        let room = self.chat.rooms.get(&channel);
+        let poll = room.and_then(Room::shown_poll);
         self.bus.publish(Update::ChatPoll { channel, poll });
     }
 
@@ -257,14 +275,16 @@ impl App {
             return Err(refuse("That poll is over."));
         };
         check_vote(poll, choice_id, points).map_err(refuse)?;
-        if std::mem::replace(&mut room.voting, true) {
+        if room.voting.is_some() {
             return Err(refuse("Twitch is still counting your last vote."));
         }
+        let id = rand::random();
+        room.voting = Some((id, choice_id.to_owned()));
         let body = VOTE.body(&json!({ "input": {
             "pollID": poll_id,
             "choiceID": choice_id,
             "userID": account.to_string(),
-            "voteID": Uuid(rand::random()).to_string(),
+            "voteID": Uuid(id).to_string(),
             "tokens": points.map(|points| json!({ "channelPoints": points })),
         } }));
         let poll_id = poll_id.to_owned();
@@ -277,8 +297,12 @@ impl App {
                     .and_then(parse_vote),
                 Err(error) => Err(error.into()),
             };
-            JobDone::PollVoted(epoch, channel, poll_id, result)
+            JobDone::PollVoted(epoch, channel, poll_id, id, result)
         });
+        self.publish_poll(channel);
+        if let Some(points) = points {
+            self.spend(channel, id, points, None);
+        }
         Ok(Response::Ack)
     }
 
@@ -287,22 +311,29 @@ impl App {
         epoch: Generation,
         channel: u64,
         poll_id: &str,
+        id: u128,
         result: Result<Vec<PollVote>, VoteRefused>,
     ) {
+        if result.is_ok() {
+            self.spent(id, None);
+        } else {
+            self.not_spent(id);
+        }
         let Some(room) = self.chat.rooms.get_mut(&channel) else {
             return;
         };
-        room.voting = false;
+        room.voting.take_if(|(voting, _)| *voting == id);
         if epoch != self.watchpoints.epoch() {
             return;
         }
+        if let Ok(votes) = &result
+            && let Some(poll) = room.poll.as_mut().filter(|poll| poll.id == poll_id)
+        {
+            poll.your_votes.clone_from(votes);
+        }
+        self.publish_poll(channel);
         match result {
-            Ok(votes) => {
-                if let Some(poll) = room.poll.as_mut().filter(|poll| poll.id == poll_id) {
-                    poll.your_votes = votes;
-                    self.publish_poll(channel);
-                }
-            }
+            Ok(_) => {}
             Err(refused) => {
                 if refused.voted_elsewhere {
                     self.start_join_query(channel);
@@ -314,10 +345,12 @@ impl App {
 
     /// Takes our votes off a room's poll once nobody is signed in.
     pub(super) fn forget_poll_votes(&mut self, channel: u64) {
-        if let Some(room) = self.chat.rooms.get_mut(&channel)
-            && let Some(poll) = room.poll.as_mut()
-            && !std::mem::take(&mut poll.your_votes).is_empty()
-        {
+        let Some(room) = self.chat.rooms.get_mut(&channel) else {
+            return;
+        };
+        let known = room.poll.as_mut().map(|poll| &mut poll.your_votes);
+        let had_any = known.is_some_and(|votes| !std::mem::take(votes).is_empty());
+        if room.voting.take().is_some() || had_any {
             self.publish_poll(channel);
         }
     }
@@ -326,7 +359,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::super::ChatRoomStatus;
-    use super::super::Room;
     use super::*;
 
     fn value(text: &str) -> Value {
@@ -425,12 +457,38 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    fn a_vote_shows_before_twitch_answers() {
+        let mut app = crate::app::tests::app();
+        app.chat.rooms.insert(7, Room::new(ChatRoomStatus::Joined));
+        app.on_poll_event(7, &push("ACTIVE", 2));
+        let epoch = app.watchpoints.epoch();
+        let begin = |app: &mut App, id| {
+            app.chat.rooms.get_mut(&7).expect("the room").voting = Some((id, "c1".to_owned()));
+        };
+        let shown = |app: &App| {
+            let poll = app.chat.rooms[&7].shown_poll().expect("the poll");
+            poll.your_votes
+        };
+        begin(&mut app, 1);
+        app.on_poll_event(7, &push("ACTIVE", 3));
+        assert_eq!(shown(&app), [vote("c1", 1)]);
+        app.on_poll_voted(epoch, 7, "p1", 1, Ok(vec![vote("c1", 1)]));
+        assert_eq!(shown(&app), [vote("c1", 1)]);
+
+        begin(&mut app, 2);
+        assert_eq!(shown(&app), [vote("c1", 2)]);
+        app.on_poll_voted(epoch, 7, "p1", 2, Err("No.".to_owned().into()));
+        assert_eq!(shown(&app), [vote("c1", 1)]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
     fn our_votes_outlive_pushes_and_late_answers() {
         let mut app = crate::app::tests::app();
         app.chat.rooms.insert(7, Room::new(ChatRoomStatus::Joined));
         app.on_poll_event(7, &push("ACTIVE", 2));
         let epoch = app.watchpoints.epoch();
-        app.on_poll_voted(epoch, 7, "p1", Ok(vec![vote("c1", 1)]));
+        app.on_poll_voted(epoch, 7, "p1", 1, Ok(vec![vote("c1", 1)]));
         app.on_poll_event(7, &push("ACTIVE", 4));
         app.on_poll_event(7, &push("ACTIVE", 3));
         let poll = |app: &App| app.chat.rooms[&7].poll.clone();

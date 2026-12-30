@@ -269,7 +269,8 @@ while signed in. A push for a reward that took a message adds no row of its own.
 - `follows.rs`: `FollowButton_User` reads whether the account follows a channel
   on Twitch, `FollowButton_FollowUser` and `FollowButton_UnfollowUser` change
   it. The button is on the bar under the video, for the focused stream, and is
-  left out while Twitch has not said whether the account can follow. One click
+  left out while Twitch has not said whether the account can follow. It changes
+  at once, and changes back if Twitch refuses. One click
   is one request for one channel, never sent again: nothing follows by itself,
   and there is no request for several channels, on purpose. Unfollowing asks
   first, because the follow date is lost. A follow leaves Twitch's own

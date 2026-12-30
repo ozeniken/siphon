@@ -446,7 +446,8 @@ exactly like a channel row:
   `tokens: null`; where the streamer allows more, each costs
   `tokens.channelPoints`, and goes to another choice only in a multiple choice
   poll. The request carries the price the button showed, so the daemon never
-  spends another amount. Not tried on real Twitch.
+  spends another amount. The vote and its price show at once, and go back if
+  Twitch refuses. Not tried on real Twitch.
 
 ### Raids, hype trains, shared chat and own bans
 

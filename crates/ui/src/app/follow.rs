@@ -86,7 +86,6 @@ pub(super) fn FollowButton(
             control(
                 class = "btn follow-btn",
                 class:btn-dark = move || !on.get(),
-                class:disabled = move || waiting.get(),
                 tabindex = Focus::Sequential,
                 a11y:label = move || if on.get() {
                     format!("Unfollow {} on Twitch", name.get())
