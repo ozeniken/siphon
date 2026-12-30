@@ -241,6 +241,8 @@ pub const SHEET: &str = css!(
 .right-tab-btn,
 .settings-nav__item,
 .chat-pill {
+    flex: none;
+    white-space: nowrap;
     position: relative;
     transition-property: color;
     transition-duration: 180ms;
@@ -257,6 +259,9 @@ pub const SHEET: &str = css!(
     font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 .account-avatar,
 .account-row__avatar {
@@ -324,11 +329,24 @@ pub const SHEET: &str = css!(
 .caption-btn.is-maximized .glyph-max {
     display: none;
 }
-@media (max-width: 900px) {
-    .status-count {
+/* Beside the buttons for the wall there is no room for it under the tabs. */
+@media (max-width: 1400px) {
+    .account-name {
         display: none;
     }
-    .account-name {
+}
+@media (max-width: 1200px) {
+    .add-label {
+        display: none;
+    }
+}
+@media (max-width: 1050px) {
+    .account-avatar.signed-out {
+        display: none;
+    }
+}
+@media (max-width: 900px) {
+    .status-count {
         display: none;
     }
 }
@@ -869,6 +887,10 @@ pub const SHEET: &str = css!(
     background-color: var(--ink-2);
     border-color: var(--ink-2);
 }
+.row-chat-btn {
+    flex: none;
+    min-width: 86px;
+}
 .row-status-word {
     flex: none;
     min-width: 86px;
@@ -1044,6 +1066,47 @@ pub const SHEET: &str = css!(
 }
 .rec-stop-btn:hover {
     background-color: var(--line);
+}
+.past-head {
+    padding-top: 14px;
+}
+.past {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    padding: 8px 14px;
+    border: 0;
+    border-bottom: 1px solid var(--line-2);
+    background-color: transparent;
+    text-align: left;
+}
+.past:hover,
+.past.playing {
+    background-color: var(--raised);
+}
+.past-play {
+    flex: none;
+    width: 12px;
+    height: 12px;
+    color: var(--ink-3);
+}
+.past:hover .past-play,
+.past.playing .past-play {
+    color: var(--ink);
+}
+.past-more {
+    flex: none;
+    width: 100%;
+    padding: 10px;
+    border: 0;
+    background-color: transparent;
+    color: var(--ink-2);
+    font-size: 12.5px;
+}
+.past-more:hover {
+    color: var(--ink);
 }
 .drop .rec-piece {
     left: 0;
@@ -1673,19 +1736,20 @@ pub const SHEET: &str = css!(
     align-items: center;
     overflow: hidden;
 }
+/* The tiles are placed by `app/layout.rs`. */
 .wall-grid {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
 }
-.wall-row {
-    display: flex;
-    gap: 2px;
-    justify-content: center;
+.wall-grid.dragging,
+.wall-grid.dragging .wall-body {
+    cursor: grabbing;
 }
 .wall-tile {
-    position: relative;
-    flex: none;
+    position: absolute;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -1700,7 +1764,10 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     align-items: stretch;
 }
+/* The tile's body holds the pointer from the press on. ZGUI makes a click of
+   that only if the body itself was pressed, not something in it. */
 .wall-video {
+    pointer-events: none;
     position: relative;
     display: flex;
     align-items: center;
@@ -1714,12 +1781,86 @@ pub const SHEET: &str = css!(
 .wall-video.playing {
     background-color: transparent;
 }
-/* Which of several streams the keys, the bar and the chat follow. */
-.wall-tile.focused .wall-video {
-    box-shadow: inset 0 0 0 2px oklch(0.953 0.003 286.3 / 0.55);
+/* Twitch's preview, until the stream has a picture of its own. It reaches past
+   the tile, to keep most of the blur's soft edge outside. */
+.wall-preview {
+    position: absolute;
+    left: -48px;
+    top: -48px;
+    width: calc(100% + 96px);
+    height: calc(100% + 96px);
+    object-fit: cover;
+    filter: blur(32px);
 }
-.app.immersive .wall-tile.focused .wall-video {
-    box-shadow: none;
+/* While a tile is dragged over another, only those two stay bright. */
+.tile-drop {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: 100%;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    background-color: oklch(0 0 0 / 0.6);
+}
+/* The name of the dragged stream, beside the pointer. */
+.drag-ghost {
+    position: absolute;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px 6px 6px;
+    border: 1px solid var(--line);
+    border-radius: 99px;
+    background-color: var(--raised);
+    color: var(--ink);
+    font-size: 13px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.drag-ghost .avatar {
+    width: 28px;
+    height: 28px;
+}
+/* The buttons for the whole wall while full screen hides the bars. */
+.wall-strip {
+    position: absolute;
+    right: 0;
+    top: 45%;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 10px 0 0 10px;
+    background-color: oklch(0.21 0.006 285.9 / 0.94);
+    transition-property: opacity;
+    transition-duration: 150ms;
+}
+.controls-idle .wall-strip {
+    opacity: 0;
+    pointer-events: none;
+}
+.controls-idle .wall-strip.open {
+    opacity: 1;
+    pointer-events: auto;
+}
+.strip-add.strip-add {
+    width: 32px;
+    height: 32px;
+    flex: none;
+    padding: 0;
+    border-radius: 6px;
+    color: var(--ink);
+}
+.strip-add.strip-add:hover {
+    background-color: oklch(1 0 0 / 0.18);
+}
+.strip-add .icon {
+    width: 18px;
+    height: 18px;
 }
 /* One pixel that changes with every video frame, so that ZGUI draws it. */
 .frame-pulse {
@@ -1734,14 +1875,31 @@ pub const SHEET: &str = css!(
     background-color: oklch(0.05 0 0);
 }
 .tile-note {
+    position: relative;
     font-size: 14px;
     color: var(--ink);
     padding: 6px 12px;
     border-radius: 6px;
     background-color: oklch(0 0 0 / 0.6);
 }
+/* What a stream shows that plays without its picture. */
+.tile-sound {
+    align-items: center;
+    gap: 10px;
+}
+.tile-sound .avatar {
+    width: 72px;
+    height: 72px;
+    font-size: 26px;
+}
+.wall-tile.tiny .tile-sound .avatar {
+    width: 40px;
+    height: 40px;
+    font-size: 15px;
+}
 
-/* The controls on a stream's picture. */
+/* The controls on a stream's picture. Only the controls themselves take the
+   pointer: anywhere else a click, a drag or a double click is the picture's. */
 .tile-top,
 .tile-bottom {
     position: absolute;
@@ -1755,6 +1913,15 @@ pub const SHEET: &str = css!(
 .wall-tile.shown .tile-top,
 .wall-tile.shown .tile-bottom {
     opacity: 1;
+}
+.wall-tile.shown .tile-top .btn,
+.wall-tile.shown .tile-top .text-btn,
+.wall-tile.shown .tile-top .icon-btn,
+.wall-tile.shown .seek,
+.wall-tile.shown .tile-controls .icon-btn,
+.wall-tile.shown .tile-controls .text-btn,
+.wall-tile.shown .tile-controls .tile-menu-btn,
+.wall-tile.shown .tile-controls .tile-volume {
     pointer-events: auto;
 }
 .tile-top {
@@ -1762,7 +1929,7 @@ pub const SHEET: &str = css!(
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 8px 24px 14px;
+    padding: 8px 8px 24px 10px;
     background-image: linear-gradient(to bottom, oklch(0 0 0 / 0.7), oklch(0 0 0 / 0));
 }
 .tile-bottom {
@@ -1772,22 +1939,11 @@ pub const SHEET: &str = css!(
     padding: 28px 10px 6px;
     background-image: linear-gradient(to top, oklch(0 0 0 / 0.8), oklch(0 0 0 / 0));
 }
-.tile-group {
-    width: 10px;
-    height: 10px;
-    border-radius: 2px;
+.tile-actions {
+    display: flex;
     flex: none;
-}
-.tile-name {
-    min-width: 0;
-    overflow: hidden;
-    white-space: nowrap;
-    text-overflow: ellipsis;
-    font-family: BrandFont, Chillax, sans-serif;
-    font-variation-settings: "wght" 700;
-    font-weight: 700;
-    font-size: 14px;
-    color: var(--ink);
+    align-items: center;
+    gap: 8px;
 }
 .tile-controls {
     display: flex;
@@ -1852,13 +2008,6 @@ pub const SHEET: &str = css!(
 .text-btn:hover {
     background-color: oklch(1 0 0 / 0.18);
 }
-.icon-btn .fs-compress,
-.app.immersive .icon-btn .fs-expand {
-    display: none;
-}
-.app.immersive .icon-btn .fs-compress {
-    display: block;
-}
 .text-btn {
     height: 28px;
     flex: none;
@@ -1879,10 +2028,74 @@ pub const SHEET: &str = css!(
     color: var(--paper);
 }
 .wall-tile.compact .tile-volume.tile-volume,
-.wall-tile.tiny .tile-solo,
-.wall-tile.tiny .tile-catch-up,
-.wall-tile.tiny .tile-live__word {
+.wall-tile.snug .tile-solo,
+.wall-tile.snug .tile-live__word,
+.wall-tile.tiny .tile-extra,
+.wall-tile.tiny .tile-live,
+.wall-tile.mite .stream-title {
     display: none;
+}
+.tile-primary {
+    gap: 6px;
+}
+.wall-tile.compact .tile-primary,
+.wall-tile.compact .tile-skip,
+.wall-tile.compact .tile-catch-up {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+}
+.tile-primary .icon,
+.tile-skip .icon,
+.tile-catch-up .icon {
+    width: 16px;
+    height: 16px;
+}
+.wall-tile.mite .icon-btn,
+.wall-tile.mite .tile-menu-btn,
+.wall-tile.mite .tile-primary,
+.wall-tile.mite .tile-skip,
+.wall-tile.mite .tile-catch-up {
+    width: 26px;
+    height: 26px;
+}
+.wall-tile.tiny .tile-controls {
+    gap: 0;
+}
+.wall-tile.mite .tile-controls {
+    height: 26px;
+}
+.wall-tile.mite .tile-behind {
+    font-size: 11px;
+    margin: 0 2px;
+}
+.wall-tile.mite .tile-primary .icon,
+.wall-tile.mite .tile-skip .icon,
+.wall-tile.mite .tile-catch-up .icon,
+.wall-tile.mite .tile-menu-btn .icon,
+.wall-tile.mite .icon-btn .icon {
+    width: 14px;
+    height: 14px;
+}
+.tile-top .avatar {
+    width: 36px;
+    height: 36px;
+}
+.wall-tile.tiny .tile-top .avatar {
+    width: 24px;
+    height: 24px;
+    font-size: 10px;
+}
+.wall-tile.mite .tile-top .avatar {
+    width: 20px;
+    height: 20px;
+    font-size: 9px;
+}
+.wall-tile.tiny .tile-top {
+    padding: 4px 4px 16px 8px;
+}
+.wall-tile.tiny .tile-bottom {
+    padding: 16px 4px 2px;
 }
 
 /* The bar is easy to hit, and the line in it stays thin. */
@@ -1939,17 +2152,7 @@ pub const SHEET: &str = css!(
     color: var(--ink);
 }
 
-/* What the focused stream is, under the wall. */
-.stream-bar {
-    flex: none;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    height: 60px;
-    padding: 0 14px;
-    background-color: var(--paper);
-    border-top: 1px solid var(--line-2);
-}
+/* What a stream is, at the top of its picture. */
 .stream-info {
     min-width: 0;
     flex: 1 1 auto;
@@ -1973,20 +2176,36 @@ pub const SHEET: &str = css!(
 }
 .stream-meta {
     font-size: 12.5px;
-    color: var(--ink-3);
+    color: var(--ink-2);
 }
 .stream-name {
-    color: var(--ink-2);
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    color: var(--ink);
+}
+.wall-actions {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.bar-btn .icon {
+    width: 16px;
+    height: 16px;
 }
 .bar-btn.bar-btn {
     flex: none;
+    gap: 6px;
     height: 32px;
-    padding: 0 13px;
+    padding: 0 11px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background-color: var(--raised);
     color: var(--ink);
     font-size: 13px;
+}
+.follow-btn {
+    flex: none;
 }
 .tile-menu-btn.tile-menu-btn {
     width: 32px;
@@ -2108,7 +2327,7 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
 }
 .add-pop.add-pop {
-    width: 320px;
+    width: 380px;
     padding: 6px;
     border-radius: 10px;
 }
@@ -2117,7 +2336,7 @@ pub const SHEET: &str = css!(
     flex-direction: column;
 }
 .add-list {
-    max-height: 340px;
+    max-height: 480px;
     overflow-y: auto;
 }
 .add-row {
@@ -2129,6 +2348,17 @@ pub const SHEET: &str = css!(
     border-radius: 6px;
     background-color: transparent;
     color: var(--ink);
+}
+.add-line {
+    display: flex;
+    align-items: center;
+}
+.add-line .add-row {
+    flex: 1;
+    min-width: 0;
+}
+.add-row.disabled {
+    opacity: 0.5;
 }
 .add-row:hover {
     background-color: var(--raised);
@@ -2158,6 +2388,31 @@ pub const SHEET: &str = css!(
 }
 .pop-empty {
     padding: 8px;
+    font-size: 13px;
+    color: var(--ink-3);
+}
+
+/* The field that opens a channel by its name. */
+.open-channel {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-width: 420px;
+}
+.add-list .open-channel {
+    padding: 6px 8px 8px;
+}
+.open-channel__form {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.app .open-channel__input {
+    flex: 1;
+    min-width: 90px;
+    width: auto;
+}
+.open-channel__status {
     font-size: 13px;
     color: var(--ink-3);
 }
@@ -2271,7 +2526,6 @@ pub const SHEET: &str = css!(
 
 /* Full screen is the wall alone. The chat comes back beside it on request. */
 .app.immersive .topbar,
-.app.immersive .stream-bar,
 .app.immersive .chat-dock,
 .watch-wrap.picking .chat-dock,
 .app.chat-closed .chat-dock {
@@ -2280,7 +2534,58 @@ pub const SHEET: &str = css!(
 .app.immersive.chat-open .chat-dock {
     display: flex;
 }
-.app.immersive.controls-idle .wall-wrap {
+.app .watch-wrap.recorded .chat-dock {
+    display: none;
+}
+/* The mini player is the focused stream alone. */
+.app.mini .topbar,
+.app.mini .error,
+.app.mini .banner,
+.app.mini .chat-dock,
+.app.mini .tile-solo {
+    display: none;
+}
+.app.mini .wall-tile .tile-volume.tile-volume {
+    display: flex;
+    width: 56px;
+}
+.app.mini .tile-controls {
+    gap: 2px;
+}
+.app.mini .text-btn {
+    padding: 0 6px;
+}
+/* The settings menu has the volume too. */
+@media (max-width: 400px) {
+    .app.mini .wall-tile .tile-volume.tile-volume {
+        display: none;
+    }
+}
+/* The settings menu stays inside a window this low, and scrolls. */
+@media (max-height: 400px) {
+    .player-menu.player-menu {
+        max-height: calc(100vh - 52px);
+        overflow-y: auto;
+    }
+    .menu-choices {
+        max-height: calc(100vh - 110px);
+    }
+}
+.app.mini .tile-bottom {
+    padding: 28px 6px 2px;
+}
+.mini-ended {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    font-size: 14px;
+    color: var(--ink);
+}
+.app.immersive.controls-idle .wall-wrap,
+.app.mini.controls-idle .wall-wrap {
     cursor: none;
 }
 
@@ -2303,14 +2608,16 @@ pub const SHEET: &str = css!(
     padding: 4px 4px 4px 12px;
     border-bottom: 1px solid var(--line-2);
     display: flex;
-    align-items: center;
-    gap: 6px;
+    align-items: flex-start;
+    gap: 0;
 }
+.chat-head .strip-add,
 .chat-head .icon-btn {
-    margin-left: auto;
     color: var(--ink-3);
 }
 .chat-title {
+    flex: 1;
+    line-height: 32px;
     font-size: 13px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
@@ -2323,6 +2630,8 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-wrap: wrap;
     gap: 2px;
+    max-height: 152px;
+    overflow-y: auto;
 }
 .chat-pill {
     height: 28px;
@@ -2343,6 +2652,39 @@ pub const SHEET: &str = css!(
 }
 .chat-pill.on {
     color: var(--ink);
+}
+/* Over the pill that marks the open chat. */
+.chat-tab {
+    flex: none;
+    max-width: 100%;
+    position: relative;
+    display: flex;
+    align-items: center;
+}
+.chat-pill.offline .pill-dot {
+    border: 1px solid var(--ink-3);
+}
+.chat-pill__close {
+    width: 20px;
+    height: 20px;
+    margin-left: -4px;
+    margin-right: 4px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background-color: transparent;
+    color: var(--ink-3);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.chat-pill__close:hover {
+    background-color: oklch(1 0 0 / 0.12);
+    color: var(--ink);
+}
+.chat-pill__close .icon {
+    width: 10px;
+    height: 10px;
 }
 .pill-dot {
     width: 8px;
@@ -2536,9 +2878,6 @@ pub const SHEET: &str = css!(
 .tray-note,
 .tray-problem {
     color: var(--ink-2);
-}
-.tray-problem.refused {
-    color: var(--error-fg);
 }
 /* The menus that open over the message box. */
 .chat-menu.chat-menu {
@@ -2980,11 +3319,16 @@ pub const SHEET: &str = css!(
 .chat-send.disabled {
     opacity: 0.45;
 }
+/* One line high: an item that does not fit wraps below it, out of sight. */
 .points-bar {
+    flex: 1 1 0;
     display: flex;
-    align-items: center;
-    gap: 7px;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    height: 28px;
     min-width: 0;
+    margin-left: -4px;
+    overflow: hidden;
     font-size: 13px;
     color: var(--ink-3);
 }
@@ -3003,12 +3347,16 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
-.pb-open {
+.pb-item {
+    flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 4px;
     height: 28px;
-    padding: 0 6px;
+    padding: 0 4px;
+    white-space: nowrap;
+}
+.pb-open {
     border: 0;
     border-radius: 6px;
     background-color: transparent;
@@ -3016,11 +3364,6 @@ pub const SHEET: &str = css!(
 .pb-open:hover,
 .pb-open.open {
     background-color: var(--raised);
-}
-.pb-bits {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
 }
 .rewards {
     flex: 0 1 auto;
@@ -3201,17 +3544,20 @@ pub const SHEET: &str = css!(
     color: var(--ink-2);
 }
 .pb-claim {
-    height: 26px;
-    padding: 0 9px;
+    flex: none;
+    width: 30px;
+    height: 30px;
     border: 0;
     border-radius: 6px;
     background-color: oklch(0.80 0.17 155);
     color: var(--paper);
-    font-size: 12.5px;
-    font-variation-settings: "wght" 700, "wdth" 92;
-    font-weight: 700;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
+}
+.pb-claim .icon {
+    width: 18px;
+    height: 18px;
 }
 .chat-msg-list {
     display: flex;
@@ -3228,6 +3574,12 @@ pub const SHEET: &str = css!(
 .chat-row {
     display: block;
     flex: none;
+}
+/* Where rows are that are not built. */
+.chat-gap {
+    display: block;
+    flex: none;
+    overflow-anchor: none;
 }
 /* What is in a row can be built again, so the row itself is what anchors. */
 .chat-row-content {
@@ -3329,6 +3681,9 @@ pub const SHEET: &str = css!(
     line-height: 18px;
     color: #ff8280;
 }
+.chat-undelivered.held {
+    color: var(--warn-fg);
+}
 .chat-msg.action .chat-sender {
     font-style: italic;
 }
@@ -3356,14 +3711,12 @@ pub const SHEET: &str = css!(
     padding: 1px 4px;
     margin-right: 4px;
 }
+.chat-badge.round {
+    border-radius: 999px;
+}
 .chat-sender {
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
-}
-.chat-source {
-    margin-left: 4px;
-    color: var(--ink-3);
-    font-size: 11px;
 }
 .chat-colon {
     color: var(--ink);
@@ -3606,6 +3959,14 @@ pub const SHEET: &str = css!(
     height: 16px;
     margin-right: 3px;
     vertical-align: middle;
+}
+/* A channel's profile picture: round, to tell it from the badges, and larger,
+   since a circle of their size looks smaller. */
+.chat-badge-image.round {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    object-fit: cover;
 }
 .chat-redeemed {
     margin: 0 5px 0 4px;
@@ -3910,6 +4271,42 @@ pub const SHEET: &str = css!(
     font-size: 12px;
     color: var(--ink-2);
     white-space: nowrap;
+}
+.raid-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.poll-choice {
+    border: 1px solid transparent;
+    padding: 0;
+    color: var(--ink);
+    align-items: stretch;
+}
+.poll-choice.open:hover {
+    border-color: var(--line);
+}
+.poll-choice.picked {
+    border-color: oklch(0.70 0.18 295);
+}
+.poll-title {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.poll-choice.winner .poll-title {
+    color: var(--warn-fg);
+}
+.poll-yours {
+    font-size: 12px;
+    font-variation-settings: "wght" 700, "wdth" 92;
+    font-weight: 700;
+    color: oklch(0.82 0.12 300);
+    white-space: nowrap;
+}
+.poll-actions {
+    display: flex;
+    justify-content: flex-end;
 }
 .hype-track {
     height: 5px;

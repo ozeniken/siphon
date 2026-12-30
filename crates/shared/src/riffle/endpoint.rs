@@ -22,6 +22,10 @@ pub const APP_ID: &str = if DEBUG_ID {
     "com.iken.siphon"
 };
 
+/// What this program calls itself. Siphon Dev can be installed beside Siphon, so
+/// everything a person or Windows tells the two apart by has to differ.
+pub const APP_NAME: &str = if DEBUG_ID { "Siphon Dev" } else { "Siphon" };
+
 /// The endpoint for one app id: a pipe name on Windows, a socket path on Unix.
 ///
 /// Fixed for one user, so there is one daemon to find and only one can have it.

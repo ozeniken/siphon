@@ -21,6 +21,7 @@ use siphon_shared::riffle::Config;
 use siphon_shared::riffle::Keep;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
+use siphon_shared::riffle::RecordedChannel;
 
 use crate::app::App;
 use crate::app::JobDone;
@@ -55,9 +56,30 @@ impl About {
         compio::fs::write(&path, bytes).await.0
     }
 
-    fn read(broadcast: &Path) -> Option<Self> {
+    pub fn read(broadcast: &Path) -> Option<Self> {
         sonic_rs::from_slice(&fs::read(broadcast.join(ABOUT)).ok()?).ok()
     }
+
+    pub fn channel(&self) -> RecordedChannel {
+        RecordedChannel {
+            id: self.channel,
+            login: self.login.clone(),
+            title: self.title.clone(),
+        }
+    }
+}
+
+/// Every folder recordings go to. `output` is the one for channels without a
+/// folder of their own.
+pub fn folders(config: &Config, output: Option<PathBuf>) -> Vec<PathBuf> {
+    let own = config
+        .channels
+        .iter()
+        .filter_map(|channel| channel.rules.folder.as_ref().map(PathBuf::from));
+    let mut folders: Vec<PathBuf> = output.into_iter().chain(own).collect();
+    folders.sort();
+    folders.dedup();
+    folders
 }
 
 /// One pass over the recording folders.
@@ -82,15 +104,8 @@ impl Sweep {
         let keep = config.recording.keep;
         keep.days()
             .or_else(|| channels.values().find_map(|keep| keep.days()))?;
-        let own = config
-            .channels
-            .iter()
-            .filter_map(|channel| channel.rules.folder.as_ref().map(PathBuf::from));
-        let mut folders: Vec<PathBuf> = output.into_iter().chain(own).collect();
-        folders.sort();
-        folders.dedup();
         Some(Self {
-            folders,
+            folders: folders(config, output),
             channels,
             keep,
             writing,
@@ -314,7 +329,7 @@ impl App {
 }
 
 /// Runs `work` off the loop; nothing when it panicked.
-async fn blocking<T: Send + Default + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+pub async fn blocking<T: Send + Default + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
     compio::runtime::spawn_blocking(work)
         .await
         .unwrap_or_default()

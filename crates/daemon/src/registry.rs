@@ -21,6 +21,7 @@ use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::Duration;
 use std::time::Instant;
 
 use compio::buf::IoBuf as _;
@@ -81,6 +82,7 @@ use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::VariantPlaylistError;
 use crate::variant::choose_variant;
+use crate::variant::has_audio_only;
 use crate::variant::has_video;
 use crate::variant::ladder;
 use crate::variant::mock_dvr_url;
@@ -194,7 +196,7 @@ pub struct Registry {
     recording: RefCell<Recording>,
     bus: Rc<Bus>,
     /// Every channel the registry serves: the followed ones from config, plus
-    /// any a stream request pulled in on demand.
+    /// any that is only open in a window.
     channels: RefCell<Vec<Channel>>,
     /// The running pipelines, oldest first. At most a handful, so a scan is
     /// cheaper than hashing. Two can share a channel and quality while the
@@ -244,9 +246,9 @@ struct Channel {
     /// The broadcast whose playlist ended last, and when. The edge can go on
     /// naming it for a while, and it must not be mistaken for a new one.
     ended: Option<(NonZeroU64, Instant)>,
-    /// False for a channel a stream request pulled in, so it can be dropped
+    /// Whether the user follows it or has it open. Without that it is dropped
     /// when its last pipeline goes away.
-    followed: bool,
+    known: bool,
     data: Option<Rc<ChannelData>>,
 }
 
@@ -260,7 +262,7 @@ impl Channel {
             rules: ChannelRules::default(),
             stopped: None,
             ended: None,
-            followed: false,
+            known: false,
             data: None,
         }
     }
@@ -385,7 +387,8 @@ impl StreamRuntime {
     /// Whether `key` means this pipeline. A key that names no broadcast means
     /// any, and two qualities that come out as one variant are one download.
     fn serves(&self, key: &StreamKey) -> bool {
-        self.key.channel == key.channel
+        !key.recorded
+            && self.key.channel == key.channel
             && key
                 .stream_id
                 .is_none_or(|broadcast| broadcast == self.data.broadcast_id)
@@ -513,6 +516,35 @@ impl StreamRuntime {
             position_ms,
             window_start_ms,
             sequence,
+        }
+    }
+
+    /// Waits until a pipeline that has just started can be sought to
+    /// `target_ms`: until it has the segment there, or the archive where the
+    /// target is before the window. Without this, a stream whose quality is
+    /// changed while it is behind loses its place, because the new pipeline knows
+    /// only the live edge at first.
+    pub(crate) async fn past_ready(&self, target_ms: u64) {
+        /// Longer than this, the archive is not coming.
+        const PATIENCE: Duration = Duration::from_secs(3);
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
+            let ready = {
+                let window = self.live_window.borrow();
+                let after =
+                    window.partition_point(|segment| segment.meta.start_ms.get() <= target_ms);
+                match after.checked_sub(1).and_then(|at| window.get(at)) {
+                    // The newest segment is always still arriving, and a seek
+                    // there begins in the one before.
+                    Some(segment) => after == window.len() || segment.reader.is_closed(),
+                    None if window.is_empty() => false,
+                    None => self.dvr.snapshot().is_some() || self.dvr.is_absent(),
+                }
+            };
+            if ready {
+                return;
+            }
+            compio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -727,20 +759,20 @@ impl Registry {
         (tx, Rc::clone(&self.fixture_consumers))
     }
 
-    /// Mirrors the persisted follow list onto the channel table. Called at
-    /// startup, whenever the UI adds, removes or toggles a channel, and when one
-    /// was renamed on Twitch.
+    /// Mirrors the followed and the visited channels onto the channel table.
+    /// Called at startup, whenever the UI adds, removes, toggles, opens or leaves
+    /// a channel, and when one was renamed on Twitch.
     pub fn sync_channels(&self, channels: &[siphon_shared::riffle::Channel]) {
         for channel in channels {
             self.ensure_row(channel.id, &channel.login);
         }
         for row in &mut *self.channels.borrow_mut() {
             let Some(channel) = channels.iter().find(|c| c.id == row.id) else {
-                row.followed = false;
+                row.known = false;
                 row.record = false;
                 continue;
             };
-            row.followed = true;
+            row.known = true;
             row.record = channel.record;
             row.rules.clone_from(&channel.rules);
             row.login.clone_from(&channel.login);
@@ -770,7 +802,7 @@ impl Registry {
         self.update_row(id, |row| {
             row.title = Some(login.to_owned());
             row.record = record;
-            row.followed = true;
+            row.known = true;
             row.data = Some(Rc::new(ChannelData {
                 id,
                 login: login.to_owned(),
@@ -787,7 +819,7 @@ impl Registry {
     #[cfg(test)]
     pub fn seed_unresolved(&self, login: &str, id: u64) {
         self.ensure_row(id, login);
-        self.update_row(id, |row| row.followed = true);
+        self.update_row(id, |row| row.known = true);
     }
 
     /// The answer to a resolve of a channel that [`Self::seed_channel`] seeded.
@@ -1790,7 +1822,7 @@ impl Registry {
 
     /// The channel's last pipeline is gone. What it was broadcasting may change
     /// from here on without anyone telling the registry, so it is asked again
-    /// next time; a channel nobody follows goes altogether.
+    /// next time; one that is neither followed nor open goes altogether.
     fn prune_channel(&self, channel: u64) {
         if !self.runtimes_of(channel).is_empty() {
             return;
@@ -1799,7 +1831,7 @@ impl Registry {
             if row.id == channel {
                 row.data = None;
             }
-            row.followed || row.id != channel
+            row.known || row.id != channel
         });
     }
 
@@ -1831,6 +1863,7 @@ impl Registry {
             title: runtime.data.title.clone(),
             variant: metrics.variant.clone(),
             qualities: qualities(&runtime.data.variants),
+            audio_only: has_audio_only(&runtime.data.variants),
             state,
             recording: recording.is_some(),
             live_edge_ms,
@@ -1896,11 +1929,8 @@ fn second_variant(runtime: &StreamRuntime) -> Option<&Variant> {
 
 /// The pipeline key of `runtime`'s broadcast in another of its variants.
 fn sibling_key(runtime: &StreamRuntime, variant: &Variant) -> StreamKey {
-    StreamKey {
-        channel: runtime.key.channel,
-        stream_id: Some(runtime.data.broadcast_id),
-        quality: Some(QualityRef::exact(&variant.id)),
-    }
+    StreamKey::new(runtime.key.channel, Some(QualityRef::exact(&variant.id)))
+        .with_stream(runtime.data.broadcast_id)
 }
 
 fn quality_label(key: &StreamKey) -> String {
@@ -1911,8 +1941,6 @@ fn quality_label(key: &StreamKey) -> String {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::media::SegmentMeta;
     use crate::testing::fixture;

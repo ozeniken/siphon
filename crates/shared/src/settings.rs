@@ -272,6 +272,8 @@ pub struct ChannelPrefs {
     pub sound: bool,
     /// Keep it above the sort, whatever the sort says.
     pub pinned: bool,
+    /// How loud its stream plays, in percent, once somebody has set it.
+    pub volume: Option<u16>,
 }
 
 impl Default for ChannelPrefs {
@@ -281,6 +283,7 @@ impl Default for ChannelPrefs {
             notify_titles: true,
             sound: true,
             pinned: false,
+            volume: None,
         }
     }
 }
@@ -427,6 +430,27 @@ impl Default for ChatClientPrefs {
     }
 }
 
+/// Where the mini player was put, and how large it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniFrame {
+    /// In physical pixels of the desktop. `None` where the desktop places
+    /// windows itself.
+    pub position: Option<(i32, i32)>,
+    /// In CSS pixels, like `height`.
+    pub width: u16,
+    pub height: u16,
+}
+
+/// A device that plays sound.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SoundOutput {
+    /// What the system calls it, also after it was unplugged.
+    pub id: String,
+    /// What people call it, kept to name it while it is not connected.
+    pub name: String,
+}
+
 /// What a client persists for itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -446,16 +470,23 @@ pub struct ClientSettings {
     /// The quality a stream plays in until another is picked on its player.
     /// Never the quality of a recording.
     pub watch_quality: PreferredQuality,
-    /// How the main stream is drawn.
+    /// How loud a channel plays that has no volume of its own, in percent: the
+    /// volume last set on any stream, at most 100.
+    pub volume: u16,
+    /// Where streams are heard. `None` is wherever the system plays sound.
+    pub sound_output: Option<SoundOutput>,
+    /// How a stream is drawn that is not an auxiliary one.
     pub video_preset: PresetRef,
-    /// How the other tiles of a wall are drawn. A cheap one by default: there
-    /// can be eight of them, each too small to show the difference.
+    /// How the streams beside a primary one are drawn. A cheap one by default:
+    /// there can be many of them, each too small to show the difference.
     pub tile_preset: PresetRef,
     pub notifications: Notifications,
     pub chat: ChatClientPrefs,
     /// The cheermote the cheer menu offers, by its prefix. `None` is Twitch's
     /// own.
     pub cheermote: Option<String>,
+    /// `None` until the mini player was used.
+    pub mini: Option<MiniFrame>,
     /// Per-channel preferences, by channel id. Sparse: an entry exists only
     /// where this client deviates from [`ChannelPrefs::default`].
     pub channels: BTreeMap<u64, ChannelPrefs>,
@@ -468,7 +499,7 @@ impl ClientSettings {
     /// Current on-disk schema.
     pub const VERSION: u64 = 2;
 
-    /// The preset of the main stream, or of the other tiles.
+    /// The preset of the auxiliary streams, or of all others.
     #[must_use]
     pub const fn preset(&self, main: bool) -> &PresetRef {
         if main {
@@ -510,6 +541,25 @@ impl ClientSettings {
         } else {
             self.channels.insert(id, prefs);
         }
+    }
+
+    /// How loud one channel's stream starts, in percent.
+    #[must_use]
+    pub fn volume(&self, id: u64) -> u16 {
+        self.channel(id).volume.unwrap_or(self.volume)
+    }
+
+    /// Remembers a volume set by hand. A channel without one of its own starts
+    /// at the last of them, but never louder than normal. Silence is not
+    /// remembered: a stream that starts without sound looks broken.
+    pub fn remember_volume(&mut self, id: u64, percent: u16) {
+        if percent == 0 {
+            return;
+        }
+        let mut prefs = self.channel(id);
+        prefs.volume = Some(percent);
+        self.set_channel(id, prefs);
+        self.volume = percent.min(100);
     }
 
     #[must_use]
@@ -592,11 +642,14 @@ impl Default for ClientSettings {
             tearing: false,
             preferred_quality: PreferredQuality::default(),
             watch_quality: PreferredQuality::default(),
+            volume: 100,
+            sound_output: None,
             video_preset: PresetRef::Default,
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
             chat: ChatClientPrefs::default(),
             cheermote: None,
+            mini: None,
             channels: BTreeMap::new(),
             active_connection: *local.id(),
             connections: vec![local],
@@ -716,6 +769,10 @@ mod tests {
             watch_quality: PreferredQuality::P480,
             video_preset: PresetRef::File("sharp".to_owned()),
             tile_preset: PresetRef::HighQuality,
+            sound_output: Some(SoundOutput {
+                id: "wasapi:{0.0.0.00000000}.{5a3c}".to_owned(),
+                name: "Headphones (USB)".to_owned(),
+            }),
             ..ClientSettings::default()
         };
         written.chat.bar_collapsed = true;
@@ -756,6 +813,21 @@ mod tests {
         assert!(!settings.toggle_pin(7));
         assert!(!settings.pinned(7));
         assert!(settings.channels.is_empty());
+    }
+
+    #[test]
+    fn a_channel_keeps_its_volume_and_others_start_at_the_last_one() {
+        let mut settings = ClientSettings::default();
+        assert_eq!(settings.volume(1), 100);
+        settings.remember_volume(1, 40);
+        settings.remember_volume(2, 150);
+        assert_eq!(settings.volume(1), 40);
+        assert_eq!(settings.volume(2), 150);
+        assert_eq!(settings.volume(3), 100, "a boost stays with its channel");
+        settings.remember_volume(2, 30);
+        settings.remember_volume(2, 0);
+        assert_eq!(settings.volume(2), 30, "silence is not remembered");
+        assert_eq!(settings.volume(3), 30);
     }
 
     #[test]

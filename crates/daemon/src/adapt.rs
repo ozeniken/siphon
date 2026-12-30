@@ -22,6 +22,15 @@
 //! through in time is followed by one step up. One that does not, or a step
 //! that soon has to be taken back, doubles the wait before the next.
 
+//!
+//! # Size
+//!
+//! A stream drawn small needs no more lines than it is drawn with. [`refit`]
+//! moves such a lane to the lowest quality that has them, and back once it is
+//! drawn larger, whatever the connection is: many streams at once are bounded by
+//! what the client can decode. That quality is then the lane's best.
+
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -59,15 +68,38 @@ pub struct Rung {
     pub id: Box<str>,
     /// Bits per second.
     pub bandwidth: u32,
+    /// The height of its picture.
+    pub lines: u16,
+}
+
+/// The rung that a client which draws `lines` lines needs: the lowest that has as
+/// many, or nearly.
+#[must_use]
+pub fn best_needed(ladder: &[Rung], lines: Option<NonZeroU16>) -> usize {
+    let Some(lines) = lines else {
+        return 0;
+    };
+    let enough = |rung: &Rung| u32::from(rung.lines) * 100 >= u32::from(lines.get()) * 95;
+    ladder.iter().rposition(enough).unwrap_or(0)
 }
 
 /// One lane, as the decision sees it.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts, measured apart"
+)]
 pub struct Load {
     pub key: StreamKey,
     /// What it can be served in, best first. The first is what was asked for.
     pub ladder: Rc<[Rung]>,
     /// The one it is served now.
     pub rung: usize,
+    /// The best one it has a use for (see [`best_needed`]).
+    pub best: usize,
+    /// It is on its way to another.
+    pub moving: bool,
+    /// The connection is why it is below its best.
+    pub slow: bool,
     pub adaptive: bool,
     pub focused: bool,
     pub debt: Duration,
@@ -83,6 +115,28 @@ impl Load {
     fn can_go_lower(&self) -> bool {
         self.adaptive && self.rung + 1 < self.ladder.len()
     }
+}
+
+/// Moves the lanes that are served more or less than they need, for a reason
+/// other than the connection. One that stopped adapting needs what it asked for.
+#[must_use]
+pub fn refit(lanes: &[Load]) -> Vec<Action> {
+    lanes
+        .iter()
+        .filter_map(|lane| {
+            let best = if lane.adaptive { lane.best } else { 0 };
+            let wrong = if lane.adaptive && lane.slow {
+                lane.rung < best
+            } else {
+                lane.rung != best
+            };
+            (wrong && !lane.moving).then(|| Action::Switch {
+                key: lane.key.clone(),
+                rung: best,
+                urgent: false,
+            })
+        })
+        .collect()
 }
 
 /// How a probe is doing.
@@ -171,16 +225,7 @@ impl Adapt {
             self.wait = FIRST_WAIT;
         }
 
-        // A lane that stopped adapting gets what it asked for.
-        let mut actions: Vec<Action> = lanes
-            .iter()
-            .filter(|lane| !lane.adaptive && lane.rung > 0)
-            .map(|lane| Action::Switch {
-                key: lane.key.clone(),
-                rung: 0,
-                urgent: false,
-            })
-            .collect();
+        let mut actions = refit(lanes);
         if switching || !actions.is_empty() {
             return actions;
         }
@@ -200,7 +245,9 @@ impl Adapt {
                 Probe::Running if !overdue => return actions,
                 Probe::Running | Probe::Idle => false,
             };
-            let lane = lanes.iter().find(|lane| lane.key == *key && lane.rung > 0);
+            let lane = lanes
+                .iter()
+                .find(|lane| lane.key == *key && lane.rung > lane.best);
             if let (true, Some(lane)) = (passed, lane) {
                 actions.push(Action::Switch {
                     key: lane.key.clone(),
@@ -248,7 +295,7 @@ impl Adapt {
     fn next_up(lanes: &[Load]) -> Option<&Load> {
         lanes
             .iter()
-            .filter(|lane| lane.adaptive && lane.rung > 0)
+            .filter(|lane| lane.adaptive && lane.rung > lane.best)
             .min_by(|a, b| {
                 b.focused
                     .cmp(&a.focused)
@@ -336,6 +383,7 @@ mod tests {
 
     fn load(channel: u64, focused: bool) -> Load {
         let ladder = [("1080p60", 6), ("720p60", 3), ("480p", 1)].map(|(id, mbit)| Rung {
+            lines: id.split('p').next().unwrap().parse().unwrap(),
             id: id.into(),
             bandwidth: mbit * MBIT,
         });
@@ -343,6 +391,10 @@ mod tests {
             key: StreamKey::new(channel, None),
             ladder: Rc::new(ladder),
             rung: 0,
+            best: 0,
+            moving: false,
+            // Only the connection lowers a lane in these tests.
+            slow: true,
             adaptive: true,
             focused,
             debt: Duration::ZERO,
@@ -464,6 +516,41 @@ mod tests {
             adapt.tick(now + STEP_WAIT, Link::default(), &lanes, false),
             [Action::Probe { bytes: 700_000 }]
         );
+    }
+
+    #[test]
+    fn a_small_picture_needs_no_more_lines_than_it_has() {
+        let ladder = load(1, true).ladder;
+        let best = |lines| best_needed(&ladder, NonZeroU16::new(lines));
+        assert_eq!(best(0), 0, "no limit");
+        assert_eq!(best(2160), 0);
+        assert_eq!(best(1080), 0);
+        assert_eq!(best(750), 1, "nearly");
+        assert_eq!(best(500), 2);
+        assert_eq!(best(90), 2);
+    }
+
+    #[test]
+    fn a_lane_follows_the_size_of_its_picture() {
+        let mut lane = load(1, false);
+        lane.slow = false;
+        lane.best = 2;
+        assert_eq!(refit(&[lane]), [switch(1, 2, false)]);
+
+        // Drawn larger again: at once, without asking the connection.
+        let mut lane = load(1, false);
+        lane.slow = false;
+        lane.rung = 2;
+        assert_eq!(refit(&[lane]), [switch(1, 0, false)]);
+
+        let mut lane = load(1, false);
+        lane.rung = 2;
+        assert_eq!(refit(&[lane]), [], "the connection is too slow for that");
+
+        let mut lane = load(1, false);
+        lane.best = 1;
+        lane.moving = true;
+        assert_eq!(refit(&[lane]), [], "one step at a time");
     }
 
     #[test]

@@ -22,12 +22,14 @@ use std::time::Instant;
 
 use siphon_shared::build::version_with_commit;
 use siphon_shared::riffle::AuthView;
+use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
+use siphon_shared::riffle::ChatRowId;
 use siphon_shared::riffle::ChatSegment;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::CheersView;
@@ -35,6 +37,7 @@ use siphon_shared::riffle::Client;
 use siphon_shared::riffle::ClientEvent;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
+use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::DropState;
 use siphon_shared::riffle::DropView;
@@ -46,12 +49,14 @@ use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::Pairing;
 use siphon_shared::riffle::PipelineView;
+use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::ReplyRef;
 pub use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::RpcError;
+use siphon_shared::riffle::SendAs;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -117,11 +122,24 @@ pub enum UiEvent {
         channel: u64,
         picture: Option<Vec<u8>>,
     },
+    /// The daemon's answer to a `VisitChannel`: the channel's row, or why it
+    /// could not be opened.
+    Visited {
+        asked: ChannelRef,
+        result: Result<Box<ChannelView>, String>,
+    },
     /// The daemon's answer to a `StreamSeek`: where it will actually start,
     /// which is not the target the client asked for.
     Started {
         key: StreamKey,
         started: StreamStarted,
+    },
+    /// The recordings on the daemon's disk that can be played, newest first.
+    Recordings(Vec<RecordingView>),
+    /// The daemon cannot play this recording, and why.
+    Unplayable {
+        key: StreamKey,
+        reason: String,
     },
     /// A provisional pairing connection is up: this is the code both sides
     /// derived, which the person compares with the daemon's terminal before
@@ -293,6 +311,8 @@ const fn chat_request_channel(request: &Request) -> Option<u64> {
         | Request::ChatPinSetDuration { channel, .. }
         | Request::ChatUnpin { channel }
         | Request::ChatFollowThread { channel, .. }
+        | Request::PollVote { channel, .. }
+        | Request::RaidJoin { channel, .. }
         | Request::PredictionPlaceBet { channel, .. } => Some(*channel),
         _ => None,
     }
@@ -585,6 +605,12 @@ impl Worker {
                     picture: None,
                 });
             }
+            Request::VisitChannel(asked) => {
+                let _ = self.events.try_send(UiEvent::Visited {
+                    asked: asked.clone(),
+                    result: Err(OFFLINE.to_owned()),
+                });
+            }
             Request::ChatSend { channel, nonce, .. } => {
                 let _ = self.events.try_send(UiEvent::ChatUnsent {
                     channel: *channel,
@@ -595,6 +621,8 @@ impl Worker {
             // The window sends these on its own, and again once it is connected.
             Request::ChatSetRooms { .. }
             | Request::GetChatEmotes { .. }
+            | Request::LeaveChannel(_)
+            | Request::GetRecordings
             | Request::StreamOpen { .. }
             | Request::StreamUpdate { .. }
             | Request::StreamClose { .. } => {}
@@ -794,6 +822,72 @@ impl Worker {
                                     _ => None,
                                 };
                             send_event(&events, UiEvent::Preview { channel, picture }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(Request::VisitChannel(asked)) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let request = Request::VisitChannel(asked.clone());
+                            let result = match client.request(request).await {
+                                Ok(Response::Channel(view)) => Ok(view),
+                                Ok(_) => Err("the daemon gave another answer".to_owned()),
+                                Err(error) => Err(error.to_string()),
+                            };
+                            send_event(&events, UiEvent::Visited { asked, result }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(Request::GetRecordings) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let event = match client.request(Request::GetRecordings).await {
+                                Ok(Response::Recordings(recordings)) => {
+                                    UiEvent::Recordings(recordings)
+                                }
+                                Ok(_) => return,
+                                Err(error) => UiEvent::Update(Box::new(Update::Error(Some(
+                                    format!("the list of recordings: {error}"),
+                                )))),
+                            };
+                            send_event(&events, event).await;
+                        })
+                        .detach();
+                    }
+                    // A file that is gone or broken is not one to try again, so
+                    // the answer counts. Closing goes the same way as opening, or
+                    // it could overtake it.
+                    Intent::Rpc(
+                        request @ (Request::StreamOpen {
+                            key: StreamKey { recorded: true, .. },
+                            ..
+                        }
+                        | Request::StreamClose {
+                            key: StreamKey { recorded: true, .. },
+                        }),
+                    ) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let opened = match &request {
+                                Request::StreamOpen { key, .. } => Some(key.clone()),
+                                _ => None,
+                            };
+                            let answer = client.request(request).await;
+                            let Some(key) = opened else { return };
+                            let event = match answer {
+                                Ok(Response::StreamStarted(started)) => {
+                                    UiEvent::Started { key, started }
+                                }
+                                Ok(_) | Err(RpcError::Disconnected) => return,
+                                Err(error) => UiEvent::Unplayable {
+                                    key,
+                                    reason: error.to_string(),
+                                },
+                            };
+                            send_event(&events, event).await;
                         })
                         .detach();
                     }
@@ -1100,7 +1194,13 @@ pub struct UiState {
     /// The daemon's own configuration as last published: recording directory,
     /// dual-format capture, the cached account and the network surface.
     pub config: RwSignal<Config, LocalStorage>,
+    /// The followed channels, and the ones that are only open: those have
+    /// `followed` off, and [`followed_rows`] leaves them out.
     pub channels: RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>,
+    /// The channel being opened that is not in the list.
+    pub opening: RwSignal<Option<Opening>, LocalStorage>,
+    /// The channels this window has open without following them.
+    visited: Rc<RefCell<Vec<u64>>>,
     /// The client's own document: display, notification policy, per-channel
     /// switches, pins and connections. One handle, so one writer.
     pub settings: RwSignal<ClientSettings, LocalStorage>,
@@ -1117,6 +1217,11 @@ pub struct UiState {
     /// The last `StreamStarted` the daemon answered each lane with. Its real
     /// start is the daemon's to decide, not the target the client asked for.
     pub started: Rc<RefCell<HashMap<StreamKey, StreamStarted>>>,
+    /// The recordings that can be played, newest first; `None` until the daemon
+    /// has said.
+    pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
+    /// The recordings that could not be opened, and why.
+    pub unplayable: Rc<RefCell<HashMap<StreamKey, String>>>,
     /// What the receive half has assembled so far: its counters and the last
     /// unit's lane and `pts`. Counted on this side of the connection.
     pub media: RwSignal<Option<MediaView>, LocalStorage>,
@@ -1160,10 +1265,13 @@ pub struct UiState {
     pub identities: RwSignal<Rc<PerChannel<Box<IdentityView>>>, LocalStorage>,
     /// How the last change to that went.
     pub identity_change: RwSignal<Option<Redemption>, LocalStorage>,
+    /// Whether the account follows each channel on Twitch. `None` when that is
+    /// not known, or when it cannot follow the channel.
+    pub follows: RwSignal<Rc<HashMap<u64, Option<bool>>>, LocalStorage>,
+    /// How the last follow or unfollow of each channel went.
+    pub follow_changes: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
     /// Each channel's cheermotes, or why they could not be read.
     pub cheers: RwSignal<Rc<PerChannel<CheersView>>, LocalStorage>,
-    /// How the last cheer in each channel went.
-    pub sent_cheers: RwSignal<Rc<HashMap<u64, Redemption>>, LocalStorage>,
     /// The Twitch emotes the account can use in each channel, or why they
     /// could not be read.
     pub own_emotes: RwSignal<Rc<PerChannel<Vec<EmoteSetView>>>, LocalStorage>,
@@ -1177,6 +1285,15 @@ pub struct UiState {
     muted: Rc<RefCell<HashMap<u64, i64>>>,
     /// The next notification-center id.
     notice_seq: Rc<Cell<u64>>,
+}
+
+/// How opening a channel that is not in the list is going.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Opening {
+    Waiting(ChannelRef),
+    /// Its row is here, so it can go on the wall.
+    Found(u64),
+    Failed(String),
 }
 
 /// What each channel offers for its points, or why it could not be read.
@@ -1399,7 +1516,7 @@ impl PairPhase {
 /// row's data has to travel through that row's signal: rewriting the vector
 /// would rebuild every row, and rebuilding only the changed one is not
 /// something a keyed list does for you. Mutating a row signal touches no list.
-type Rows<T> = RwSignal<Rc<Vec<RwSignal<T, LocalStorage>>>, LocalStorage>;
+pub type Rows<T> = RwSignal<Rc<Vec<RwSignal<T, LocalStorage>>>, LocalStorage>;
 
 /// Replaces one row's data, or appends a row for a key not seen before.
 fn upsert_row<T, K>(list: Rows<T>, item: T, key: impl Fn(&T) -> K)
@@ -1450,6 +1567,20 @@ where
         }
     }
     list.set(Rc::new(next));
+}
+
+/// The rows of the followed channels. Tracks the list, not the rows.
+pub fn followed_rows(channels: Rows<ChannelView>) -> Vec<RwSignal<ChannelView, LocalStorage>> {
+    let rows = channels.get();
+    let followed =
+        |row: &&RwSignal<ChannelView, LocalStorage>| row.with_untracked(|channel| channel.followed);
+    rows.iter().filter(followed).copied().collect()
+}
+
+/// Whether somebody who typed `name` means this channel.
+pub fn is_named(channel: &ChannelView, name: &str) -> bool {
+    channel.login.eq_ignore_ascii_case(name)
+        || channel.display_name.to_lowercase() == name.to_lowercase()
 }
 
 /// Drops every row whose key is not in `keep`.
@@ -1545,6 +1676,8 @@ impl UiState {
             auth: RwSignal::new_local(state.auth),
             config: RwSignal::new_local(state.config),
             channels: RwSignal::new_local(Rc::new(Vec::new())),
+            opening: RwSignal::new_local(None),
+            visited: Rc::default(),
             settings,
             presets,
             pins: RwSignal::new_local(Rc::new(pins)),
@@ -1552,6 +1685,8 @@ impl UiState {
             pipelines: RwSignal::new_local(Rc::new(Vec::new())),
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: Rc::default(),
+            recordings: RwSignal::new_local(None),
+            unplayable: Rc::default(),
             media: RwSignal::new_local(None),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1569,8 +1704,9 @@ impl UiState {
             redemptions: RwSignal::new_local(Rc::new(HashMap::new())),
             identities: RwSignal::new_local(Rc::new(HashMap::new())),
             identity_change: RwSignal::new_local(None),
+            follows: RwSignal::new_local(Rc::new(HashMap::new())),
+            follow_changes: RwSignal::new_local(Rc::new(HashMap::new())),
             cheers: RwSignal::new_local(Rc::new(HashMap::new())),
-            sent_cheers: RwSignal::new_local(Rc::new(HashMap::new())),
             own_emotes: RwSignal::new_local(Rc::new(HashMap::new())),
             emote_pictures: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
@@ -1583,6 +1719,9 @@ impl UiState {
     fn forget_connection(&self) {
         // Another daemon may know other emotes.
         self.chat_emotes.update(HashMap::clear);
+        // And another disk has other recordings.
+        self.recordings.set(None);
+        self.unplayable.borrow_mut().clear();
         // The new receiver starts its counters from zero.
         self.media.set(None);
         // Lane numbers start again too, so nothing may reach a player that was
@@ -1602,9 +1741,10 @@ impl UiState {
         // redemption the old one had under way.
         self.rewards.set(Rc::new(HashMap::new()));
         update_map(self.redemptions, |all| lose(all.values_mut()));
-        update_map(self.sent_cheers, |all| lose(all.values_mut()));
         self.identities.set(Rc::new(HashMap::new()));
         self.identity_change.set(None);
+        self.follows.set(Rc::new(HashMap::new()));
+        self.follow_changes.set(Rc::new(HashMap::new()));
         self.cheers.set(Rc::new(HashMap::new()));
         self.own_emotes.set(Rc::new(HashMap::new()));
         self.emote_pictures.set(Rc::new(HashMap::new()));
@@ -1618,16 +1758,16 @@ impl UiState {
         });
     }
 
-    pub fn cheer_sent(&self, channel: u64) {
-        update_map(self.sent_cheers, |all| {
-            all.insert(channel, Redemption::Waiting);
+    /// As [`Self::forget_redemption`], for a follow or an unfollow.
+    pub fn forget_follow_change(&self, channel: u64) {
+        update_map(self.follow_changes, |all| {
+            all.retain(|id, how| *id != channel || *how == Redemption::Waiting);
         });
     }
 
-    /// As [`Self::forget_redemption`], for a cheer.
-    pub fn forget_cheer(&self, channel: u64) {
-        update_map(self.sent_cheers, |all| {
-            all.retain(|room, how| *room != channel || *how == Redemption::Waiting);
+    pub fn set_follow_change(&self, channel: u64, how: Redemption) {
+        update_map(self.follow_changes, |all| {
+            all.insert(channel, how);
         });
     }
 
@@ -1699,6 +1839,103 @@ impl UiState {
         sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
         self.logs.set(Rc::new(state.logs));
         self.bits.set(state.bits);
+    }
+
+    fn upsert_channel(&self, view: ChannelView) {
+        self.ensure_avatars(std::slice::from_ref(&view));
+        let (id, followed) = (view.id, view.followed);
+        let changed = self.channels.with_untracked(|rows| {
+            rows.iter()
+                .any(|row| row.with_untracked(|known| known.id == id && known.followed != followed))
+        });
+        upsert_row(self.channels, view, |channel| channel.id);
+        // The lists of followed channels filter on this, and a keyed list does
+        // not watch row data.
+        if changed {
+            let rows = (*self.channels.get_untracked()).clone();
+            self.channels.set(Rc::new(rows));
+        }
+        // A live flip or a new `last live` is the only thing that can move a
+        // row; `reorder` is a no-op when the order holds.
+        self.reorder();
+    }
+
+    /// Opens a channel that is not in the list. [`Self::opening`] says how it
+    /// goes.
+    pub fn visit(&self, channel: ChannelRef) {
+        let sent = self.intents.send(Request::VisitChannel(channel.clone()));
+        self.opening.set(Some(if sent {
+            Opening::Waiting(channel)
+        } else {
+            Opening::Failed("Siphon is busy. Try again in a moment.".to_owned())
+        }));
+    }
+
+    fn visit_answered(&self, asked: &ChannelRef, result: Result<Box<ChannelView>, String>) {
+        let expected = self.opening.get_untracked() == Some(Opening::Waiting(asked.clone()));
+        let known = |id: u64| self.visited.borrow().contains(&id);
+        match result {
+            Ok(view) if expected || view.followed || known(view.id) => {
+                let id = view.id;
+                self.upsert_channel(*view);
+                if expected {
+                    self.opening.set(Some(Opening::Found(id)));
+                }
+            }
+            // Something else was opened in the meantime.
+            Ok(view) => {
+                self.intents.send(Request::LeaveChannel(view.id));
+            }
+            Err(failure) => {
+                let lost = matches!(asked, ChannelRef::Id(id) if known(*id));
+                if let ChannelRef::Id(id) = asked {
+                    self.visited.borrow_mut().retain(|open| open != id);
+                }
+                if expected || lost {
+                    self.opening.set(Some(Opening::Failed(failure)));
+                }
+            }
+        }
+    }
+
+    /// Notes that a found channel is on the wall now, so that it is closed when
+    /// it leaves.
+    pub fn visit_opened(&self, id: u64) {
+        let followed = self.channels.with_untracked(|rows| {
+            rows.iter()
+                .any(|row| row.with_untracked(|channel| channel.id == id && channel.followed))
+        });
+        let mut visited = self.visited.borrow_mut();
+        if !followed && !visited.contains(&id) {
+            visited.push(id);
+        }
+    }
+
+    /// Closes the channels that are only open and no longer on the wall.
+    pub fn leave_visits(&self, on_wall: impl Fn(u64) -> bool) {
+        self.visited.borrow_mut().retain(|id| {
+            let stays = on_wall(*id);
+            if !stays {
+                self.intents.send(Request::LeaveChannel(*id));
+            }
+            stays
+        });
+    }
+
+    /// The channel with this id, login or name, if it can be shown as it is.
+    pub fn open_already(&self, channel: &ChannelRef) -> Option<u64> {
+        let visited = self.visited.borrow();
+        self.channels.with_untracked(|rows| {
+            rows.iter().find_map(|row| {
+                row.with_untracked(|known| {
+                    let named = match channel {
+                        ChannelRef::Id(id) => known.id == *id,
+                        ChannelRef::Login(name) => is_named(known, name),
+                    };
+                    (named && (known.followed || visited.contains(&known.id))).then_some(known.id)
+                })
+            })
+        })
     }
 
     /// Re-derives the pinned set after a change to the settings document.
@@ -1790,6 +2027,9 @@ impl UiState {
     fn ensure_message_pictures(&self, message: &ChatMessageView) {
         self.ensure_emotes_in(&message.segments);
         self.ensure_badges(&message.sender);
+        if let Some(picture) = message.source.as_ref().and_then(|source| source.picture) {
+            self.ensure_emote(picture);
+        }
         if let ChatKind::Effect { falling, .. } = &message.kind {
             for image in falling {
                 self.ensure_emote(*image);
@@ -1850,9 +2090,9 @@ impl UiState {
 
     /// Shows a message at once, before the daemon has it. The daemon's own copy
     /// has the same id and replaces it, with the emotes and badges drawn.
-    pub fn show_sent(&self, channel: u64, nonce: u128, text: &str, reply_to: Option<&MessageId>) {
+    pub fn show_sent(&self, channel: u64, nonce: u128, text: &str, how: &SendAs) {
         // `/pin` goes out as a pin, not as a message.
-        if text.starts_with("/pin ") {
+        if matches!(how, SendAs::Chat { .. }) && text.starts_with("/pin ") {
             return;
         }
         let account = self.auth.with_untracked(|auth| auth.account.clone());
@@ -1869,7 +2109,26 @@ impl UiState {
         else {
             return;
         };
-        let (kind, text) = ChatKind::of_typed(text);
+        let (mut kind, text) = how.shown(text);
+        if let ChatKind::Redeemed {
+            reward,
+            title,
+            cost,
+        } = &mut kind
+        {
+            let known = self.rewards.with_untracked(|all| {
+                let offered = &all.get(&channel)?.as_ref().ok()?.rewards;
+                offered.iter().find(|known| known.id == *reward).cloned()
+            });
+            if let Some(known) = known {
+                *cost = (known.currency == Currency::Points).then_some(known.cost);
+                *title = Some(known.title);
+            }
+        }
+        let reply_to = match how {
+            SendAs::Chat { reply_to } => reply_to.as_ref(),
+            _ => None,
+        };
         let message = row.with_untracked(|room| {
             let messages = || room.recent.iter().rev().filter_map(ChatRow::message);
             let sender = messages()
@@ -1910,10 +2169,10 @@ impl UiState {
                 // Under everything that is here already.
                 sent_at_ms: crate::format::now_ms().max(newest),
                 kind,
-                text: text.to_owned(),
-                segments: vec![ChatSegment::Text(text.to_owned())],
+                segments: vec![ChatSegment::Text(text.clone())],
+                text,
                 reply,
-                bits: None,
+                bits: how.bits(),
                 first_msg: false,
                 deleted: false,
                 delivery: Delivery::Sent,
@@ -1922,6 +2181,19 @@ impl UiState {
             }
         });
         self.apply_chat_row(ChatRow::Message(message));
+    }
+
+    /// Twitch's own copy of a message shown by [`Self::show_sent`] is here.
+    fn replace_sent(&self, nonce: u128, message: ChatMessageView) {
+        let row = ChatRow::Message(message);
+        let id = ChatRowId::Message(MessageId::Local(nonce));
+        self.upsert_chat_room(row.channel(), |room| {
+            // The row keeps its place; only its name changes.
+            if let Some(sent) = room.recent.iter_mut().find(|known| known.id() == id) {
+                *sent = row.clone();
+            }
+        });
+        self.apply_chat_row(row);
     }
 
     /// Marks a message shown by [`Self::show_sent`] that the daemon did not
@@ -2166,13 +2438,10 @@ impl UiState {
             // One row of the list, not the list: the row's own signal carries
             // the change, so the keyed list never re-runs.
             Update::ChannelUpsert(view) => {
-                self.ensure_avatars(std::slice::from_ref(&view));
-                upsert_row(self.channels, *view, |channel| channel.id);
-                // A live flip or a new `last live` is the only thing that can
-                // move a row; `reorder` is a no-op when the order holds.
-                self.reorder();
+                self.upsert_channel(*view);
             }
             Update::ChannelRemove(id) => {
+                self.visited.borrow_mut().retain(|open| *open != id);
                 retain_rows(self.channels, |channel| channel.id != id);
                 retain_rows(self.chat_rooms, |room| room.channel != id);
             }
@@ -2181,15 +2450,17 @@ impl UiState {
                     self.pending.set(Rc::new(pending));
                 }
             }
-            // The config names the channels that may exist, so removing one from
-            // it is the only thing that can drop a row here. A per-channel
+            // The config names the followed channels, so one that is not in it
+            // any more loses its row here. A per-channel
             // preference for a channel that is no longer followed is left alone:
             // it is inert, and pruning it would lose the switches on a re-add.
             Update::Config(config) => {
                 let account_avatar = config.account.as_ref().and_then(|account| account.avatar);
                 self.ensure_account_avatar(account_avatar);
                 let ids: Vec<u64> = config.channels.iter().map(|channel| channel.id).collect();
-                retain_rows(self.channels, |channel| ids.contains(&channel.id));
+                retain_rows(self.channels, |channel| {
+                    !channel.followed || ids.contains(&channel.id)
+                });
                 self.config.set(config);
             }
             Update::PipelineUpsert(view) => {
@@ -2328,6 +2599,7 @@ impl UiState {
                 all.insert(channel, rewards);
                 self.rewards.set(Rc::new(all));
             }
+            Update::ChatEchoed { nonce, message } => self.replace_sent(nonce, *message),
             Update::RewardRedeemed {
                 channel,
                 reward,
@@ -2356,6 +2628,15 @@ impl UiState {
                 self.identity_change
                     .set(result.err().map(Redemption::Refused));
             }
+            Update::Follow { channel, following } => {
+                update_map(self.follows, |all| {
+                    all.insert(channel, following);
+                });
+            }
+            Update::FollowChanged { channel, result } => {
+                let how = result.map_or_else(Redemption::Refused, |()| Redemption::Done(None));
+                self.set_follow_change(channel, how);
+            }
             Update::Cheers { channel, cheers } => {
                 if let Ok(view) = &cheers {
                     let tiers = view
@@ -2368,12 +2649,6 @@ impl UiState {
                 }
                 update_map(self.cheers, |all| {
                     all.insert(channel, cheers);
-                });
-            }
-            Update::CheerSent { channel, result } => {
-                let cheer = result.map_or_else(Redemption::Refused, |()| Redemption::Done(None));
-                update_map(self.sent_cheers, |all| {
-                    all.insert(channel, cheer);
                 });
             }
             Update::OwnEmotes { channel, sets } => update_map(self.own_emotes, |all| {
@@ -2398,6 +2673,11 @@ impl UiState {
                 self.forget_connection();
                 self.daemon_version.set(Some(daemon_version));
                 self.reset(*state);
+                // A new connection has nothing open.
+                for id in self.visited.borrow().iter() {
+                    self.intents
+                        .send(Request::VisitChannel(ChannelRef::Id(*id)));
+                }
             }
             UiEvent::Snapshot(state) => self.reset(*state),
             UiEvent::Update(update) => self.apply(*update),
@@ -2412,8 +2692,13 @@ impl UiState {
                 lists.insert(channel, Rc::new(groups));
             }),
             UiEvent::Preview { channel, picture } => self.previews.answer(channel, picture),
+            UiEvent::Visited { asked, result } => self.visit_answered(&asked, result),
             UiEvent::Started { key, started } => {
                 self.started.borrow_mut().insert(key, started);
+            }
+            UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::Unplayable { key, reason } => {
+                self.unplayable.borrow_mut().insert(key, reason);
             }
             UiEvent::Media(view) => {
                 if self.media.get_untracked() != Some(view) {
@@ -2528,12 +2813,14 @@ mod tests {
             dropped_video: 0,
             recovering: false,
             lowered: None,
+            slow: false,
         }
     }
 
     fn view(id: u64, viewers: u32) -> ChannelView {
         ChannelView {
             id,
+            followed: true,
             login: format!("channel{id}"),
             display_name: format!("Channel {id}"),
             chat_color: ChatColor::Twitch(0x00ff_ffff),
@@ -2613,6 +2900,83 @@ mod tests {
             let rows = state.channels.get_untracked();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_untracked().id, 2);
+        });
+    }
+
+    #[test]
+    fn a_visited_channel_opens_closes_and_opens_again_after_a_reconnect() {
+        mounted(|| {
+            let (intents, sent, _wake) = intent_channel();
+            let state = UiState::new(
+                RwSignal::new_local(ClientSettings::default()),
+                Rc::new(Library::empty()),
+                intents,
+            );
+            let next = || match sent.try_recv() {
+                Ok(Some(Intent::Rpc(request))) => Some(request),
+                _ => None,
+            };
+            let visited = |id: u64| {
+                Box::new(ChannelView {
+                    followed: false,
+                    ..view(id, 1)
+                })
+            };
+            let asked = ChannelRef::Login("channel2".to_owned());
+
+            state.visit(asked.clone());
+            assert!(matches!(next(), Some(Request::VisitChannel(_))));
+            state.apply_event(UiEvent::Visited {
+                asked: asked.clone(),
+                result: Ok(visited(2)),
+            });
+            assert_eq!(state.opening.get_untracked(), Some(Opening::Found(2)));
+            state.visit_opened(2);
+            state.opening.set(None);
+            assert_eq!(state.open_already(&asked), Some(2));
+            assert!(followed_rows(state.channels).is_empty(), "not in the lists");
+
+            // A config that does not name it leaves its row alone.
+            state.apply(Update::Config(Config::default()));
+            assert_eq!(state.channels.get_untracked().len(), 1);
+
+            state.apply_event(UiEvent::Connected {
+                state: Box::default(),
+                daemon_version: String::new(),
+            });
+            assert!(matches!(
+                next(),
+                Some(Request::VisitChannel(ChannelRef::Id(2)))
+            ));
+
+            state.leave_visits(|_| false);
+            assert!(matches!(next(), Some(Request::LeaveChannel(2))));
+
+            // An answer nobody waits for any more is closed at once.
+            state.apply_event(UiEvent::Visited {
+                asked,
+                result: Ok(visited(2)),
+            });
+            assert!(matches!(next(), Some(Request::LeaveChannel(2))));
+        });
+    }
+
+    #[test]
+    fn following_an_open_channel_puts_it_in_the_lists() {
+        mounted(|| {
+            let state = state();
+            let open = ChannelView {
+                followed: false,
+                ..view(1, 1)
+            };
+            state.apply(Update::ChannelUpsert(Box::new(open)));
+            let before = state.channels.get_untracked();
+            state.apply(Update::ChannelUpsert(Box::new(view(1, 1))));
+            assert!(
+                !Rc::ptr_eq(&before, &state.channels.get_untracked()),
+                "the lists that filter on it run again"
+            );
+            assert_eq!(followed_rows(state.channels).len(), 1);
         });
     }
 
@@ -2829,8 +3193,11 @@ mod tests {
             let mut parent = chat_msg("parent", "a question", 7);
             parent.sent_at_ms = i64::MAX;
             state.apply(Update::ChatRow(Box::new(ChatRow::Message(parent.clone()))));
-            state.show_sent(7, 5, "/me waves", Some(&parent.id));
-            state.show_sent(7, 6, "/pin this", None);
+            let reply = SendAs::Chat {
+                reply_to: Some(parent.id.clone()),
+            };
+            state.show_sent(7, 5, "/me waves", &reply);
+            state.show_sent(7, 6, "/pin this", &SendAs::Chat { reply_to: None });
             let shown = room_row(&state, 7).recent;
             assert_eq!(shown.len(), 2);
             let sent = shown[1].message().expect("under the newest").clone();
@@ -2856,6 +3223,33 @@ mod tests {
                 [Delivery::Sent, Delivery::Refused]
             );
             assert!(state.chat_notices.get_untracked().contains_key(&7));
+        });
+    }
+
+    /// Twitch's copy has another id, but it is the same row.
+    #[test]
+    fn an_echo_takes_the_place_of_the_sent_message() {
+        mounted(|| {
+            let state = state();
+            let mut sent = chat_msg("x", "hello", 7);
+            sent.id = MessageId::Local(5);
+            let after = chat_msg("after", "hi", 7);
+            for message in [sent, after.clone()] {
+                state.apply(Update::ChatRow(Box::new(ChatRow::Message(message))));
+            }
+            let echo = chat_msg("echo", "hello", 7);
+            for nonce in [5, 6] {
+                state.apply(Update::ChatEchoed {
+                    nonce,
+                    message: Box::new(echo.clone()),
+                });
+            }
+            let room = room_row(&state, 7);
+            let ids: Vec<_> = room.recent.iter().map(ChatRow::id).collect();
+            assert_eq!(
+                ids,
+                [ChatRowId::Message(echo.id), ChatRowId::Message(after.id)]
+            );
         });
     }
 
@@ -3158,7 +3552,7 @@ mod tests {
             channel: 7,
             nonce: 5,
             text: "hello".to_owned(),
-            reply_to: None,
+            how: SendAs::Chat { reply_to: None },
         });
         intents.pair_confirm(siphon_shared::riffle::quic::Sas::parse("7K4Q-2M").expect("code"));
         compio::runtime::Runtime::new()

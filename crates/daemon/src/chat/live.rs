@@ -2,26 +2,51 @@
 //! signed-in account's own timeouts and bans there. Hermes tells all of it;
 //! the join query says what was already under way.
 
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::RaidView;
+use siphon_shared::riffle::Response;
+use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 
+use super::ChatMsg;
+use super::MessageId;
 use super::Room;
 use super::epoch_ms;
+use super::image::ImageKey;
 use super::irc;
 use super::iso_ms;
 use crate::app::App;
 use crate::app::JobDone;
+use crate::http::Replay;
+use crate::persisted::Operation;
+use crate::watchpoints::answer_data;
 
-/// The names behind a shared chat. Hermes gives only channel IDs.
-pub(super) const SHARED_FIELDS: &str =
-    "status participants { status channel { id owner { displayName } } }";
+const JOIN_RAID: Operation = Operation::new(
+    "JoinRaid",
+    "c6a332a86d1087fbbb1a8623aa01bd1313d2386e7c63be60fdb2d1901f01a4ae",
+);
+const LEAVE_RAID: Operation = Operation::new(
+    "LeaveRaid",
+    "b422736f8f5b41b2eb7156f5fe86fd21d1d983467a4b23382b1697f0edf39f96",
+);
+
+/// Who is in a shared chat. Hermes gives only channel IDs.
+pub(super) const SHARED_FIELDS: &str = "status participants { status channel { id owner { displayName profileImageURL(width: 70) } } }";
+
+/// A channel in a shared chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sharer {
+    id: u64,
+    pub(super) name: String,
+    pub(super) picture: Option<ImageKey>,
+}
 
 /// What a Hermes payload did to a card.
 #[derive(Debug, PartialEq, Eq)]
@@ -49,6 +74,7 @@ fn raid_change(pubsub: &sonic_rs::Value, now_ms: i64) -> Option<Change<RaidView>
     let planned = epoch_ms(&raid["raid_created_at"])?
         + raid["force_raid_now_seconds"].as_i64().unwrap_or(0) * 1000;
     Some(Change::Set(RaidView {
+        id: raid["id"].as_str()?.to_owned(),
         target: id(&raid["target_id"])?,
         target_login: raid["target_login"].as_str()?.to_owned(),
         target_display_name: raid["target_display_name"].as_str()?.to_owned(),
@@ -100,8 +126,8 @@ fn train_change(
     }
 }
 
-/// The other channels in a shared chat, by name.
-pub(super) fn shared_with(session: &sonic_rs::Value, channel: u64) -> Vec<String> {
+/// The other channels in a shared chat.
+pub(super) fn shared_with(session: &sonic_rs::Value, channel: u64) -> Vec<Sharer> {
     if session["status"].as_str() != Some("ACTIVE") {
         return Vec::new();
     }
@@ -112,9 +138,14 @@ pub(super) fn shared_with(session: &sonic_rs::Value, channel: u64) -> Vec<String
         .iter()
         .filter(|participant| participant["status"].as_str() == Some("ACTIVE"))
         .map(|participant| &participant["channel"])
-        .filter(|other| id(&other["id"]) != Some(channel))
-        .filter_map(|other| other["owner"]["displayName"].as_str())
-        .map(str::to_owned)
+        .filter_map(|other| {
+            let owner = &other["owner"];
+            Some(Sharer {
+                id: id(&other["id"]).filter(|id| *id != channel)?,
+                name: owner["displayName"].as_str()?.to_owned(),
+                picture: owner["profileImageURL"].as_str().map(ImageKey::from),
+            })
+        })
         .collect()
 }
 
@@ -147,7 +178,7 @@ fn own_ban_change(pubsub: &sonic_rs::Value, account: u64) -> Option<(u64, Option
     Some((id(&data["channel_id"])?, ban))
 }
 
-async fn fetch_shared_with(client: &crate::http::Client, channel: u64) -> Option<Vec<String>> {
+async fn fetch_shared_with(client: &crate::http::Client, channel: u64) -> Option<Vec<Sharer>> {
     let body = sonic_rs::json!({
         "query": format!(
             "query SiphonSharedChat($channelID: ID!) {{ sharedChatSession(channelID: $channelID) {{ {SHARED_FIELDS} }} }}"
@@ -186,6 +217,45 @@ impl App {
             room.raid.clone_from(&raid);
             self.bus.publish(Update::ChatRaid { channel, raid });
         }
+    }
+
+    /// Counts the account in a room's raid, or out of it.
+    pub(crate) fn join_raid(
+        &mut self,
+        channel: u64,
+        raid_id: &str,
+        join: bool,
+    ) -> Result<Response, RpcError> {
+        let refuse = |why: &str| RpcError::BadRequest(why.to_owned());
+        let Some(auth) = self.auth() else {
+            return Err(refuse("Twitch counts you in a raid only when signed in."));
+        };
+        let room = self.chat.rooms.get(&channel);
+        let raid = room.and_then(|room| room.raid.as_ref());
+        if raid.is_none_or(|raid| raid.id != raid_id || raid.gone) {
+            return Err(refuse("That raid has left."));
+        }
+        let (operation, field) = if join {
+            (&JOIN_RAID, "joinRaid")
+        } else {
+            (&LEAVE_RAID, "leaveRaid")
+        };
+        let body = operation.body(&sonic_rs::json!({ "input": { "raidID": raid_id } }));
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let result = match auth.post(&client, &body, Replay::Never).await {
+                Ok((status, value)) => answer_data("The raid", status, &value).and_then(|data| {
+                    if data[field].is_null() {
+                        Err("Twitch did not count you in or out of the raid.".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                }),
+                Err(error) => Err(error),
+            };
+            JobDone::RaidAnswered(channel, result)
+        });
+        Ok(Response::Ack)
     }
 
     /// One Hermes hype train payload.
@@ -235,26 +305,76 @@ impl App {
             self.set_shared_with(channel, Vec::new());
             return;
         }
+        self.ask_shared_with(channel);
+    }
+
+    fn ask_shared_with(&self, channel: u64) {
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
             JobDone::ChatSharedWith(channel, fetch_shared_with(&client, channel).await)
         });
     }
 
+    /// The other channel a message came from, once it is known who that is.
+    pub(super) fn sharer(&self, msg: &ChatMsg) -> Option<&Sharer> {
+        self.chat.sharers.get(&msg.source?)
+    }
+
+    /// Finds out who a message in `channel` came from. Asked once for each
+    /// source: a busy chat must not repeat a request that fails.
+    pub(super) fn want_sharer(&mut self, channel: u64, source: u64) {
+        if !self.chat.sharers.contains_key(&source) && self.chat.sharers_asked.insert(source) {
+            self.ask_shared_with(channel);
+        }
+    }
+
     /// The shared chat as the join query found it.
-    pub(super) fn on_shared_chat_found(&mut self, channel: u64, names: Vec<String>) {
+    pub(super) fn on_shared_chat_found(&mut self, channel: u64, sharers: Vec<Sharer>) {
         if self
             .chat
             .rooms
             .get(&channel)
             .is_some_and(|room| !room.moved.shared)
         {
-            self.set_shared_with(channel, names);
+            self.set_shared_with(channel, sharers);
         }
     }
 
-    pub(crate) fn set_shared_with(&mut self, channel: u64, names: Vec<String>) {
+    pub(crate) fn set_shared_with(&mut self, channel: u64, sharers: Vec<Sharer>) {
+        let names = sharers.iter().map(|sharer| sharer.name.clone()).collect();
         self.change_room_state(channel, |room| room.shared_with = names);
+        let mut changed: HashSet<u64> = HashSet::new();
+        for sharer in sharers {
+            let id = sharer.id;
+            if self.chat.sharers.get(&id) != Some(&sharer) {
+                self.chat.sharers.insert(id, sharer);
+                changed.insert(id);
+            }
+        }
+        if !changed.is_empty() {
+            self.republish_shared(&changed);
+        }
+    }
+
+    /// Draws again the messages that came from these channels.
+    fn republish_shared(&mut self, sources: &HashSet<u64>) {
+        let pictures: Vec<ImageKey> = sources
+            .iter()
+            .filter_map(|source| self.chat.sharers.get(source)?.picture.clone())
+            .collect();
+        for picture in &pictures {
+            self.kick_emote_image(picture);
+        }
+        for (&channel, room) in &self.chat.rooms {
+            let ids: Vec<&MessageId> = room
+                .ring_messages()
+                .filter(|msg| msg.source.is_some_and(|source| sources.contains(&source)))
+                .map(|msg| &msg.id)
+                .collect();
+            for id in ids {
+                self.publish_chat_message(channel, id);
+            }
+        }
     }
 
     /// One Hermes payload about the signed-in account.
@@ -323,6 +443,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use siphon_shared::riffle::SharedSource;
+
     use super::*;
 
     fn json(text: &str) -> sonic_rs::Value {
@@ -339,6 +461,7 @@ mod tests {
     fn a_raid_counts_down_goes_and_can_be_called_off() {
         let created = 1_798_405_967_000;
         let view = RaidView {
+            id: "8648afea-1d2e-45c9-925a-69d3e5e53baf".to_owned(),
             target: 137,
             target_login: "target".to_owned(),
             target_display_name: "Target".to_owned(),
@@ -395,12 +518,72 @@ mod tests {
     fn a_shared_chat_names_the_other_active_channels() {
         let session = |status: &str| {
             json(&format!(
-                r#"{{"status":"{status}","participants":[{{"status":"ACTIVE","channel":{{"id":"7","owner":{{"displayName":"Here"}}}}}},{{"status":"ACTIVE","channel":{{"id":"8","owner":{{"displayName":"There"}}}}}},{{"status":"INVITED","channel":{{"id":"9","owner":{{"displayName":"Later"}}}}}}]}}"#
+                r#"{{"status":"{status}","participants":[{{"status":"ACTIVE","channel":{{"id":"7","owner":{{"displayName":"Here"}}}}}},{{"status":"ACTIVE","channel":{{"id":"8","owner":{{"displayName":"There","profileImageURL":"https://p/8.png"}}}}}},{{"status":"INVITED","channel":{{"id":"9","owner":{{"displayName":"Later"}}}}}}]}}"#
             ))
         };
-        assert_eq!(shared_with(&session("ACTIVE"), 7), ["There"]);
-        assert_eq!(shared_with(&session("ENDED"), 7), [""; 0]);
-        assert_eq!(shared_with(&json("null"), 7), [""; 0]);
+        let there = Sharer {
+            id: 8,
+            name: "There".to_owned(),
+            picture: Some(ImageKey::from("https://p/8.png")),
+        };
+        assert_eq!(shared_with(&session("ACTIVE"), 7), [there]);
+        assert_eq!(shared_with(&session("ENDED"), 7), []);
+        assert_eq!(shared_with(&json("null"), 7), []);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_message_from_another_channel_has_that_channels_picture() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = crate::app::tests::app();
+            app.config.channels.push(siphon_shared::riffle::Channel {
+                login: "nas".to_owned(),
+                id: 7,
+                ..Default::default()
+            });
+            app.chat
+                .rooms
+                .insert(7, Room::new(super::super::ChatRoomStatus::Joined));
+            for (id, source) in [("here", 7), ("there", 8)] {
+                app.handle_chat_text(&format!(
+                    "@id={id};room-id=7;source-room-id={source};user-id=42 :a!a@a.tmi.twitch.tv PRIVMSG #nas :hi"
+                ))
+                .await;
+            }
+            let sources = |app: &App| -> Vec<Option<SharedSource>> {
+                app.chat_snapshot_rooms()
+                    .remove(0)
+                    .recent
+                    .iter()
+                    .map(|row| row.message().expect("a message").source.clone())
+                    .collect()
+            };
+            let from = |picture| {
+                Some(SharedSource {
+                    display_name: "There".to_owned(),
+                    picture,
+                })
+            };
+            assert_eq!(sources(&app), [None, None], "nobody knows channel 8 yet");
+
+            let picture = ImageKey::from("https://p/8.png");
+            app.set_shared_with(
+                7,
+                vec![Sharer {
+                    id: 8,
+                    name: "There".to_owned(),
+                    picture: Some(picture.clone()),
+                }],
+            );
+            assert_eq!(sources(&app), [None, from(None)]);
+
+            let image = super::super::emote::CachedImage { id: 5, size: None };
+            app.on_emote_image_cached(&picture, Some(image));
+            assert_eq!(sources(&app), [None, from(Some(5))]);
+
+            app.set_shared_with(7, Vec::new());
+            assert_eq!(sources(&app), [None, from(Some(5))], "it still came from there");
+        });
     }
 
     #[test]

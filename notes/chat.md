@@ -18,7 +18,7 @@ composer. Worth knowing:
   republish the ring (incremental ChangeMap application is a later
   optimization). On join a set's disk copy is shown first and then fetched
   again; a fetch that fails is retried with backoff (`chat/sets.rs`).
-- Polls are display-only.
+- In a poll, the free vote and votes for channel points; no Bits.
 - A link carries its whole address and opens in the browser. Only `http(s)`
   addresses, `www.` ones and bare names with a common ending count, and an
   address that could read as another one (a user name before an `@`, text
@@ -151,7 +151,9 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
 
 - The UI owns the wall; the daemon owns the joins. The UI sends
   `Request::ChatSetRooms { channels }` with **that connection's** desired
-  set (its wall members) whenever membership or the snapshot changes.
+  set (its wall members) whenever membership or the snapshot changes. A
+  member stays when its stream ends, and an offline channel can be put on the
+  wall for its chat alone.
   Idempotent and self-healing on reconnect.
 - The daemon unions `conn_rooms` into the desired set. A room joins on
   0→1 watchers and parts on 1→0. `close_conn` (which becomes `&mut self`)
@@ -244,16 +246,18 @@ against the room), `tmi-sent-ts`, `client-nonce` (own-send correlation, see
 Sending), and the reply set: `reply-parent-msg-id/-user-id/-user-login/
 -display-name/-msg-body` (direct parent; body may be truncated by Twitch)
 and `reply-thread-parent-msg-id/-user-login` (thread root). Shared chat:
-`source-id/-room-id/-badges/-badge-info/-only` — the message is stored per
-room under its room-local `id` with a `source` attribution; replies use the
-room-local id of the copy being answered.
+`source-room-id` — the message is stored per room under its room-local `id`
+with the other channel as its `source`; replies use the room-local id of the
+copy being answered.
 
 Emote range indices count the Unicode code points of the message text;
 `irc::byte_range` is the one helper that knows, and the unit tests pin it.
 
 ### Sending and replies
 
-`Request::ChatSend { channel, text, reply_to }`:
+`Request::ChatSend { channel, nonce, text, how }`. Every message takes this one
+way, and `SendAs` says how it goes out: plain or as a reply, as a cheer, or with
+a reward. Only how it is submitted and how Twitch answers depend on that.
 
 - Validate: signed in, room joined, scope present, 1..=500 chars, no CR/LF
   (`/me …` text passes through as the action form). Synchronous failures are
@@ -268,19 +272,40 @@ Emote range indices count the Unicode code points of the message text;
   added (the tag alone makes it a reply, per Twitch's own example; a
   prepended mention would double-notify). The own message is published
   under id `local:<nonce>`; Reply stays disabled on it
-  (no server id exists to reply to). `NOTICE` `msg-id`s for refused sends
+  while it has that one (no server id exists to reply to). `NOTICE` `msg-id`s for refused sends
   become the composer notice.
 - The window makes the nonce and shows the message itself in the same moment
   (`UiState::show_sent`), under the newest row, and scrolls the chat to it. The
   daemon's copy has the same id and replaces it, with badges and emotes.
-- `Delivery` on the message says what became of it, and the row shows it as
-  "Not sent" and nothing more. The reason stands once, over the message box, in
-  a few words (`notice_text`, "Slow mode 9 seconds"), in place of the room modes.
-  Twitch answers in the order sent: `USERSTATE` with an `id` for a message it
-  took, `NOTICE` for a refused one, without saying which. `chat/answers.rs`
-  matches a refusal to the oldest unanswered message of that room. No answer
-  within 10 s, or a lost connection, makes it `Unconfirmed`. A `msg_rejected`
-  message is held by AutoMod and is not marked.
+- `Delivery` on the message says what became of it, and the row shows it in a few
+  words: "Held by AutoMod", "Not sent", "May not have been sent". The reason
+  stands once, over the message box (`notice_text`, "Slow mode 9 seconds"), in
+  place of the room modes. A refused message goes back into the empty box with
+  the cheer, reward or reply it was written for. One that may have gone out does
+  not, because it may be paid for.
+- `chat/outbox.rs` keeps each room's messages until it is known what became of
+  them:
+
+  | | plain, reply | cheer, reward |
+  | --- | --- | --- |
+  | submitted | IRC, behind the send gate | the mutation that pays for it |
+  | taken | `USERSTATE` with an `id` | an answer without an error |
+  | refused | `NOTICE`, which names no message: the oldest unanswered one | an error code |
+  | no answer | 10 s, or a lost connection | the request fails |
+  | held | `NOTICE` `msg_rejected` | `AUTOMOD_HELD`, `AUTO_MOD_PENDING`, or nothing |
+  | comes back over IRC | never | like anybody's message |
+
+- What comes back takes the place of the row (`Update::ChatEchoed`), so the
+  message has Twitch's id from then on. It is recognized by the account, the
+  reward and the words.
+- `user-moderation-notifications.<account>.<channel>` tells of held messages:
+  `automod_caught_message` with a `message_id` and a `status`. `PENDING` marks a
+  message held, whoever was asked first; `ALLOWED` makes it sent and anything
+  else "Not sent". For a streamer's own reward this is the only sign, because
+  that mutation has no error for it. The topic and statuses were read from
+  Twitch's page script on 2026-12-30; no real payload has been seen yet.
+- Whether a denied message costs its points is not known. The balance is read
+  again after every answer and every decision, and only Twitch's number is shown.
 - Replies render from the tag snapshot, enriched from the ring when the
   parent is present: protocol carries both `parent_id` and the resolved
   parent summary (sender + body), so a quote renders even when the parent
@@ -289,6 +314,15 @@ Emote range indices count the Unicode code points of the message text;
   `@ParentDisplayName ` to the body text itself; segment building strips
   that one leading mention for display (raw text stays in `text` for
   search), the same courtesy Chatterino's strip-reply-mention makes.
+
+Other things that cost points follow the same rule through `spending.rs`:
+redemptions, messages sent with a reward, and bets are taken off the balance the
+moment they are asked for, and a bet is on the prediction card at once. What
+Twitch last said is kept as it is and what is on its way is laid over it where
+it is shown, so a refusal has nothing to undo. A `points-spent` or
+`predictions-user-v1` push that comes before the answer takes its place in the
+overlay. "Claim bonus" goes away when it is pressed and comes back if the claim
+fails.
 
 ### Pins
 
@@ -397,11 +431,22 @@ exactly like a channel row:
   (`createPredictionEvent`, `lockPredictionEvent`, `resolvePredictionEvent`,
   `cancelPredictionEvent`) and is broadcaster-gated server-side. Out of v1
   scope; the card reserves the action area but renders no create form.
-- Polls: same card treatment from the Hermes `polls` topic. A poll already
-  running at join comes from `user(id) { viewablePoll }`, which answers
-  anonymously (probed 2026-12-22 with no poll running, so the populated shape
-  has not been seen live). Voting is the GQL `voteInPoll` mutation;
-  display-only in v1, voting rides the same probe as betting.
+- Polls (`chat/poll.rs`): the Hermes `polls` topic carries the whole poll under
+  `data.poll`, in snake case with `poll_id` and `choice_id`, and the counts and
+  settings nested (`votes.total`, `settings.multi_choice.is_enabled`,
+  `settings.channel_points_votes.cost`). That shape is from the reducer in
+  Twitch's own script (2026-12-29); none has been recorded live. `ARCHIVED` and
+  `MODERATED` take the card down, `COMPLETED` and `TERMINATED` leave the result
+  up. A push says nothing about our own votes, and one with fewer votes than the
+  last was overtaken on its way and is dropped, as on Twitch's page.
+- The join query's `viewablePoll` finds a poll already under way and, signed in,
+  our votes in it (`self.voter`).
+- Voting is the page's own `ChannelPollContext_VoteInPoll`, input `{pollID,
+  choiceID, userID, voteID (a new UUID), tokens}`. The first vote is free with
+  `tokens: null`; where the streamer allows more, each costs
+  `tokens.channelPoints`, and goes to another choice only in a multiple choice
+  poll. The request carries the price the button showed, so the daemon never
+  spends another amount. Not tried on real Twitch.
 
 ### Raids, hype trains, shared chat and own bans
 
@@ -413,10 +458,18 @@ moderation payloads are known only from Twitch's own script.
   gathers, then `raid_go_v2` or `raid_cancel_v2`. It leaves by itself 90 s
   after it was made, or earlier if the streamer says so. A raid already under
   way when the room is joined shows with its next update.
+- Joining a raid is the page's own `JoinRaid`/`LeaveRaid` (`{raidID}`), which
+  only tells Twitch to count the account. Twitch's page joins every viewer by
+  itself; Siphon joins on the card's button. The window remembers what it joined
+  (`app/raid.rs`), and when `raid_go_v2` comes it opens the raided channel and
+  then takes the raiding one off the wall. Signed out it still moves along.
 - Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
   end. The UI hides a train when its time is up, whether or not an end came.
 - Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels
-  by ID only, so each one makes the daemon ask GQL for the names.
+  by ID only, so each one makes the daemon ask GQL who they are. A message from
+  another channel starts with that channel's profile picture, round because
+  badges are square; the name is on its hover card. The room's own messages
+  have no picture. One from a channel nobody has named yet asks once more.
 - Own timeouts and bans (`chatrooms-user-v1.<account>`): the composer is off
   and says how long is left. A `CLEARCHAT` naming the account says the same, in
   case Hermes is down. Only the topic tells of an unban.
@@ -585,9 +638,6 @@ followed with the button on its panel, or by answering in it. Followed threads
 last until the daemon stops. The window puts each mention in its notification
 list, and shows a toast on Windows when another window is in front.
 
-AutoMod's answer to an own message (`msg_rejected`)
-is a row in the chat, not a refusal: the message may still be let through.
-
 `ui/src/app/chat_rows.rs` decides which rows are shown; the daemon always sends
 all of them. Timeouts of one person within a minute fold into one line with a
 count. A message that is nine tenths the same as one of its sender's last three
@@ -664,7 +714,7 @@ pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind
                              (Normal|Action|Announcement|Notice{..}), text: String (raw, for search/copy),
                              segments, reply: Option<ReplyRef>, bits: Option<u32>,
                              first_msg: bool, deleted: bool,
-                             source: Option<SharedSource{channel_login}> }
+                             source: Option<SharedSource{display_name, picture}> }
 pub enum ModerationAction { Clear, Timeout { user, seconds: NonZeroU32 }, Ban(user) }
 pub struct ModerationView { channel, at_ms, action }
 pub struct RedemptionView { channel, id: u128, at_ms, user, reward, title, cost }
@@ -739,8 +789,16 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   row is keyed by its id and its content by what it shows, so a changed message
   is built again without losing its place. The scrollbar's gutter is always
   there; ZGUI at 05c18f38 fails a debug assertion (`rigid/walk.rs`) when the
-  width changes in the frame that builds the rows. The list is not virtualized:
-  the ring holds 200 rows. `chat_list/tests.rs` runs it in a headless window.
+  width changes in the frame that builds the rows. `chat_list/tests.rs` runs it
+  in a headless window.
+- **Only what shows is built** (`Rows` in `app/chat_list.rs`): opening another
+  chat used to build all 200 rows in one frame, which held the window, video
+  included, for over 100 ms. Now the rows in view and eight beyond each edge
+  exist; `Gap` stands in for the others, at their measured height or an
+  estimate. It uses ZGUI's `measured_window` and not its `KeyedVirtualize`,
+  which decides by itself when to follow the end and would end a scroll that
+  has just begun. `Gap` is many small boxes because one tall one is not a whole
+  number of device pixels, which brings the pixel of jitter back.
 - **Composer**: the existing `Input` becomes controlled (draft signal);
   Enter sends, button mirrors it. A reply strip above the composer shows
   the reply target (sender + truncated body) with a clear button. Failure
@@ -768,7 +826,7 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   prediction, poll, raid, hype train and shared chat share one bar and show one
   at a time. A chevron on each side goes through them, and a third hides all
   but the bar's one line, which `ui.json` remembers. What has just started comes to the front, except
-  while a bet is being typed.
+  while a bet is being typed or a poll choice is picked.
 - **Pin card**: "Pinned by X", sender +
   text (segments, clamped), expiry countdown, dismiss button (client-local,
   keyed by pin message id; a new pin un-hides), and for moderators the
@@ -781,6 +839,9 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   event. Bet placement: outcome click opens an inline
   amount field with quick amounts, validated against the channel points
   balance the daemon already tracks.
+- **Poll card** (`app/poll.rs`): choosing a row marks it, and the button under
+  the rows votes, because a vote can't be taken back. The button names the price
+  of a vote after the free one. The account's own votes are marked on their row.
 - **Pills**: unread count dot when messages land in a non-active channel.
 
 Settings split by who acts on the preference: third-party emotes are the

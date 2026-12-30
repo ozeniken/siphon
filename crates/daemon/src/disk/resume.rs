@@ -338,7 +338,7 @@ pub(super) async fn set_aside(dir: &Path) -> Result<String, DiskOutputError> {
 }
 
 /// The numbers of the `live.NNN` files in `dir`.
-fn run_numbers(dir: &Path) -> BTreeSet<u32> {
+pub(super) fn run_numbers(dir: &Path) -> BTreeSet<u32> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return BTreeSet::new();
     };

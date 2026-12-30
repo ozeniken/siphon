@@ -79,7 +79,10 @@ pub const DEBUG_VARIANT_ID: &str = "1080p";
 pub const DEBUG_PORTRAIT_VARIANT_ID: &str = "1080p-portrait";
 
 /// Downloader tasks pulling from the fetch queue: one per segment in flight.
-pub const DOWNLOAD_TASKS: usize = 8;
+///
+/// Twitch sends a prefetched segment as it is made, so each live stream keeps one
+/// or two of them busy all the time. A wall holds 32 streams.
+pub const DOWNLOAD_TASKS: usize = 96;
 
 /// A consumer whose queue holds this many segments is more than ~40 s behind the
 /// live edge and gets dropped. The viewer's lane registers as lossy and drops
@@ -147,8 +150,8 @@ pub const MAX_HEADERS: usize = 64;
 /// Longest accepted chunk-size / trailer line.
 pub const MAX_CHUNK_LINE: usize = 256;
 
-pub const POOL_MAX_IDLE: usize = 8;
-pub const POOL_MAX_IDLE_PER_HOST: usize = 4;
+pub const POOL_MAX_IDLE: usize = 64;
+pub const POOL_MAX_IDLE_PER_HOST: usize = 16;
 pub const POOL_IDLE_AGE: Duration = Duration::from_secs(30);
 
 /// Cap on a media playlist body.

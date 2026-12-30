@@ -39,9 +39,8 @@ use crate::spool::WakeSet;
 use crate::utils::RetainUnordered;
 
 struct PrefetchSegment {
-    expected_id: u64,
     url: Rc<str>,
-    reader: Reader,
+    segment: LiveSegment,
 }
 
 #[derive(Debug)]
@@ -472,6 +471,22 @@ impl StreamScheduler {
                     return;
                 }
             }
+        } else if let Some(newest) = self.window.segments.last() {
+            // A live viewer joins at the edge now, not at the next listing: the
+            // newest segment has the clock, and what follows it is on its way.
+            if !consumer.send(newest.clone().into(), "new viewer segment") {
+                return;
+            }
+            self.prefetches
+                .sort_unstable_by_key(|prefetch| prefetch.segment.meta.sequence);
+            for prefetch in &self.prefetches {
+                let message = SegmentMessage::Prefetch(prefetch.segment.clone());
+                if prefetch.segment.meta.sequence > newest.meta.sequence
+                    && !consumer.send(message, "new viewer prefetch")
+                {
+                    return;
+                }
+            }
         }
 
         self.readers.push(consumer);
@@ -526,7 +541,7 @@ impl StreamScheduler {
         let new_segments = self.reload().await?;
 
         self.prefetches
-            .retain_unordered(|p| p.expected_id >= self.window.segment_tail);
+            .retain_unordered(|p| p.segment.meta.sequence >= self.window.segment_tail);
 
         let sleep_dur = if new_segments == 0 {
             (self.last_segment_dur / 4).clamp(MIN_EDGE_POLL, MAX_EDGE_POLL)
@@ -581,10 +596,10 @@ impl StreamScheduler {
         let prefetch = self
             .prefetches
             .iter()
-            .position(|s| s.expected_id == expected_sequence && s.url.as_ref() == url)
+            .position(|s| s.segment.meta.sequence == expected_sequence && s.url.as_ref() == url)
             .map(|idx| self.prefetches.swap_remove(idx))
             // A failed prefetch holds nothing, or half of it: fetch it again.
-            .filter(|prefetch| !prefetch.reader.is_failed());
+            .filter(|prefetch| !prefetch.segment.reader.is_failed());
 
         debug!(
             sequence = expected_sequence,
@@ -601,7 +616,7 @@ impl StreamScheduler {
         );
 
         let (reader, writer) = if let Some(prefetch) = prefetch {
-            (prefetch.reader, None)
+            (prefetch.segment.reader, None)
         } else {
             let (writer, reader) = Spool::open(&self.arena, &self.wakes).union()?;
             (reader, Some(writer))
@@ -680,21 +695,15 @@ impl StreamScheduler {
             .await
             .union()?;
 
-        self.readers.retain_unordered(|consumer| {
-            consumer.send(
-                SegmentMessage::Prefetch(LiveSegment {
-                    meta,
-                    reader: reader.clone(),
-                    discontinuity,
-                }),
-                "prefetch",
-            )
-        });
-        self.prefetches.push(PrefetchSegment {
-            expected_id: expected_sequence,
-            url,
+        let segment = LiveSegment {
+            meta,
             reader,
+            discontinuity,
+        };
+        self.readers.retain_unordered(|consumer| {
+            consumer.send(SegmentMessage::Prefetch(segment.clone()), "prefetch")
         });
+        self.prefetches.push(PrefetchSegment { url, segment });
 
         Ok(())
     }
@@ -1035,6 +1044,29 @@ mod tests {
             scheduler.reload().await.expect("next");
             assert_eq!(segments(&messages), [(7, false)], "the tag is still listed");
         });
+    }
+
+    #[test]
+    fn a_viewer_that_comes_later_gets_the_edge_at_once() {
+        const WINDOW: &str = "#EXT-X-MEDIA-SEQUENCE:5\n#EXTINF:2.0,live\na\n\
+            #EXTINF:2.0,live\nb\n#EXT-X-TWITCH-PREFETCH:c\n#EXT-X-TWITCH-PREFETCH:d\n";
+        let (mut scheduler, _messages, _fetches) = scheduler(vec![playlist(WINDOW)]);
+        run(scheduler.reload()).expect("first");
+        let (tx, viewer) = kanal::bounded(crate::constants::MAX_CONSUMER_LAG);
+        scheduler.adopt(ConsumerRegistration {
+            tx,
+            backlog: false,
+            overflow: Overflow::Skip,
+        });
+        let mut got = Vec::new();
+        while let Ok(Some(message)) = viewer.try_recv() {
+            match message {
+                SegmentMessage::Segment(segment) => got.push((segment.meta.sequence, false)),
+                SegmentMessage::Prefetch(segment) => got.push((segment.meta.sequence, true)),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(got, [(6, false), (7, true), (8, true)]);
     }
 
     #[test]

@@ -87,6 +87,8 @@ plain tool labels, no explanatory narration.
   - live rows show a `Record` button that records only the current stream
     (`Request::RecordOnce`, at the Record once quality) and is `Stop` while it
     records;
+  - live rows end in `Watch`, offline ones in `Chat`, which opens the channel's
+    chat on the Watch page;
   - a `Settings` button opens the channel under Settings, where recording every
     stream (`Request::SetRecord`) and its notification switches are;
   - live rows show `▶ Watch` (promotes the stream to the Watch anchor and
@@ -101,7 +103,9 @@ plain tool labels, no explanatory narration.
     the row, from the start of the broadcast to where it is now, with what is
     on disk (`DiskView::saved`) filled in and the gaps left dark, then where
     the recording and the stream are, how much is saved, size, quality, and
-    how much is missing or behind (`crates/ui/src/app/recording.rs`). Then the
+    how much is missing or behind (`crates/ui/src/app/recording.rs`). Then
+    "Past recordings" (`crates/ui/src/app/recordings.rs`), newest first, 50 at a
+    time; a click plays one on the Watch page. Then the
     empty row, and the pinned ad hoc form at the bottom:
     `Record once` login, free-text quality (Twitch variant id, optional; left
     empty for the default), `Portrait also` bound to `SetRecordDualFormat`, and
@@ -123,7 +127,7 @@ plain tool labels, no explanatory narration.
 
 - A third page beside Home and Watch (`crates/ui/src/app/settings_page.rs`):
   a 150px list of sections on the left, one section on the right. Sections:
-  Priorities, Channels, then Recording, Notifications, Video, Chat, then
+  Priorities, Channels, then Recording, Notifications, Video and sound, Chat, then
   Connections (Twitch account and remote daemon pairing).
 - A setting that is not built yet has no row.
 - **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that send
@@ -150,7 +154,8 @@ plain tool labels, no explanatory narration.
   the free space to stop at (`SetRecordingRules`), and the Record button's own
   quality. **Notifications**: title and game changes, mentions in chat, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
-  words. **Video**: HDR Off/Auto/On, and the watch quality, which is
+  words. **Video and sound**: HDR Off/Auto/On, the sound output (the
+  system's default or one device, for every stream), and the watch quality, which is
   the most a stream on Auto plays in until its player picks another
   (`watchQuality`, never the recording's). **Chat**: third-party
   emotes, 7TV badges and paints, timestamps, and which rows are folded or left
@@ -161,27 +166,68 @@ plain tool labels, no explanatory narration.
 The code is `crates/ui/src/app/watch.rs`; the wall's state and the chat views are
 in `app.rs`.
 
-- Two columns: the wall with the stream bar under it, and a 340px chat dock (in
-  flow, never an overlay). With nothing being watched, the page is a picker: a
-  card for each live channel with Twitch's preview of it, refreshed every five
-  minutes, and no dock.
+- Two columns: the wall, and a 340px chat dock (in flow, never an overlay). There
+  is no bar: what is about one stream is on its picture, and what is about the
+  whole wall (`Add stream`, full screen with every stream) is in the top bar. With
+  nothing being watched, the page is a picker: a card for each live channel with
+  Twitch's preview of it, refreshed every five minutes, and no dock.
+- Any channel can be watched without adding it: the picker and `Add stream` have a
+  field that takes a name or a twitch.tv link. Such a channel is in no list, and
+  closing its tile forgets it. The top of its picture offers `Add to channels`.
+  There is no search and no browsing. In code, `ViewState::open_channel` opens any
+  channel by id or login.
+- A channel stays on the wall when its stream ends. Its chat goes on, as a pill
+  with a hollow dot and a × that closes it. The grid shows live channels only;
+  while none is live it shows the one whose chat is open with a note that it is offline. The
+  stream starts again by itself. Past the limit a channel takes the place of an
+  offline one.
+- A chat can be open without its video (`Wall.chats`): `Chat` in the picker and in
+  `Add stream`. Nothing of the stream is fetched, and it does not count towards
+  the limit. Its pill has a play button that adds the video, and a ×.
+- Until a stream has shown a picture, its tile shows that preview blurred under
+  `Starting <name>…`. The tile asks for it itself, because a channel can be opened
+  from Home, where no preview was fetched. Without one, the tile keeps the
+  gradient of the channel's color.
 - The interface is drawn over the video. The renderer draws every tile's frame,
   then blends the interface on top, so `.app.over-video` and everything between
   it and a playing tile paint no background. `:root` paints none either. A new
   element over the wall must stay transparent wherever the picture should show.
   ZGUI draws only on damage, so a one pixel `.frame-pulse` changes color with
   each video frame.
-- The wall is flex rows (no CSS grid): 1 stream 1×1, 2 streams 2×1, 3–4 2×2,
-  5–6 2×3, 7–9 3×3; exact 16:9 tiles sized from the wall-wrap border
-  observation, max 9 streams, centered. A click on a tile focuses it: the keys,
-  the stream bar and the chat follow it, and tiles keep their places.
+- **Layout** (`app/layout.rs`, a pure function): tiles are placed absolutely,
+  exactly 16:9, with nothing between them or around the wall. Without a primary
+  stream it is the grid with the largest tiles. A `Primary` button makes up to
+  three streams primary, and the layout follows from that; there is no layout
+  picker. It tries every way to join the primary ones with full rows or columns of
+  the others and takes the one with the best sizes and the least black. Beside the
+  chat, where the wall is narrower than 16:9, two primary ones always stand on top
+  of each other, with others between them and the chat. A fourth primary stream takes the place of the one
+  made primary last. At most 32 streams.
+- **No stream is selected.** A click on a picture does nothing. The chat tabs alone
+  pick the chat. The keys act on the stream under the pointer, or else on the first
+  primary one, or else on the first (`subject`). A stream beside a primary one is
+  *auxiliary*: those have a video preset of their own. Without a primary stream
+  none is auxiliary.
+- Buttons for the whole wall never sit on a stream: `Add stream`, chat and full
+  screen are in the top bar. Full screen hides that, so there they are in a small
+  strip at the right edge, beside the middle of the tallest stream there, or in the
+  chat's header while the chat is open. The strip hides with the other controls.
+- Dragging a tile onto another has the two trade places, which also trades which
+  one is primary (`Wall::swap`). Meanwhile a label with its name follows the pointer, and
+  over another tile all but the two are dimmed. A double click on a stream trades it
+  with the one made primary last, or makes it primary when none is; on the only
+  stream it is full screen.
+- Every stream is decoded. An auxiliary one, or one of more than four equal ones,
+  tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
+  Auto gets the lowest quality with as many (see `riffle.md`).
 - Everything that belongs to one stream is on that stream's picture, shown while
-  the pointer is there: name and remove on top; seek bar, mute, volume, Solo,
-  time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
-  at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
-  the volume slider, then Solo, the word LIVE and `Catch up`, which the settings
-  menu has then. The time behind live is always
-  there; it is measured against an edge that moves on between Twitch's segment
+  the pointer is there: profile picture, title, name, game, viewers and uptime,
+  Follow, `Primary` and remove on top; seek bar, pause, mute, volume, Solo,
+  time behind live, `Skip to live`, `Catch up`, settings and full screen
+  at the bottom. They fade 2.5 s after the last pointer move or key. On small tiles
+  `Skip to live` and `Catch up` become icons, and the volume slider, Solo, the
+  mini player button and at last mute go, so that the row always fits. Pause, catch up, settings and the time behind live are on every
+  tile, however small. That time is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
 - The numbers that move all the time (time behind live, catch-up speed, place on
   the seek bar) are in their own signal, `Wall.readouts`, and change with each
@@ -189,31 +235,44 @@ in `app.rs`.
   but every change makes the renderer compose the window again, video included.
   So they never change without a frame to go with, apart from a look every 500 ms,
   and hidden controls do not follow them.
+- Pause stops one stream where it is, and its controls stay on screen. Playing on
+  goes on from the same place and never skips to live by itself. A seek while
+  paused shows the picture it lands on and stays paused; `Skip to live` plays. A
+  quality picked while paused is applied when it plays on. A pause ends with the
+  broadcast, or when the stream leaves the wall.
+- The volume of each channel is remembered (`ui.json`, in percent). A channel that
+  has none starts at the volume last set on any stream, at most 100%. Mute,
+  silence, Solo and balance are not remembered.
 - The settings menu (`app/player_menu.rs`) opens from the gear and works like
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
   that several can be compared. The controls stay on screen while it is open. It
   holds the quality, the sync group (from two streams on), volume up to 150% and
-  balance. Quality lists what Twitch offers for this broadcast and lasts until the
-  window closes. Auto comes first and is what a stream starts in: it goes lower
+  balance, and the sound output, which is the one from Settings and so the same for
+  every stream. Quality lists what Twitch offers for this broadcast and lasts until the
+  window closes. Its last entry is Audio only: the tile then shows the channel's
+  picture and "Audio only". Auto comes first and is what a stream starts in: it goes lower
   while the connection to a remote daemon is too slow, without a break, and the row
   then reads "Auto (480p)". Any other choice is kept however slow it is. A change by
   hand keeps the place in the broadcast and shows the starting picture for a moment.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
-  beside its name, and picking the color is the whole gesture: the group lines
+  in the settings menu, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).
 - The seek bar runs from the start of the broadcast to the live edge. A drag
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
   of the edge goes live.
-- Keys, for the focused stream: Left and Right 5 s, J and L 10 s, Up and Down
-  volume, End live, M mute, F full screen, Shift+P the next video
-  preset, Escape out of it. Text fields keep
+- A past recording, picked under Home > Recordings, plays in place of the wall
+  (`Wall.recording`). The live streams close, and come back with `Close recording`.
+  Its seek bar runs over the recording, the time reads `01:30 / 06:00`, and
+  everything about live (time behind, `Skip to live`, `Catch up`, quality, chat) is
+  gone. It stops on its last picture; Play then starts over.
+- Keys, for the stream under the pointer or else the first primary one: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
+  volume, End live, M mute, F full screen, Shift+F full screen with every stream, I the mini player, Shift+P
+  the next video preset, Escape out of full screen and the mini player. Text fields keep
   their keys. Other letters with Shift are left free.
-- The stream bar names the focused stream and holds `Add stream`, the live
-  channels that are not on the wall.
-- Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected
-  live channels; the four sync groups with their members; per-stream mute, solo, gain, pan and catch up; the
+- Local wall state (`Wall` in `app.rs`): which
+  channels, primary ones and chats without a video; the four sync groups with their members; per-stream pause, mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
   background under the pointer. Copy, Reply, Thread and Pin stand on top of the
@@ -223,7 +282,11 @@ in `app.rs`.
   gets one of Twitch's fifteen defaults by name. One bar above the list shows one
   card at a time (pin, poll, prediction, raid, hype train, shared chat; see
   `chat.md`), with a chevron on each side and one that hides the body. Bits,
-  points, the bonus chest and the Drops button sit under the composer. Scrolling
+  points, the Drops button, the streak and the bonus chest sit under the
+  composer. The dock's width is fixed, so that row is short on purpose: balances
+  from 10,000 are cut (`62K`, `1.2M`), the chest is only an icon, and the full
+  numbers and "earning now" show on hover. If it still does not fit, whole items
+  drop out from the end; the chest and Chat never shrink. Scrolling
   up pauses the list and offers a way back.
 - A link opens in the browser on a click. An emote or badge under the pointer
   shows larger with its name, on one card the whole dock shares
@@ -233,12 +296,47 @@ in `app.rs`.
   buttons on the right. The focus ring is on the box, not on the field in it.
   The emote picker opens above the box and takes room from the message list, so
   chat stays readable while picking. Reply puts the cursor in the box.
+- There are two full screens. The button on a video has that video fill the screen
+  (`Wall.filled`), with only its sound; the one in the top bar has the whole wall
+  fill it. From the wall, the button on a video goes to that video and back.
+  Escape goes one step back. The chat opens beside both.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
-  the wall alone. The chat button brings the dock back beside it. On Windows,
+  the wall alone. The strip brings the dock back beside it, and the
+  dock's own button hides it. On Windows,
   winit keeps an undecorated window that is maximized inside the work area also
   in full screen, so the taskbar's strip stays uncovered. The window is restored
   first and maximized again on the way out.
+
+### Mini player
+
+`crates/ui/src/app/mini.rs`. The button beside full screen, or I, turns the window
+itself into a small one above all others: one stream with every control it
+has in the full window, the settings menu included. Only the chat is left out. It is
+not a second window, so there is one renderer and one swap chain, and the stream
+plays on without a break.
+
+- The others on the wall play on without sound and are there again afterwards. The
+  same happens to them as to the whole wall while Home is open.
+- Dragging the picture moves it, its edges resize it, and a double click, Escape, I
+  or the button at the top right gives the full window back, with the size, the
+  place and the maximized state it had. F goes on to full screen.
+- It stays 16:9 while it is resized. On Windows `chain/drags.rs` changes the resize
+  as it goes on (`WM_SIZING`); elsewhere the window gets the shape once the resize
+  has rested for 200 ms.
+- Below 400 px the volume slider is only in the settings menu, which stays inside
+  the window and scrolls.
+- `ui.json` remembers its size and place. The place is in physical pixels, because a
+  CSS position means something else on a screen with another scale. A place on a
+  screen that is gone is not used. The first time it opens at the bottom right.
+- The desktop may maximize a window dragged to the top edge. The mini player undoes
+  that.
+- winit starts no drag or resize until the last one has reported its end, and Windows
+  reports none for one it never began, for example because the button was already up.
+  `chain/drags.rs` makes up for that, or the window could not be moved any more.
+- When the last stream ends or is closed it stays small and says so, instead of opening the
+  picker over what somebody is doing.
+- Wayland lets no window choose its level or its place, so there it only gets small.
 
 ## ZGUI notes for this window
 

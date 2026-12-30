@@ -169,6 +169,7 @@ enum Key {
     Bits,
     Rewards(u64),
     Identity(u64),
+    Follow(u64),
     Cheers(u64),
     OwnEmotes(u64),
 }
@@ -198,6 +199,7 @@ impl Key {
             Update::Bits(_) => Some(Self::Bits),
             Update::Rewards { channel, .. } => Some(Self::Rewards(*channel)),
             Update::Identity { channel, .. } => Some(Self::Identity(*channel)),
+            Update::Follow { channel, .. } => Some(Self::Follow(*channel)),
             Update::Cheers { channel, .. } => Some(Self::Cheers(*channel)),
             Update::OwnEmotes { channel, .. } => Some(Self::OwnEmotes(*channel)),
             // The event log and stream events are append-only; coalescing would lose
@@ -211,7 +213,8 @@ impl Key {
             | Update::ChatNotice { .. }
             | Update::RewardRedeemed { .. }
             | Update::IdentityChanged { .. }
-            | Update::CheerSent { .. }
+            | Update::FollowChanged { .. }
+            | Update::ChatEchoed { .. }
             | Update::EmotePictures(_)
             | Update::LaneRemove(_)
             | Update::StreamConfig { .. } => None,
@@ -271,6 +274,7 @@ mod tests {
         let started = |id| {
             Update::PipelineUpsert(PipelineView {
                 qualities: Vec::new(),
+                audio_only: false,
                 key: broadcast(id),
                 title: String::new(),
                 variant: None,

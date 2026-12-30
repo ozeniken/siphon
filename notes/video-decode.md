@@ -197,7 +197,7 @@ Above the seam: demuxer, decoder, the stream clock from `player.rs`, and the
 container-color fix-up (`player.rs` — HEVC overwrites `avctx->color_*` from a VUI
 that says nothing while the container says BT.2020/PQ). Audio decode plus
 `cpal` output lives in the same module (`AudioDecoder`, the ring and the
-audio-master clock in `player.rs`).
+audio-master clock in `player.rs`); `output.rs` finds the device it plays on.
 
 ## Measured live (2026-12-14)
 

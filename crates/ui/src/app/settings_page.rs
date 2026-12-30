@@ -44,12 +44,15 @@ use super::priorities::standing;
 use super::quit;
 use super::recording_count;
 use super::send;
+use super::sound::Outputs;
+use super::sound::SoundSelectProps;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
 use crate::presets::Library;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
 use crate::riffle::UiState;
+use crate::riffle::followed_rows;
 
 /// One section of the Settings page.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,7 +83,7 @@ impl Page {
             Self::Channels => "Channels",
             Self::Recording => "Recording",
             Self::Notifications => "Notifications",
-            Self::Video => "Video",
+            Self::Video => "Video and sound",
             Self::Chat => "Chat",
             Self::Connections => "Connections",
         }
@@ -317,7 +320,7 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
                     {match page {
                         Page::Recording => AnyView::new(view! { RecordingSettings(state = state, view = view) }),
                         Page::Notifications => AnyView::new(view! { NotificationSettings(state = state, view = view) }),
-                        Page::Video => AnyView::new(video_settings(&state)),
+                        Page::Video => AnyView::new(video_settings(&state, view.wall.outputs)),
                         Page::Chat => AnyView::new(view! { ChatSettings(state = state, view = view) }),
                         _ => AnyView::new(view! {
                             Subhead(name = "Twitch account", place = Place::Daemon)
@@ -464,7 +467,7 @@ fn ChannelsPage(state: UiState, view: ViewState) -> impl IntoView {
     let chosen = view.settings.channel;
     // The channel on the right: the one picked, or the first one.
     let shown = Signal::derive_local(move || {
-        let channels = channels.get();
+        let channels = followed_rows(channels);
         let picked = chosen.get();
         channels
             .iter()
@@ -485,12 +488,9 @@ fn ChannelsPage(state: UiState, view: ViewState) -> impl IntoView {
                     column(class = "list") {
                         for channel in move || {
                             let needle = filter.get().trim().to_lowercase();
-                            channels
-                                .get()
-                                .iter()
-                                .filter(|row| row.with_untracked(|c| matches_filter(c, &needle)))
-                                .copied()
-                                .collect::<Vec<_>>()
+                            let mut rows = followed_rows(channels);
+                            rows.retain(|row| row.with_untracked(|c| matches_filter(c, &needle)));
+                            rows
                         }, key = |channel: &RwSignal<ChannelView, LocalStorage>| channel.with_untracked(|c| c.id) {
                             ChannelPick(
                                 state = list_state.clone(),
@@ -1169,7 +1169,7 @@ fn PresetSelect(
     }
 }
 
-fn video_settings(state: &UiState) -> impl IntoView {
+fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
     let settings = state.settings;
     let hdr_value = Binding::controlled(
         Signal::derive_local(move || settings.with(|settings| settings.hdr.label().to_owned())),
@@ -1242,19 +1242,19 @@ fn video_settings(state: &UiState) -> impl IntoView {
         )
         PresetSelect(
             name = "Preset",
-            sub = "How the main stream is scaled and tone mapped.",
+            sub = "How streams are scaled and tone mapped.",
             state = state.clone(),
             read = |settings: &ClientSettings| &settings.video_preset,
             write = |settings: &mut ClientSettings, preset: PresetRef| settings.video_preset = preset,
         )
         PresetSelect(
-            name = "Preset for small tiles",
-            sub = "The other streams on the wall.",
+            name = "Preset for auxiliary streams",
+            sub = "The ones beside a primary stream.",
             state = state.clone(),
             read = |settings: &ClientSettings| &settings.tile_preset,
             write = |settings: &mut ClientSettings, preset: PresetRef| settings.tile_preset = preset,
         )
-        row(class = "setting-row last") {
+        row(class = "setting-row") {
             column(class = "s-label") {
                 text(class = "s-label__name") {"Your own presets"}
                 text(class = "s-sub") {"One .conf file each, with mpv's option names. Saving a file updates the picture."}
@@ -1270,6 +1270,7 @@ fn video_settings(state: &UiState) -> impl IntoView {
                 on:click = click(&open_folder)
             ) {"Open folder"}
         }
+        SoundSelect(settings = settings, outputs = outputs)
     }
 }
 

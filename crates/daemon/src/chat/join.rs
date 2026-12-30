@@ -20,23 +20,25 @@ use super::Moved;
 use super::PREDICTION_FIELDS;
 use super::Pin;
 use super::live;
+use super::poll;
 use super::standing;
 use super::twitch_art;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
 use crate::app::JobDone;
 
-/// `{PREDICTION}` stands for [`PREDICTION_FIELDS`] and `{SHARED}` for
-/// [`live::SHARED_FIELDS`], `{STANDING}` for [`standing::FIELDS`]. History has its own alias
+/// `{PREDICTION}` stands for [`PREDICTION_FIELDS`], `{POLL}` for
+/// [`poll::POLL_FIELDS`], `{SHARED}` for [`live::SHARED_FIELDS`] and
+/// `{STANDING}` for [`standing::FIELDS`]. History has its own alias
 /// so that a refusal nulls it alone.
-const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $userID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version title imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { id title status startedAt endedAt durationSeconds choices { id title totalVoters votes { total communityPoints } } votes { total } settings { multichoice { isEnabled } } } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } hypeTrain { execution { expiresAt isGoldenKappaTrain progress { progression goal level { value } } } } } sharedChatSession(channelID: $channelID) { {SHARED} } ban: chatRoomBanStatus(channelID: $channelID, userID: $userID) @include(if: $history) { isPermanent expiresAt } standing: user(id: $channelID) @include(if: $history) { {STANDING} } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
+const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $userID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version title imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { {POLL} } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } hypeTrain { execution { expiresAt isGoldenKappaTrain progress { progression goal level { value } } } } } sharedChatSession(channelID: $channelID) { {SHARED} } ban: chatRoomBanStatus(channelID: $channelID, userID: $userID) @include(if: $history) { isPermanent expiresAt } standing: user(id: $channelID) @include(if: $history) { {STANDING} } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
 
 /// What the join query answered. Twitch can fail one half and answer the
 /// other.
 pub struct Joined {
     user: Option<UserPart>,
     channel: Option<ChannelPart>,
-    shared_with: Vec<String>,
+    shared_with: Vec<live::Sharer>,
     own_ban: Option<OwnBan>,
     standing: Option<OwnStanding>,
     /// Absent signed out: Twitch refuses anonymous callers.
@@ -66,6 +68,7 @@ async fn post(
         "operationName": "SiphonChatJoin",
         "variables": { "channelID": channel.to_string(), "userID": user.to_string(), "history": auth.is_some() },
         "query": QUERY.replace("{PREDICTION}", PREDICTION_FIELDS)
+            .replace("{POLL}", poll::POLL_FIELDS)
             .replace("{SHARED}", live::SHARED_FIELDS)
             .replace("{STANDING}", standing::FIELDS),
     });
@@ -96,7 +99,7 @@ async fn fetch(
     Ok(Joined {
         user: (!data["user"].is_null()).then(|| UserPart {
             art: twitch_art::parse(data),
-            poll: super::poll_from_value(&data["user"]["viewablePoll"]),
+            poll: poll::poll_from_value(&data["user"]["viewablePoll"]),
         }),
         channel: (!data["channel"].is_null()).then(|| ChannelPart {
             pin: super::pin_from_gql(&data["channel"]),

@@ -43,8 +43,8 @@ through `recordDir`; nothing records until a directory is configured.
   collector: what Twitch actually credits (measured), the slot gate, the
   streak lane, and the HLS HEAD watcher. Points and streaks (`watchpoints.rs`),
   channel point rewards and the Bits balance (`rewards.rs`), cheers
-  (`cheers.rs`), the account's color and badges in chat (`identity.rs`), its
-  emotes (`own_emotes.rs`), and Drops progress and claiming (`drops.rs`) are
+  (`cheers.rs`), the account's color and badges in chat (`identity.rs`),
+  its emotes (`own_emotes.rs`), following a channel on Twitch (`follows.rs`), and Drops progress and claiming (`drops.rs`) are
   implemented; farming Drops is design only.
 - `chat.md` — Twitch chat: IRC-over-WebSocket messages/replies, Hermes-backed
   pinned messages and predictions/polls, GQL pin actions, Twitch/7TV/BTTV/FFZ
@@ -93,7 +93,8 @@ through `recordDir`; nothing records until a directory is configured.
   debug builds: run one of the two at a time. Take both executables from the same
   build, because the UI starts the `siphon-daemon` beside it. The installer
   derivation fails on such a build. `nix build .#windows-test` makes the same kind
-  with the shipped profile, and a manual run of `build.yml` does it on GitHub.
+  with the shipped profile and an installer, and a manual run of `build.yml` does
+  it on GitHub.
 - Tests: `cargo test --workspace`; CI runs `nix build .#linux-tests`, the same with `siphon-ui/video` on (arena/spool, playlist/utils/variant parsing, an HTTP client suite against a loopback server). A test that needs the mock's fixtures (`captures/servermock`, built by `pnpm run build:fixtures` in `servermock/`) prints a skip line when they are absent.
 - Miri: `cargo +nightly miri test -p daemon` — the check for the arena's `unsafe` blocks; network tests are `cfg(not(miri))`.
 - Windows cross-check: `nix develop .#windows -c cargo clippy --workspace

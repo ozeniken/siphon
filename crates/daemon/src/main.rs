@@ -14,6 +14,7 @@ mod constants;
 mod disk;
 mod downloader;
 mod drops;
+mod follows;
 mod gql;
 mod hermes;
 // The client exposes a slightly wider surface than this binary uses.
@@ -38,6 +39,7 @@ mod rewards;
 mod riffle;
 mod scheduler;
 mod sha1;
+mod spending;
 mod spool;
 mod storage;
 #[cfg(test)]
@@ -46,6 +48,7 @@ mod time;
 mod update;
 mod utils;
 mod variant;
+mod visits;
 mod watch;
 mod watchpoints;
 

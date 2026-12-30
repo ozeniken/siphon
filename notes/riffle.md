@@ -193,6 +193,10 @@ the daemon simply turns fetched segments into access units as they arrive. The
 and exists for clock drift between the two estimates, not for liveness — a stall
 at the edge is already known to the daemon, because it has nothing more to send.
 
+A paused stream goes on receiving for 5 s, which the player holds, so that a short
+pause ends at once. After that the UI reports `buffer_ms` 1 with the position it
+stopped at, which stops the producer, and playing on is a seek to that position.
+
 There is no credit protocol and no window on the wire. This rule *is* the flow
 control, which is also why "unlimited lanes" is cheap on the daemon side.
 
@@ -305,6 +309,12 @@ frame's exact continuation and silently play at 1×. At unity speed the
 overlap-add reproduces the input; above 1× it consumes source faster without
 shifting pitch.
 
+A backlog waits decoded in front of the stretcher and only 300 ms of stretched
+audio waits in the ring (`RING_AHEAD`), or two of the largest buffers the output
+asked for: ALSA's null device takes 2 s at once. With the whole backlog stretched on
+arrival, a new speed was heard only once all of it had played at the old one:
+12 s later when 12 s behind.
+
 The ring can hold chunks stretched at different speeds during a catch-up, so
 the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
 sample rate, channels, speed) and picks the anchor covering the consumed sample
@@ -313,10 +323,23 @@ playback. While speeding up, video frames are kept near the audio clock (stale
 pending frames dropped and slot frames trimmed) so the display does not build a
 backlog it would have to play through at 1× afterwards.
 
-The speed controller adapts the MPV prototype (`mpv.ts`): a 1 s moving average
-of remaining time-to-live-edge steered by `exp(0.17 * error)` with 0.9–2.0×
-clamp, a decision with every 16 ms tick, 0.03 s outer / 0.015 s inner hysteresis
-deadzones, and 0.01 step deadband. Two adaptations for this daemon: the edge is
+The speed controller started as the MPV prototype (`mpv.ts`): a moving average
+of remaining time-to-live-edge, a decision with every 16 ms tick, 0.03 s outer /
+0.015 s inner hysteresis deadzones, and 0.01 step deadband. The curve is its own:
+`1 + 0.5 * error / (error + 2)`, so 1.17× at 1 s too far behind, 1.36× at 5 s,
+1.42× at 10 s and never above 1.5×. It is tuned to take about 30 s from 10 s
+behind; 5 s takes about 20 s, 30 s about 75 s and a minute over 2 minutes (in
+simulation), and `Skip to live` is there for more. Too close to the edge it
+slows down, to 0.9× at most. The speed climbs by at most 0.25× a second but may
+fall at once.
+
+Every stream is caught up by itself (`CatchUpWish`). It holds at 1× after the
+user goes back, or when the stream stays more than 30 s behind, until
+`Skip to live` or `Catch up` is pressed; a stream whose catch-up was turned off
+stays off. A stream in a sync group with others also plays at 1×, because the
+group measures and delays its members at normal speed and catch-up would undo that.
+
+Two adaptations for this daemon: the edge is
 the daemon's reported segment edge with no wall-clock extrapolation between
 updates (extrapolating overstates available media and drains the ring), and the
 target is 1.5 s rather than 0.5 s because HLS lists ~1.5–2 s segments in steps
@@ -324,13 +347,14 @@ and a 0.5 s target runs past the newest segment and waits for the next listing
 (measured: 22 put/frame gaps and underruns climbing to 173 at 0.5 s; 0 gaps,
 underruns unchanged, 60 fps at 1.5 s).
 
-That is the fallback. While the player holds video newer than the listed edge,
-segments are arriving as they download (the lane producer sends prefetch
+The average is over 2 s there, about one segment: over 1 s the speed swung with
+each listing. That is the fallback. While the player holds video newer than the
+listed edge, segments are arriving as they download (the lane producer sends prefetch
 segments piece by piece), so "remaining" is measured to the newest video
 received and the target is a floor that starts at 0.15 s, rises 0.1 s each time
 the audio underruns (cap 1.5 s), and comes back 0.05 s after 20 s without one;
-the gain is 0.3. Measured on a co-located stream: ~0.65 s behind the OBS
-preview, no new underruns or late frames over four minutes, ahead of
+the average is over 1 s. Measured, with the earlier and steeper curve, on a
+co-located stream: ~0.65 s behind the OBS preview, no new underruns or late frames over four minutes, ahead of
 `twitch-hls-client` + mpv.
 
 ### Wall mixer and sync groups
@@ -404,6 +428,37 @@ does not trim late ones or stretch tempo), so synced streams trade some live
 latency for a common playback point. Because the tap records pre-fader samples,
 a muted member still has a running audio callback and takes part normally.
 
+### Which device plays it
+
+One choice for every stream, kept by the client (`ClientSettings::sound_output`):
+a device by the id its driver gives it, or the system's default. It is in
+Settings and in each stream's menu (`crates/ui/src/app/sound.rs`).
+
+- The player keeps the channels and the rate of the device it started on. The
+  ring, the resampler and the clock are built on them, so another device only
+  needs a new output stream: what is in the ring goes on there, and WASAPI or
+  the sound server converts it to what that device wants.
+- cpal reports when a stream is lost, and on Windows also when the system's
+  default becomes another device. Both open the output again.
+- While the chosen device is missing, the sound is on the system's default, and
+  the player looks for the chosen one every two seconds.
+- Without any device the ring is emptied at the pace it would play at, so that
+  the clock, and the picture with it, goes on.
+- On Linux cpal uses the PulseAudio protocol (PipeWire speaks it too), whose
+  devices have names for people, and ALSA only when nothing answers.
+
+### Sound without a picture
+
+"Audio only" is one more entry in a stream's quality menu. It opens Twitch's
+`audio_only` rendition, about 160 kbit/s, so neither the daemon nor the client
+downloads or decodes a picture. `PipelineView::audio_only` says that a broadcast
+has it. Auto never picks it.
+
+What a picture otherwise carries falls to the sound: the origin of the clock is
+in `AudioConfig::origin_ms`, a seek starts at the audio unit that holds its target
+instead of at a keyframe, and the player reports the clock as its position. Such
+a stream takes no place among the four that get a video decoder.
+
 ## Seek, join and the window
 
 - **Seek** is GOP-aligned by the daemon and precise by the client. `StreamSeek {
@@ -448,6 +503,15 @@ As built:
   while backlog (recording) consumers still receive the retained tail. The
   producer anchors at the first access unit of that newest segment, and the
   fresh pipeline therefore joins at the live edge with no 30 s window replay.
+  When the segment after it, which is being broadcast, begins to arrive as a
+  prefetch within half a second, the lane only reads the newest listed one for its
+  clock and starts with that prefetch (`LaneProducer::joins_after`). Measured on
+  four live channels (2026-12-29): the newest listed segment began 3 s before the
+  playlist named it (5 s with 4 s segments), the prefetch one segment later, and
+  its first bytes came at most 0.2 s after the listed one was whole. MPEG-TS only,
+  as every prefetch. A viewer that joins a pipeline that already runs is handed
+  the newest segment and the prefetches at once, so it does not wait for the next
+  listing.
   Opening at an absolute position is treated as a seek with no reply and is
   GOP-aligned the same way.
 
@@ -491,6 +555,23 @@ range (`lane << 40`), so two lanes can never emit the same `obj_id`. The header
 also carries the lane itself, so a client watching two lanes on one connection
 demultiplexes by `(lane, class)` and never has to infer the lane from the id
 range — a received object names its lane directly.
+
+## Recorded lanes
+
+`StreamKey.recorded` names a finished recording instead of a pipeline.
+`GetRecordings` lists them. `StreamOpen`, `StreamSeek` and `StreamClose` work as for
+a live stream, except that the open is answered with `StreamStarted`, as a seek is, so
+the player knows its place without a seek of its own. No pipeline exists: the connection holds the open `Recording`, and
+its producer reads segments from disk into the same demuxer, packer and pacing.
+
+- Flow control is the live one: the playhead plus the buffer the client asked for.
+- After a hole the container clock jumps, so the segment counts as a discontinuity: a
+  configuration with a new origin goes out and the player moves its offset. The lane
+  is paced over the media there is (`Recording::paced_ms`), or it would wait out the
+  length of the hole.
+- The channel is 0 when the recording names none.
+- A lane that reached the end stays open. The client knows the end from the list, and
+  a seek plays on.
 
 ## Avatars
 
@@ -788,13 +869,19 @@ that joins a viewer's pipeline keeps the quality it was asked for
 
 The daemon is taken to have a good connection to Twitch. What runs short is the
 way from the daemon to a remote client, so the daemon decides, once a second and
-per connection (`crates/daemon/src/adapt.rs`). The pipe never adapts, and
+per connection (`crates/daemon/src/adapt.rs`). The pipe never adapts to that, and
 neither does a recording.
 
 - `StreamPlayback::adaptive` says that a stream is on Auto, and `focused` that it
   is the one being looked at. The quality in its `StreamKey` stays what was
   asked for and is the most it gets; `LaneView::lowered` names what it is
   served in when that is less.
+- **Size**: `StreamPlayback::lines` says how many lines of picture the client has a
+  use for, because many small streams are bounded by what it can decode. An
+  adaptive lane opens in, and moves to, the lowest quality with that many, over the
+  pipe too. When the number grows it goes up at once. That quality is then the
+  most the connection's rules give it. `LaneView::slow` tells a lane that is lower
+  because of the connection from one that is lower because it is small.
 - **Down**: a lane that needs longer to send its media than the media plays
   builds up debt. Past one second, the lanes share what the connection was
   measured to carry: all of them their lowest first, then the focused one as
@@ -838,10 +925,19 @@ Requests:
   `SetRecordingRules(RecordingRules)`, `SetChannelRules { channel, rules }`,
   `SetPriorities(Priorities)`, `ClearError`,
   `ApplyUpdate`, `PipelineStop { key, force }`,
-  `RecordOnce { channel, quality }`. The
+  `RecordOnce { channel, quality }`, `VisitChannel(ChannelRef)` and
+  `LeaveChannel(id)`. The
   notification switches and the word filter are not here: they are client
   settings, written to the client's own `ui.json`;
 - queries: `GetSnapshot`, `GetAvatar { id }`, `GetEmoteImage { id }`.
+
+`VisitChannel` opens a channel without following it, by id or by login, and is
+answered with its row (`Response::Channel`). The row has `followed` off. It gets
+updates like any other, and `StreamOpen` and `ChatSetRooms` take its id. It
+belongs to the connection that asked: `LeaveChannel` or the end of the connection
+closes it, and with the last one the row goes. A window opens its visited
+channels again after a reconnect. Visiting a followed channel only returns its
+row.
 
 An intent returns an ack or a typed `RpcError`; the resulting state change
 arrives as an `Update`. The UI may optimistically render a toggle, but the

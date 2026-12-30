@@ -95,6 +95,32 @@ gets a `Siphon` subfolder. Config, logs and recordings stay in
 shortcuts, the toast icon and the registry entries (install marker, uninstall
 entry, autostart value and toast registration), and leaves that data alone.
 
+## Siphon Dev
+
+`.#windows-test` packages a build with the debug app id as Siphon Dev
+(`makensis -DDEV`), to try a branch while Siphon keeps running. The two share
+nothing, and installing, updating or removing one never touches the other:
+
+| | Siphon | Siphon Dev |
+|---|---|---|
+| Setup | `siphon-<version>-x64-setup.exe` | `siphon-dev-<version>-x64-setup.exe` |
+| Folder in `%LOCALAPPDATA%\Programs` | `Siphon` | `Siphon Dev` |
+| Executables | `siphon.exe`, `siphon-daemon.exe` | `siphon-dev.exe`, `siphon-dev-daemon.exe` |
+| Manifest | `siphon-files.txt` | `siphon-dev-files.txt` |
+| Start menu, Apps & features, `HKCU\Software\Ozeniken` | `Siphon` | `Siphon Dev` |
+| Data in `%LOCALAPPDATA%` | `com.iken.siphon` | `com.iken.siphon.debug` |
+| Default recordings folder | `Videos\Siphon` | `Videos\Siphon Dev` |
+| Toast registration | `twitch-siphon` | `twitch-siphon-dev` |
+| Starts at sign-in | yes | no |
+| Updates itself | yes | no, run a newer setup |
+
+The executables have to differ because setup and uninstall close them by name,
+also in every release that is already out. The recordings folder has to differ
+because each daemon deletes recordings past its own keep time, and two that
+record one broadcast would write to the same files. A debug config that still
+names `Videos\Siphon` is moved to `Videos\Siphon Dev`; the recordings stay where
+they are. The Visual C++ runtime is the one thing the two have in common.
+
 ## Payload pieces
 
 - **The UI's icon.** `siphon.exe` embeds `crates/ui/icons/icon.ico` as an

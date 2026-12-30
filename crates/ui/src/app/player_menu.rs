@@ -2,6 +2,7 @@
 //! setting; a row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
+use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::QualityView;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -19,6 +20,8 @@ use super::display_name_for;
 use super::preset_menu::PresetPageProps;
 use super::preset_menu::PresetRowProps;
 use super::recording_keys;
+use super::sound::SoundPageProps;
+use super::sound::SoundRowProps;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
@@ -31,6 +34,7 @@ enum Page {
     Quality,
     Sync,
     Preset,
+    Sound,
 }
 
 /// The gear button of one stream and the menu it opens. `open` is held by the
@@ -43,11 +47,8 @@ pub(super) fn PlayerMenu(
     view: ViewState,
     /// Whether it is the only stream on the wall.
     alone: Signal<bool, LocalStorage>,
-    /// Whether it is the focused stream, which has a preset of its own.
+    /// Whether it is not an auxiliary stream: those have a preset of their own.
     main: Signal<bool, LocalStorage>,
-    /// Whether the picture is too small for every button, so that the menu has
-    /// what is left out.
-    tiny: Signal<bool, LocalStorage>,
     open: RwSignal<bool, LocalStorage>,
 ) -> impl IntoView {
     let state = StoredValue::new_local(state);
@@ -58,7 +59,7 @@ pub(super) fn PlayerMenu(
                 vector(class = "icon", prop:svg = ICON_GEAR)
             }
             PopoverContent(class = "player-menu", placement = Placement::new(Side::Top, Align::End)) {
-                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone, main = main, tiny = tiny)
+                MenuPages(id = id, state = state.get_value(), view = view.get_value(), alone = alone, main = main)
             }
         }
     }
@@ -74,9 +75,11 @@ fn MenuPages(
     view: ViewState,
     alone: Signal<bool, LocalStorage>,
     main: Signal<bool, LocalStorage>,
-    tiny: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
+    // A recording has one quality, and no live edge to keep up with.
+    let recording = view.wall.recording;
+    let live = Signal::derive_local(move || recording.with(Option::is_none));
     let channels = state.channels;
     let pipelines = state.pipelines;
     let lanes = state.lanes;
@@ -110,15 +113,34 @@ fn MenuPages(
             })
             .unwrap_or_default()
     });
+    let audio_only = Signal::derive_local(move || {
+        pipelines.get().iter().any(|pipeline| {
+            pipeline.with(|pipeline| pipeline.key.channel == id && pipeline.audio_only)
+        })
+    });
+    let outputs = StoredValue::new_local(view.wall.outputs.clone());
     let picked = view.wall.quality;
     let settings = view.wall.settings;
     // Nothing picked means Auto.
     let automatic = Signal::derive_local(move || !picked.with(|picked| picked.contains_key(&id)));
+    let sound_only = Signal::derive_local(move || {
+        picked.with(|picked| {
+            picked
+                .get(&id)
+                .is_some_and(|quality| **quality == *AUDIO_ONLY)
+        })
+    });
     let lowered = Signal::derive_local(move || {
         let lanes = lanes.get();
         lanes.iter().find_map(|lane| {
             lane.with(|lane| (lane.key.channel == id).then(|| lane.lowered.clone()))
         })?
+    });
+    let slow = Signal::derive_local(move || {
+        let lanes = lanes.get();
+        lanes
+            .iter()
+            .any(|lane| lane.with(|lane| lane.key.channel == id && lane.slow))
     });
     let playing = Signal::derive_local(move || {
         let offered = qualities.get();
@@ -132,6 +154,9 @@ fn MenuPages(
             .cloned()
     });
     let quality_value = Signal::derive_local(move || {
+        if sound_only.get() {
+            return "Audio only".to_owned();
+        }
         let name = playing.get().map(|quality| quality_name(&quality));
         match (automatic.get(), name) {
             (true, Some(name)) => format!("Auto ({})", name.trim_end_matches(" (source)")),
@@ -142,8 +167,10 @@ fn MenuPages(
     let quality_note = Signal::derive_local(move || {
         if qualities.get().is_empty() {
             Some("Waiting for the stream…")
-        } else if automatic.get() && lowered.get().is_some() {
+        } else if automatic.get() && slow.get() {
             Some("The connection to the daemon is too slow for more. It goes back up when it can.")
+        } else if automatic.get() && lowered.get().is_some() {
+            Some("A small picture needs no more. It gets a better one when it is larger.")
         } else if recording_keys(&pipelines.get(), id).is_empty() {
             None
         } else {
@@ -155,8 +182,6 @@ fn MenuPages(
             wall.with_value(|wall| wall.set_quality(id, quality.clone()));
         })
     };
-    let catch_up_sig = view.wall.catch_up;
-    let catching_up = Signal::derive_local(move || catch_up_sig.with(|on| on.contains(&id)));
 
     let color = Signal::derive_local(move || groups.with(|groups| sync_color_of(groups, id)));
     let status = Signal::derive_local(move || {
@@ -207,11 +232,13 @@ fn MenuPages(
     view! {
         if move || page.get() == Page::Main {
             column(class = "menu-page") {
-                MenuRow(
-                    label = "Quality",
-                    value = quality_value,
-                    open = UnsyncCallback::new(move |()| page.set(Page::Quality))
-                )
+                if move || live.get() {
+                    MenuRow(
+                        label = "Quality",
+                        value = quality_value,
+                        open = UnsyncCallback::new(move |()| page.set(Page::Quality))
+                    )
+                }
                 if move || !alone.get() {
                     MenuRow(
                         label = "Audio sync",
@@ -224,18 +251,10 @@ fn MenuPages(
                     main = main,
                     open = UnsyncCallback::new(move |()| page.set(Page::Preset))
                 )
-                if move || tiny.get() {
-                    control(
-                        class = "menu-row",
-                        tabindex = Focus::Sequential,
-                        on:click = move |_| wall.with_value(|wall| wall.toggle_catch_up(id))
-                    ) {
-                        text(class = "menu-label") {"Catch up"}
-                        box(class = "menu-value") {
-                            text {{move || if catching_up.get() { "On" } else { "Off" }}}
-                        }
-                    }
-                }
+                SoundRow(
+                    settings = settings,
+                    open = UnsyncCallback::new(move |()| page.set(Page::Sound))
+                )
                 row(class = "menu-slider") {
                     text(class = "menu-label") {"Volume"}
                     Slider(value = set_volume, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "menu-fader")
@@ -264,9 +283,16 @@ fn MenuPages(
                         note = Some(Signal::stored_local(bitrate(&quality))),
                         chosen = {
                             let own = quality.id.clone();
-                            Signal::derive_local(move || !automatic.get() && playing.get().is_some_and(|playing| playing.id == own))
+                            Signal::derive_local(move || !automatic.get() && !sound_only.get() && playing.get().is_some_and(|playing| playing.id == own))
                         },
                         choose = pick_quality(Some(quality.id.clone()))
+                    )
+                }
+                if move || audio_only.get() {
+                    MenuChoice(
+                        label = "Audio only",
+                        chosen = sound_only,
+                        choose = pick_quality(Some(AUDIO_ONLY.into()))
                     )
                 }
                 if move || quality_note.get().is_some() {
@@ -292,6 +318,13 @@ fn MenuPages(
                 }
                 text(class = "menu-note") {{move || sync_note.get()}}
             }
+        }
+        if move || page.get() == Page::Sound {
+            SoundPage(
+                settings = settings,
+                outputs = outputs.get_value(),
+                back = UnsyncCallback::new(move |()| page.set(Page::Main))
+            )
         }
         if move || page.get() == Page::Preset {
             PresetPage(

@@ -147,9 +147,9 @@ fn chat() -> impl IntoView {
         }
     };
     view! {
-        column(class = "chat-scroll", style:height = "500px", style:width = "340px") {
+        column(class = "chat-scroll", node_ref = handles.port, style:height = "500px", style:width = "340px") {
             ChatList(
-                items = handles.lines.into(),
+                items = Memo::new(move |_| handles.lines.get()),
                 id = |line: &Line| line.0,
                 version = |line: &Line| line.2,
                 row = row,
@@ -157,7 +157,7 @@ fn chat() -> impl IntoView {
                 following = handles.following,
                 away = handles.away
             ) {
-                box(node_ref = handles.port)
+                box()
             }
         }
     }
@@ -166,6 +166,7 @@ fn chat() -> impl IntoView {
 struct Window {
     harness: Harness<Box<dyn AppHandler>>,
     handles: Handles,
+    scale: f32,
 }
 
 impl Window {
@@ -201,7 +202,11 @@ impl Window {
         harness.settle(64);
         handles.lines.set(lines);
         harness.settle(64);
-        Self { harness, handles }
+        Self {
+            harness,
+            handles,
+            scale: scale as f32,
+        }
     }
 
     fn tick(&mut self) {
@@ -247,6 +252,47 @@ impl Window {
         .collect()
     }
 
+    /// The rows that show whole, and where each is.
+    fn seen(&self) -> Vec<(u32, f32)> {
+        let port = self
+            .handles
+            .port
+            .window_bounds()
+            .expect("the list is there");
+        let (top, end) = (port.origin.y.0, port.origin.y.0 + port.size.height.0);
+        let mut seen: Vec<(u32, f32)> = self.built();
+        seen.retain(|row| row.1 >= top && 70.0_f32.mul_add(self.scale, row.1) <= end);
+        seen
+    }
+
+    /// The rows that are built, and where each is.
+    fn built(&self) -> Vec<(u32, f32)> {
+        let mut built: Vec<(u32, f32)> = self.handles.marks.with_value(|marks| {
+            let place = |mark: &NodeRef| Some(mark.window_bounds()?.origin.y.0);
+            let rows = marks.iter();
+            rows.filter_map(|(row, mark)| Some((*row, place(mark)?)))
+                .collect()
+        });
+        built.sort_by_key(|row| row.0);
+        built
+    }
+
+    /// Whether rows cover all of what the list shows.
+    fn covered(&self) -> bool {
+        let port = self
+            .handles
+            .port
+            .window_bounds()
+            .expect("the list is there");
+        let (top, end) = (port.origin.y.0, port.origin.y.0 + port.size.height.0);
+        let built = self.built();
+        let gap = 10.0 * self.scale;
+        let last = built[built.len() - 1];
+        built[0].1 <= top + gap
+            && line(last.0).1.mul_add(self.scale, last.1) >= end - gap
+            && built.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1)
+    }
+
     /// How far the end of the newest row is from where it is at the end.
     fn newest(&self) -> f32 {
         let last = self
@@ -289,9 +335,9 @@ fn rows_that_come_and_go_move_nothing_the_reader_sees() {
         window.glide();
         assert!(!window.handles.following.get_untracked());
         assert!(window.handles.away.get_untracked());
-        let rows = 150..ROWS;
-        let before = window.tops(rows.clone());
-        for step in 0..40 {
+        let before = window.seen();
+        assert!(before.len() > 5, "{before:?}");
+        for step in 0..100 {
             window.arrive();
             // One in the middle of what shows is built again as well.
             window.handles.lines.update(|lines| {
@@ -300,7 +346,66 @@ fn rows_that_come_and_go_move_nothing_the_reader_sees() {
                 }
             });
             window.tick();
-            assert_eq!(window.tops(rows.clone()), before, "step {step} at {scale}");
+            assert_eq!(window.seen(), before, "step {step} at {scale}");
+        }
+    }
+}
+
+#[test]
+fn only_the_rows_around_what_shows_are_built() {
+    let mut window = Window::open(1.0);
+    let few = |window: &Window| {
+        let built = window.built().len();
+        assert!(built < 50, "{built} rows are built");
+        assert!(window.covered(), "{:?}", window.built());
+    };
+    few(&window);
+    // Another chat, in place of one that was scrolled back.
+    window.wheel(-20.0);
+    window.glide();
+    few(&window);
+    window.handles.of.set(Some(2));
+    window
+        .handles
+        .lines
+        .set((1000..1000 + ROWS).map(line).collect());
+    window.tick();
+    few(&window);
+    let top = window.newest();
+    window.harness.settle(64);
+    assert!(
+        (top - window.newest()).abs() < 0.5,
+        "not at the end at once"
+    );
+}
+
+#[test]
+fn scrolling_through_rows_never_built_shows_no_gap_and_no_jump() {
+    for scale in [1.0, 1.25, 1.5] {
+        let mut window = Window::open(scale);
+        for lines in [-3.0, 3.0] {
+            let mut before = window.seen();
+            for step in 0..400 {
+                if step % 4 == 0 {
+                    window.wheel(lines);
+                }
+                window.tick();
+                assert!(window.covered(), "step {step} at {scale}");
+                let now = window.seen();
+                for (row, at) in &now {
+                    let was = before.iter().find(|before| before.0 == *row);
+                    if let Some((_, was)) = was {
+                        let by = (at - was) * -lines.signum();
+                        assert!(
+                            by >= -1.0,
+                            "row {row} went back by {by}, step {step} at {scale}"
+                        );
+                    }
+                }
+                before = now;
+            }
+            let first = window.built()[0].0;
+            assert_eq!(first == 0, lines < 0.0, "it reached the other end");
         }
     }
 }

@@ -4,9 +4,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
-import { say, startChat } from "./chat.ts";
+import { hold, SHARED_CHANNEL_ID, say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
-import { notifyEmotes, notifyPoints, startHermes } from "./hermes.ts";
+import { notifyEmotes, notifyPoints, startHermes, votePoll } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
@@ -721,7 +721,7 @@ function oauthValidate(req: import("node:http").IncomingMessage, res: import("no
       login: "mockuser",
       user_id: "424242",
       expires_in: 3600,
-      scopes: ["channel_read", "chat:read", "user_read"],
+      scopes: ["channel_read", "chat:edit", "chat:read", "user_read"],
     });
   } else {
     oauthJson(res, 401, { status: 401, message: "invalid access token" });
@@ -919,6 +919,56 @@ function mockRedeem(input: any, tooExpensive: string): { code: string } | null {
   return null;
 }
 
+/** Puts a message sent with a reward in the chat. Returns whether AutoMod
+ * holds it first. */
+function mockRewardMessage(input: any, text: unknown, tags: string): boolean {
+  const login = MOCK_USERS.find((c) => c.id === String(input?.channelID))?.login;
+  const held = String(text).includes("hold");
+  if (login) {
+    (held ? hold : say)(login, "mockuser", String(text), `${tags};emotes=`);
+  }
+  return held;
+}
+
+/** One of Twitch's own rewards that take a message: it says when it is held. */
+function mockSpendOnMessage(input: any, tags: string) {
+  if (String(input?.message).includes("hold")) {
+    mockRewardMessage(input, input?.message, tags);
+    return { balance: null, error: { code: "AUTOMOD_HELD" } };
+  }
+  if (String(input?.message).includes("refuse")) {
+    return { balance: null, error: { code: "MSG_DUPLICATE" } };
+  }
+  const answer = mockSpend(input);
+  if (!answer.error) {
+    mockRewardMessage(input, input?.message, tags);
+  }
+  return answer;
+}
+
+/** A streamer's own reward. Twitch has no answer for a held message here, so
+ * only the push tells. */
+function mockCustomReward(input: any) {
+  const error = mockRedeem(input, "NOT_ENOUGH_POINTS");
+  if (!error && input?.textInput) {
+    mockRewardMessage(input, input.textInput, `custom-reward-id=${input.rewardID}`);
+  }
+  return { error };
+}
+
+/** Mutations wait this long for their answer, to see what the window shows
+ * until then. */
+const MUTATION_ANSWER_MS = Number(process.env.MUTATION_ANSWER_MS ?? 0);
+
+/** The daemon writes this one out instead of naming a stored query. */
+function mockBet(query: string) {
+  const points = Number(/points: (\d+)/.exec(query)?.[1]);
+  // 13 points are refused, whatever the balance.
+  const taken = points <= mockBalance && points !== 13;
+  if (taken) mockBalance -= points;
+  return { data: { makePrediction: { error: taken ? null : "NOT_ENOUGH_POINTS" } } };
+}
+
 /** Takes Bits off the mock balance and puts the message in the chat, or answers
  * why not. */
 function mockPaidMessage(
@@ -951,6 +1001,22 @@ const MOCK_BADGES = Object.fromEntries(
     return [setID, { setID, version: "1", title, image1x: `${image}/1`, image2x: `${image}/2` }];
   }),
 );
+
+/** The channels the mock account follows. */
+const mockFollows = new Set<string>([MOCK_PRIMARY.id]);
+
+function mockFollowed(id: string) {
+  const channel = MOCK_USERS.find((c) => c.id === id);
+  const follower = mockFollows.has(id)
+    ? { disableNotifications: false, followedAt: "2026-01-01T00:00:00Z" }
+    : null;
+  return {
+    id,
+    login: channel?.login,
+    displayName: channel?.login,
+    self: { canFollow: true, follower },
+  };
+}
 
 const mockLook: { color: string; global: string | null; channel: string | null } = {
   color: "#FF69B4",
@@ -1032,6 +1098,18 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         },
       };
     }
+    case "SiphonChatJoin":
+    case "SiphonSharedChat": {
+      const participant = (id: string, displayName: string) => ({
+        status: "ACTIVE",
+        channel: { id, owner: { displayName, profileImageURL: `${origin}/avatar.png?${id}` } },
+      });
+      const participants = [
+        participant(String(variables?.channelID), "Mock"),
+        participant(SHARED_CHANNEL_ID, "MockPartner"),
+      ];
+      return { data: { sharedChatSession: { status: "ACTIVE", participants } } };
+    }
     case "SiphonChatStanding": {
       // A follower for a day who does not subscribe.
       const followedAt = new Date(Date.now() - 86_400_000).toISOString();
@@ -1080,15 +1158,26 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "RedeemCustomReward":
       return {
         data: {
-          redeemCommunityPointsCustomReward: {
-            error: mockRedeem(variables?.input, "NOT_ENOUGH_POINTS"),
-          },
+          redeemCommunityPointsCustomReward: mockCustomReward(variables?.input),
         },
       };
+    case "JoinRaid":
+    case "LeaveRaid": {
+      const raidID = variables?.input?.raidID;
+      console.log(`raid: ${operation} ${raidID}`);
+      const field = operation === "JoinRaid" ? "joinRaid" : "leaveRaid";
+      return { data: { [field]: { raidID } } };
+    }
+    case "ChannelPollContext_VoteInPoll": {
+      const input = variables?.input;
+      const channelID = String(input?.pollID).replace("mock-poll-", "");
+      const pay = (cost: number) => mockRedeem({ cost, channelID }, "NO") === null;
+      return { data: { voteInPoll: votePoll(input, pay) } };
+    }
     case "SendHighlightedChatMessage":
-      return { data: { sendHighlightedChatMessage: mockSpend(variables?.input) } };
+      return { data: { sendHighlightedChatMessage: mockSpendOnMessage(variables?.input, "msg-id=highlighted-message") } };
     case "SendSubsOnlyMessage":
-      return { data: { sendChatMessageThroughSubscriberMode: mockSpend(variables?.input) } };
+      return { data: { sendChatMessageThroughSubscriberMode: mockSpendOnMessage(variables?.input, "msg-id=skip-subs-mode-message") } };
     case "UnlockRandomSubscriberEmote":
       return {
         data: {
@@ -1226,6 +1315,27 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "ChatSettings_DeselectChannelBadge":
       mockLook.channel = null;
       return { data: { deselectChannelBadge: { user: { id: "424242" } } } };
+    case "FollowButton_User": {
+      const login = String(variables?.login ?? "").toLowerCase();
+      const channel = MOCK_USERS.find((c) => c.login === login);
+      return { data: { user: channel ? mockFollowed(channel.id) : null } };
+    }
+    case "FollowButton_FollowUser": {
+      const id = String(variables?.input?.targetID);
+      // The last channel refuses, to see what the window says.
+      if (MOCK_USERS.length > 1 && id === MOCK_USERS.at(-1)?.id) {
+        return { data: { followUser: { follow: null, error: { code: "MOCK_REFUSED" } } } };
+      }
+      mockFollows.add(id);
+      const follow = { disableNotifications: false, user: mockFollowed(id) };
+      return { data: { followUser: { follow, error: null } } };
+    }
+    case "FollowButton_UnfollowUser": {
+      const id = String(variables?.input?.targetID);
+      mockFollows.delete(id);
+      const follow = { disableNotifications: false, user: mockFollowed(id) };
+      return { data: { unfollowUser: { follow } } };
+    }
     case "ClaimCommunityPoints": {
       if (mockClaimed) {
         return {
@@ -1296,9 +1406,20 @@ const server = createServer(async (req, res) => {
     // The daemon posts its GQL here when `--debug` points the edge at the mock.
     if (req.method === "POST" && url.pathname === "/gql") {
       const body = await readBody(req);
-      const request = JSON.parse(body) as { operationName?: string; variables?: unknown };
+      const request = JSON.parse(body) as {
+        operationName?: string;
+        variables?: unknown;
+        query?: string;
+      };
+      const bet = request.query?.includes("makePrediction(") ? request.query : undefined;
+      if (bet || /^(Redeem|Claim|Send)/.test(request.operationName ?? "")) {
+        await new Promise((resolve) => setTimeout(resolve, MUTATION_ANSWER_MS));
+      }
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(gqlResponse(request.operationName, request.variables, origin)));
+      const answer = bet
+        ? mockBet(bet)
+        : gqlResponse(request.operationName, request.variables, origin);
+      res.end(JSON.stringify(answer));
       return;
     }
 
@@ -1426,4 +1547,4 @@ server.listen(8000, () => {
 
 startHermes(() => currentContentMs(spark_time_ms) >= streamDuration);
 // The IRC mock on :8002 — the daemon reaches it with SIPHON_CHAT_URL.
-startChat();
+startChat((login) => MOCK_USERS.find((c) => c.login === login)?.id ?? "");

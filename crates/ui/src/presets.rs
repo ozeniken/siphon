@@ -91,8 +91,8 @@ pub struct Library {
     news: Cell<bool>,
     /// Set by the watcher's thread.
     changed: Arc<AtomicBool>,
-    /// The channel whose stream gets the main preset.
-    main: Cell<Option<u64>>,
+    /// The channels whose streams do not get the main preset.
+    auxiliary: RefCell<Vec<u64>>,
     /// Whether the window is in HDR, as far as the renderer has said.
     hdr: Cell<Option<bool>>,
     /// Watches for as long as it is held.
@@ -133,7 +133,7 @@ impl Library {
             shader_problems: RefCell::new(HashMap::new()),
             news: Cell::new(false),
             changed: Arc::new(AtomicBool::new(false)),
-            main: Cell::new(None),
+            auxiliary: RefCell::default(),
             hdr: Cell::new(None),
             _watcher: None,
         }
@@ -241,15 +241,15 @@ impl Library {
         }
     }
 
-    /// Names the stream that gets the main preset.
-    pub fn set_main(&self, channel: Option<u64>) {
-        self.main.set(channel);
+    /// Names the auxiliary streams, which do not get the main preset.
+    pub fn set_auxiliary(&self, channels: Vec<u64>) {
+        self.auxiliary.replace(channels);
     }
 
-    /// Whether `channel` is the stream that gets the main preset.
+    /// Whether `channel` is a stream that gets the main preset.
     #[cfg(video_backend)]
     pub fn is_main(&self, channel: u64) -> bool {
-        self.main.get() == Some(channel)
+        !self.auxiliary.borrow().contains(&channel)
     }
 
     /// Writes a copy of `preset` as a new file, and returns which one it is.
