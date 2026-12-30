@@ -63,6 +63,7 @@ use crate::adapt::refit;
 use crate::bus::Bus;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
+use crate::cheers::CheerList;
 use crate::disk::library;
 use crate::gql;
 use crate::gql::Baseline;
@@ -72,6 +73,7 @@ use crate::hermes::SubState;
 use crate::hermes::Topic;
 use crate::http::Client;
 use crate::http::ws::WsStream;
+use crate::identity::Identity;
 use crate::lane::Lanes;
 use crate::lane::Start;
 use crate::media::lane::MediaSender;
@@ -89,6 +91,7 @@ use crate::riffle::LaneWork;
 use crate::storage::blocking;
 use crate::time::now_ms;
 use crate::update;
+use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 use crate::vods;
@@ -277,14 +280,14 @@ pub enum JobDone {
         Result<crate::rewards::Redeemed, String>,
     ),
     /// How the account looks in one channel was read.
-    IdentityRead(Generation, u64, Result<crate::identity::Identity, String>),
+    IdentityRead(Generation, u64, Result<Identity, String>),
     /// Twitch answered to a change of how the account looks, and to the read
     /// after it.
     IdentityChanged(
         Generation,
         u64,
         Result<(), String>,
-        Result<crate::identity::Identity, String>,
+        Result<Identity, String>,
     ),
     /// Whether the account follows a channel was read, as things were at the
     /// second generation.
@@ -292,7 +295,7 @@ pub enum JobDone {
     /// Twitch answered to a follow (`true`) or an unfollow, or did not.
     FollowChanged(Generation, u64, bool, Result<(), String>),
     /// One channel's cheermotes were read.
-    CheersRead(Generation, u64, Result<crate::cheers::CheerList, String>),
+    CheersRead(Generation, u64, Result<CheerList, String>),
     /// Twitch answered to a chat message (its channel and nonce) that was paid
     /// for, with this reward or as a cheer.
     MessagePaid(
@@ -641,9 +644,9 @@ impl App {
             // socket has anything to subscribe to.
             channels_state: gql::Channels {
                 by_id: HashMap::new(),
-                avatars_pending: HashSet::new(),
+                avatars_pending: Vec::new(),
                 pending: Vec::new(),
-                unseen: HashSet::new(),
+                unseen: Vec::new(),
                 baseline: Baseline::Due { at: Instant::now() },
             },
             visits: crate::visits::Visits::default(),
@@ -1496,7 +1499,7 @@ impl App {
                 self.on_follow_changed(epoch, channel, follow, result);
             }
             JobDone::CheersRead(epoch, channel, result) => {
-                self.on_cheers_read(epoch, channel, result);
+                self.finish_read(epoch, channel, result);
             }
             JobDone::MessagePaid(epoch, channel, nonce, reward, result) => {
                 self.on_message_paid(epoch, channel, nonce, reward, result);
@@ -1555,7 +1558,7 @@ impl App {
                 self.complete_baseline(*outcome).await;
             }
             JobDone::AvatarCached(id, avatar) => {
-                self.channels_state.avatars_pending.remove(&id);
+                self.channels_state.avatars_pending.drop_item(&id);
                 let Some(avatar) = avatar else {
                     return;
                 };
@@ -1721,7 +1724,7 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::GetIdentity { channel } => {
-                self.read_identity(channel);
+                self.start_read::<Identity>(channel);
                 Ok(Response::Ack)
             }
             Request::ChangeIdentity { channel, change } => {
@@ -1737,7 +1740,7 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::GetCheers { channel } => {
-                self.read_cheers(channel);
+                self.start_read::<CheerList>(channel);
                 Ok(Response::Ack)
             }
             Request::GetOwnEmotes { channel } => {
@@ -3049,7 +3052,7 @@ impl App {
             LogSource::Channel,
             format!("removed {} ({})", removed.login, removed.id),
         );
-        self.channels_state.unseen.remove(&channel);
+        self.channels_state.unseen.drop_item(&channel);
         let removed = self.drop_channel(channel);
         self.hermes_state.pending_unsubscribes.extend(removed);
         self.publish_config();
