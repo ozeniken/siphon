@@ -454,6 +454,8 @@ impl Speed {
 
     /// The nearest speed there is to `factor` times normal.
     #[must_use]
+    // The cast saturates, and what is out of range is brought into it.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn of(factor: f64) -> Self {
         Self::from((factor * 100.0).round() as u16)
     }
