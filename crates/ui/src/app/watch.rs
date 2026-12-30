@@ -827,14 +827,18 @@ fn WallTile(
     let hovered = RwSignal::new_local(false);
     let menu_open = RwSignal::new_local(false);
     let mini_on = wall.mini.on();
+    // The narrower the picture, the fewer and smaller the controls, so that the
+    // whole row always fits.
+    let compact = Signal::derive_local(move || place.get().width < 600.0);
     let tiny = Signal::derive_local(move || place.get().width < 380.0);
+    let mutable = Signal::derive_local(move || place.get().width >= 235.0);
     let paused_sig = wall.paused;
     let paused = Signal::derive_local(move || paused_sig.with(|paused| paused.contains(&id)));
     let shown = Signal::derive_local({
         let idle = wall.controls_idle;
         let keys = wall.keys_used;
         move || {
-            (menu_open.get() && !mini_on.get() || paused.get()) && !offline.get()
+            (menu_open.get() || paused.get()) && !offline.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
         }
     });
@@ -917,16 +921,16 @@ fn WallTile(
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| wall.toggle_catch_up(id)
     };
-    let toggle_chat = {
+    let show_chat = {
         let wall = wall.clone();
         let window = window.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             // It is this stream's button, whichever chat was open last.
             wall.active_chat.set(Some(id));
             if window.fullscreen().get_untracked().is_some() {
-                wall.chat_open.update(|open| *open = !*open);
+                wall.chat_open.set(true);
             } else {
-                wall.chat_closed.update(|closed| *closed = !*closed);
+                wall.chat_closed.set(false);
             }
         }
     };
@@ -1006,9 +1010,10 @@ fn WallTile(
             class:playing = move || playing.get(),
             class:focused = move || !alone.get() && selected.get(),
             class:shown = move || shown.get(),
-            class:compact = move || place.get().width < 600.0,
+            class:compact = move || compact.get(),
+            class:snug = move || place.get().width < 480.0,
             class:tiny = move || tiny.get(),
-            class:mite = move || place.get().width < 260.0,
+            class:mite = move || place.get().width < 290.0,
             style:left = move || Some(format!("{:.0}px", place.get().x)),
             style:top = move || Some(format!("{:.0}px", place.get().y)),
             style:width = move || Some(format!("{:.0}px", place.get().width)),
@@ -1024,7 +1029,8 @@ fn WallTile(
             on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
                 mini.with_value(|mini| mini.drag(ev, &drag_window));
             },
-            on:pointer_up = move |_| mini.with_value(MiniPlayer::release)
+            on:pointer_up = move |_| mini.with_value(MiniPlayer::release),
+            on:pointer_cancel = move |_| mini.with_value(MiniPlayer::release)
         ) {
             control(
                 class = "wall-body",
@@ -1132,8 +1138,10 @@ fn WallTile(
                 for channel in move || channel.get().filter(|_| !recorded.get()), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
                     StreamInfo(state = facts_state.get_value(), now = now, channel = channel)
                 }
-                if move || selected.get() && !recorded.get() && !tiny.get() && !mini_on.get() {
-                    StreamActions(id = id, state = facts_state.get_value(), view = facts_view.get_value())
+                if move || selected.get() && !recorded.get() && !tiny.get() {
+                    row(class = "tile-actions", on:pointer_down = hold) {
+                        StreamActions(id = id, state = facts_state.get_value(), view = facts_view.get_value())
+                    }
                 }
                 if move || !alone.get() && !recorded.get() {
                     control(
@@ -1154,6 +1162,17 @@ fn WallTile(
                         }
                     }
                 }
+                // The chat has its own button to hide it.
+                if move || selected.get() && !recorded.get() && !mini_on.get() && !chat_shown.get() {
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Show chat",
+                        on:click = show_chat.clone()
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_CHAT)
+                    }
+                }
                 if move || mini_on.get() {
                     control(
                         class = "icon-btn",
@@ -1164,19 +1183,19 @@ fn WallTile(
                     ) {
                         vector(class = "icon", prop:svg = ICON_MINI_LEAVE)
                     }
-                } else {
-                    control(
-                        class = "icon-btn",
-                        tabindex = Focus::Sequential,
-                        a11y:label = move || if recorded.get() {
-                            "Close recording".to_owned()
-                        } else {
-                            format!("Stop watching {}", display_name.get())
-                        },
-                        on:click = move |_| remove_stream.run(id)
-                    ) {
-                        vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
-                    }
+                }
+                control(
+                    class = "icon-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || if recorded.get() {
+                        "Close recording".to_owned()
+                    } else {
+                        format!("Stop watching {}", display_name.get())
+                    },
+                    on:pointer_down = hold,
+                    on:click = move |_| remove_stream.run(id)
+                ) {
+                    vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
                 }
             }
             column(class = "tile-bottom", on:pointer_down = hold) {
@@ -1198,16 +1217,18 @@ fn WallTile(
                             }
                         }
                     }
-                    control(
-                        class = "icon-btn",
-                        tabindex = Focus::Sequential,
-                        a11y:label = move || if muted.get() { "Unmute" } else { "Mute" },
-                        on:click = toggle_mute
-                    ) {
-                        if move || muted.get() || volume.get() <= 0.0 {
-                            vector(class = "icon", prop:svg = ICON_SPEAKER_MUTED)
-                        } else {
-                            vector(class = "icon", prop:svg = ICON_SPEAKER)
+                    if move || mutable.get() {
+                        control(
+                            class = "icon-btn",
+                            tabindex = Focus::Sequential,
+                            a11y:label = move || if muted.get() { "Unmute" } else { "Mute" },
+                            on:click = toggle_mute.clone()
+                        ) {
+                            if move || muted.get() || volume.get() <= 0.0 {
+                                vector(class = "icon", prop:svg = ICON_SPEAKER_MUTED)
+                            } else {
+                                vector(class = "icon", prop:svg = ICON_SPEAKER)
+                            }
                         }
                     }
                     Slider(
@@ -1248,10 +1269,17 @@ fn WallTile(
                     }
                     if move || !recorded.get() && (behind.get().is_some() || paused.get()) {
                         control(
-                            class = "text-btn",
+                            class = "text-btn tile-skip",
                             tabindex = Focus::Sequential,
+                            a11y:label = "Skip to live",
                             on:click = move |_| seek_live.run(id)
-                        ) {"Skip to live"}
+                        ) {
+                            if move || compact.get() {
+                                vector(class = "icon", prop:svg = ICON_SKIP)
+                            } else {
+                                text {"Skip to live"}
+                            }
+                        }
                     }
                     spacer()
                     if move || !offline.get() && !recorded.get() {
@@ -1262,26 +1290,19 @@ fn WallTile(
                             a11y:label = "Catch up: play faster to stay at the live edge",
                             on:click = toggle_catch_up.clone()
                         ) {
-                            text {{move || if catching_up.get() {
-                                format!("Catch up {:.2}×", readout.get().speed)
+                            if move || compact.get() {
+                                vector(class = "icon", prop:svg = ICON_CATCH_UP)
                             } else {
-                                "Catch up".to_owned()
-                            }}}
+                                text {{move || if catching_up.get() {
+                                    format!("Catch up {:.2}×", readout.get().speed)
+                                } else {
+                                    "Catch up".to_owned()
+                                }}}
+                            }
                         }
                     }
-                    if move || !recorded.get() && !mini_on.get() && selected.get() {
-                        control(
-                            class = "icon-btn tile-extra",
-                            class:on = move || chat_shown.get(),
-                            tabindex = Focus::Sequential,
-                            a11y:label = move || if chat_shown.get() { "Hide chat" } else { "Show chat" },
-                            on:click = toggle_chat.clone()
-                        ) {
-                            vector(class = "icon", prop:svg = ICON_CHAT)
-                        }
-                    }
-                    if move || !offline.get() && !mini_on.get() {
-                        PlayerMenu(id = id, state = menu_state.clone(), view = menu_view.clone(), alone = alone, main = main, tiny = tiny, open = menu_open)
+                    if move || !offline.get() {
+                        PlayerMenu(id = id, state = menu_state.clone(), view = menu_view.clone(), alone = alone, main = main, open = menu_open)
                     }
                     if move || selected.get() && !mini_on.get() {
                         control(
@@ -1328,7 +1349,7 @@ fn WallTile(
     }
 }
 
-/// What the mini player shows once its stream is over: the window stays small,
+/// What the mini player shows once its stream is over or closed: the window stays small,
 /// so that it does not cover what somebody is doing.
 fn mini_ended(mini: MiniPlayer) -> impl IntoView {
     let window = use_window();
@@ -1337,7 +1358,7 @@ fn mini_ended(mini: MiniPlayer) -> impl IntoView {
 
     view! {
         column(class = "mini-ended", on:pointer_down = move_drag) {
-            text {"The stream has ended"}
+            text {"Nothing is playing"}
             control(
                 class = "btn",
                 tabindex = Focus::Sequential,
@@ -1856,6 +1877,8 @@ fn StreamPicker(
     }
 }
 
+const ICON_SKIP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5l11 7-11 7z" fill="currentColor"/><path d="M19 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/></svg>"#;
+const ICON_CATCH_UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 5l9 7-9 7zM12 5l9 7-9 7z" fill="currentColor"/></svg>"#;
 const ICON_PRIMARY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 5h11v14H3z" fill="currentColor"/><path d="M17 5h4v3h-4zM17 10.5h4v3h-4zM17 16h4v3h-4z" fill="currentColor"/></svg>"#;
 const ICON_WALL_EXPAND: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7 8h4v3H7zM13 8h4v3h-4zM7 13h4v3H7zM13 13h4v3h-4z" fill="currentColor"/></svg>"#;
 const ICON_WALL_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 7h4V3M21 7h-4V3M17 21v-4h4M7 21v-4H3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 9h3.5v2.5H8zM12.5 9H16v2.5h-3.5zM8 12.5h3.5V15H8zM12.5 12.5H16V15h-3.5z" fill="currentColor"/></svg>"#;

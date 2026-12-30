@@ -2,6 +2,7 @@
 //! nothing in it but the focused stream.
 
 use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
+use zgui::view::TimeoutHandle;
 
 /// The smallest the main window gets, in CSS pixels.
 pub(super) const WINDOW_MIN: (f32, f32) = (840.0, 560.0);
@@ -19,8 +21,8 @@ pub(super) const WINDOW_MIN: (f32, f32) = (840.0, 560.0);
 /// The smallest the mini player gets: its controls still fit in one row.
 const MINI_MIN: (f32, f32) = (320.0, 180.0);
 
-/// The size it opens in the first time.
-const MINI_SIZE: (u16, u16) = (480, 270);
+/// How wide it opens the first time.
+const MINI_WIDTH: u16 = 480;
 
 /// How far it opens from the right and the bottom of the screen the first time.
 /// The second leaves room for a taskbar.
@@ -30,8 +32,25 @@ const MARGIN: (f32, f32) = (24.0, 72.0);
 /// full screen or the mini player.
 pub(super) const RESTORE: Duration = Duration::from_millis(100);
 
+/// How long a resize rests before the window gets the shape of the video, where
+/// it did not keep it on the way.
+const SETTLE: Duration = Duration::from_millis(200);
+
 /// How far the pointer goes with the button down before that is a drag.
 const DRAG_SLOP: f32 = 4.0;
+
+/// The 16:9 size for a window resized from `was` to `now`, by the side that
+/// changed more. `None` when it has that shape already.
+fn shaped(was: (f32, f32), now: (f32, f32)) -> Option<(f32, f32)> {
+    let (width, height) = now;
+    if width.mul_add(-9.0 / 16.0, height).abs() < 1.5 {
+        return None;
+    }
+    let by_width = (width - was.0).abs() * 9.0 >= (height - was.1).abs() * 16.0;
+    let width = if by_width { width } else { height * 16.0 / 9.0 };
+    let width = width.max(MINI_MIN.0);
+    Some((width, width * 9.0 / 16.0))
+}
 
 /// What the window goes back to.
 #[derive(Clone, Copy)]
@@ -124,6 +143,9 @@ pub(super) struct MiniPlayer {
     before: Rc<Cell<Option<Before>>>,
     /// Where the button went down on the picture, until it moves the window.
     pressed: Rc<Cell<Option<(f32, f32)>>>,
+    /// The last size that had the shape of the video.
+    shape: Rc<Cell<(f32, f32)>>,
+    settle: Rc<RefCell<Option<TimeoutHandle>>>,
     monitors: Option<Signal<Vec<MonitorInfo>>>,
     settings: RwSignal<ClientSettings, LocalStorage>,
 }
@@ -134,6 +156,8 @@ impl MiniPlayer {
             on: RwSignal::new_local(false),
             before: Rc::new(Cell::new(None)),
             pressed: Rc::new(Cell::new(None)),
+            shape: Rc::new(Cell::new(MINI_MIN)),
+            settle: Rc::new(RefCell::new(None)),
             monitors: try_use_monitors(),
             settings,
         }
@@ -185,11 +209,10 @@ impl MiniPlayer {
         }));
 
         let saved = self.settings.with_untracked(|settings| settings.mini);
-        let (width, height) = saved.map_or(MINI_SIZE, |frame| (frame.width, frame.height));
-        let (width, height) = (
-            f32::from(width).max(MINI_MIN.0),
-            f32::from(height).max(MINI_MIN.1),
-        );
+        let width = f32::from(saved.map_or(MINI_WIDTH, |frame| frame.width)).max(MINI_MIN.0);
+        let height = width * 9.0 / 16.0;
+        self.shape.set((width, height));
+        crate::chain::keep_shape(true);
         let scale = window.scale().get_untracked();
         window.set_min_size(Some(MINI_MIN));
         // The size first: moved to a screen with another scale, a window keeps
@@ -233,6 +256,8 @@ impl MiniPlayer {
         }
         self.on.set(false);
         self.pressed.set(None);
+        self.settle.take();
+        crate::chain::keep_shape(false);
         let Some(before) = self.before.take() else {
             return false;
         };
@@ -253,6 +278,27 @@ impl MiniPlayer {
             move_to(window, at);
         }
         before.maximized
+    }
+
+    /// Gives the mini player the shape of the video again after it was resized
+    /// to `size`: Wayland and a window snapped to an edge do not keep it.
+    pub(super) fn resized(&self, window: &WindowHandle, size: (f32, f32)) {
+        self.settle.take();
+        if self.before.get().is_none() {
+            return;
+        }
+        let Some((width, height)) = shaped(self.shape.get(), size) else {
+            self.shape.set(size);
+            return;
+        };
+        let on = self.on;
+        let window = window.clone();
+        let handle = set_timeout(SETTLE, move || {
+            if on.get_untracked() {
+                window.request_size(width, height);
+            }
+        });
+        self.settle.replace(Some(handle));
     }
 
     /// Notes a press on the picture, which may become a drag.
@@ -321,6 +367,15 @@ mod tests {
         assert_eq!(at(2500.0, 2.0), Some((4752, 1476)));
         assert_eq!(at(-9000.0, 1.0), Some((1416, 738)), "on no screen");
         assert_eq!(place(None, (480.0, 270.0), 1.0, window_at(0.0), &[]), None);
+    }
+
+    #[test]
+    fn a_resize_ends_in_the_shape_of_the_video() {
+        let was = (480.0, 270.0);
+        assert_eq!(shaped(was, (640.0, 360.0)), None);
+        assert_eq!(shaped(was, (640.0, 270.0)), Some((640.0, 360.0)));
+        assert_eq!(shaped(was, (480.0, 360.0)), Some((640.0, 360.0)));
+        assert_eq!(shaped(was, (320.0, 270.0)), Some((320.0, 180.0)));
     }
 
     #[test]

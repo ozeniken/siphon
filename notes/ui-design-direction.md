@@ -217,11 +217,11 @@ in `app.rs`.
 - Everything that belongs to one stream is on that stream's picture, shown while
   the pointer is there: profile picture, title, name, game, viewers and uptime,
   Follow, `Primary` and remove on top; seek bar, pause, mute, volume, Solo,
-  time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
-  at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
-  the volume slider, then Solo, the word LIVE and `Catch up`, which the settings
-  menu has then. The time behind live is always
-  there; it is measured against an edge that moves on between Twitch's segment
+  time behind live, `Skip to live`, `Catch up`, settings and full screen
+  at the bottom. They fade 2.5 s after the last pointer move or key. On small tiles
+  `Skip to live` and `Catch up` become icons, and the volume slider, Solo, the
+  mini player button and at last mute go, so that the row always fits. Pause, catch up, settings and the time behind live are on every
+  tile, however small. That time is measured against an edge that moves on between Twitch's segment
   lists, so it does not swing.
 - The numbers that move all the time (time behind live, catch-up speed, place on
   the seek bar) are in their own signal, `Wall.readouts`, and change with each
@@ -292,7 +292,9 @@ in `app.rs`.
   Escape goes one step back. The chat opens beside both.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
-  the wall alone. The chat button brings the dock back beside it. On Windows,
+  the wall alone. `Show chat` at the top of the selected video, there while
+  the chat is hidden, in the window too, brings the dock back beside it; the dock's
+  own button hides it. On Windows,
   winit keeps an undecorated window that is maximized inside the work area also
   in full screen, so the taskbar's strip stays uncovered. The window is restored
   first and maximized again on the way out.
@@ -300,21 +302,30 @@ in `app.rs`.
 ### Mini player
 
 `crates/ui/src/app/mini.rs`. The button beside full screen, or I, turns the window
-itself into a small one above all others: the focused stream, its seek bar, mute,
-volume and time behind live. It is not a second window, so there is one renderer
-and one swap chain, and the stream plays on without a break.
+itself into a small one above all others: the focused stream with every control it
+has in the full window, the settings menu included. Only the chat is left out. It is
+not a second window, so there is one renderer and one swap chain, and the stream
+plays on without a break.
 
 - The others on the wall play on without sound and are there again afterwards. The
   same happens to them as to the whole wall while Home is open.
 - Dragging the picture moves it, its edges resize it, and a double click, Escape, I
   or the button at the top right gives the full window back, with the size, the
   place and the maximized state it had. F goes on to full screen.
+- It stays 16:9 while it is resized. On Windows `chain/drags.rs` changes the resize
+  as it goes on (`WM_SIZING`); elsewhere the window gets the shape once the resize
+  has rested for 200 ms.
+- Below 400 px the volume slider is only in the settings menu, which stays inside
+  the window and scrolls.
 - `ui.json` remembers its size and place. The place is in physical pixels, because a
   CSS position means something else on a screen with another scale. A place on a
   screen that is gone is not used. The first time it opens at the bottom right.
 - The desktop may maximize a window dragged to the top edge. The mini player undoes
   that.
-- When the last stream ends it stays small and says so, instead of opening the
+- winit starts no drag or resize until the last one has reported its end, and Windows
+  reports none for one it never began, for example because the button was already up.
+  `chain/drags.rs` makes up for that, or the window could not be moved any more.
+- When the last stream ends or is closed it stays small and says so, instead of opening the
   picker over what somebody is doing.
 - Wayland lets no window choose its level or its place, so there it only gets small.
 

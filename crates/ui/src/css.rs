@@ -1746,7 +1746,10 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     align-items: stretch;
 }
+/* The tile's body holds the pointer from the press on. ZGUI makes a click of
+   that only if the body itself was pressed, not something in it. */
 .wall-video {
+    pointer-events: none;
     position: relative;
     display: flex;
     align-items: center;
@@ -1869,6 +1872,12 @@ pub const SHEET: &str = css!(
     padding: 28px 10px 6px;
     background-image: linear-gradient(to top, oklch(0 0 0 / 0.8), oklch(0 0 0 / 0));
 }
+.tile-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+}
 .tile-controls {
     display: flex;
     align-items: center;
@@ -1952,30 +1961,46 @@ pub const SHEET: &str = css!(
     color: var(--paper);
 }
 .wall-tile.compact .tile-volume.tile-volume,
-.wall-tile.tiny .tile-solo,
-.wall-tile.tiny .tile-catch-up,
-.wall-tile.tiny .tile-live__word,
-.wall-tile.mite .tile-extra,
-.wall-tile.mite .tile-behind,
-.wall-tile.mite .tile-live,
-.wall-tile.mite .tile-controls .text-btn,
+.wall-tile.snug .tile-solo,
+.wall-tile.snug .tile-live__word,
+.wall-tile.tiny .tile-extra,
+.wall-tile.tiny .tile-live,
 .wall-tile.mite .stream-title {
     display: none;
 }
-.wall-tile.tiny .tile-primary {
+.wall-tile.tiny .tile-primary,
+.wall-tile.compact .tile-skip,
+.wall-tile.compact .tile-catch-up {
     width: 32px;
     padding: 0;
     justify-content: center;
 }
+.tile-skip .icon,
+.tile-catch-up .icon {
+    width: 16px;
+    height: 16px;
+}
 .wall-tile.mite .icon-btn,
 .wall-tile.mite .tile-menu-btn,
-.wall-tile.mite .tile-primary {
+.wall-tile.mite .tile-primary,
+.wall-tile.mite .tile-skip,
+.wall-tile.mite .tile-catch-up {
     width: 26px;
     height: 26px;
+}
+.wall-tile.tiny .tile-controls {
+    gap: 0;
 }
 .wall-tile.mite .tile-controls {
     height: 26px;
 }
+.wall-tile.mite .tile-behind {
+    font-size: 11px;
+    margin: 0 2px;
+}
+.wall-tile.mite .tile-skip .icon,
+.wall-tile.mite .tile-catch-up .icon,
+.wall-tile.mite .tile-menu-btn .icon,
 .wall-tile.mite .icon-btn .icon {
     width: 14px;
     height: 14px;
@@ -2431,12 +2456,35 @@ pub const SHEET: &str = css!(
 .app.mini .error,
 .app.mini .banner,
 .app.mini .chat-dock,
-.app.mini .tile-solo,
-.app.mini .tile-catch-up {
+.app.mini .tile-primary,
+.app.mini .tile-solo {
     display: none;
 }
 .app.mini .wall-tile .tile-volume.tile-volume {
     display: flex;
+    width: 56px;
+}
+.app.mini .tile-controls {
+    gap: 2px;
+}
+.app.mini .text-btn {
+    padding: 0 6px;
+}
+/* The settings menu has the volume too. */
+@media (max-width: 400px) {
+    .app.mini .wall-tile .tile-volume.tile-volume {
+        display: none;
+    }
+}
+/* The settings menu stays inside a window this low, and scrolls. */
+@media (max-height: 400px) {
+    .player-menu.player-menu {
+        max-height: calc(100vh - 52px);
+        overflow-y: auto;
+    }
+    .menu-choices {
+        max-height: calc(100vh - 110px);
+    }
 }
 .app.mini .tile-bottom {
     padding: 28px 6px 2px;
