@@ -62,6 +62,9 @@ use super::name_signal;
 use super::offline_signal;
 use super::player_menu::PlayerMenuProps;
 use super::recordings::RecordingAvatarProps;
+use super::recordings::RecordingListProps;
+use super::recordings::any_recorded;
+use super::recordings::keep_recordings_listed;
 use super::recordings::recording_facts;
 use super::recordings::recording_name;
 use super::seek_target;
@@ -1552,53 +1555,82 @@ fn StreamActions(id: u64, state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
-/// What is about the whole wall, in the top bar: adding a stream or a chat, and
-/// full screen for all of them.
+/// What is about the whole wall, in the top bar: playing a recording in its place,
+/// adding a stream or a chat, and full screen for all of them.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn WallActions(state: UiState, view: ViewState) -> impl IntoView {
-    let window = use_window();
-    let no_drag = window.no_drag_handler();
+    let window = StoredValue::new_local(use_window());
+    let no_drag = window.with_value(WindowHandle::no_drag_handler);
     let members = members_of(state.channels, &view.wall);
     let recording = view.wall.recording;
     let wall = StoredValue::new_local(view.wall.clone());
     let chat_closed = view.wall.chat_closed;
+    let any_recorded = any_recorded(&state);
+    let auth = state.auth;
+    let signed_out = Signal::derive_local(move || auth.with(|auth| auth.account.is_none()));
+    let _listed = StoredValue::new_local(keep_recordings_listed(&state, &view));
+    let choosing = RwSignal::new_local(false);
+    let play = {
+        let play = view.play_recording;
+        UnsyncCallback::new(move |recording: Rc<RecordingView>| {
+            choosing.set(false);
+            play.run(recording);
+        })
+    };
     let list_state = StoredValue::new_local(state);
     let list_view = StoredValue::new_local(view);
-    // With an empty wall, the page itself is the list.
-    let shown =
+    // With nothing to watch, the page itself is the list.
+    let live =
         Signal::derive_local(move || recording.with(Option::is_none) && !members.get().is_empty());
+    let shown = Signal::derive_local(move || live.get() || recording.with(Option::is_some));
 
     view! {
         if move || shown.get() {
             row(class = "wall-actions", on:pointer_down = no_drag) {
-                Popover {
-                    PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn", a11y:label = "Add stream") {
-                        vector(class = "icon", prop:svg = ICON_PLUS)
-                        text(class = "add-label") {"Add stream"}
-                    }
-                    PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
-                        AddStreamList(state = list_state.get_value(), view = list_view.get_value(), members = members)
+                if move || any_recorded.get() {
+                    row(class = "open-recordings", class:signed-out = move || signed_out.get()) {
+                        Popover(open = choosing) {
+                            PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn", a11y:label = "Recordings") {
+                                vector(class = "icon", prop:svg = ICON_RECORDINGS)
+                                text(class = "add-label") {"Recordings"}
+                            }
+                            PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
+                                column(class = "add-list") {
+                                    RecordingList(state = list_state.get_value(), view = list_view.get_value(), play = play)
+                                }
+                            }
+                        }
                     }
                 }
-                control(
-                    class = "icon-btn",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || if chat_closed.get() { "Show chat" } else { "Hide chat" },
-                    on:click = move |_| chat_closed.update(|closed| *closed = !*closed)
-                ) {
-                    vector(class = "icon", prop:svg = ICON_CHAT)
-                }
-                control(
-                    class = "icon-btn",
-                    tabindex = Focus::Sequential,
-                    a11y:label = "Full screen with every stream",
-                    on:click = {
-                        let window = window.clone();
-                        move |_| wall.with_value(|wall| toggle_wall_fullscreen(&window, wall))
+                if move || live.get() {
+                    Popover {
+                        PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn", a11y:label = "Add stream") {
+                            vector(class = "icon", prop:svg = ICON_PLUS)
+                            text(class = "add-label") {"Add stream"}
+                        }
+                        PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
+                            AddStreamList(state = list_state.get_value(), view = list_view.get_value(), members = members)
+                        }
                     }
-                ) {
-                    vector(class = "icon", prop:svg = ICON_WALL_EXPAND)
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || if chat_closed.get() { "Show chat" } else { "Hide chat" },
+                        on:click = move |_| chat_closed.update(|closed| *closed = !*closed)
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_CHAT)
+                    }
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Full screen with every stream",
+                        on:click = move |_| wall.with_value(|wall| {
+                            window.with_value(|window| toggle_wall_fullscreen(window, wall));
+                        })
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_WALL_EXPAND)
+                    }
                 }
             }
         }
@@ -1865,7 +1897,8 @@ fn AddStreamList(
     }
 }
 
-/// What the page shows while nothing is being watched: the live channels.
+/// What the page shows while nothing is being watched: the live channels, and
+/// under them the recordings.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn StreamPicker(
@@ -1878,6 +1911,9 @@ fn StreamPicker(
     let live = candidates(channels, members);
     let open_state = state.clone();
     let open_view = view.clone();
+    let any_recorded = any_recorded(&state);
+    let play_recording = view.play_recording;
+    let list_view = StoredValue::new_local(view.clone());
     let previews = StoredValue::new_local(state.previews.clone());
     // Previews go stale while the list is open, so the clock asks again too.
     let refresh = RenderEffect::new({
@@ -1944,11 +1980,16 @@ fn StreamPicker(
                         }
                     }
                 }
+                if move || any_recorded.get() {
+                    text(class = "live-picker-title past-title") {"Recordings"}
+                    RecordingList(state = state.get_value(), view = list_view.get_value(), play = play_recording)
+                }
             }
         }
     }
 }
 
+const ICON_RECORDINGS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 6h18v12H3zM7 6v12M17 6v12M3 12h4M17 12h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_SKIP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 5l11 7-11 7z" fill="currentColor"/><path d="M19 5v14" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_CATCH_UP: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 5l9 7-9 7zM12 5l9 7-9 7z" fill="currentColor"/></svg>"#;
 const ICON_PRIMARY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" fill="none"/></svg>"#;

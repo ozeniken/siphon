@@ -63,6 +63,7 @@ use siphon_shared::riffle::YourBet;
 use siphon_shared::riffle::parse_uuid;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
+use sonic_rs::json;
 
 use crate::app::App;
 use crate::app::JobDone;
@@ -76,6 +77,8 @@ use crate::constants::CHAT_WELCOME_TIMEOUT;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::ws::WsStream;
 use crate::picture::PictureCache;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::spending::Bet;
 use crate::utils::Generation;
 use crate::utils::NanoId;
@@ -102,6 +105,27 @@ pub use sets::SetAnswer;
 pub use sets::SetKey;
 pub mod image;
 pub mod twitch_art;
+
+const SEND_PINNED: Operation = Operation::new(
+    "SendPinnedChatMessage",
+    "3fbdef44bc463479eebaad86f182df0a96288449ed92cb68bebe09ffb9a4a719",
+);
+const PIN: Operation = Operation::new(
+    "PinChatMessage",
+    "214191369c21f1ad67ac074795d53832329c70e4088c979040c9f86334a7d736",
+);
+const UPDATE_PIN: Operation = Operation::new(
+    "UpdatePinnedChatMessage",
+    "e69a15a7aaa412857a066fc98f52e74ccefd5b82429c7d2bf747559ab78f6af9",
+);
+const UNPIN: Operation = Operation::new(
+    "unpinChatMessage",
+    "86409b9c86510bdc9f2c6d8e58fdc4041963c001de53577160ab649e03334511",
+);
+const MAKE_PREDICTION: Operation = Operation::new(
+    "MakePrediction",
+    "b44682ecc88358817009f20e69d75081b1e58825bb40aa53d5dbadcc17c881d8",
+);
 
 /// The emote image cache: downloaded once under `emotes/img/`, served by
 /// content id like avatars.
@@ -277,8 +301,6 @@ pub struct Room {
     pub own_mod: bool,
     pub own_vip: bool,
     standing: OwnStanding,
-    /// When Twitch was last asked for it.
-    standing_asked: Instant,
     /// The text last sent here, as Twitch got it.
     last_sent: String,
     outbox: outbox::Outbox,
@@ -286,8 +308,8 @@ pub struct Room {
     /// them back to us.
     own_look: Option<OwnLook>,
     own_ban: Option<OwnBan>,
-    /// The other channels in this room's shared chat, by name.
-    shared_with: Vec<String>,
+    /// The other channels in this room's shared chat.
+    shared_with: Vec<u64>,
     /// The first messages of the threads followed here.
     followed: HashSet<MessageId>,
     pinned: Option<Pin>,
@@ -327,6 +349,7 @@ struct Moved {
     train: bool,
     shared: bool,
     own_ban: bool,
+    standing: bool,
 }
 
 /// A room's pinned message. It is rendered when it is published, since its
@@ -349,7 +372,6 @@ impl Room {
             own_mod: false,
             own_vip: false,
             standing: OwnStanding::default(),
-            standing_asked: Instant::now(),
             last_sent: String::new(),
             outbox: outbox::Outbox::default(),
             own_look: None,
@@ -628,7 +650,7 @@ impl App {
                 own_vip: room.own_vip,
                 own_standing: room.standing,
                 own_ban: room.own_ban,
-                shared_with: room.shared_with.clone(),
+                shared_with: self.sharer_names(room),
                 followed: room.followed_list(),
                 points_icon: self.viewer().points_icon(room),
                 pinned: self.viewer().pin_view(channel, room),
@@ -707,7 +729,7 @@ impl App {
             own_vip: room.own_vip,
             own_standing: room.standing,
             own_ban: room.own_ban,
-            shared_with: room.shared_with.clone(),
+            shared_with: self.sharer_names(room),
             followed: room.followed_list(),
             points_icon: self.viewer().points_icon(room),
         });
@@ -815,7 +837,6 @@ impl App {
         self.chat_irc_maintain();
         self.chat_events_maintain();
         self.chat_bttv_maintain();
-        self.ask_standings(Instant::now());
         if self.third_party_wanted() {
             self.retry_set_loads(Instant::now());
         }
@@ -861,7 +882,6 @@ impl App {
             .into_iter()
             .flatten()
             .flatten()
-            .chain(self.standing_deadline())
             .min()
     }
 
@@ -1112,10 +1132,13 @@ impl App {
                 self.start_join_query(channel);
             }
         }
-        // Own bets, timeouts and bans ride OAuth-gated user topics.
+        // Own bets, timeouts, bans, follows and subscriptions ride OAuth-gated
+        // user topics.
         if let Some(account_id) = self.chat.account_id.map(NonZeroU64::get) {
             self.register_topic(crate::hermes::Topic::PredictionsUser(account_id));
             self.register_topic(crate::hermes::Topic::ChatUser(account_id));
+            self.register_topic(crate::hermes::Topic::Follows(account_id));
+            self.register_topic(crate::hermes::Topic::Subscriptions(account_id));
             for channel in rooms {
                 if let Some(topic) = self.held_topic(channel) {
                     self.register_topic(topic);
@@ -1148,6 +1171,8 @@ impl App {
         if let Some(account_id) = self.chat.account_id.map(NonZeroU64::get) {
             self.unregister_topic(crate::hermes::Topic::PredictionsUser(account_id));
             self.unregister_topic(crate::hermes::Topic::ChatUser(account_id));
+            self.unregister_topic(crate::hermes::Topic::Follows(account_id));
+            self.unregister_topic(crate::hermes::Topic::Subscriptions(account_id));
             self.chat.personal.remove_owner(account_id);
         }
         self.chat.account_login = None;
@@ -1582,13 +1607,9 @@ impl App {
                 "pinned message text is invalid".to_owned(),
             ));
         }
-        let query = format!(
-            "mutation {{ sendPinnedChatMessage(input: {{channelID: {}, messageText: {}}}) {{ __typename }} }}",
-            gql_quote(&channel.to_string()),
-            gql_quote(text),
-        );
+        let input = json!({ "channelID": channel.to_string(), "messageText": text });
         let auth = self.chat_mutation_auth()?;
-        self.spawn_pin_mutation(channel, auth, "sendPinnedChatMessage", query);
+        self.spawn_pin_mutation(channel, auth, &SEND_PINNED, "sendPinnedChatMessage", &input);
         Ok(Response::Ack)
     }
 
@@ -1727,20 +1748,6 @@ impl App {
         }
     }
 
-    /// The signed-in TV identity for chat's GQL calls, when there is one.
-    /// Snapshot reads work without it (web client id, no Authorization);
-    /// only mutations and the own-bet snapshot need the TV token.
-    fn chat_gql_auth(&mut self) -> Option<ChatGqlAuth> {
-        let access = self.login_state.access.clone()?;
-        let device_id = self.ensure_device_id();
-        let session_id = self.ensure_session_id();
-        Some(ChatGqlAuth {
-            access,
-            device_id,
-            session_id,
-        })
-    }
-
     /// History landed: it goes behind what has arrived live.
     pub(crate) fn on_chat_history(&mut self, channel: u64, history: Result<Vec<ChatMsg>, String>) {
         let history = match history {
@@ -1781,8 +1788,8 @@ impl App {
     }
 
     /// The signed-in TV identity, which every mutation needs.
-    fn chat_mutation_auth(&mut self) -> Result<ChatGqlAuth, RpcError> {
-        self.chat_gql_auth()
+    fn chat_mutation_auth(&mut self) -> Result<Auth, RpcError> {
+        self.auth()
             .ok_or_else(|| RpcError::BadRequest("chat needs a sign-in first".to_owned()))
     }
 
@@ -1791,13 +1798,15 @@ impl App {
     fn spawn_pin_mutation(
         &self,
         channel: u64,
-        auth: ChatGqlAuth,
+        auth: Auth,
+        operation: &Operation,
         field: &'static str,
-        query: String,
+        input: &sonic_rs::Value,
     ) {
+        let body = operation.body(&json!({ "input": input }));
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let result = run_gql_mutation(&client, &auth, field, &query).await;
+            let result = change(&client, &auth, field, &body).await;
             JobDone::ChatPinActionDone(channel, result)
         });
     }
@@ -1819,16 +1828,18 @@ impl App {
         duration_secs: Option<u32>,
     ) -> Result<Response, RpcError> {
         let auth = self.chat_mutation_auth()?;
-        let duration = pin_duration(duration_secs)?;
         if !self.chat.rooms.contains_key(&channel) {
             return Err(RpcError::BadRequest("not in that chat room".to_owned()));
         }
-        let query = format!(
-            "mutation {{ pinChatMessage(input: {{channelID: {}, messageID: {}, type: MOD{duration}}}) {{ __typename }} }}",
-            gql_quote(&channel.to_string()),
-            gql_quote(&message_id.to_string()),
-        );
-        self.spawn_pin_mutation(channel, auth, "pinChatMessage", query);
+        let input = timed_pin(
+            json!({
+                "channelID": channel.to_string(),
+                "messageID": message_id.to_string(),
+                "type": "MOD",
+            }),
+            duration_secs,
+        )?;
+        self.spawn_pin_mutation(channel, auth, &PIN, "pinChatMessage", &input);
         Ok(Response::Ack)
     }
 
@@ -1839,13 +1850,15 @@ impl App {
         duration_secs: Option<u32>,
     ) -> Result<Response, RpcError> {
         let auth = self.chat_mutation_auth()?;
-        let duration = pin_duration(duration_secs)?;
         let pin_id = self.current_pin_id(channel)?;
-        let query = format!(
-            "mutation {{ updatePinnedChatMessage(input: {{id: {}{duration}}}) {{ __typename }} }}",
-            gql_quote(&pin_id),
+        let input = timed_pin(json!({ "id": pin_id }), duration_secs)?;
+        self.spawn_pin_mutation(
+            channel,
+            auth,
+            &UPDATE_PIN,
+            "updatePinnedChatMessage",
+            &input,
         );
-        self.spawn_pin_mutation(channel, auth, "updatePinnedChatMessage", query);
         Ok(Response::Ack)
     }
 
@@ -1853,11 +1866,8 @@ impl App {
     pub(crate) fn handle_chat_unpin(&mut self, channel: u64) -> Result<Response, RpcError> {
         let auth = self.chat_mutation_auth()?;
         let pin_id = self.current_pin_id(channel)?;
-        let query = format!(
-            "mutation {{ unpinChatMessage(input: {{id: {}, reason: UNPIN}}) {{ __typename }} }}",
-            gql_quote(&pin_id),
-        );
-        self.spawn_pin_mutation(channel, auth, "unpinChatMessage", query);
+        let input = json!({ "id": pin_id, "reason": "UNPIN" });
+        self.spawn_pin_mutation(channel, auth, &UNPIN, "unpinChatMessage", &input);
         Ok(Response::Ack)
     }
 
@@ -1986,16 +1996,6 @@ impl App {
         }
     }
 
-    /// Reads the channel's prediction again after a bet, for the bet itself.
-    pub(crate) fn start_prediction_snapshot(&mut self, channel: u64) {
-        let auth = self.chat_gql_auth();
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            let prediction = fetch_prediction_snapshot(&client, auth.as_ref(), channel).await;
-            JobDone::ChatPredictionSnapshot(channel, prediction)
-        });
-    }
-
     /// The prediction as the join query found it.
     fn on_chat_prediction_found(&mut self, channel: u64, mut found: Option<PredictionView>) {
         let Some(room) = self.chat.rooms.get_mut(&channel) else {
@@ -2028,7 +2028,7 @@ impl App {
 
     /// A prediction snapshot landed: adopt it unless Hermes already moved
     /// a prediction into the room.
-    pub(crate) fn on_chat_prediction_snapshot(
+    fn on_chat_prediction_snapshot(
         &mut self,
         channel: u64,
         prediction: Option<Box<PredictionView>>,
@@ -2093,15 +2093,15 @@ impl App {
         }
         let transaction = rand::random::<u128>();
         let transaction_id = format!("{}-{}", NanoId::random(), NanoId::random());
-        let query = format!(
-            "mutation {{ makePrediction(input: {{eventID: {}, outcomeID: {}, points: {points}, transactionID: {}}}) {{ __typename error }} }}",
-            gql_quote(prediction_id),
-            gql_quote(outcome_id),
-            gql_quote(&transaction_id),
-        );
+        let body = MAKE_PREDICTION.body(&json!({ "input": {
+            "eventID": prediction_id,
+            "outcomeID": outcome_id,
+            "points": points,
+            "transactionID": transaction_id,
+        } }));
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let result = run_gql_mutation(&client, &auth, "makePrediction", &query)
+            let result = change(&client, &auth, "makePrediction", &body)
                 .await
                 .map_err(|error| bet_refusal(&error).map_or(error, str::to_owned));
             JobDone::ChatPredictionBetDone(channel, transaction, result)
@@ -2685,7 +2685,7 @@ impl App {
             // In a shared chat, the room's own messages carry the tag too.
             .filter(|source| *source != channel);
         if let Some(source) = source {
-            self.want_sharer(channel, source);
+            self.want_sharers(&[source]);
         }
         let msg = ChatMsg {
             id: id.clone(),
@@ -2940,12 +2940,6 @@ fn party_pictures() -> [ImageKey; 5] {
     ]
 }
 
-/// Quotes one GraphQL string literal (mutations here use inline literals,
-/// so no input-type names are needed).
-fn gql_quote(value: &str) -> String {
-    sonic_rs::to_string(&sonic_rs::json!(value)).unwrap_or_else(|_| "\"\"".to_owned())
-}
-
 /// An epoch timestamp (Hermes seconds, sometimes already ms) as ms.
 fn epoch_ms(value: &sonic_rs::Value) -> Option<i64> {
     let raw = value
@@ -2963,15 +2957,22 @@ fn iso_ms(value: &sonic_rs::Value) -> Option<i64> {
     value.as_str().and_then(crate::time::parse_iso_ms)
 }
 
-/// The duration argument of a pin mutation, empty for a pin without one.
-fn pin_duration(duration: Option<u32>) -> Result<String, RpcError> {
+/// Puts how long a pin stays on the input of its mutation. One without a time
+/// stays until the stream ends.
+fn timed_pin(
+    mut input: sonic_rs::Value,
+    duration: Option<u32>,
+) -> Result<sonic_rs::Value, RpcError> {
     match duration {
-        None => Ok(String::new()),
-        Some(secs @ 30..=1800) => Ok(format!(", durationSeconds: {secs}")),
-        Some(_) => Err(RpcError::BadRequest(
-            "pin duration must be 30..=1800 seconds".to_owned(),
-        )),
+        None => {}
+        Some(secs @ 30..=1800) => input["durationSeconds"] = json!(secs),
+        Some(_) => {
+            return Err(RpcError::BadRequest(
+                "pin duration must be 30..=1800 seconds".to_owned(),
+            ));
+        }
     }
+    Ok(input)
 }
 
 /// Connects one provider's live-updates socket.
@@ -3142,40 +3143,6 @@ fn pin_from_hermes(data: &sonic_rs::Value) -> Option<Pin> {
     })
 }
 
-/// The TV identity chat's GQL calls use when signed in.
-struct ChatGqlAuth {
-    access: String,
-    device_id: u128,
-    session_id: u128,
-}
-
-/// One chat GQL POST: authed with the TV identity when there is one, else
-/// anonymous on the web client id (the snapshots work both ways; the pinned
-/// and prediction cards must show while signed out).
-async fn post_chat_gql(
-    client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
-    body: &sonic_rs::Value,
-) -> Result<(u16, sonic_rs::Value), String> {
-    if let Some(auth) = auth {
-        return crate::watchpoints::post_authed(
-            client,
-            &auth.access,
-            auth.device_id,
-            auth.session_id,
-            body,
-            crate::http::Replay::Safe,
-        )
-        .await;
-    }
-    let bytes = sonic_rs::to_vec(body).map_err(|error| error.to_string())?;
-    let raw = crate::gql::post_anonymous(client, &bytes)
-        .await
-        .map_err(|error| error.to_string())?;
-    let value = sonic_rs::from_slice(&raw).map_err(|error| error.to_string())?;
-    Ok((200, value))
-}
-
 /// Reads one message of a GQL answer.
 fn message_from_gql(message: &sonic_rs::Value) -> Option<ChatMsg> {
     let content = &message["content"];
@@ -3219,45 +3186,25 @@ fn bet_refusal(error: &str) -> Option<&'static str> {
     })
 }
 
-/// Runs one GQL mutation and reports its typed refusal, if any.
-async fn run_gql_mutation(
+/// Runs one mutation and says why Twitch refused it, if it did.
+async fn change(
     client: &crate::http::Client,
-    auth: &ChatGqlAuth,
+    auth: &Auth,
     field: &str,
-    query: &str,
+    body: &sonic_rs::Value,
 ) -> Result<(), String> {
-    let body = sonic_rs::json!({ "query": query });
-    let (status, value) = crate::watchpoints::post_authed(
-        client,
-        &auth.access,
-        auth.device_id,
-        auth.session_id,
-        &body,
-        crate::http::Replay::Never,
-    )
-    .await?;
-    if status != 200 {
-        return Err(format!("{field} returned {status}"));
-    }
-    if let Some(errors) = value["errors"].as_array()
-        && let Some(first) = errors.first()
-    {
-        let detail = first["message"].as_str().unwrap_or("refused");
-        return Err(format!("{field}: {detail}"));
-    }
-    let payload = &value["data"][field];
-    if payload.is_null() {
+    let data = auth.change(client, body).await;
+    let data = data.map_err(|error| error.about(field))?;
+    let answer = &data[field];
+    if answer.is_null() {
         return Err(format!("{field} was refused"));
     }
-    if !payload["error"].is_null() {
-        let detail = payload["error"]
-            .as_str()
-            .or_else(|| payload["error"]["code"].as_str())
-            .or_else(|| payload["error"]["message"].as_str())
-            .unwrap_or("refused");
-        return Err(format!("{field}: {detail}"));
+    let error = &answer["error"];
+    if error.is_null() {
+        return Ok(());
     }
-    Ok(())
+    let code = error["code"].as_str().unwrap_or("refused");
+    Err(format!("{field}: {code}"))
 }
 
 /// One numeric field under any of its spellings (snake/camel), as `u64`.
@@ -3488,31 +3435,6 @@ fn redemption_from_hermes(channel: u64, pubsub: &sonic_rs::Value) -> Option<Rede
         title: reward["title"].as_str()?.to_owned(),
         cost: reward["cost"].as_u64().unwrap_or(0),
     })
-}
-
-/// The prediction snapshot fields, asked for both lists.
-const PREDICTION_FIELDS: &str = "id title status predictionWindowSeconds createdAt lockedAt endedAt winningOutcome { id } outcomes { id title color totalPoints totalUsers topPredictors { points pointsWon predictedAt user { id displayName } outcome { id } } } self { prediction { id points pointsWon result predictedAt outcome { id } isResultAcknowledged } }";
-
-/// Fetches the channel's active (else locked) prediction, with our bet on it.
-async fn fetch_prediction_snapshot(
-    client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
-    channel: u64,
-) -> Option<Box<PredictionView>> {
-    let query = format!(
-        "query PredictionSnapshot($id: ID!) {{ channel(id: $id) {{ activePredictionEvents {{ {PREDICTION_FIELDS} }} lockedPredictionEvents {{ {PREDICTION_FIELDS} }} }} }}"
-    );
-    let body = sonic_rs::json!({
-        "operationName": "PredictionSnapshot",
-        "variables": { "id": channel.to_string() },
-        "query": query,
-    });
-    let (status, value) = post_chat_gql(client, auth, &body).await.ok()?;
-    if status != 200 {
-        tracing::info!(target: "chat", "prediction snapshot for {channel} returned {status}");
-        return None;
-    }
-    prediction_from_channel(&value["data"]["channel"]).map(Box::new)
 }
 
 /// The active (else locked) prediction of a GQL `channel`.

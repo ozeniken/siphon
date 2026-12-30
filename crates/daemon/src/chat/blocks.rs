@@ -20,7 +20,7 @@ use super::RingRow;
 use super::Room;
 use crate::app::App;
 use crate::app::JobDone;
-use crate::persisted::Operation;
+use crate::query::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
 use crate::watchpoints::num_field;
@@ -82,8 +82,8 @@ impl App {
         let read = self.chat.blocks.read.bump();
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let variables = json!({});
-            let data = Box::pin(auth.read(&client, "the blocked people", &BLOCKED, &variables));
+            let query = BLOCKED.body(&json!({}));
+            let data = Box::pin(auth.read(&client, "the blocked people", &query));
             JobDone::BlocksRead(read, data.await.and_then(|data| parse(&data)))
         });
     }

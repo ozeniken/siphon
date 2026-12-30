@@ -6,16 +6,19 @@
 
 use std::any::Any;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::Weak;
 use std::time::Duration;
 #[cfg(video_backend)]
 use std::time::Instant;
 
 use libplacebo_sys as pl;
 use siphon_shared::riffle::StreamKey;
+use zgui::atlas::TextureId;
 use zgui::atlas::TextureSink;
 use zgui::bits::DamageSet;
 use zgui::render::ExternalTexture;
@@ -35,6 +38,8 @@ use zgui_render_wgpu::Gpu;
 use zgui_render_wgpu::SharedGraphics;
 use zgui_render_wgpu::WgpuRenderer;
 
+use crate::atlas_copy::AtlasCopy;
+use crate::atlas_copy::Shape;
 use crate::chain::Chain;
 use crate::decode::VideoSlot;
 #[cfg(video_backend)]
@@ -77,8 +82,6 @@ pub struct UiRenderer {
     ui_texture: wgpu::Texture,
     handover: pl::VkSemaphore,
     handover_value: Cell<u64>,
-    graphics: SharedGraphics,
-    gpu: Arc<Gpu>,
     /// The extent the UI texture and inner renderer are built for.
     width: u32,
     height: u32,
@@ -126,6 +129,10 @@ pub struct UiRenderer {
     /// for good while the decoder kept putting frames.
     #[cfg(video_backend)]
     last_import_warn: Option<Instant>,
+    /// Last, so that the device is there until everything above has let go of
+    /// what it has on it.
+    graphics: SharedGraphics,
+    gpu: Arc<Gpu>,
 }
 
 /// One stream's renderer, and whether it last drew the main stream.
@@ -310,6 +317,26 @@ impl UiRenderer {
             #[cfg(video_backend)]
             last_import_warn: None,
         })
+    }
+
+    /// The atlas textures named by `shapes`, copied into memory.
+    pub fn copy_atlas(&mut self, shapes: &BTreeMap<TextureId, Shape>) -> eros::Result<AtlasCopy> {
+        let atlas = self.inner.atlas();
+        AtlasCopy::read(&self.gpu, shapes, |texture| atlas.bind_group(texture))
+    }
+
+    /// Tells the desktop the size of the frames to come. A window whose size
+    /// changed while it had no renderer would otherwise keep the old one, which
+    /// Wayland ends the connection for.
+    pub fn declare(&self, target: RenderTarget) {
+        if let Some(chain) = &self.chain {
+            chain.declare(self.width, self.height, target.scale.get());
+        }
+    }
+
+    /// The device this draws on, without keeping it open.
+    pub fn gpu(&self) -> Weak<Gpu> {
+        Arc::downgrade(&self.gpu)
     }
 
     /// The interface overlay, in ZGUI's sRGB space.

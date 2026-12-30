@@ -335,13 +335,24 @@ pub const SHEET: &str = css!(
         display: none;
     }
 }
-@media (max-width: 1200px) {
+@media (max-width: 1440px) {
     .add-label {
         display: none;
     }
 }
-@media (max-width: 1050px) {
+@media (max-width: 1150px) {
     .account-avatar.signed-out {
+        display: none;
+    }
+}
+@media (max-width: 1050px) {
+    /* "Log in" needs its place. They are still there with nothing on the wall. */
+    .open-recordings.signed-out {
+        display: none;
+    }
+}
+@media (max-width: 990px) {
+    .account-avatar {
         display: none;
     }
 }
@@ -1067,20 +1078,51 @@ pub const SHEET: &str = css!(
 .rec-stop-btn:hover {
     background-color: var(--line);
 }
-.past-head {
-    padding-top: 14px;
+.past-channels {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+}
+.past-channel {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 11px;
+    border: 1px solid var(--line);
+    border-radius: 999px;
+    background-color: var(--raised);
+    color: var(--ink);
+    font-size: 12.5px;
+}
+.past-channel:hover,
+.past-channel.on {
+    border-color: var(--ink);
+}
+.past-title {
+    margin-top: 14px;
+}
+.past-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
 }
 .past {
     flex: none;
     display: flex;
     align-items: center;
     gap: 9px;
-    width: 100%;
-    padding: 8px 14px;
+    width: 380px;
+    padding: 8px 10px;
     border: 0;
-    border-bottom: 1px solid var(--line-2);
+    border-radius: 8px;
     background-color: transparent;
     text-align: left;
+}
+.add-list .past {
+    width: 100%;
+}
+.add-list .past-channels {
+    padding: 6px 8px 8px;
 }
 .past:hover,
 .past.playing {
@@ -2188,6 +2230,9 @@ pub const SHEET: &str = css!(
     display: flex;
     align-items: center;
     gap: 4px;
+}
+.open-recordings {
+    display: flex;
 }
 .bar-btn .icon {
     width: 16px;

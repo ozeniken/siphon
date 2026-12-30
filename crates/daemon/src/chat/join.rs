@@ -4,7 +4,6 @@
 
 use std::num::NonZeroU64;
 use std::rc::Rc;
-use std::time::Instant;
 
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::OwnBan;
@@ -13,11 +12,10 @@ use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionView;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
+use sonic_rs::json;
 
-use super::ChatGqlAuth;
 use super::ChatMsg;
 use super::Moved;
-use super::PREDICTION_FIELDS;
 use super::Pin;
 use super::live;
 use super::poll;
@@ -26,12 +24,65 @@ use super::twitch_art;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
 use crate::app::JobDone;
+use crate::query;
+use crate::query::Auth;
+use crate::query::Operation;
 
-/// `{PREDICTION}` stands for [`PREDICTION_FIELDS`], `{POLL}` for
-/// [`poll::POLL_FIELDS`], `{SHARED}` for [`live::SHARED_FIELDS`] and
-/// `{STANDING}` for [`standing::FIELDS`]. History has its own alias
-/// so that a refusal nulls it alone.
-const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $userID: ID!, $history: Boolean!) { user(id: $channelID) { broadcastBadges { setID version title imageURL(size: DOUBLE) } cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } } channel { communityPointsSettings { image { url: url2x } } } viewablePoll { {POLL} } } channel(id: $channelID) { pinnedChatMessages(first: 1) { edges { node { id type startsAt updatedAt endsAt pinnedMessage { id sentAt content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } sender { id login displayName chatColor displayBadges { id version } } } pinnedBy { id login displayName } } } } activePredictionEvents { {PREDICTION} } lockedPredictionEvents { {PREDICTION} } hypeTrain { execution { expiresAt isGoldenKappaTrain progress { progression goal level { value } } } } } sharedChatSession(channelID: $channelID) { {SHARED} } ban: chatRoomBanStatus(channelID: $channelID, userID: $userID) @include(if: $history) { isPermanent expiresAt } standing: user(id: $channelID) @include(if: $history) { {STANDING} } history: channel(id: $channelID) @include(if: $history) { recentChatMessages { id sentAt sender { id login displayName chatColor displayBadges { id version } } content { text fragments { text content { __typename ... on Emote { emoteID: id } } } } } } }";
+/// `ban`, `standing` and `history` need a sign-in. They have their own aliases so
+/// that a refusal nulls them alone.
+const JOIN: Operation = Operation::written(
+    "SiphonChatJoin",
+    r"
+query SiphonChatJoin($channelID: ID!, $userID: ID!, $history: Boolean!) {
+  user(id: $channelID) {
+    broadcastBadges { setID version title imageURL(size: DOUBLE) }
+    cheer { cheerGroups { templateURL nodes { prefix tiers { bits } } } }
+    channel { communityPointsSettings { image { url: url2x } } }
+    viewablePoll {
+      id title status startedAt endedAt durationSeconds
+      choices { id title votes { total } }
+      votes { total }
+      settings { multichoice { isEnabled } communityPointsVotes { isEnabled cost } }
+      self { voter { choices { pollChoice { id } votes { total } } } }
+    }
+  }
+  channel(id: $channelID) {
+    pinnedChatMessages(first: 1) {
+      edges { node { id endsAt pinnedMessage { ...Said } pinnedBy { displayName } } }
+    }
+    activePredictionEvents { ...Prediction }
+    lockedPredictionEvents { ...Prediction }
+    hypeTrain {
+      execution { expiresAt isGoldenKappaTrain progress { progression goal level { value } } }
+    }
+  }
+  sharedChatSession(channelID: $channelID) {
+    status
+    participants { status channel { id owner { displayName profileImageURL(width: 70) } } }
+  }
+  ban: chatRoomBanStatus(channelID: $channelID, userID: $userID) @include(if: $history) {
+    isPermanent expiresAt
+  }
+  standing: user(id: $channelID) @include(if: $history) {
+    self { follower { followedAt } subscriptionBenefit { id } }
+  }
+  history: channel(id: $channelID) @include(if: $history) { recentChatMessages { ...Said } }
+}
+fragment Said on Message {
+  id sentAt
+  sender { id login displayName chatColor displayBadges { id version } }
+  content { text fragments { text content { __typename ... on Emote { emoteID: id } } } }
+}
+fragment Prediction on PredictionEvent {
+  id title status predictionWindowSeconds createdAt lockedAt
+  winningOutcome { id }
+  outcomes {
+    id title color totalPoints totalUsers
+    topPredictors { points pointsWon user { displayName } }
+  }
+  self { prediction { points pointsWon result outcome { id } } }
+}",
+);
 
 /// What the join query answered. Twitch can fail one half and answer the
 /// other.
@@ -58,30 +109,24 @@ struct ChannelPart {
 
 async fn post(
     client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
+    auth: Option<&Auth>,
     channel: u64,
     account: Option<NonZeroU64>,
 ) -> Result<sonic_rs::Value, String> {
     // The query insists on a user, and answers for nobody when told 0.
     let user = account.map_or(0, NonZeroU64::get);
-    let body = sonic_rs::json!({
-        "operationName": "SiphonChatJoin",
-        "variables": { "channelID": channel.to_string(), "userID": user.to_string(), "history": auth.is_some() },
-        "query": QUERY.replace("{PREDICTION}", PREDICTION_FIELDS)
-            .replace("{POLL}", poll::POLL_FIELDS)
-            .replace("{SHARED}", live::SHARED_FIELDS)
-            .replace("{STANDING}", standing::FIELDS),
-    });
-    let (status, value) = super::post_chat_gql(client, auth, &body).await?;
-    if status != 200 {
-        return Err(format!("returned {status}"));
-    }
-    Ok(value)
+    let body = JOIN.body(&json!({
+        "channelID": channel.to_string(),
+        "userID": user.to_string(),
+        "history": auth.is_some(),
+    }));
+    let answer = query::ask(client, auth, &body).await;
+    answer.map_err(|error| error.to_string())
 }
 
 async fn fetch(
     client: &crate::http::Client,
-    auth: Option<&ChatGqlAuth>,
+    auth: Option<&Auth>,
     channel: u64,
     account: Option<NonZeroU64>,
 ) -> Result<Joined, String> {
@@ -89,7 +134,7 @@ async fn fetch(
         Ok(value) => (value, auth.is_some()),
         // A token Twitch no longer takes must not hide the public parts.
         Err(error) if auth.is_some() => {
-            tracing::info!(target: "chat", "join query for {channel} {error}; asking signed out");
+            tracing::info!(target: "chat", "join query for {channel}: {error}; asking signed out");
             (post(client, None, channel, account).await?, false)
         }
         Err(error) => return Err(error),
@@ -133,12 +178,11 @@ fn history(value: &sonic_rs::Value) -> Result<Vec<ChatMsg>, String> {
 
 impl App {
     /// Asks for everything a newly joined room starts with.
-    pub(super) fn start_join_query(&mut self, channel: u64) {
+    pub(crate) fn start_join_query(&mut self, channel: u64) {
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             room.moved = Moved::default();
-            room.standing_asked = Instant::now();
         }
-        let auth = self.chat_gql_auth();
+        let auth = self.auth();
         let account = self.chat.account_id;
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
@@ -153,7 +197,7 @@ impl App {
         let joined = match joined {
             Ok(joined) => *joined,
             Err(error) => {
-                tracing::info!(target: "chat", "join query for {channel} {error}");
+                tracing::info!(target: "chat", "join query for {channel}: {error}");
                 return;
             }
         };
@@ -172,7 +216,13 @@ impl App {
         self.on_shared_chat_found(channel, joined.shared_with);
         self.on_own_ban_found(channel, joined.own_ban);
         if let Some(standing) = joined.standing {
-            self.change_room_state(channel, |room| room.standing = standing);
+            self.change_room_state(channel, |room| {
+                if room.moved.standing {
+                    room.standing.subscribed = standing.subscribed;
+                } else {
+                    room.standing = standing;
+                }
+            });
         }
         if let Some(poll) = poll {
             self.on_chat_poll_snapshot(channel, poll);
