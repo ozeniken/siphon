@@ -1,0 +1,51 @@
+# VODs
+
+What a channel broadcast before, played in the Watch tab with the chat from then.
+The daemon does all of it: the window asks and shows.
+
+- `crates/daemon/src/vods.rs`: the lists, opening one, its media and pictures.
+- `crates/daemon/src/media/past.rs`: what is over and can be played, a recording or a
+  VOD alike (`notes/riffle.md`, "Past lanes").
+- `crates/daemon/src/chat/past.rs`: the chat at a moment.
+- `crates/ui/src/app/vods.rs`: the page and what plays.
+
+A VOD goes by its **broadcast's** ID, not by the ID of the video. The same broadcast can
+then have a VOD, a recording and saved chat, and a private one has no video ID.
+
+## The list
+
+`FilterableVideoTower_Videos` gives the newest 100 past broadcasts. More pages need an
+integrity token, so there are none. The answer names the broadcast of each VOD.
+
+**Private VODs.** Twitch lists them nowhere, but the files of one stay on its servers,
+in a folder whose name follows from the login, the broadcast's ID and the second it
+started. So the daemon writes down every broadcast it sees live (`broadcasts.json` in
+the config folder), and looks for the files of those that Twitch does not list: every
+domain in `VOD_DOMAINS`, with the start off by one second either way, since Twitch
+rounds it. Broadcasts from before Siphon knew the channel can't be found. No other
+site is asked for them.
+
+**For subscribers only.** Twitch lists these, and hands out the playlist if the account
+may watch it. If not, the page says so. They are never looked for in the folders.
+
+## Playing
+
+`OpenVod` reads the playlists and tells the qualities, the real start and the end. The
+VOD's own times are not enough: seeking and the chat need the time of each segment, which
+the media playlist has.
+
+A muted piece is listed as `N-unmuted.ts` and refused. The same piece as `N-muted.ts`
+is there, so that one is fetched. The next chunk is fetched while one plays.
+
+## Chat
+
+The window asks for the chat at a moment, about once a second while it plays
+(`GetPastChat`), and gets a whole room, as a live one looks.
+
+- What Siphon saved comes first (`notes/chat-history.md`).
+- Twitch's comes from `VideoCommentsByOffsetOrCursor`, by offset in blocks of about 60
+  messages. The next block is asked for ten seconds before it is needed.
+- Both name a message by the same ID. One that Siphon saved is not shown twice, and ours is
+  kept, since it knows more: replies, rewards, colors of 7TV.
+
+Twitch keeps no chat for a private VOD, so that has only what Siphon saved.

@@ -23,6 +23,7 @@ through `recordDir`; nothing records until a directory is configured.
 - `daemon-mode.md` — daemon registry, capacity, stream lifecycle, session gotchas.
 - `tls-client-api.md` — the HTTP/1.1 + rustls client (and why it is unbuffered).
 - `hls-transport-probe.md` — measurements of how Twitch actually delivers.
+- `vods.md` — the VODs of a channel, how the private ones are found, and the chat beside them.
 - `disk-complete-recording.md` — the disk-recording design.
 - `ui-design-direction.md` — the ZGUI surface: tokens, density, marquees, row states.
 - `linux-port.md` — the UI on Linux: present path, buffer counts, build constraints,
@@ -176,6 +177,7 @@ detail: `notes/architecture.md`.
   at 4 MiB.
 - `app.rs`, `bus.rs`, `riffle.rs`, `metrics.rs` — the backend app loop, entity update bus, Riffle control-plane server and telemetry.
 - `registry.rs` — the stream registry and monitors behind `daemon` mode (`notes/daemon-mode.md`).
+- `vods.rs`, `media/past.rs`, `chat/past.rs` — a channel's VODs, the private ones too, playing what is over, and its chat (`notes/vods.md`).
 - `downloader.rs` — bounded fetch workers streaming into spools.
 - `media/` — the TS demuxer, the codec configs, the DVR timeline
   (`notes/ts-demux.md`) and the Riffle media lane: `media/lane.rs` is one producer
