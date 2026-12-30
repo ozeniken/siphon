@@ -96,12 +96,15 @@ impl VideoSlot {
         queue.waiting_since = None;
     }
 
-    /// Drops queued frames older than `pts_ms`. During a catch-up the
-    /// decoder makes frames due faster than a 60 Hz display can draw
-    /// them; without this the slot would accumulate a backlog that
-    /// remains when the tempo returns to 1x.
-    pub fn trim_before(&self, pts_ms: i64) {
-        self.lock().trim_before(pts_ms);
+    /// Drops the queued frames older than `pts_ms`, but never the newest one:
+    /// a decoder that cannot keep up would otherwise show nothing at all.
+    /// Returns how many went.
+    ///
+    /// The renderer takes one frame per draw, so frames that piled up while it
+    /// was held up would keep the picture that far behind the sound for as long
+    /// as the display draws no faster than frames come.
+    pub fn trim_before(&self, pts_ms: i64) -> usize {
+        self.lock().trim_before(pts_ms)
     }
 
     /// Drops every queued frame but the newest. For a renderer that starts late:
@@ -137,17 +140,16 @@ impl Queue {
         }
     }
 
-    fn trim_before(&mut self, pts_ms: i64) {
-        while self
+    fn trim_before(&mut self, pts_ms: i64) -> usize {
+        let newest = self.frames.len().saturating_sub(1);
+        let late = self
             .frames
-            .front()
-            .is_some_and(|frame| frame.pts_ms < pts_ms)
-        {
-            self.frames.pop_front();
-        }
-        if self.frames.is_empty() {
-            self.waiting_since = None;
-        }
+            .iter()
+            .take(newest)
+            .take_while(|frame| frame.pts_ms < pts_ms)
+            .count();
+        self.frames.drain(..late);
+        late
     }
 
     fn pop(&mut self, now: Instant) -> Option<SlotFrame> {
@@ -209,5 +211,33 @@ mod tests {
             queue.put(frame(30 + index), now);
         }
         assert_eq!(queue.frames.len(), 30);
+    }
+
+    fn queue_with(times: impl IntoIterator<Item = i64>) -> Queue {
+        let (mut queue, now) = (empty(), Instant::now());
+        for pts_ms in times {
+            queue.put(frame(pts_ms), now);
+        }
+        queue
+    }
+
+    fn drain(queue: &Queue) -> Vec<i64> {
+        queue.frames.iter().map(|frame| frame.pts_ms).collect()
+    }
+
+    #[test]
+    fn late_frames_make_way_for_the_ones_that_are_due() {
+        let mut queue = queue_with([0, 17, 33, 50, 67]);
+        assert_eq!(queue.trim_before(33), 2);
+        assert_eq!(drain(&queue), [33, 50, 67]);
+    }
+
+    #[test]
+    fn the_newest_frame_is_shown_however_late_it_is() {
+        let mut queue = queue_with([0, 17, 33]);
+        assert_eq!(queue.trim_before(5_000), 2);
+        assert_eq!(queue.trim_before(5_000), 0);
+        assert_eq!(drain(&queue), [33]);
+        assert_eq!(empty().trim_before(5_000), 0);
     }
 }

@@ -330,9 +330,8 @@ The ring can hold chunks stretched at different speeds during a catch-up, so
 the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
 sample rate, channels, speed) and picks the anchor covering the consumed sample
 position. The video clock schema uses the same speed for video-only/muted
-playback. While speeding up, video frames are kept near the audio clock (stale
-pending frames dropped and slot frames trimmed) so the display does not build a
-backlog it would have to play through at 1× afterwards.
+playback. Speeding up makes frames due faster than the display draws them; the
+slot drops the late ones, as it does at 1× (`notes/video-decode.md`).
 
 The speed controller decides with every 16 ms tick. It steers by the **least media
 there was to play in the last 4 s**, and wants that near a floor. Media comes in

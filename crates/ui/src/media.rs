@@ -39,6 +39,7 @@
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
@@ -216,9 +217,8 @@ impl StreamQueue {
                 FeedMsg::Packet(packet) => packet.bytes.len(),
                 FeedMsg::Config { .. } => 0,
             };
-            // `try_send_option` leaves the message in place when it is not sent.
             let mut message = Some(message);
-            match tx.try_send_option(&mut message) {
+            match tx.try_send(&mut message) {
                 Ok(true) => self.bytes = self.bytes.saturating_sub(bytes),
                 Ok(false) => {
                     self.messages.extend(message);
@@ -232,12 +232,92 @@ impl StreamQueue {
     }
 }
 
+/// Wakes a decode thread that has nothing to do. One ring is remembered, so
+/// that none is lost between looking for work and waiting.
+#[derive(Debug, Default)]
+pub struct Bell {
+    rung: Mutex<bool>,
+    waiting: Condvar,
+}
+
+impl Bell {
+    pub fn ring(&self) {
+        *self
+            .rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.waiting.notify_one();
+    }
+
+    /// Waits for a ring, or returns at once when there was one since the last
+    /// wait.
+    pub fn wait(&self) {
+        let rung = self
+            .rung
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *self
+            .waiting
+            .wait_while(rung, |rung| !*rung)
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    }
+}
+
+/// A player's end of its feed. `bell` rings for every message, and when the feed
+/// ends.
+pub struct Feed {
+    pub messages: kanal::Receiver<FeedMsg>,
+    pub bell: Arc<Bell>,
+}
+
+/// The media task's end of it.
+#[derive(Debug)]
+pub struct FeedSender {
+    /// `None` only while it is dropped.
+    messages: Option<kanal::Sender<FeedMsg>>,
+    bell: Arc<Bell>,
+}
+
+impl FeedSender {
+    /// Sends what is in `message` when there is room, and leaves it there when
+    /// there is not. An error means that the player is gone.
+    fn try_send(&self, message: &mut Option<FeedMsg>) -> Result<bool, kanal::SendError> {
+        let Some(messages) = &self.messages else {
+            return Ok(false);
+        };
+        let sent = messages.try_send_option(message)?;
+        if sent {
+            self.bell.ring();
+        }
+        Ok(sent)
+    }
+}
+
+impl Drop for FeedSender {
+    fn drop(&mut self) {
+        // In this order, so that the player finds the feed ended when it wakes.
+        self.messages = None;
+        self.bell.ring();
+    }
+}
+
+/// A feed that holds up to `cap` messages.
+pub fn feed(cap: usize) -> (FeedSender, Feed) {
+    let (sender, messages) = kanal::bounded(cap);
+    let bell = Arc::<Bell>::default();
+    let sender = FeedSender {
+        messages: Some(sender),
+        bell: Arc::clone(&bell),
+    };
+    (sender, Feed { messages, bell })
+}
+
 /// Per-stream feed senders, registered by the app as players start and
 /// removed as they stop. One shared registry (not a receiver handed from
 /// player to player) is what makes multi-player fan-out structural: a
 /// player can only ever receive its own stream's messages, and a player
 /// stopping cannot strand the next one's feed.
-pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, kanal::Sender<FeedMsg>>>>;
+pub type FeedSinks = Arc<Mutex<HashMap<StreamKey, Arc<FeedSender>>>>;
 
 /// The production sink: completed access units, copied into [`Packet`]s and
 /// forwarded to the decoder — but per lane, only behind that lane's
@@ -1094,10 +1174,10 @@ mod tests {
         channel: u64,
         cap: usize,
     ) -> (MediaReceiver<FeedSink>, kanal::Receiver<FeedMsg>) {
-        let (tx, rx) = kanal::bounded(cap);
-        let sinks = HashMap::from([(StreamKey::new(channel, None), tx)]);
+        let (tx, feed) = feed(cap);
+        let sinks = HashMap::from([(StreamKey::new(channel, None), Arc::new(tx))]);
         let sink = FeedSink::new(Arc::new(Mutex::new(sinks)));
-        (MediaReceiver::new(sink), rx)
+        (MediaReceiver::new(sink), feed.messages)
     }
 
     fn next_feed(rx: &kanal::Receiver<FeedMsg>) -> Option<FeedMsg> {
@@ -1239,9 +1319,43 @@ mod tests {
         sink.deliver(unit(Class::Video, 1, true));
         drop(rx);
         sink.try_drain();
-        let (tx, rx) = kanal::bounded(8);
-        sink.sinks.lock().expect("unpoisoned").insert(key, tx);
+        let (tx, next) = feed(8);
+        let sinks = Arc::clone(&sink.sinks);
+        sinks.lock().expect("unpoisoned").insert(key, Arc::new(tx));
         sink.try_drain();
-        assert!(next_feed(&rx).is_none());
+        assert!(next_feed(&next.messages).is_none());
+    }
+
+    #[test]
+    fn a_waiting_player_wakes_for_a_message_and_for_the_end() {
+        let (sender, feed) = feed(4);
+        let player = std::thread::spawn(move || {
+            let mut heard = 0;
+            loop {
+                match feed.messages.try_recv() {
+                    Ok(Some(_)) => heard += 1,
+                    Ok(None) => feed.bell.wait(),
+                    Err(_) => return heard,
+                }
+            }
+        });
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(5));
+            let packet = Packet {
+                lane: 1,
+                class: Class::Audio,
+                pts: 0,
+                dts: 0,
+                keyframe: true,
+                bytes: Vec::new(),
+            };
+            assert!(matches!(
+                sender.try_send(&mut Some(FeedMsg::Packet(packet))),
+                Ok(true)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        drop(sender);
+        assert_eq!(player.join().expect("the player ends"), 3);
     }
 }

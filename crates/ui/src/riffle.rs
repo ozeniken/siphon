@@ -75,7 +75,7 @@ use zgui::reactive::prelude::*;
 use zgui::runtime::image::ImageBytes;
 
 use crate::avatar::PictureKind;
-use crate::media::FeedMsg;
+use crate::media::Feed;
 use crate::media::LaneConfig;
 use crate::presets::Library;
 
@@ -2703,14 +2703,14 @@ impl UiState {
     /// task's sink routes by key from the shared registry. `None` until
     /// the worker has announced the registry (before the first connect).
     #[must_use]
-    pub fn register_feed(&self, key: &StreamKey) -> Option<kanal::Receiver<FeedMsg>> {
+    pub fn register_feed(&self, key: &StreamKey) -> Option<Feed> {
         let sinks = self.feed_sinks.borrow().clone()?;
-        let (tx, rx) = kanal::bounded(FEED_CAP);
+        let (sender, feed) = crate::media::feed(FEED_CAP);
         sinks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key.clone(), tx);
-        Some(rx)
+            .insert(key.clone(), Arc::new(sender));
+        Some(feed)
     }
 
     /// Unregisters a stopped player's stream (`register_feed`'s pair):
@@ -3494,12 +3494,12 @@ mod tests {
                 .register_feed(&StreamKey::new(1, None))
                 .expect("a feed");
             state.apply_event(UiEvent::Snapshot(Box::default()));
-            assert!(!feed.is_disconnected());
+            assert!(!feed.messages.is_disconnected());
             state.apply_event(UiEvent::Connected {
                 state: Box::default(),
                 daemon_version: String::new(),
             });
-            assert!(feed.is_disconnected());
+            assert!(feed.messages.is_disconnected());
         });
     }
 
