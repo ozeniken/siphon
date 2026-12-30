@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 53; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 54; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -303,13 +303,7 @@ pub struct LaneView {
     pub state: LaneState,
     /// Where the client says it is.
     pub position_ms: u64,
-    /// Where the daemon thinks it is, after rate and elapsed time.
-    pub playhead_ms: u64,
-    /// How far ahead of the playhead the daemon has pushed.
-    pub buffered_ahead_ms: u64,
     pub dropped_video: u32,
-    /// True while the picture is smeared and waiting for the next IDR.
-    pub recovering: bool,
     /// The `STABLE-VARIANT-ID` served instead of what `key` asks for. Only an
     /// adaptive lane has one.
     pub lowered: Option<Box<str>>,
@@ -512,44 +506,6 @@ pub struct AuthView {
 
 /// One watch-streak attempt's persisted progress.
 ///
-/// Heartbeats sent toward counting this channel's streak on one
-/// broadcast, the round/rest state machine over them (rounds of 15
-/// events, 30 min rests, at most 3 rounds), and the last streak stamp
-/// Twitch confirmed, against which a newer stamp restarts the attempt
-/// instead of settling it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct StreakAttempt {
-    pub channel_id: u64,
-    /// The broadcast this attempt belongs to; a different live broadcast
-    /// restarts it. `None` before the first heartbeat names one.
-    pub broadcast_id: Option<u64>,
-    /// Minute-watched events sent in the current round.
-    pub events_in_round: u32,
-    /// Rounds already completed on this broadcast (0-based count).
-    pub round: u32,
-    /// Ms epoch until which this channel rests; `None` = not resting.
-    pub rest_until_ms: Option<i64>,
-    /// Ms epoch of the last heartbeat sent for this attempt.
-    pub last_event_ms: Option<i64>,
-    /// The last streak value Twitch confirmed for this channel.
-    pub last_value: u32,
-    /// Its `achievedAt`, ms epoch; `None` = never confirmed.
-    pub last_achieved_ms: Option<i64>,
-}
-
-/// Persisted watchpoints state.
-///
-/// Streak attempts in flight and bonus claim ids already redeemed (a
-/// claim is one-shot; the id set is what stops a catch-up read from
-/// claiming the same chest twice).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct WatchpointsState {
-    pub attempts: Vec<StreakAttempt>,
-    pub claimed: Vec<String>,
-}
-
 /// How the admin surface may be reached beyond the local pipe/socket.
 ///
 /// `listen` is empty by default: a local install has no network surface at all.
@@ -594,12 +550,6 @@ pub struct Config {
     pub account: Option<Account>,
     /// How the admin surface may be reached beyond the local pipe/socket.
     pub network: Network,
-    /// One stable device id per install, sent as `X-Device-Id` on authed
-    /// points/playback requests. Generated on first load when absent.
-    pub device_id: Option<u128>,
-    /// Watch-streak attempts and redeemed claim ids (see
-    /// [`WatchpointsState`]).
-    pub watchpoints: WatchpointsState,
     /// Send minute-watched heartbeats for channels nobody watches, work streak
     /// attempts, and claim bonus chests on the user's behalf. Off still reads
     /// the streak list and points balance for display, and still sends the
@@ -627,8 +577,6 @@ impl Default for Config {
             chat_third_party_emotes: true,
             account: None,
             network: Network::default(),
-            device_id: None,
-            watchpoints: WatchpointsState::default(),
             watchpoints_active: true,
             claim_drops: true,
         }
@@ -1671,8 +1619,6 @@ impl ChatRow {
 /// `GetPinnedChat` GQL snapshot on join).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedChatView {
-    /// The pin's own id (distinct from the pinned message's id).
-    pub pin_id: String,
     pub message: ChatMessageView,
     pub pinned_by_display_name: String,
     /// When the pin expires; `None` for an until-stream-end pin.
@@ -1804,7 +1750,6 @@ pub struct RaidView {
     pub id: String,
     /// The channel being raided.
     pub target: u64,
-    pub target_login: String,
     pub target_display_name: String,
     pub viewers: u32,
     /// When it leaves, or left. The streamer can send it off early.
@@ -2691,7 +2636,6 @@ mod tests {
             followed: vec![MessageId::from_twitch("root")],
             points_icon: None,
             pinned: Some(PinnedChatView {
-                pin_id: "pin".to_owned(),
                 message: message.clone(),
                 pinned_by_display_name: "Mod".to_owned(),
                 ends_at_ms: Some(2),
@@ -2742,7 +2686,6 @@ mod tests {
             raid: Some(RaidView {
                 id: "raid".to_owned(),
                 target: 8,
-                target_login: "other".to_owned(),
                 target_display_name: "Other".to_owned(),
                 viewers: 3,
                 goes_at_ms: 4,

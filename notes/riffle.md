@@ -221,8 +221,8 @@ already sent are recognized and skipped, so the replay neither duplicates
 nor counts as loss.
 
 That is why `LaneState::Paused` is real now: it is a lane whose producer has
-pushed the whole buffer and is waiting, which is exactly `buffered_ahead_ms >=
-buffer_ms`. `Starved` still outranks it.
+pushed the whole buffer and is waiting, which is exactly what
+`LaneHandle::buffered_ahead_ms` says once it reaches `buffer_ms`. `Starved` still outranks it.
 
 ## Video: unreliable ordered, and it never gives up
 
@@ -246,8 +246,7 @@ CRA; the transport does not model IDR vs CRA vs BLA.
 ### The supersede drop, as built
 
 An access unit more than a moment behind the playhead is skipped whole and
-counted: `dropped_video` in `LaneView`, and
-`recovering` is true while a video drop is inside the last 4 s. The margin is one
+counted: `dropped_video` in `LaneView`. The margin is one
 second — an AU that just went by is the one the client is about to present, so
 dropping it would stutter far more often than it saves a byte, and one second of
 slack covers a report interval and a segment's jitter. Nothing else is trimmed:
@@ -664,8 +663,7 @@ what it skipped per lane; the UI counts what did not arrive.
 `Update::Lane(LaneView)` and `Update::LaneRemove(StreamKey)`, coalesced per key:
 
 ```
-LaneView { key, state, position_ms, playhead_ms, buffered_ahead_ms,
-           dropped_video, recovering }
+LaneView { key, state, position_ms, dropped_video, lowered, slow }
 ```
 
 The snapshot carries `lanes: Vec<LaneView>` for this connection's lanes only.
@@ -966,8 +964,8 @@ backend remains authoritative.
   counted per runtime), and closing a connection releases every claim it held, so
   a UI that goes away cannot leave a watch-only runtime running.
 - The playhead estimate is the reported position advanced by rate × elapsed time,
-  recomputed from the last `StreamOpen`/`StreamUpdate`; `buffered_ahead_ms` is 0
-  until the media lane pushes, and `Paused` is never reported until then.
+  recomputed from the last `StreamOpen`/`StreamUpdate`; nothing is
+  buffered ahead until the media lane pushes, and `Paused` is never reported until then.
   `Starved` is decided against the DVR archive's front, else the live playlist's
   oldest segment.
 - Background jobs (GQL refresh, saves, update checks, avatars) finish on their

@@ -4507,11 +4507,5 @@ pub const SHEET: &str = css!(
     height: 10px;
 }
 
-@media (max-width: 1020px) {
-    .rowb-status {
-        width: 230px;
-        flex: 0 1 230px;
-    }
-}
 "####
 );

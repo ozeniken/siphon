@@ -198,7 +198,8 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     // Loaded before the registry because the recording settings live in the
     // persisted config: a `--output` on the command line is a dev override only.
     let config_path = config::default_path(config::APP_ID);
-    let (config, config_problem) = config::load(&config_path);
+    let (stored, config_problem) = config::load(&config_path);
+    let config::Stored { config, private } = stored;
     // No token either: the credential is in `auth.json`, and the app loop
     // validates and refreshes it.
     // Unbounded by design: every producer is a job already in flight (one
@@ -213,7 +214,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         downloaders_tx.to_async(),
         RegistryOptions {
             client_id: cfg.client_id.clone(),
-            device_id: config.device_id,
+            device_id: private.device_id,
             recording: RegistryRecording {
                 output: args
                     .output
@@ -267,6 +268,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     }
     let mut app = App::new(AppInit {
         config,
+        private,
         config_path,
         client: Rc::clone(&client),
         registry,
@@ -314,7 +316,8 @@ fn pair(args: &Pair) -> Result<(), Box<dyn std::error::Error>> {
     /// so this is the cheap half of a two-process handshake, not a hot loop.
     const POLL: std::time::Duration = std::time::Duration::from_millis(200);
 
-    let config = config::read(&config::default_path(config::APP_ID))?.unwrap_or_default();
+    let config::Stored { config, .. } =
+        config::read(&config::default_path(config::APP_ID))?.unwrap_or_default();
     if config.network.listen.is_empty() {
         return Err(
             "network.listen is empty in config.json: this daemon has no remote listener to pair with"

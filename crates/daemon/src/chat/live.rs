@@ -75,7 +75,6 @@ fn raid_change(pubsub: &sonic_rs::Value, now_ms: i64) -> Option<Change<RaidView>
     Some(Change::Set(RaidView {
         id: raid["id"].as_str()?.to_owned(),
         target: id(&raid["target_id"])?,
-        target_login: raid["target_login"].as_str()?.to_owned(),
         target_display_name: raid["target_display_name"].as_str()?.to_owned(),
         viewers: raid["viewer_count"]
             .as_u64()
@@ -457,7 +456,6 @@ mod tests {
         let view = RaidView {
             id: "8648afea-1d2e-45c9-925a-69d3e5e53baf".to_owned(),
             target: 137,
-            target_login: "target".to_owned(),
             target_display_name: "Target".to_owned(),
             viewers: 22,
             goes_at_ms: created + 90_000,

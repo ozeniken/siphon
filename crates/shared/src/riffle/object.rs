@@ -31,6 +31,19 @@ pub const MAX_OBJECT: u32 = 4 * 1024 * 1024;
 /// big-endian `i64`. See the module docs.
 pub const TIMESTAMP_PREFIX: usize = 16;
 
+/// The `pts` and `dts` at the front of a media object's payload. `None` when it
+/// is shorter than [`TIMESTAMP_PREFIX`], which only a corrupt object or a
+/// fragment other than the first can be.
+#[must_use]
+pub fn timestamps(payload: &[u8]) -> Option<(i64, i64)> {
+    let pts = payload.get(..8)?;
+    let dts = payload.get(8..TIMESTAMP_PREFIX)?;
+    Some((
+        i64::from_be_bytes(pts.try_into().ok()?),
+        i64::from_be_bytes(dts.try_into().ok()?),
+    ))
+}
+
 /// Which track an object belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

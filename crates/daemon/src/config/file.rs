@@ -1,7 +1,7 @@
 //! What `config.json` looks like, in this version's form and every older one.
 //!
 //! Nothing outside this module sees a form of the file: it turns into a
-//! [`Config`] on the way in and is made from one on the way out.
+//! [`Stored`] on the way in and is made from one on the way out.
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -12,11 +12,13 @@ use siphon_shared::riffle::DEBUG_ID;
 use siphon_shared::riffle::Network;
 use siphon_shared::riffle::Priorities;
 use siphon_shared::riffle::RecordingRules;
-use siphon_shared::riffle::WatchpointsState;
 
+use super::Private;
+use super::Stored;
 use super::default_record_dir;
 use super::generate_device_id;
 use super::record_dir_named;
+use crate::watchpoints::WatchpointsState;
 
 /// The `recordDir` field as a file states it, in the three forms it can
 /// take: never written (a file that predates the default), an explicit
@@ -121,9 +123,9 @@ impl File {
         self.version.unwrap_or(0)
     }
 
-    /// The config the file stands for. A missing field takes its default, and
+    /// What the file stands for. A missing field takes its default, and
     /// one that is gone is ignored.
-    pub fn into_config(self) -> Config {
+    pub fn into_stored(self) -> Stored {
         let mut watchpoints = self.watchpoints.unwrap_or_default();
         for attempt in &mut watchpoints.attempts {
             // Older files wrote `0` for "never".
@@ -135,7 +137,7 @@ impl File {
                 at.take_if(|at| *at == 0);
             }
         }
-        Config {
+        let config = Config {
             version: Config::VERSION,
             channels: self.channels.unwrap_or_default(),
             record_dir: self.record_dir.resolve(),
@@ -149,21 +151,20 @@ impl File {
                 avatar: account.avatar.as_ref().and_then(Id::get),
             }),
             network: self.network.unwrap_or_default(),
-            device_id: Some(
-                self.device_id
-                    .as_ref()
-                    .and_then(Id::get)
-                    .unwrap_or_else(generate_device_id),
-            ),
-            watchpoints,
             watchpoints_active: self.watchpoints_active.unwrap_or(true),
             claim_drops: self.claim_drops.unwrap_or(true),
-        }
+        };
+        let device_id = self.device_id.as_ref().and_then(Id::get);
+        let private = Private {
+            device_id: Some(device_id.unwrap_or_else(generate_device_id)),
+            watchpoints,
+        };
+        Stored { config, private }
     }
 }
 
-impl From<Config> for File {
-    fn from(config: Config) -> Self {
+impl From<Stored> for File {
+    fn from(Stored { config, private }: Stored) -> Self {
         Self {
             version: Some(config.version),
             channels: Some(config.channels),
@@ -180,8 +181,8 @@ impl From<Config> for File {
                 avatar: account.avatar.map(Id::new),
             }),
             network: Some(config.network),
-            device_id: config.device_id.map(Id::new),
-            watchpoints: Some(config.watchpoints),
+            device_id: private.device_id.map(Id::new),
+            watchpoints: Some(private.watchpoints),
             watchpoints_active: Some(config.watchpoints_active),
             claim_drops: Some(config.claim_drops),
         }
@@ -194,10 +195,10 @@ mod tests {
 
     const AVATAR: u128 = 0x4d66_c2cf_3c53_83c8_341a_f79f_3052_9c3a;
 
-    fn config(json: &str) -> Config {
+    fn stored(json: &str) -> Stored {
         sonic_rs::from_str::<File>(json)
             .expect("parses")
-            .into_config()
+            .into_stored()
     }
 
     #[test]
@@ -209,21 +210,21 @@ mod tests {
             (r#""no id""#, None),
             ("null", None),
         ] {
-            let config = config(&format!(
+            let Stored { config, private } = stored(&format!(
                 r#"{{"account":{{"login":"alice","userId":7,"avatar":{avatar}}},"deviceId":"ff"}}"#
             ));
             assert_eq!(config.account.expect("account").avatar, expected);
-            assert_eq!(config.device_id, Some(255));
+            assert_eq!(private.device_id, Some(255));
         }
     }
 
     #[test]
     fn a_zero_streak_time_is_read_as_none() {
-        let config = config(
+        let stored = stored(
             r#"{"watchpoints":{"attempts":[
                 {"channelId":7,"restUntilMs":0,"lastEventMs":123,"lastAchievedMs":0}]}}"#,
         );
-        let attempt = &config.watchpoints.attempts[0];
+        let attempt = &stored.private.watchpoints.attempts[0];
         assert_eq!(attempt.rest_until_ms, None);
         assert_eq!(attempt.last_event_ms, Some(123));
         assert_eq!(attempt.last_achieved_ms, None);
@@ -232,10 +233,10 @@ mod tests {
     /// An installed older Siphon has to be able to read what this one writes.
     #[test]
     fn the_file_keeps_its_spelling() {
-        let mut stored = config("{}");
-        stored.record_dir = None;
-        stored.device_id = Some(255);
-        stored.account = Some(Account {
+        let mut stored = stored("{}");
+        stored.config.record_dir = None;
+        stored.private.device_id = Some(255);
+        stored.config.account = Some(Account {
             login: "alice".to_owned(),
             user_id: 7,
             avatar: Some(AVATAR),

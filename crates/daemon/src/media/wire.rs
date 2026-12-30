@@ -20,7 +20,8 @@
 //! The prefix is part of `total_len`, so it fragments like any other payload
 //! byte and reassembly is the plain concatenation of the fragments in
 //! `frag_offset` order. The first fragment always holds the whole prefix
-//! because the budget is far above 16; [`timestamps`] reads it back.
+//! because the budget is far above 16;
+//! [`timestamps`](siphon_shared::riffle::object::timestamps) reads it back.
 //!
 //! # The budget
 //!
@@ -418,22 +419,6 @@ const fn track(video: bool) -> Track {
     if video { Track::Video } else { Track::Audio }
 }
 
-/// The `pts` and `dts` at the front of a media object's payload.
-///
-/// `None` means fewer than [`TIMESTAMP_PREFIX`] bytes were passed, which only a
-/// fragment other than the first can be.
-/// Only the client reads them back; this is the tests' copy.
-#[cfg(test)]
-#[must_use]
-pub fn timestamps(payload: &[u8]) -> Option<(i64, i64)> {
-    let pts = payload.get(..8)?;
-    let dts = payload.get(8..TIMESTAMP_PREFIX)?;
-    Some((
-        i64::from_be_bytes(pts.try_into().ok()?),
-        i64::from_be_bytes(dts.try_into().ok()?),
-    ))
-}
-
 /// One lane's object ids and fragment size.
 ///
 /// `obj_id` is monotonic for the life of a Riffle connection and never reset
@@ -596,6 +581,7 @@ mod tests {
     use std::path::Path;
 
     use siphon_shared::riffle::object::DATAGRAM_HEADER;
+    use siphon_shared::riffle::object::timestamps;
 
     use super::*;
     use crate::media::sample::Sample;
