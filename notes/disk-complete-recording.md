@@ -330,10 +330,16 @@ variant rather than grow a second path.
 
 ## Daemon
 
-- `recordDir` applies to daemon streams: one folder per broadcast, several
-  recorders at once.  Changing it affects the next recording only, so one
-  broadcast is never split across two directories.  A channel's `rules.folder`
-  takes its place for that channel.
+- `recordDir` applies to daemon streams: one folder per channel, named with its
+  ID, and in it one per broadcast (`<recordDir>/<channel id>/<broadcast
+  id>/<variant>/`), several recorders at once.  Until 2026-12-30 the broadcast's
+  folder was in `recordDir` itself.  What was recorded there stays there, is
+  listed, played and deleted for its age like the rest, and a broadcast that
+  began there goes on there (`storage.rs`, `broadcasts` and `broadcast_folder`).
+  The `record` command still writes `<output>/<broadcast id>/<variant>/`.
+- Changing `recordDir` affects the next recording only, so one broadcast is never
+  split across two directories.  A channel's `rules.folder` takes its place for
+  that channel.
 - `recording.quality`, or a channel's `rules.quality`, caps the height that
   "record when live" records.  Record once names its own.
 - `recording.keep`, or a channel's `rules.keep`, deletes a broadcast that many
@@ -362,9 +368,9 @@ variant rather than grow a second path.
 
 ## Playing a recording
 
-`disk/library.rs` reads what the recorder wrote. `list` walks
-`<recordDir>/<broadcast id>/<variant>/` for the past recordings; a recording
-without a `recording.json` (all that are older than that file) names no channel.
+`disk/library.rs` reads what the recorder wrote. `list` walks both layouts for the
+past recordings. One in a channel's folder is that channel's, also without a
+`recording.json`; one that has neither names no channel.
 The daemon reads the media and sends it over the normal media lane
 (`notes/riffle.md`, "Recorded lanes"), so the window never needs the files, which
 may be on another machine.

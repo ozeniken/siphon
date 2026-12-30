@@ -1,5 +1,5 @@
-//! The recordings that can be played: the list under the running ones on Home,
-//! and what a recording is called.
+//! The recordings that can be played: the list the Watch page shows them in, and
+//! what a recording is called.
 
 use std::rc::Rc;
 
@@ -13,6 +13,7 @@ use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
+use zgui::reactive::UnsyncCallback;
 
 use super::ChannelAvatarProps;
 use super::ICON_PLAY;
@@ -32,13 +33,17 @@ const PAGE: usize = 50;
 
 type Channels = RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>;
 
-/// Whose recording it is: the channel's name today, or what it was called then.
+/// Whose recording it is: the channel's name today, or what it was called then,
+/// or its ID where only the folder says whose it is.
 pub(super) fn recording_name(channels: Channels, recording: &RecordingView) -> String {
     let Some(source) = &recording.source else {
         return "Unknown channel".to_owned();
     };
     find_channel(channels, source.id).map_or_else(
-        || source.login.clone(),
+        || match &*source.login {
+            "" => format!("Channel {}", source.id),
+            login => login.to_owned(),
+        },
         |channel| channel.with(channel_display_name),
     )
 }
@@ -84,53 +89,139 @@ pub(super) fn RecordingAvatar(state: UiState, recording: Rc<RecordingView>) -> i
     }
 }
 
-/// Every recording the daemon can play, newest first.
+/// Asks for the recordings on connecting and whenever one starts or stops, which
+/// is what changes the list. Lives as long as what it returns.
+pub(super) fn keep_recordings_listed(
+    state: &UiState,
+    view: &ViewState,
+) -> RenderEffect<(bool, usize)> {
+    let intents = Rc::clone(&view.intents);
+    let conn = state.conn;
+    let pipelines = state.pipelines;
+    RenderEffect::new(move |previous: Option<(bool, usize)>| {
+        let now = (
+            conn.with(|conn| *conn == ConnHealth::Connected),
+            recording_count(&pipelines.get()),
+        );
+        if now.0 && previous != Some(now) {
+            intents.send(Request::GetRecordings);
+        }
+        now
+    })
+}
+
+/// Whether there is a recording to play.
+pub(super) fn any_recorded(state: &UiState) -> Signal<bool, LocalStorage> {
+    let recordings = state.recordings;
+    Signal::derive_local(move || {
+        recordings.with(|list| list.as_ref().is_some_and(|list| !list.is_empty()))
+    })
+}
+
+/// The channels that `list` has recordings of, the one recorded last first, each
+/// with how many. Those that name no channel come last, as 0.
+fn recorded_channels(list: &[RecordingView]) -> Vec<(u64, usize)> {
+    let mut channels: Vec<(u64, usize)> = Vec::new();
+    for recording in list {
+        let id = recording.key().channel;
+        if let Some((_, count)) = channels.iter_mut().find(|(channel, _)| *channel == id) {
+            *count += 1;
+        } else {
+            channels.push((id, 1));
+        }
+    }
+    channels.sort_by_key(|(id, _)| *id == 0);
+    channels
+}
+
+/// Every recording the daemon can play, newest first, of all channels or of the
+/// one that is picked.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-pub(super) fn PastRecordings(state: UiState, view: ViewState) -> impl IntoView {
+pub(super) fn RecordingList(
+    state: UiState,
+    view: ViewState,
+    play: UnsyncCallback<Rc<RecordingView>>,
+) -> impl IntoView {
     let recordings = state.recordings;
+    let channels = state.channels;
     let most = RwSignal::new_local(PAGE);
-    let count = Signal::derive_local(move || {
-        recordings.with(|recordings| recordings.as_ref().map_or(0, |list| list.len()))
+    let picked = RwSignal::new_local(None::<u64>);
+    let recorded = Signal::derive_local(move || {
+        recordings.with(|list| recorded_channels(list.as_deref().map_or(&[][..], |list| list)))
     });
-    // What just stopped recording is one more to play.
-    let ask = RenderEffect::new({
-        let intents = Rc::clone(&view.intents);
-        let conn = state.conn;
-        let pipelines = state.pipelines;
-        move |previous: Option<(bool, usize)>| {
-            let now = (
-                conn.with(|conn| *conn == ConnHealth::Connected),
-                recording_count(&pipelines.get()),
-            );
-            if now.0 && previous != Some(now) {
-                intents.send(Request::GetRecordings);
-            }
-            now
-        }
+    // Its last recording can go while a channel is picked.
+    let only = Signal::derive_local(move || {
+        picked.get().filter(|id| {
+            recorded.with(|channels| channels.iter().any(|(channel, _)| channel == id))
+        })
     });
-    let _ask = StoredValue::new_local(ask);
+    let shown = Signal::derive_local(move || {
+        let only = only.get();
+        recordings.with(|list| {
+            let list = list.as_deref().map_or(&[][..], |list| list);
+            let mut shown: Vec<_> = list
+                .iter()
+                .filter(|recording| only.is_none_or(|id| recording.key().channel == id))
+                .take(most.get() + 1)
+                .cloned()
+                .map(Rc::new)
+                .collect();
+            let more = shown.len() > most.get();
+            shown.truncate(most.get());
+            (shown, more)
+        })
+    });
+    let name = move |id: u64| {
+        recordings.with(|list| {
+            list.iter()
+                .flat_map(|list| list.iter())
+                .find(|recording| recording.key().channel == id)
+                .map_or_else(String::new, |recording| recording_name(channels, recording))
+        })
+    };
+    let pick = move |id: Option<u64>| {
+        picked.set(id);
+        most.set(PAGE);
+    };
     let state = StoredValue::new_local(state);
     let view = StoredValue::new_local(view);
 
     view! {
-        if move || count.get() > 0 {
-            row(class = "merged-subhead past-head") {
-                text {"Past recordings"}
-                text(class = "head-note") {{move || count.get().to_string()}}
+        if move || recorded.with(|channels| channels.len() > 1) {
+            row(class = "past-channels") {
+                control(
+                    class = "past-channel",
+                    class:on = move || only.get().is_none(),
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Recordings of every channel",
+                    on:click = move |_| pick(None)
+                ) {"All"}
+                for entry in move || recorded.get(), key = |entry: &(u64, usize)| *entry {
+                    control(
+                        class = "past-channel",
+                        class:on = move || only.get() == Some(entry.0),
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || format!("Only recordings of {}", name(entry.0)),
+                        on:click = move |_| pick(Some(entry.0))
+                    ) {
+                        text {{move || name(entry.0)}}
+                        text(class = "head-note") {{entry.1.to_string()}}
+                    }
+                }
             }
         }
-        for recording in move || recordings.with(|recordings| {
-            let list = recordings.as_deref().map_or(&[][..], |list| list);
-            list.iter().take(most.get()).cloned().map(Rc::new).collect::<Vec<_>>()
-        }), key = |recording: &Rc<RecordingView>| recording.clone() {
-            PastRecording(
-                state = state.get_value(),
-                view = view.get_value(),
-                recording = recording
-            )
+        row(class = "past-list") {
+            for recording in move || shown.get().0, key = |recording: &Rc<RecordingView>| recording.clone() {
+                PastRecording(
+                    state = state.get_value(),
+                    view = view.get_value(),
+                    play = play,
+                    recording = recording
+                )
+            }
         }
-        if move || { count.get() > most.get() } {
+        if move || shown.get().1 {
             control(
                 class = "past-more",
                 tabindex = Focus::Sequential,
@@ -142,10 +233,14 @@ pub(super) fn PastRecordings(state: UiState, view: ViewState) -> impl IntoView {
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn PastRecording(state: UiState, view: ViewState, recording: Rc<RecordingView>) -> impl IntoView {
+fn PastRecording(
+    state: UiState,
+    view: ViewState,
+    play: UnsyncCallback<Rc<RecordingView>>,
+    recording: Rc<RecordingView>,
+) -> impl IntoView {
     let channels = state.channels;
     let now = view.now;
-    let play = view.play_recording;
     let playing_sig = view.wall.recording;
     let title = recording
         .source
@@ -183,7 +278,31 @@ fn PastRecording(state: UiState, view: ViewState, recording: Rc<RecordingView>) 
 mod tests {
     use std::num::NonZeroU64;
 
+    use siphon_shared::riffle::RecordedChannel;
+
     use super::*;
+
+    fn of_channel(id: u64) -> RecordingView {
+        RecordingView {
+            stream_id: NonZeroU64::MIN,
+            variant: "chunked".into(),
+            source: (id != 0).then(|| RecordedChannel {
+                id,
+                login: String::new(),
+                title: String::new(),
+            }),
+            recorded_at_ms: 0,
+            start_ms: 0,
+            end_ms: 0,
+            bytes: 0,
+        }
+    }
+
+    #[test]
+    fn recordings_are_grouped_by_their_channel() {
+        let list = [0, 7, 0, 9, 7].map(of_channel);
+        assert_eq!(recorded_channels(&list), [(7, 2), (9, 1), (0, 2)]);
+    }
 
     #[test]
     fn a_recording_says_when_how_long_and_how_large() {

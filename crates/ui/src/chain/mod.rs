@@ -13,24 +13,20 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use libplacebo_sys as pl;
 use siphon_shared::settings::HdrMode;
 use zgui::platform::Surface;
 use zgui::render::GpuUnavailable;
 use zgui::render::RenderTarget;
-use zgui::render::Renderer;
 use zgui::runtime::AppError;
-use zgui_render_wgpu::Gpu;
-use zgui_render_wgpu::SharedGraphics;
 
-use crate::decode::VideoSlot;
 use crate::placebo::Placebo;
 use crate::renderer::UiRenderer;
-use crate::renderer::VideoRect;
 use crate::renderer::compose_renderer;
 use crate::renderer::ui_texture;
+use crate::window_renderer::Graphics;
+use crate::window_renderer::Sources;
 
 #[cfg(windows)]
 mod composition;
@@ -86,16 +82,15 @@ pub struct Acquired {
 }
 
 /// Builds the renderer for a window, wiring the shared parts to the platform's
-/// chain. Called by `App::with_renderer`, once per window.
+/// chain. Called when the window opens, and again each time it wakes.
 pub fn renderer(
-    graphics: &SharedGraphics,
-    gpu: &Arc<Gpu>,
+    graphics: &Graphics,
     surface: &Arc<dyn Surface>,
     target: RenderTarget,
-    display: &Rc<crate::settings::Display>,
-    video: Arc<Mutex<std::collections::HashMap<siphon_shared::riffle::StreamKey, Arc<VideoSlot>>>>,
-    video_rect: Arc<Mutex<std::collections::HashMap<u64, VideoRect>>>,
-) -> Result<Box<dyn Renderer>, AppError> {
+    sources: &Sources,
+) -> Result<UiRenderer, AppError> {
+    let Graphics { shared, gpu } = graphics;
+    let display = &sources.display;
     let gpu_surface = Arc::clone(surface)
         .gpu_shared()
         .ok_or_else(|| gpu_error("the surface has no native window handle"))?;
@@ -110,21 +105,20 @@ pub fn renderer(
         Rc::new(Placebo::import(gpu).map_err(|error| gpu_error(format!("libplacebo: {error}")))?);
     let chain = Chain::new(gpu, &placebo, surface, &gpu_surface, width, height, display)
         .map_err(|error| gpu_error(format!("{error}")))?;
-    let inner = compose_renderer(graphics, target, &ui).map_err(AppError::from)?;
-    let renderer = UiRenderer::new(
+    let inner = compose_renderer(shared, target, &ui).map_err(AppError::from)?;
+    UiRenderer::new(
         inner,
         chain,
         placebo,
         Rc::clone(display),
         ui,
-        graphics.clone(),
+        shared.clone(),
         Arc::clone(gpu),
-        video,
-        video_rect,
+        Arc::clone(&sources.video),
+        Arc::clone(&sources.video_rect),
         target,
     )
-    .map_err(|error| gpu_error(format!("{error}")))?;
-    Ok(Box::new(renderer))
+    .map_err(|error| gpu_error(format!("{error}")))
 }
 
 /// Every failure here means the window cannot be presented by this backend.
