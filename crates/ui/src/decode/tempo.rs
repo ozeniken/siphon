@@ -1,72 +1,95 @@
-//! Real-time WSOLA tempo stretching for the player's audio ring.
+//! Real-time tempo changes for the player's audio ring.
 //!
-//! In the scirc/mpv `scaletempo2` family: 8 ms synthesis hop, 16 ms Hann
-//! window (50% overlap), similarity search of the new frame's overlap
-//! against the previous frame's continuation, overlap-add normalised by
-//! the window weight. It runs over decoded PCM chunks as they arrive, at the
-//! device's channel count and rate, so a catch-up can stretch audio without
-//! changing pitch.
+//! Two ways to play faster or slower, and both are used:
 //!
-//! The search radius is bounded by the tempo deviation itself: if it were
-//! allowed to reach the previous frame's exact continuation the search
-//! would neutralise the stretch and quietly play at 1x. The source cursor
-//! advances at the requested speed; similarity search only nudges the
-//! frame phase around that cursor.
+//! - Resampling changes the pitch with the speed and leaves no other mark. It
+//!   does all of the work within [`RESAMPLE_WITHIN`] of normal speed.
+//! - WSOLA keeps the pitch. The source plays on untouched while the wanted
+//!   position moves away from it. Once that is [`SEARCH`] off, playback jumps to
+//!   where the sound near the wanted position is most like what comes next, over
+//!   a crossfade. The lengths are those of mpv's `scaletempo2`, which comes from
+//!   Chromium's `audio_renderer_algorithm.cc`. The search has to span a period
+//!   of the lowest voice, or the two sides of the crossfade cancel out.
+//!
+//! The resampling rate moves gradually ([`PITCH_SLEW`]) and WSOLA makes up the
+//! difference, so that going from one to the other is not heard as a step.
 
-/// Streaming WSOLA over interleaved `f32` PCM at `sample_rate`.
+/// How far from normal speed resampling does it all: 0.05 is under a semitone.
+const RESAMPLE_WITHIN: f64 = 0.05;
+/// The most the resampling rate changes in a second of output.
+const PITCH_SLEW: f64 = 0.1;
+/// Seconds in a chunk, which is also how long a crossfade takes.
+const HOP: f64 = 0.006;
+/// Seconds of sound compared to find where to jump.
+const COMPARED: f64 = 0.012;
+/// Seconds the search goes to each side of the wanted position.
+const SEARCH: f64 = 0.020;
+/// The search looks at every fourth place first, then at all around the best.
+const COARSE_STEP: i64 = 4;
+/// How much of a chunk the reported time moves towards what plays, while
+/// resampling does it all.
+const SETTLE: f64 = 0.02;
+
+/// Source frames one interpolated frame is made of.
+const TAPS: usize = 32;
+/// Places between two source frames that the interpolation table holds.
+const PHASES: usize = 256;
+
+/// Changes the tempo of a stream of interleaved `f32` PCM at `sample_rate`.
 pub struct TempoStretcher {
     channels: usize,
     sample_rate: u32,
     timescale: u32,
-    /// Synthesis hop in frames (8 ms at 48 kHz) and window in frames
-    /// (2 * hop, so consecutive frames overlap by one hop).
+    /// [`HOP`], [`COMPARED`] and [`SEARCH`] in frames.
     hop: usize,
-    window: usize,
-    search_max: i64,
-    hann: Vec<f32>,
+    compared: usize,
+    search: i64,
+    /// How much of the new place is heard at each frame of a crossfade.
+    fade: Vec<f32>,
+    /// [`TAPS`] weights for each of the [`PHASES`], and one phase more.
+    sinc: Vec<f32>,
     /// Interleaved source samples from `head_frame` onward.
     source: Vec<f32>,
     /// Absolute source frame index of `source[0]`.
     head_frame: i64,
     /// Track ticks of absolute source frame 0, once a chunk has arrived.
     base_pts: Option<i64>,
-    /// Absolute source frame position of the next synthesis frame.
-    frame_pos: f64,
-    /// Absolute source frame chosen for the previous synthesis frame.
-    prev_chosen: Option<i64>,
-    /// Overlap-add accumulator for the next `window` output frames;
-    /// the first `hop` frames are finalized after each added frame.
-    accum: Vec<f32>,
-    weight: Vec<f32>,
+    /// The absolute source frame that the speeds so far lead to, which is the
+    /// reported time. What plays is within [`SEARCH`] of it.
+    nominal: f64,
+    /// The absolute source frame that goes on where the last chunk ended.
+    playing: f64,
+    /// Source frames per output frame.
+    pitch: f64,
 }
 
 impl TempoStretcher {
     #[must_use]
     pub fn new(channels: u16, sample_rate: u32, timescale: u32) -> Self {
         let channels = usize::from(channels).max(1);
-        let hop = ((f64::from(sample_rate) * 0.008).round() as usize).max(16);
-        let window = hop * 2;
-        let hann = (0..window)
+        let frames = |seconds: f64| (f64::from(sample_rate) * seconds).round() as usize;
+        let hop = frames(HOP).max(16);
+        let fade = (0..hop)
             .map(|i| {
-                (0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / window as f64).cos())) as f32
+                let turn = std::f64::consts::PI * (i as f64 + 0.5) / hop as f64;
+                0.5f64.mul_add(-turn.cos(), 0.5) as f32
             })
             .collect();
-        let source = Vec::with_capacity(sample_rate as usize * channels * 2);
         Self {
             channels,
             sample_rate,
             timescale,
             hop,
-            window,
-            search_max: ((f64::from(sample_rate) * 0.005).round() as i64).max(8),
-            hann,
-            source,
+            compared: frames(COMPARED).max(hop),
+            search: (frames(SEARCH) as i64).max(COARSE_STEP),
+            fade,
+            sinc: sinc_table(),
+            source: Vec::with_capacity(sample_rate as usize * channels * 2),
             head_frame: 0,
             base_pts: None,
-            frame_pos: 0.0,
-            prev_chosen: None,
-            accum: vec![0.0; window * channels],
-            weight: vec![0.0; window],
+            nominal: 0.0,
+            playing: 0.0,
+            pitch: 1.0,
         }
     }
 
@@ -75,31 +98,34 @@ impl TempoStretcher {
         self.source.clear();
         self.head_frame = 0;
         self.base_pts = None;
-        self.frame_pos = 0.0;
-        self.prev_chosen = None;
-        self.accum.fill(0.0);
-        self.weight.fill(0.0);
+        self.nominal = 0.0;
+        self.playing = 0.0;
     }
 
     const fn end_frame(&self) -> i64 {
         self.head_frame + (self.source.len() / self.channels) as i64
     }
 
-    #[inline]
-    fn sample(&self, frame: i64, channel: usize) -> f32 {
-        let index = (frame - self.head_frame) as usize * self.channels + channel;
-        self.source[index]
-    }
-
     pub const fn timescale(&self) -> u32 {
         self.timescale
     }
 
+    /// Whether what plays is too far from where it should be.
+    fn must_jump(&self) -> bool {
+        (self.nominal - self.playing).abs() > self.search as f64
+    }
+
     /// Whether there is enough source for another chunk.
     pub fn is_ready(&self) -> bool {
-        let next = self.frame_pos.round() as i64;
-        let from = self.prev_chosen.map_or(next, |chosen| chosen.max(next));
-        self.base_pts.is_some() && self.end_frame() >= from + self.window as i64
+        // The longest that a chunk gets, and what interpolating its end takes.
+        let chunk = (self.hop as f64 * (1.0 + RESAMPLE_WITHIN)).ceil() as i64 + TAPS as i64;
+        let needed = if self.must_jump() {
+            let furthest = self.playing.max(self.nominal + self.search as f64);
+            furthest.ceil() as i64 + chunk.max(self.compared as i64)
+        } else {
+            self.playing.ceil() as i64 + chunk
+        };
+        self.base_pts.is_some() && self.end_frame() >= needed
     }
 
     /// Whether a chunk at `pts` goes on where the source ends.
@@ -132,150 +158,144 @@ impl TempoStretcher {
         self.source.extend_from_slice(&samples[..keep]);
     }
 
-    /// Emits the next overlap-add hop at `speed` (media seconds per output
-    /// second, finite and positive) into `out`, returning the track-tick time of the chunk's
-    /// first output sample. `None` means more source is needed.
+    /// Plays the next [`HOP`] at `speed` (media seconds per output second,
+    /// finite and positive) into `out`, returning the track-tick time of the
+    /// chunk's first output sample. `None` means more source is needed.
     pub fn next_chunk(&mut self, speed: f32, out: &mut Vec<f32>) -> Option<i64> {
         let base_pts = self.base_pts?;
-        let nominal = self.frame_pos.round() as i64;
-        let end = self.end_frame();
         if !self.is_ready() {
             return None;
         }
+        let speed = f64::from(speed);
+        let hop = self.hop as f64;
+        let resamples = (speed - 1.0).abs() <= RESAMPLE_WITHIN + 1e-6;
+        let slew = PITCH_SLEW * hop / f64::from(self.sample_rate);
+        let wanted = if resamples { speed } else { 1.0 };
+        self.pitch += (wanted - self.pitch).clamp(-slew, slew);
 
-        let chosen = self.prev_chosen.map_or(nominal, |prev| {
-            if (speed - 1.0).abs() < 0.001 {
-                nominal
-            } else {
-                self.best_overlap(prev, nominal, speed, end)
-            }
-        });
-
-        let rel = chosen - self.head_frame;
-        let rel = usize::try_from(rel).ok()?;
-        let channels = self.channels;
-        for (slot, &window_weight) in self.hann.iter().enumerate() {
-            let src = (rel + slot) * channels;
-            let dst = slot * channels;
-            for channel in 0..channels {
-                self.accum[dst + channel] =
-                    window_weight.mul_add(self.source[src + channel], self.accum[dst + channel]);
-            }
-            self.weight[slot] += window_weight;
+        let mut next = self.pitch.mul_add(hop, self.playing);
+        if self.pitch.to_bits() == 1f64.to_bits() {
+            // From a whole frame on, normal speed is a plain copy.
+            next = next.round();
         }
+        let step = (next - self.playing) / hop;
 
         out.clear();
-        out.reserve(self.hop * channels);
-        let h = self.hop;
-        for slot in 0..h {
-            let weight = self.weight[slot];
-            let base = slot * channels;
-            if weight.abs() > 1e-9 {
-                for channel in 0..channels {
-                    out.push(self.accum[base + channel] / weight);
+        self.read(self.playing, step, out);
+        if self.must_jump() {
+            let jump = self.best_jump();
+            let from = self.playing + jump as f64;
+            let split = out.len();
+            self.read(from, step, out);
+            let (old, new) = out.split_at_mut(split);
+            for ((old, new), &weight) in old
+                .chunks_exact_mut(self.channels)
+                .zip(new.chunks_exact(self.channels))
+                .zip(&self.fade)
+            {
+                for (old, new) in old.iter_mut().zip(new) {
+                    *old = (new - *old).mul_add(weight, *old);
                 }
-            } else {
-                out.extend(std::iter::repeat_n(0.0f32, channels));
             }
-        }
-        // Keep the just-added frame's second half as the carry into the
-        // next overlap, and clear the tail for the next frame.
-        for slot in 0..h {
-            self.weight[slot] = self.weight[h + slot];
-            let src = (h + slot) * channels;
-            let dst = slot * channels;
-            self.accum.copy_within(src..src + channels, dst);
-        }
-        for slot in h..self.window {
-            self.weight[slot] = 0.0;
-            let base = slot * channels;
-            self.accum[base..base + channels].fill(0.0);
+            out.truncate(split);
+            next += jump as f64;
         }
 
         let start = base_pts
-            + (self.frame_pos * f64::from(self.timescale) / f64::from(self.sample_rate)).round()
+            + (self.nominal * f64::from(self.timescale) / f64::from(self.sample_rate)).round()
                 as i64;
-        self.frame_pos = (h as f64).mul_add(f64::from(speed), self.frame_pos);
-        self.prev_chosen = Some(chosen);
-        self.trim(chosen);
+        self.playing = next;
+        self.nominal = speed.mul_add(hop, self.nominal);
+        if resamples {
+            let most = SETTLE * hop;
+            self.nominal += (self.playing - self.nominal).clamp(-most, most);
+        }
+        self.trim();
         Some(start)
     }
 
-    /// Finds a source frame near `nominal` whose leading overlap best
-    /// matches the previous frame's continuation at `prev + hop`.
-    fn best_overlap(&self, prev: i64, nominal: i64, speed: f32, end: i64) -> i64 {
-        let hop = self.hop as i64;
-        let window = self.window as i64;
-        let target = prev + hop;
-        if target < self.head_frame || target + hop > end {
-            return nominal;
+    /// Appends [`HOP`] of source to `out`, from frame `from` on and `step`
+    /// frames apart.
+    fn read(&self, from: f64, step: f64, out: &mut Vec<f32>) {
+        let channels = self.channels;
+        if from.fract() == 0.0 && (step - 1.0).abs() < 1e-9 {
+            let start = (from as i64 - self.head_frame) as usize * channels;
+            out.extend_from_slice(&self.source[start..start + self.hop * channels]);
+            return;
         }
-        // Keep the search narrower than the frame advance the tempo asks
-        // for: matching the previous frame's exact continuation would
-        // cancel the stretch and play at 1x until the search loses it.
-        let natural = ((speed - 1.0).abs() * self.hop as f32 * 0.5) as i64;
-        let radius = natural.min(self.search_max).max(0);
-        if radius < 1 {
-            return nominal;
-        }
-        let score = |cand: i64| -> f32 {
-            if cand < self.head_frame || cand + window > end {
-                return f32::NEG_INFINITY;
-            }
-            let (mut dot, mut e_prev, mut e_cand) = (0.0f32, 0.0f32, 0.0f32);
-            for offset in 0..hop {
-                for channel in 0..self.channels {
-                    let pv = self.sample(target + offset, channel);
-                    let cv = self.sample(cand + offset, channel);
-                    dot = pv.mul_add(cv, dot);
-                    e_prev = pv.mul_add(pv, e_prev);
-                    e_cand = cv.mul_add(cv, e_cand);
+        for index in 0..self.hop {
+            let at = step.mul_add(index as f64, from);
+            let whole = at.floor();
+            let phase = (at - whole) * PHASES as f64;
+            let row = phase as usize;
+            let between = (phase - row as f64) as f32;
+            let weights = &self.sinc[row * TAPS..(row + 2) * TAPS];
+            let first = whole as i64 - self.head_frame - (TAPS as i64 / 2 - 1);
+            for channel in 0..channels {
+                let mut sum = 0.0f32;
+                for tap in 0..TAPS {
+                    // Before the start of the source there is silence.
+                    let Ok(frame) = usize::try_from(first + tap as i64) else {
+                        continue;
+                    };
+                    let (low, high) = (weights[tap], weights[tap + TAPS]);
+                    let weight = (high - low).mul_add(between, low);
+                    sum = weight.mul_add(self.source[frame * channels + channel], sum);
                 }
+                out.push(sum);
             }
-            if e_prev <= 0.0 || e_cand <= 0.0 {
-                f32::NEG_INFINITY
+        }
+    }
+
+    /// How many frames to jump from what plays, to be near the wanted position
+    /// and go on as much like now as possible.
+    fn best_jump(&self) -> i64 {
+        let playing = self.playing.floor() as i64;
+        let nominal = self.nominal.round() as i64;
+        let first = (nominal - self.search).max(self.head_frame);
+        let last = nominal + self.search;
+        let block = |frame: i64| {
+            let start = (frame - self.head_frame) as usize * self.channels;
+            &self.source[start..start + self.compared * self.channels]
+        };
+        let target = block(playing);
+        let score = |frame: i64| {
+            let (dot, energy) = dot_and_energy(target, block(frame));
+            // The target's own energy is the same for all.
+            if energy > 0.0 {
+                dot / energy.sqrt()
             } else {
-                dot / (e_prev * e_cand).sqrt()
+                0.0
             }
         };
-        let mut best = nominal;
-        let mut best_score = score(nominal);
-        let mut delta = -radius;
-        while delta <= radius {
-            if delta != 0 {
-                let value = score(nominal + delta);
-                if value > best_score {
-                    best_score = value;
-                    best = nominal + delta;
-                }
+        // What is as good as the wanted position does not beat it.
+        let mut best = (nominal, score(nominal));
+        let consider = |frame: i64, best: &mut (i64, f32)| {
+            let value = score(frame);
+            if value > best.1 {
+                *best = (frame, value);
             }
-            delta += 4;
+        };
+        let mut frame = first;
+        while frame <= last {
+            consider(frame, &mut best);
+            frame += COARSE_STEP;
         }
-        let coarse = best;
-        for delta in -3..=3 {
-            let candidate = coarse + delta;
-            if delta == 0 || (candidate - nominal).abs() > radius {
-                continue;
-            }
-            let value = score(candidate);
-            if value > best_score {
-                best_score = value;
-                best = candidate;
-            }
+        let coarse = best.0;
+        for frame in (coarse - COARSE_STEP + 1).max(first)..=(coarse + COARSE_STEP - 1).min(last) {
+            consider(frame, &mut best);
         }
-        best
+        best.0 - playing
     }
 
     /// Drops source frames no future search can reach. Compaction is
     /// deferred until a few thousand frames are behind the cursor, and as many
     /// as are ahead of it, so that neither the steady stream nor a long backlog
     /// costs a move per chunk.
-    fn trim(&mut self, chosen: i64) {
-        let keep = (self.frame_pos.round() as i64)
-            .min(chosen)
-            .saturating_sub(self.search_max)
-            .saturating_sub(self.window as i64)
-            .saturating_sub(8);
+    fn trim(&mut self) {
+        let keep = (self.nominal.min(self.playing) as i64)
+            .saturating_sub(self.search)
+            .saturating_sub(self.compared as i64);
         if keep <= self.head_frame + 4096 || keep - self.head_frame < self.end_frame() - keep {
             return;
         }
@@ -285,6 +305,51 @@ impl TempoStretcher {
         self.source.drain(..drop_frames * self.channels);
         self.head_frame += drop_frames as i64;
     }
+}
+
+/// The sum of `a * b`, and that of `b * b`. Added up in lanes, which the
+/// compiler turns into vector instructions; one running sum it may not.
+fn dot_and_energy(a: &[f32], b: &[f32]) -> (f32, f32) {
+    const LANES: usize = 16;
+    let (mut dot, mut energy) = ([0.0f32; LANES], [0.0f32; LANES]);
+    let (a, a_rest) = a.as_chunks::<LANES>();
+    let (b, b_rest) = b.as_chunks::<LANES>();
+    for (a, b) in a.iter().zip(b) {
+        for lane in 0..LANES {
+            dot[lane] = a[lane].mul_add(b[lane], dot[lane]);
+            energy[lane] = b[lane].mul_add(b[lane], energy[lane]);
+        }
+    }
+    for (lane, (a, b)) in a_rest.iter().zip(b_rest).enumerate() {
+        dot[lane] = a.mul_add(*b, dot[lane]);
+        energy[lane] = b.mul_add(*b, energy[lane]);
+    }
+    (dot.iter().sum(), energy.iter().sum())
+}
+
+/// Windowed sinc weights for reading between two source frames. At a whole
+/// frame they are that frame alone.
+fn sinc_table() -> Vec<f32> {
+    use std::f64::consts::PI;
+    let half = TAPS as f64 / 2.0;
+    let mut table = Vec::with_capacity((PHASES + 1) * TAPS);
+    for phase in 0..=PHASES {
+        let row: Vec<f64> = (0..TAPS)
+            .map(|tap| {
+                let x = tap as f64 - (half - 1.0) - phase as f64 / PHASES as f64;
+                let sinc = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (PI * x).sin() / (PI * x)
+                };
+                let window = (PI * x / (2.0 * half)).cos().max(0.0).powi(2);
+                sinc * window
+            })
+            .collect();
+        let sum: f64 = row.iter().sum();
+        table.extend(row.iter().map(|weight| (weight / sum) as f32));
+    }
+    table
 }
 
 #[cfg(test)]
@@ -322,9 +387,9 @@ mod tests {
         // What was emitted at 1.5x takes 1.5 * output time of source, and
         // the lookahead window is the only input left unrendered.
         let consumed = out_frames as f64 * 1.5;
-        let expected = (input_frames - tempo.window) as f64;
+        let expected = (input_frames - tempo.compared) as f64;
         assert!(
-            (consumed - expected).abs() <= 2.0 * tempo.hop as f64,
+            (consumed - expected).abs() <= 2.0 * tempo.search as f64,
             "emitted {out_frames} frames = {consumed} source, expected ~{expected}"
         );
         // Still 440 Hz: resampling to the same length would play 660.
@@ -341,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn unity_speed_reproduces_the_input_after_the_half_window() {
+    fn normal_speed_copies_the_input() {
         let rate = 48_000;
         let channels = 2;
         let mut tempo = TempoStretcher::new(channels as u16, rate, 90_000);
@@ -357,19 +422,12 @@ mod tests {
             if first_pts.is_none() {
                 first_pts = Some(pts);
             }
-            // Once into steady state the normalized overlap-add reproduces
-            // the ramp at the source cursor.
-            for frame in 0..out.len() / channels {
-                let expected = (out_frames + frame) as f32 / 4_000.0;
-                let got = out[frame * channels];
-                if out_frames + frame >= tempo.window {
-                    assert!((got - expected).abs() < 1e-4, "{got} != {expected}");
-                }
-            }
+            let from = out_frames * channels;
+            assert_eq!(out, pcm[from..from + out.len()]);
             out_frames += out.len() / channels;
         }
         assert_eq!(first_pts, Some(90_000));
-        assert!(out_frames > input_frames - tempo.window);
+        assert!(out_frames > input_frames - 2 * tempo.hop);
     }
 
     #[test]
@@ -393,6 +451,78 @@ mod tests {
         assert!(tempo.next_chunk(1.0, &mut out).is_none());
         let expected = 48_000 + 9 * 48_000 / 2;
         assert!(frames.abs_diff(expected) < 2_000, "{frames} of {expected}");
+    }
+
+    fn tone(hz: f64, seconds: f64) -> Vec<f32> {
+        (0..(48_000.0 * seconds) as usize)
+            .map(|i| (std::f64::consts::TAU * hz * i as f64 / 48_000.0).sin() as f32 * 0.5)
+            .collect()
+    }
+
+    /// `pcm`, mono at 48 kHz, played at the speed that goes with each second.
+    fn played(pcm: &[f32], speed: impl Fn(f64) -> f32) -> Vec<f32> {
+        let mut tempo = TempoStretcher::new(1, 48_000, 90_000);
+        tempo.push(0, pcm);
+        let (mut all, mut out) = (Vec::new(), Vec::new());
+        while tempo
+            .next_chunk(speed(all.len() as f64 / 48_000.0), &mut out)
+            .is_some()
+        {
+            all.extend_from_slice(&out);
+        }
+        all
+    }
+
+    fn pitch(pcm: &[f32]) -> f64 {
+        let rises = pcm.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0);
+        rises.count() as f64 * 48_000.0 / pcm.len() as f64
+    }
+
+    #[test]
+    fn a_low_voice_keeps_its_level() {
+        // Its period is 12.5 ms. With a narrower search than that, the two
+        // sides of a crossfade can be opposite and cancel out.
+        let pcm = tone(80.0, 4.0);
+        for speed in [0.9, 1.1, 1.2, 1.35, 1.5] {
+            let out = played(&pcm, |_| speed);
+            for period in out.chunks_exact(600) {
+                let peak = period.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));
+                assert!(peak > 0.45, "{peak} at {speed}x");
+            }
+        }
+    }
+
+    #[test]
+    fn a_little_off_normal_speed_is_only_resampled() {
+        let pcm = tone(440.0, 4.0);
+        for speed in [0.96f32, 1.04] {
+            // The pitch has got there after half a second.
+            let out = played(&pcm, |_| speed).split_off(24_000);
+            let expected = 440.0 * f64::from(speed);
+            assert!((pitch(&out) - expected).abs() < 1.0, "{}", pitch(&out));
+        }
+        let back = played(&pcm, |at| if at < 1.0 { 1.04 } else { 1.0 }).split_off(96_000);
+        assert!((pitch(&back) - 440.0).abs() < 1.0, "{}", pitch(&back));
+    }
+
+    #[test]
+    fn a_change_of_speed_does_not_click() {
+        let pcm = tone(440.0, 8.0);
+        let bend = |pcm: &[f32]| {
+            pcm.windows(3)
+                .map(|w| 2.0f32.mul_add(-w[1], w[0] + w[2]).abs())
+                .fold(0.0, f32::max)
+        };
+        let out = played(&pcm, |at| match (at * 2.0) as usize % 6 {
+            0 => 1.0,
+            1 => 1.04,
+            2 => 1.5,
+            3 => 1.06,
+            4 => 0.93,
+            _ => 1.2,
+        });
+        // A higher pitch bends more: by its square.
+        assert!(bend(&out) < bend(&pcm) * 1.2, "{}", bend(&out));
     }
 
     #[test]

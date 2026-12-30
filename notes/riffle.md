@@ -300,14 +300,26 @@ high queue, and the sender drains high before low.
 ### Tempo catch-up (WSOLA)
 
 The Watch controls carry a **Catch up** toggle for the anchor player. Audio runs
-through a real-time WSOLA stretcher (adapted from the removed `syncprobe` crate,
-the scirc/mpv `scaletempo2` family: 8 ms synthesis hop, 16 ms Hann window with
-50% overlap, similarity search of the new frame's overlap against the previous
-frame's continuation, overlap-add normalised by window weight). The search radius
-is bounded by the tempo deviation itself so it cannot snap to the previous
-frame's exact continuation and silently play at 1×. At unity speed the
-overlap-add reproduces the input; above 1× it consumes source faster without
-shifting pitch.
+through `decode/tempo.rs`, which changes the tempo in two ways:
+
+- **Within 5% of normal speed it only resamples.** The pitch follows the speed, by
+  less than a semitone. This is most of the time spent close to live, where the
+  speed moves all the time, and it leaves no splices.
+- **Beyond that it is WSOLA**, with the lengths of mpv's `scaletempo2`: 6 ms chunks
+  and crossfades, 12 ms compared, a search of 20 ms to each side. The source plays
+  on untouched until it is 20 ms from the wanted position; then it jumps to the
+  most similar place around that position.
+
+The resampling rate moves by at most 0.1 a second and WSOLA makes up the
+difference, so passing 1.05× is not a step in pitch. At normal speed it is a plain
+copy of the source. The reported time is the wanted position, so the picture runs
+evenly and the sound is within 20 ms of it; back near normal speed the two meet
+within a second.
+
+The search was once bounded by the tempo (under 1 ms at 1.2×), out of fear that it
+would find the previous frame's continuation and play at 1×. It cannot: the wanted
+position moves on by itself. That bound made nearly every 8 ms crossfade join
+sounds out of phase, heard as a rough, hollow voice at all speeds but 1×.
 
 A backlog waits decoded in front of the stretcher and only 300 ms of stretched
 audio waits in the ring (`RING_AHEAD`), or two of the largest buffers the output
