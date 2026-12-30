@@ -761,6 +761,7 @@ fn spawn_dvr_watcher(dvr: Rc<Dvr>, events: AsyncSender<Event>) -> JoinHandle<()>
     dvr.subscribe(&wake);
     let mut seen = dvr.generation();
     compio::runtime::spawn(async move {
+        let _following = dvr.follow();
         loop {
             while dvr.generation() == seen {
                 wake.wait().await;
