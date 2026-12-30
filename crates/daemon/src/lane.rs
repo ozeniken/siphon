@@ -22,6 +22,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -33,6 +34,7 @@ use siphon_shared::riffle::StreamPlayback;
 
 use crate::adapt::Load;
 use crate::adapt::Rung;
+use crate::adapt::best_needed;
 use crate::media::wire::Track;
 
 /// The client's buffer is clamped to these, in milliseconds
@@ -435,6 +437,10 @@ pub struct Lane {
     handle: LaneHandle,
     adaptive: bool,
     focused: bool,
+    /// How many lines the client has a use for.
+    lines: Option<NonZeroU16>,
+    /// Whether the connection is why it is served less than that.
+    slow: bool,
     /// The qualities an adaptive lane can be served in, best first. Empty until
     /// [`Lanes::set_ladder`].
     ladder: Rc<[Rung]>,
@@ -456,6 +462,11 @@ struct Next {
 }
 
 impl Lane {
+    /// The best rung the client has a use for.
+    fn best(&self) -> usize {
+        best_needed(&self.ladder, self.lines)
+    }
+
     /// Where the daemon thinks the client is: the reported position, advanced by
     /// the reported rate over the elapsed time.
     #[must_use]
@@ -508,6 +519,7 @@ impl Lane {
                 .then(|| self.ladder.get(self.served.rung))
                 .flatten()
                 .map(|rung| rung.id.clone()),
+            slow: self.slow && self.served.rung > self.best(),
         }
     }
 }
@@ -546,6 +558,7 @@ impl Lanes {
             lane.handle.write(state, live_edge_ms);
             lane.adaptive = playback.adaptive;
             lane.focused = playback.focused;
+            lane.lines = playback.lines;
             return false;
         }
         let handle = LaneHandle::default();
@@ -561,6 +574,8 @@ impl Lanes {
                 handle,
                 adaptive: playback.adaptive,
                 focused: playback.focused,
+                lines: playback.lines,
+                slow: false,
                 ladder: Rc::default(),
                 served,
                 next: None,
@@ -574,6 +589,26 @@ impl Lanes {
         if let Some(lane) = self.lanes.get_mut(key) {
             lane.ladder = ladder;
         }
+    }
+
+    /// Has a lane that was just opened begin on `source`, a lower rung than the
+    /// one it asked for. Returns the pipeline it leaves.
+    pub fn begin_lower(
+        &mut self,
+        key: &StreamKey,
+        source: StreamKey,
+        rung: usize,
+    ) -> Option<StreamKey> {
+        let lane = self.lanes.get_mut(key)?;
+        let lower = Served { source, rung };
+        Some(std::mem::replace(&mut lane.served, lower).source)
+    }
+
+    /// The best rung a lane has a use for, when that is not the one it asked for.
+    #[must_use]
+    pub fn needs_less(&self, key: &StreamKey) -> Option<usize> {
+        let lane = self.lanes.get(key).filter(|lane| lane.adaptive)?;
+        Some(lane.best()).filter(|best| *best > 0)
     }
 
     /// The pipeline that feeds a lane. A lane that is not attached would be fed
@@ -591,9 +626,18 @@ impl Lanes {
         Some(rung.id.clone())
     }
 
-    /// A lane begins to move to `source`, which it claims from now on.
-    pub fn switch_begins(&mut self, key: &StreamKey, source: StreamKey, rung: usize, now: Instant) {
+    /// A lane begins to move to `source`, which it claims from now on. `slow`
+    /// says that the connection asks for it.
+    pub fn switch_begins(
+        &mut self,
+        key: &StreamKey,
+        source: StreamKey,
+        rung: usize,
+        slow: bool,
+        now: Instant,
+    ) {
         if let Some(lane) = self.lanes.get_mut(key) {
+            lane.slow = rung > lane.best() && (slow || lane.slow);
             lane.next = Some(Next {
                 to: Served { source, rung },
                 since: now,
@@ -636,6 +680,9 @@ impl Lanes {
             key: lane.key.clone(),
             ladder: Rc::clone(&lane.ladder),
             rung: lane.served.rung,
+            best: lane.best(),
+            moving: lane.next.is_some(),
+            slow: lane.slow,
             adaptive: lane.adaptive,
             focused: lane.focused,
             debt: lane.handle.debt(now),
@@ -750,6 +797,7 @@ mod tests {
             rate,
             buffer_ms,
             adaptive: false,
+            lines: None,
             focused: false,
         }
     }

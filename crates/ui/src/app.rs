@@ -13,7 +13,6 @@ use std::time::Duration;
 
 use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::APP_NAME;
-use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChannelRef;
@@ -118,6 +117,7 @@ mod emotes;
 mod follow;
 mod hover;
 mod identity;
+mod layout;
 mod mini;
 mod player_menu;
 mod poll;
@@ -165,6 +165,7 @@ use self::tabs::TabPill;
 use self::tray::TrayUi;
 use self::watch::Playback;
 use self::watch::Readout;
+use self::watch::WallActionsProps;
 use self::watch::WatchViewProps;
 
 /// Which workspace the window shows.
@@ -183,8 +184,7 @@ enum RailTab {
     Notifications,
 }
 
-/// Lanes being decoded: one player per wall tile (capped at
-/// [`MAX_DECODERS`]), owned by the window (`run`), not `UiState` — a
+/// Lanes being decoded: one player per wall tile, owned by the window (`run`), not `UiState` — a
 /// player is a thread and an audio stream, not protocol state. Every
 /// wall player is rendered; audibility follows the per-stream Mute/Solo
 /// mixer toggles (mute zeroes output but keeps the transport running).
@@ -436,6 +436,7 @@ const fn playback_at(position: PlaybackPosition, wish: Wish) -> StreamPlayback {
         buffer_ms: if wish.parked { 1 } else { 0 },
         adaptive: wish.adaptive,
         focused: wish.focused,
+        lines: wish.lines,
     }
 }
 
@@ -447,6 +448,8 @@ struct Wish {
     adaptive: bool,
     /// It is the one being watched, and not one beside it.
     focused: bool,
+    /// The lines of picture its tile has a use for, or all.
+    lines: Option<NonZeroU16>,
     /// It is paused, and needs nothing now.
     parked: bool,
 }
@@ -698,12 +701,6 @@ impl CatchUp {
     }
 }
 
-/// Concurrent decoders the wall keeps alive: the anchor plus the next
-/// tiles in display order. Bounded by surface memory (a 64-surface
-/// pool per decoder) and by the iGPU's aggregate decode rate
-/// (measured ~350 fps: four 1080p60 streams fit, six are borderline).
-const MAX_DECODERS: usize = 4;
-
 /// A seek the user asked for, sent once no further key press moved it.
 #[derive(Clone, Copy)]
 struct WantedSeek {
@@ -798,6 +795,7 @@ impl WatchContext {
                     .quality
                     .with_untracked(|picked| !picked.contains_key(&id)),
             focused: focused(&shown, self.wall.anchor.get_untracked()) == Some(id),
+            lines: self.wall.lines_of(id),
             parked: false,
         }
     }
@@ -833,6 +831,10 @@ impl WatchContext {
         }
         let channels = self.state.channels.get_untracked();
         self.wall.promote(&channels, id);
+        // A video that fills the screen makes way for the one asked for.
+        if self.wall.filled.with_untracked(Option::is_some) {
+            self.wall.filled.set(Some(id));
+        }
         self.mode.set(Mode::Watch);
         let key = self.wall.stream_key(id);
         tracing::info!(target: "media", channel = key.channel, "watch start requested");
@@ -1145,7 +1147,7 @@ impl WatchContext {
         self.state.presets.refresh();
         self.state
             .presets
-            .set_main(focused(&shown, self.wall.anchor.get_untracked()));
+            .set_auxiliary(self.wall.auxiliary(&self.wall.on_screen(&shown)));
 
         // Take the state out for the tick, so no borrow of the cell is held
         // across the work below.
@@ -1210,9 +1212,8 @@ impl WatchContext {
         *lock(&self.video_rect) = rects;
     }
 
-    /// Matches the players to the wall: every live member (the anchor and the
-    /// first others, capped at [`MAX_DECODERS`]) gets one, and one whose channel left the
-    /// wall or whose lane ended is closed. An ended lane is opened again after
+    /// Matches the players to the wall: every live member gets one, and one whose
+    /// channel left the wall or whose lane ended is closed. An ended lane is opened again after
     /// [`REOPEN_DELAY`] for as long as its channel stays on the wall. A stream
     /// whose quality was changed is opened in the new one before the old one
     /// closes: the daemon forgets a channel nobody watches. A paused stream keeps
@@ -1236,10 +1237,7 @@ impl WatchContext {
                 .cloned()
                 .unwrap_or_else(|| self.wall.stream_key(id))
         };
-        let desired: Vec<StreamKey> = decoded(shown, anchor, |id| self.wall.is_sound_only(id))
-            .into_iter()
-            .map(|id| key_of(current, id))
-            .collect();
+        let desired: Vec<StreamKey> = shown.iter().map(|id| key_of(current, *id)).collect();
         let audible = audible_ids(&self.wall, shown);
         let lanes = self.state.lanes.get_untracked();
 
@@ -1617,21 +1615,6 @@ fn focused(members: &[u64], anchor: Option<u64>) -> Option<u64> {
         .or_else(|| members.first().copied())
 }
 
-/// The members that play: the focused one, then the first others. Those without
-/// a picture need no decoder, so they all do.
-fn decoded(members: &[u64], focused: Option<u64>, sound_only: impl Fn(u64) -> bool) -> Vec<u64> {
-    let others = members.iter().copied().filter(|id| Some(*id) != focused);
-    let mut pictures = 0;
-    focused
-        .into_iter()
-        .chain(others)
-        .filter(|id| {
-            pictures += usize::from(!sound_only(*id));
-            sound_only(*id) || pictures <= MAX_DECODERS
-        })
-        .collect()
-}
-
 /// Whether the playhead moved more than two seconds away from where playing on
 /// from the last report would have put it.
 fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f32) -> bool {
@@ -1679,21 +1662,10 @@ fn arm_watch(
 }
 
 /// The largest number of streams the wall holds.
-const WALL_CAP: usize = 9;
+pub const WALL_CAP: usize = 32;
 
 /// How long a volume has to stay the same before it is written to disk.
 const VOLUME_REST: Duration = Duration::from_millis(400);
-
-/// The gap between tiles.
-const TILE_GAP: f32 = 2.0;
-
-/// A compact layout result for the wall.
-#[derive(Clone, Copy, PartialEq)]
-struct WallLayout {
-    tile_w: f32,
-    tile_h: f32,
-    cols: usize,
-}
 
 /// A reply being composed: the direct parent it names (server-local id),
 /// shown in the composer's reply strip.
@@ -1773,6 +1745,13 @@ struct ChatRowItem {
     reply_blocked: bool,
 }
 
+/// A tile being dragged, and the one it would trade places with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TileDrag {
+    id: u64,
+    over: Option<u64>,
+}
+
 /// The Watch wall's local state. It is client-side: nothing here changes
 /// the daemon, it decides which live streams the wall shows and how their
 /// groups are arranged.
@@ -1786,6 +1765,21 @@ struct Wall {
     recording_at: Rc<Cell<u64>>,
     anchor: RwSignal<Option<u64>, LocalStorage>,
     selected: RwSignal<Vec<u64>, LocalStorage>,
+    /// The primary streams, which are larger than the others: at most
+    /// [`layout::MAX_PRIMARY`], the last selected one at the end.
+    primary: RwSignal<Vec<u64>, LocalStorage>,
+    /// Channels with their chat open and no video. They are not members.
+    chats: RwSignal<Vec<u64>, LocalStorage>,
+    /// Whether the channel being looked up is for its chat only.
+    chat_wanted: Rc<Cell<bool>>,
+    /// The stream whose video fills the screen, and whether all of them did
+    /// before it.
+    filled: RwSignal<Option<u64>, LocalStorage>,
+    back_to_all: Rc<Cell<bool>>,
+    /// The tile being dragged onto another.
+    drag: RwSignal<Option<TileDrag>, LocalStorage>,
+    /// How many lines of picture each stream's tile has a use for.
+    lines: Rc<RefCell<HashMap<u64, Option<NonZeroU16>>>>,
     /// The audio sync groups, one for each color (see [`sync`]).
     groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
     /// The paused streams. The tick pauses their players.
@@ -1880,6 +1874,13 @@ impl Wall {
             recording_at: Rc::default(),
             anchor: RwSignal::new_local(None),
             selected: RwSignal::new_local(Vec::new()),
+            primary: RwSignal::new_local(Vec::new()),
+            chats: RwSignal::new_local(Vec::new()),
+            chat_wanted: Rc::default(),
+            filled: RwSignal::new_local(None),
+            back_to_all: Rc::default(),
+            drag: RwSignal::new_local(None),
+            lines: Rc::default(),
             groups: RwSignal::new_local(Default::default()),
             paused: RwSignal::new_local(HashSet::new()),
             muted: RwSignal::new_local(HashMap::new()),
@@ -1977,12 +1978,121 @@ impl Wall {
         members
     }
 
+    /// The one of `shown` that has the window to itself, in the mini player or
+    /// filling the screen. Read without subscribing.
+    fn alone(&self, shown: &[u64]) -> Option<u64> {
+        if self.mini.on().get_untracked() {
+            return focused(shown, self.anchor.get_untracked());
+        }
+        self.filled
+            .get_untracked()
+            .filter(|filled| shown.contains(filled))
+    }
+
+    /// The ones of `shown` with a tile now.
+    fn on_screen(&self, shown: &[u64]) -> Vec<u64> {
+        self.alone(shown)
+            .map_or_else(|| shown.to_vec(), |alone| vec![alone])
+    }
+
+    /// How many lines a stream has a use for. One without a tile yet gets a small
+    /// one, so it is not fetched in full first.
+    fn lines_of(&self, id: u64) -> Option<NonZeroU16> {
+        let lines = self.lines.borrow();
+        lines
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| lines.values().flatten().min().copied())
+    }
+
+    /// The ones of `tiles` that stand beside a primary one.
+    fn auxiliary(&self, tiles: &[u64]) -> Vec<u64> {
+        self.primary
+            .with_untracked(|primary| auxiliary(tiles, primary))
+    }
+
+    /// Makes a stream primary, or no longer. When there is no room for another,
+    /// it takes the place of the one selected last. `shown` are the streams with
+    /// a picture.
+    fn toggle_primary(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
+        let shown = self.live_members(channels);
+        let mut primary = self.primary.get_untracked();
+        if primary.contains(&id) {
+            primary.retain(|other| *other != id);
+        } else {
+            primary.retain(|other| shown.contains(other));
+            if primary.len() >= layout::MAX_PRIMARY {
+                self.primary.set(primary);
+                self.swap_with_primary(channels, id);
+                return;
+            }
+            primary.push(id);
+        }
+        self.primary.set(primary);
+    }
+
+    /// Has an auxiliary stream and the primary one selected last trade places.
+    /// `false` when there is nothing to trade.
+    fn swap_with_primary(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) -> bool {
+        let shown = self.live_members(channels);
+        let other = self.primary.with_untracked(|primary| {
+            let mut shown_primary = primary.iter().filter(|other| shown.contains(other));
+            (!primary.contains(&id))
+                .then(|| shown_primary.next_back().copied())
+                .flatten()
+        });
+        if let Some(other) = other {
+            self.swap(channels, id, other);
+        }
+        other.is_some()
+    }
+
+    /// Has two streams trade places, which makes one primary that takes the place
+    /// of a primary one.
+    fn swap(&self, channels: &[RwSignal<ChannelView, LocalStorage>], a: u64, b: u64) {
+        let trade = |ids: &mut Vec<u64>| {
+            for id in ids {
+                if *id == a {
+                    *id = b;
+                } else if *id == b {
+                    *id = a;
+                }
+            }
+        };
+        let mut order = self.members(channels);
+        if a == b || !order.contains(&a) || !order.contains(&b) {
+            return;
+        }
+        trade(&mut order);
+        self.selected.set(order);
+        self.primary.update(trade);
+    }
+
+    /// Opens a channel's chat, without its video.
+    fn open_chat(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
+        let open = self.chats.with_untracked(|chats| chats.contains(&id));
+        if !open && !self.members(channels).contains(&id) {
+            self.chats.update(|chats| chats.push(id));
+        }
+        self.active_chat.set(Some(id));
+        self.chat_closed.set(false);
+    }
+
+    /// Forgets that a channel's chat was open without its video.
+    fn forget_chat(&self, id: u64) {
+        if self.chats.with_untracked(|chats| chats.contains(&id)) {
+            self.chats
+                .update(|chats| chats.retain(|other| *other != id));
+        }
+    }
+
     fn add(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
         let members = self.members(channels);
         let live = self.live_members(channels);
         if members.contains(&id) || live.len() >= WALL_CAP {
             return;
         }
+        self.forget_chat(id);
         self.recall_volume(id);
         if members.is_empty() {
             self.anchor.set(Some(id));
@@ -1994,14 +2104,24 @@ impl Wall {
     }
 
     fn remove(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
+        self.forget_chat(id);
         let members = self.members(channels);
         if !members.contains(&id) {
+            if self.active_chat.get_untracked() == Some(id) {
+                self.active_chat.set(None);
+            }
             return;
         }
         let rest: Vec<u64> = members.into_iter().filter(|member| *member != id).collect();
         let anchor = focused(&rest, self.anchor.get_untracked());
         self.anchor.set(anchor);
         self.selected.set(rest);
+        self.primary
+            .update(|primary| primary.retain(|other| *other != id));
+        self.lines.borrow_mut().remove(&id);
+        if self.filled.get_untracked() == Some(id) {
+            self.filled.set(None);
+        }
         self.muted.update(|map| {
             map.remove(&id);
         });
@@ -2027,7 +2147,14 @@ impl Wall {
     /// keeps its place among the others.
     fn promote(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
         let mut order = self.members(channels);
+        self.forget_chat(id);
         self.recall_volume(id);
+        self.primary.update(|primary| {
+            if let Some(at) = primary.iter().position(|other| *other == id) {
+                primary.remove(at);
+                primary.push(id);
+            }
+        });
         if !order.contains(&id) {
             order.insert(0, id);
             make_room(&mut order, id, &self.live_members(channels));
@@ -2148,15 +2275,6 @@ impl Wall {
         });
     }
 
-    /// Whether a stream was asked for without its picture.
-    fn is_sound_only(&self, id: u64) -> bool {
-        self.quality.with_untracked(|picked| {
-            picked
-                .get(&id)
-                .is_some_and(|quality| **quality == *AUDIO_ONLY)
-        })
-    }
-
     fn toggle_catch_up(&self, id: u64) {
         let grouped = self
             .groups
@@ -2257,6 +2375,9 @@ struct ViewState {
     restore: RwSignal<Vec<Restore>, LocalStorage>,
     record_dir_draft: RwSignal<String, LocalStorage>,
     start_watch: UnsyncCallback<u64>,
+    /// Opens a channel's chat without its video. The channel is looked up like
+    /// for `open_channel`.
+    open_chat: UnsyncCallback<ChannelRef>,
     /// Watches a channel, in the list or not. [`UiState::opening`] says how it
     /// goes for one that has to be looked up.
     open_channel: UnsyncCallback<ChannelRef>,
@@ -2678,6 +2799,7 @@ fn App(
         move |previous: Option<bool>| {
             let now_immersive = immersive.get();
             if previous == Some(true) && !now_immersive {
+                wall.filled.set(None);
                 wall.chat_open.set(false);
                 wall.controls_idle.set(false);
             }
@@ -2737,7 +2859,9 @@ fn App(
     let open_draft = RwSignal::new_local(String::new());
     let open_channel = UnsyncCallback::new({
         let state = state.clone();
+        let wall = wall.clone();
         move |channel: ChannelRef| {
+            wall.chat_wanted.set(false);
             if let Some(id) = state.open_already(&channel) {
                 state.opening.set(None);
                 open_draft.set(String::new());
@@ -2747,11 +2871,30 @@ fn App(
             }
         }
     });
+    let open_chat = UnsyncCallback::new({
+        let state = state.clone();
+        let wall = wall.clone();
+        move |channel: ChannelRef| {
+            if let Some(id) = state.open_already(&channel) {
+                state.opening.set(None);
+                open_draft.set(String::new());
+                wall.open_chat(&state.channels.get_untracked(), id);
+            } else {
+                wall.chat_wanted.set(true);
+                state.visit(channel);
+            }
+        }
+    });
     let opened_effect = RenderEffect::new({
         let state = state.clone();
+        let wall = wall.clone();
         move |_previous: Option<()>| {
             if let Some(Opening::Found(id)) = state.opening.get() {
-                start_watch.run(id);
+                if wall.chat_wanted.take() {
+                    wall.open_chat(&state.channels.get_untracked(), id);
+                } else {
+                    start_watch.run(id);
+                }
                 state.visit_opened(id);
                 open_draft.set(String::new());
                 state.opening.set(None);
@@ -2761,9 +2904,10 @@ fn App(
     let _opened_effect = StoredValue::new_local(opened_effect);
     let left_effect = RenderEffect::new({
         let state = state.clone();
-        let (selected, anchor) = (wall.selected, wall.anchor);
+        let (selected, anchor, chats) = (wall.selected, wall.anchor, wall.chats);
         move |_previous: Option<()>| {
-            let selected = selected.get();
+            let mut selected = selected.get();
+            selected.extend(chats.get());
             let anchor = anchor.get();
             state.leave_visits(|id| anchor == Some(id) || selected.contains(&id));
         }
@@ -2804,6 +2948,7 @@ fn App(
         restore,
         record_dir_draft,
         start_watch,
+        open_chat,
         open_channel,
         open_draft,
         play_recording,
@@ -2861,7 +3006,7 @@ fn App(
                     if key_view.wall.chat_open.get_untracked() {
                         key_view.wall.chat_open.set(false);
                     } else {
-                        watch::toggle_fullscreen(&key_window, &key_view.wall);
+                        watch::leave_fullscreen(&key_window, &key_view.wall);
                     }
                     ev.prevent_default();
                 } else if matches!(ev.key, Key::Named(NamedKey::Escape)) && mini_on.get_untracked() {
@@ -3060,6 +3205,8 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
     let pipelines = state.pipelines;
     let mode = view.mode;
     let maximized = window.maximized();
+    let wall_state = state.clone();
+    let wall_view = view.clone();
 
     let pipeline_count = Signal::derive_local(move || pipelines.get().len());
     let rec_count = Signal::derive_local(move || recording_count(&pipelines.get()));
@@ -3202,6 +3349,9 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
                         ) {{move || login_label.get()}}
                     }
 
+                }
+                if move || mode.get() == Mode::Watch {
+                    WallActions(state = wall_state.clone(), view = wall_view.clone())
                 }
                 row(class = "caption-btns") {
                     control(
@@ -4213,6 +4363,13 @@ fn ChatPill(
     let node = NodeRef::new();
     let on = Signal::derive_local(move || active.get() == Some(id));
     pill.follow(node, on);
+    // More chats than fit scroll, and a click on a stream opens its chat.
+    let seen = RenderEffect::new(move |_: Option<()>| {
+        if on.get() {
+            node.scroll_to(ScrollTarget::IntoView, ScrollBehavior::Smooth);
+        }
+    });
+    let _seen = StoredValue::new_local(seen);
     let channels = state.channels;
     let display_name = name_signal(channels, id);
     let hue = hue_signal(channels, id);
@@ -4226,13 +4383,17 @@ fn ChatPill(
         move |_: &mut EventCx<'_, events::Click>| {
             wall.active_chat.set(Some(id));
             // With nothing to watch, the page follows the chat.
-            if wall.live_members(&channels.get_untracked()).is_empty() {
+            let channels = channels.get_untracked();
+            if wall.live_members(&channels).is_empty() && wall.members(&channels).contains(&id) {
                 wall.anchor.set(Some(id));
             }
         }
     };
     let offline = offline_signal(channels, id);
     let remove_stream = view.remove_stream;
+    let chats = wall.chats;
+    let chat_only = Signal::derive_local(move || chats.with(|chats| chats.contains(&id)));
+    let add_wall = wall.clone();
 
     view! {
         row(class = "chat-tab", node_ref = node) {
@@ -4259,8 +4420,21 @@ fn ChatPill(
                     }
                 }
             }
-            // A live one is closed on its picture.
-            if move || offline.get() {
+            if move || chat_only.get() && !offline.get() {
+                control(
+                    class = "chat-pill__close",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || format!("Add the video of {}", display_name.get()),
+                    on:click = {
+                        let wall = add_wall.clone();
+                        move |_| wall.add(&channels.get_untracked(), id)
+                    }
+                ) {
+                    vector(class = "icon", prop:svg = ICON_PLAY)
+                }
+            }
+            // One with a picture is closed there.
+            if move || offline.get() || chat_only.get() {
                 control(
                     class = "chat-pill__close",
                     tabindex = Focus::Sequential,
@@ -4305,6 +4479,10 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     let mut mix = |bytes: &[u8]| hash = mixed(hash, bytes);
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    if let Some(source) = &msg.source {
+        mix(source.display_name.as_bytes());
+        mix(&source.picture.unwrap_or(0).to_le_bytes());
+    }
     if let Some(line) = undelivered(msg.delivery) {
         mix(line.as_bytes());
     }
@@ -5541,7 +5719,7 @@ fn ChatSender(
     };
     view! {
         if move || seven_tv_badge.is_some() && show_badges() {
-            ChatBadgeView(picture = seven_tv_badge, label = String::new(), name = seven_tv_title.clone(), images = images)
+            ChatBadgeView(picture = seven_tv_badge, label = String::new(), name = seven_tv_title.clone(), round = false, images = images)
         }
         text(
             class = "chat-sender",
@@ -5782,10 +5960,11 @@ fn ChatMessageRow(
     let segments_sig = Signal::derive_local(move || segments.clone());
     let bits = msg.bits;
     let sent = msg.sent_at_ms;
-    let source_login = msg
-        .source
-        .as_ref()
-        .map(|source| source.channel_login.clone());
+    let source = msg.source.clone();
+    let from_elsewhere = source.is_some();
+    let source = source.unwrap_or_default();
+    // Its first letter stands in until the picture arrives.
+    let source_label: String = source.display_name.chars().take(1).collect();
     let reply_text = msg.reply.as_ref().map(|reply| {
         if item.reply_blocked {
             return "Replying to somebody you blocked".to_owned();
@@ -5814,8 +5993,6 @@ fn ChatMessageRow(
         .collect();
     let reply_cond = reply_text.clone();
     let headline_cond = headline.is_some();
-    let source_cond = source_login.clone();
-    let source_text = source_login.map_or_else(String::new, |source| format!("({source})"));
     let thread_root = msg
         .reply
         .as_ref()
@@ -5873,14 +6050,14 @@ fn ChatMessageRow(
                 if move || show_ts.get() {
                     text(class = "chat-time") {{crate::format::clock(sent)}}
                 }
+                if move || from_elsewhere {
+                    ChatBadgeView(picture = source.picture, label = source_label.clone(), name = source.display_name.clone(), round = true, images = images)
+                }
                 for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String, String)| chip.0 {
-                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), images = images)
+                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), round = false, images = images)
                 }
                 if move || !nameless {
                     ChatSender(state = state.clone(), sender = sender.clone(), images = images)
-                }
-                if move || source_cond.is_some() {
-                    text(class = "chat-source") {{source_text.clone()}}
                 }
                 text(class = "chat-colon", class:hidden = move || nameless) {":"}
                 if move || changes_emotes {
@@ -6027,6 +6204,8 @@ fn ChatBadgeView(
     picture: Option<u128>,
     label: String,
     name: String,
+    /// For a channel's profile picture; Twitch's own badges are square.
+    round: bool,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
     let named = Named::badge(picture, name);
@@ -6038,6 +6217,7 @@ fn ChatBadgeView(
     view! {
         image(
             class = "chat-badge-image",
+            class:round = move || round,
             class:hidden = move || !loaded(),
             src = source,
             on:pointer_enter = enter,
@@ -6045,6 +6225,7 @@ fn ChatBadgeView(
         )
         text(
             class = "chat-badge",
+            class:round = move || round,
             class:hidden = move || unlabelled || loaded(),
             on:pointer_enter = chip_enter,
             on:pointer_leave = chip_leave
@@ -6420,11 +6601,10 @@ fn unread_since(recent: &[ChatRow], seen: Option<&(ChatRowId, i64)>, hide_blocke
 
 /// The wall members whose audio should be audible right now: unmuted, and
 /// either nobody is soloed or this member is soloed (DAW mixer routing). The mini
-/// player sounds like what it shows, the focused one.
+/// player and a video that fills the screen sound like what they show.
 fn audible_ids(wall: &Wall, members: &[u64]) -> Vec<u64> {
-    if wall.mini.on().get_untracked() {
-        return focused(members, wall.anchor.get_untracked())
-            .into_iter()
+    if let Some(alone) = wall.alone(members) {
+        return std::iter::once(alone)
             .filter(|id| !wall.is_muted(*id))
             .collect();
     }
@@ -6443,14 +6623,24 @@ fn audible_ids(wall: &Wall, members: &[u64]) -> Vec<u64> {
         .collect()
 }
 
-const fn grid_dims(count: usize) -> (usize, usize) {
-    match count {
-        0 | 1 => (1, 1),
-        2 => (2, 1),
-        3 | 4 => (2, 2),
-        5 | 6 => (2, 3),
-        _ => (3, 3),
+/// The ones of `tiles` that are not primary, while another one is.
+fn auxiliary(tiles: &[u64], primary: &[u64]) -> Vec<u64> {
+    if !tiles.iter().any(|id| primary.contains(id)) {
+        return Vec::new();
     }
+    let others = tiles.iter().filter(|id| !primary.contains(id));
+    others.copied().collect()
+}
+
+/// The wall's members, then the channels with only their chat open.
+fn with_chats(mut members: Vec<u64>, chats: &[u64]) -> Vec<u64> {
+    let others: Vec<u64> = chats
+        .iter()
+        .copied()
+        .filter(|id| !members.contains(id))
+        .collect();
+    members.extend(others);
+    members
 }
 
 fn display_name_for(channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) -> String {
@@ -6901,7 +7091,10 @@ mod tests {
 
     #[test]
     fn catch_up_runs_by_itself_until_the_user_goes_back() {
-        use CatchUpWish::{Auto, Held, Off, On};
+        use CatchUpWish::Auto;
+        use CatchUpWish::Held;
+        use CatchUpWish::Off;
+        use CatchUpWish::On;
         let back = PendingSeek::Precise(1);
         assert!(Auto.runs(false));
         assert!(!Auto.runs(true), "a sync group plays at normal speed");
@@ -7016,23 +7209,35 @@ mod tests {
 
     #[test]
     fn a_full_wall_closes_an_offline_chat_first() {
-        let mut order: Vec<u64> = (0..=WALL_CAP as u64).collect();
-        make_room(&mut order, 0, &[1, 2, 3, 5, 6, 7, 8, 9]);
-        assert_eq!(order, [0, 1, 2, 3, 5, 6, 7, 8, 9], "4 was offline");
-        order.insert(0, 10);
-        make_room(&mut order, 10, &[0, 1, 2, 3, 5, 6, 7, 8, 9]);
-        assert_eq!(order, [10, 0, 1, 2, 3, 5, 6, 7, 8]);
+        let cap = WALL_CAP as u64;
+        let mut order: Vec<u64> = (0..=cap).collect();
+        let live: Vec<u64> = (1..=cap).filter(|id| *id != 4).collect();
+        make_room(&mut order, 0, &live);
+        assert_eq!(order.len(), WALL_CAP);
+        assert!(!order.contains(&4), "4 was offline");
+        order.insert(0, 100);
+        let live = order[1..].to_vec();
+        make_room(&mut order, 100, &live);
+        assert_eq!(order.len(), WALL_CAP);
+        assert_eq!(order[0], 100);
+        assert!(!order.contains(&cap), "the last one goes");
     }
 
     #[test]
-    fn the_focused_stream_always_gets_a_decoder() {
-        let wall = [1, 2, 3, 4, 5, 6];
-        assert_eq!(decoded(&wall, Some(6), |_| false), [6, 1, 2, 3]);
-        assert_eq!(decoded(&wall, Some(2), |_| false), [2, 1, 3, 4]);
+    fn a_stream_is_auxiliary_only_beside_a_primary_one() {
+        assert_eq!(auxiliary(&[1, 2, 3], &[2]), [1, 3]);
+        assert_eq!(auxiliary(&[1, 2, 3], &[]), [0; 0]);
         assert_eq!(
-            decoded(&wall, Some(1), |id| id == 2 || id == 6),
-            [1, 2, 3, 4, 5, 6]
+            auxiliary(&[1, 3], &[2]),
+            [0; 0],
+            "the primary one is offline"
         );
+        assert_eq!(with_chats(vec![1, 2], &[2, 7]), [1, 2, 7]);
+    }
+
+    #[test]
+    fn something_is_focused_while_anything_is_on_the_wall() {
+        let wall = [1, 2, 3, 4, 5, 6];
         assert_eq!(focused(&wall, Some(9)), Some(1), "the anchor went offline");
         assert_eq!(focused(&[], Some(9)), None);
     }

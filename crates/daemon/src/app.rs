@@ -57,6 +57,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::adapt::Action;
+use crate::adapt::refit;
 use crate::bus::Bus;
 use crate::disk::library;
 use crate::disk::library::Recording;
@@ -346,7 +347,7 @@ pub enum JobDone {
     /// A prediction snapshot fetch finished.
     ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// The other channels in a room's shared chat, `None` if asking failed.
-    ChatSharedWith(u64, Option<Vec<String>>),
+    ChatSharedWith(u64, Option<Vec<crate::chat::Sharer>>),
     /// Twitch answered joining or leaving this channel's raid.
     RaidAnswered(u64, Result<(), String>),
     /// Twitch answered a vote in this channel's poll.
@@ -919,7 +920,7 @@ impl App {
         if conns.values().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry_at);
         }
-        if conns.values().any(riffle::Conn::adapts) {
+        if conns.values().any(|conn| conn.lanes.adapts()) {
             at = at.min(self.adapt_at);
         }
         // The verifier reads a snapshot, so somebody has to keep it in step
@@ -1547,9 +1548,9 @@ impl App {
             JobDone::ChatPredictionSnapshot(channel, prediction) => {
                 self.on_chat_prediction_snapshot(channel, prediction);
             }
-            JobDone::ChatSharedWith(channel, names) => {
-                if let Some(names) = names {
-                    self.set_shared_with(channel, names);
+            JobDone::ChatSharedWith(channel, sharers) => {
+                if let Some(sharers) = sharers {
+                    self.set_shared_with(channel, sharers);
                 }
             }
             JobDone::RaidAnswered(channel, result) => {
@@ -2126,6 +2127,9 @@ impl App {
             .open(key.clone(), playback, position_ms, live_edge_ms, now);
         if opened {
             conn.lanes.set_ladder(key, self.registry.ladder(key));
+            if point.is_none() {
+                self.begin_lower(conn, key);
+            }
         }
         if let Some(point) = point {
             conn.lanes.begin_at(
@@ -2151,6 +2155,22 @@ impl App {
             return Err(RpcError::Disconnected);
         }
         Ok(Response::Ack)
+    }
+
+    /// Has a lane that was just opened begin in the quality it has a use for,
+    /// before anything of a better one is fetched.
+    fn begin_lower(&self, conn: &mut riffle::Conn, key: &StreamKey) {
+        let Some(rung) = conn.lanes.needs_less(key) else {
+            return;
+        };
+        let Some(id) = conn.lanes.rung_id(key, rung) else {
+            return;
+        };
+        if let Some(lower) = self.registry.attach_rendition(key, id)
+            && let Some(left) = conn.lanes.begin_lower(key, lower, rung)
+        {
+            self.registry.detach(&left);
+        }
     }
 
     /// Starts, or restarts, what reads `key`'s pipeline for the lane.
@@ -2374,12 +2394,9 @@ impl App {
     fn adapt(&self, conns: &mut Conns) {
         let now = Instant::now();
         for conn in conns.values_mut() {
-            if !conn.adapts() {
+            if !conn.lanes.adapts() {
                 continue;
             }
-            let Some(link) = conn.sender().and_then(MediaSender::link) else {
-                continue;
-            };
             let moving: Vec<(StreamKey, Instant)> = conn
                 .lanes
                 .switching()
@@ -2398,7 +2415,12 @@ impl App {
             }
             let switching = conn.lanes.switching().next().is_some();
             let loads = conn.lanes.loads(now);
-            for action in conn.adapt.tick(now, link, &loads, switching) {
+            // The pipe has no link to measure: it is as fast as this machine.
+            let actions = match conn.sender().and_then(MediaSender::link) {
+                Some(link) => conn.adapt.tick(now, link, &loads, switching),
+                None => refit(&loads),
+            };
+            for action in actions {
                 match action {
                     Action::Switch { key, rung, urgent } => {
                         // One that is being placed is not disturbed, and the
@@ -2457,9 +2479,9 @@ impl App {
             channel = key.channel,
             quality = ?next.quality,
             urgent,
-            "daemon: a lane changes its quality for the connection"
+            "daemon: a lane changes its quality"
         );
-        conn.lanes.switch_begins(key, next, rung, now);
+        conn.lanes.switch_begins(key, next, rung, urgent, now);
         true
     }
 
@@ -3522,6 +3544,7 @@ pub mod tests {
             rate: 1.0,
             buffer_ms: 30_000,
             adaptive: false,
+            lines: None,
             focused: false,
         }
     }
@@ -3706,6 +3729,7 @@ pub mod tests {
         rate: 1.0,
         buffer_ms: 1_000,
         adaptive: false,
+        lines: None,
         focused: false,
     };
 

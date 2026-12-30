@@ -1,7 +1,7 @@
 //! The video preset in a stream's settings menu: its row and its page.
 //!
-//! The focused stream has one preset and the other tiles share another, so what
-//! a menu sets depends on whose menu it is.
+//! The auxiliary streams of a wall share one preset and all others another, so
+//! what a menu sets depends on whose menu it is.
 
 use std::rc::Rc;
 
@@ -23,7 +23,7 @@ const fn title(main: bool) -> &'static str {
     if main {
         "Preset"
     } else {
-        "Preset for small tiles"
+        "Preset for auxiliary streams"
     }
 }
 
@@ -32,7 +32,7 @@ const fn title(main: bool) -> &'static str {
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn PresetRow(
     state: UiState,
-    /// Whether the menu is the focused stream's.
+    /// Whether the menu is of a stream that is not auxiliary.
     main: Signal<bool, LocalStorage>,
     /// Opens the page.
     open: UnsyncCallback<()>,
@@ -55,7 +55,7 @@ pub(super) fn PresetRow(
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn PresetPage(
     state: UiState,
-    /// Whether the menu is the focused stream's.
+    /// Whether the menu is of a stream that is not auxiliary.
     main: Signal<bool, LocalStorage>,
     back: UnsyncCallback<()>,
 ) -> impl IntoView {

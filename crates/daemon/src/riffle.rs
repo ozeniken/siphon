@@ -556,13 +556,6 @@ impl Conn {
         }
     }
 
-    /// Whether what the lanes are served may depend on the connection. The pipe
-    /// is as fast as this machine.
-    #[must_use]
-    pub fn adapts(&self) -> bool {
-        matches!(self.carrier, Carrier::Quic(_)) && self.lanes.adapts()
-    }
-
     /// The connection's sender, once there is one.
     pub const fn sender(&self) -> Option<&MediaSender> {
         self.media.as_ref()
@@ -1112,6 +1105,7 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
+                        lines: None,
                         focused: false,
                     },
                 })
@@ -1148,6 +1142,7 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
+                        lines: None,
                         focused: false,
                     },
                 })
@@ -1449,6 +1444,7 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
+                        lines: None,
                         focused: false,
                     },
                 })
@@ -1719,6 +1715,7 @@ mod tests {
                     rate: 1.0,
                     buffer_ms: 30_000,
                     adaptive: false,
+                    lines: None,
                     focused: false,
                 },
             };
@@ -1807,6 +1804,7 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
+                        lines: None,
                         focused: false,
                     },
                 })

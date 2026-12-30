@@ -89,6 +89,7 @@ pub mod events;
 pub mod irc;
 mod join;
 pub use join::Joined;
+pub use live::Sharer;
 mod answers;
 mod link;
 mod live;
@@ -150,6 +151,11 @@ pub struct ChatState {
     pub events: Link<events::Session>,
     /// The BTTV live-updates socket and its queued lookups.
     pub bttv: bttv::ChatBttv,
+    /// Who the channels in shared chats are, by channel ID. Kept when a shared
+    /// chat ends, for the messages that came from it.
+    sharers: HashMap<u64, Sharer>,
+    /// The senders of shared messages that Twitch was asked about.
+    sharers_asked: HashSet<u64>,
 }
 
 /// One queued outbound `PRIVMSG` line.
@@ -207,6 +213,8 @@ impl ChatState {
             personal: emote::PersonalEmotes::new(account_id),
             events: Link::new(Duration::from_secs(60)),
             bttv: bttv::ChatBttv::new(),
+            sharers: HashMap::new(),
+            sharers_asked: HashSet::new(),
         }
     }
 
@@ -448,7 +456,8 @@ pub struct ChatMsg {
     pub first_msg: bool,
     pub deleted: bool,
     pub delivery: Delivery,
-    pub source: Option<SharedSource>,
+    /// The other channel it was sent in, when it came through a shared chat.
+    pub source: Option<u64>,
 }
 
 impl ChatMsg {
@@ -716,7 +725,14 @@ impl App {
             first_msg: msg.first_msg,
             deleted: msg.deleted,
             delivery: msg.delivery,
-            source: msg.source.clone(),
+            source: self.sharer(msg).map(|sharer| SharedSource {
+                display_name: sharer.name.clone(),
+                picture: sharer
+                    .picture
+                    .as_ref()
+                    .and_then(|key| images.get(key))
+                    .map(|image| image.id),
+            }),
             mention: self.is_mention(room, msg),
         }
     }
@@ -759,6 +775,10 @@ impl App {
             .iter()
             .any(|(_, _, id)| found(&ImageKey::TwitchEmote(id.clone())))
             || msg.giant().is_some_and(|(key, _)| found(&key))
+            || self
+                .sharer(msg)
+                .and_then(|sharer| sharer.picture.as_ref())
+                .is_some_and(&mut found)
             || msg
                 .art(&room.emotes, &self.chat.globals, &self.chat.party)
                 .any(&mut found)
@@ -2821,18 +2841,13 @@ impl App {
             }
         });
         let source = line
-            .tag("source-room")
-            .map(|login| SharedSource {
-                channel_login: login.to_owned(),
-            })
-            .or_else(|| {
-                line.tag("source-room-id")
-                    .and_then(|raw| raw.parse::<u64>().ok())
-                    .and_then(|source_id| self.room_login(source_id))
-                    .map(|login| SharedSource {
-                        channel_login: login.to_owned(),
-                    })
-            });
+            .tag("source-room-id")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            // In a shared chat, the room's own messages carry the tag too.
+            .filter(|source| *source != channel);
+        if let Some(source) = source {
+            self.want_sharer(channel, source);
+        }
         let msg = ChatMsg {
             id: id.clone(),
             sender,

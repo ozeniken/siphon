@@ -475,10 +475,10 @@ pub struct ClientSettings {
     pub volume: u16,
     /// Where streams are heard. `None` is wherever the system plays sound.
     pub sound_output: Option<SoundOutput>,
-    /// How the main stream is drawn.
+    /// How a stream is drawn that is not an auxiliary one.
     pub video_preset: PresetRef,
-    /// How the other tiles of a wall are drawn. A cheap one by default: there
-    /// can be eight of them, each too small to show the difference.
+    /// How the streams beside a primary one are drawn. A cheap one by default:
+    /// there can be many of them, each too small to show the difference.
     pub tile_preset: PresetRef,
     pub notifications: Notifications,
     pub chat: ChatClientPrefs,
@@ -499,7 +499,7 @@ impl ClientSettings {
     /// Current on-disk schema.
     pub const VERSION: u64 = 2;
 
-    /// The preset of the main stream, or of the other tiles.
+    /// The preset of the auxiliary streams, or of all others.
     #[must_use]
     pub const fn preset(&self, main: bool) -> &PresetRef {
         if main {

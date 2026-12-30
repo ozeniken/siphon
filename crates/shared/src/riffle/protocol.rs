@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 48; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 50; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -193,8 +193,11 @@ pub struct StreamPlayback {
     /// client's RAM, clamped to `1_000..=120_000` by the daemon.
     pub buffer_ms: u32,
     /// The daemon may serve a lower quality than the key asks for while the
-    /// connection cannot carry that one.
+    /// connection cannot carry that one, or while `lines` needs no more.
     pub adaptive: bool,
+    /// How many lines of picture are of use, for a stream drawn small. `None`
+    /// is all of them.
+    pub lines: Option<NonZeroU16>,
     /// The stream the person is watching, as opposed to one beside it: it is
     /// lowered last and raised first.
     pub focused: bool,
@@ -307,9 +310,12 @@ pub struct LaneView {
     pub dropped_video: u32,
     /// True while the picture is smeared and waiting for the next IDR.
     pub recovering: bool,
-    /// The `STABLE-VARIANT-ID` served instead of what `key` asks for, while the
-    /// connection is too slow for that. Only an adaptive lane has one.
+    /// The `STABLE-VARIANT-ID` served instead of what `key` asks for. Only an
+    /// adaptive lane has one.
     pub lowered: Option<Box<str>>,
+    /// Whether that is because the connection is too slow, and not because the
+    /// client needs no more lines.
+    pub slow: bool,
 }
 
 /// One followed channel.
@@ -1503,10 +1509,12 @@ impl ReplyRef {
     }
 }
 
-/// Where a shared-chat message came from: the other room it was sent in.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The other channel that a shared-chat message was sent in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSource {
-    pub channel_login: String,
+    pub display_name: String,
+    /// Its profile picture, fetched like an emote; `None` until downloaded.
+    pub picture: Option<u128>,
 }
 
 /// What became of a message sent from here. One from anybody else is `Sent`.
@@ -2710,7 +2718,8 @@ mod tests {
             deleted: false,
             delivery: Delivery::Refused,
             source: Some(SharedSource {
-                channel_login: "other".to_owned(),
+                display_name: "Other".to_owned(),
+                picture: Some(7),
             }),
             mention: true,
         };

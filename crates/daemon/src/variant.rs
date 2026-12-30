@@ -524,6 +524,7 @@ pub fn ladder(variants: &[Variant], best: &Variant) -> Vec<Rung> {
             Some(Rung {
                 id: variant.id.clone(),
                 bandwidth: variant.bandwidth?,
+                lines: variant.res?.1.get(),
             })
         })
         .collect();

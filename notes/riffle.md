@@ -869,13 +869,19 @@ that joins a viewer's pipeline keeps the quality it was asked for
 
 The daemon is taken to have a good connection to Twitch. What runs short is the
 way from the daemon to a remote client, so the daemon decides, once a second and
-per connection (`crates/daemon/src/adapt.rs`). The pipe never adapts, and
+per connection (`crates/daemon/src/adapt.rs`). The pipe never adapts to that, and
 neither does a recording.
 
 - `StreamPlayback::adaptive` says that a stream is on Auto, and `focused` that it
   is the one being looked at. The quality in its `StreamKey` stays what was
   asked for and is the most it gets; `LaneView::lowered` names what it is
   served in when that is less.
+- **Size**: `StreamPlayback::lines` says how many lines of picture the client has a
+  use for, because many small streams are bounded by what it can decode. An
+  adaptive lane opens in, and moves to, the lowest quality with that many, over the
+  pipe too. When the number grows it goes up at once. That quality is then the
+  most the connection's rules give it. `LaneView::slow` tells a lane that is lower
+  because of the connection from one that is lower because it is small.
 - **Down**: a lane that needs longer to send its media than the media plays
   builds up debt. Past one second, the lanes share what the connection was
   measured to carry: all of them their lowest first, then the focused one as
