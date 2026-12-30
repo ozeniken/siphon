@@ -25,6 +25,7 @@ use super::sound::SoundRowProps;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
+use super::vods::PastBroadcast;
 use crate::riffle::UiState;
 
 /// What the menu shows.
@@ -77,9 +78,11 @@ fn MenuPages(
     main: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
-    // A recording has one quality, and no live edge to keep up with.
-    let recording = view.wall.recording;
-    let live = Signal::derive_local(move || recording.with(Option::is_none));
+    // A recording has one quality.
+    let past = view.wall.past;
+    let has_qualities = Signal::derive_local(move || {
+        past.with(|past| past.as_ref().is_none_or(PastBroadcast::is_vod))
+    });
     let channels = state.channels;
     let pipelines = state.pipelines;
     let lanes = state.lanes;
@@ -102,6 +105,9 @@ fn MenuPages(
     });
 
     let qualities = Signal::derive_local(move || {
+        if let Some(offered) = past.with(|past| past.as_ref().map(PastBroadcast::qualities)) {
+            return offered;
+        }
         pipelines
             .get()
             .iter()
@@ -114,6 +120,9 @@ fn MenuPages(
             .unwrap_or_default()
     });
     let audio_only = Signal::derive_local(move || {
+        if let Some(offered) = past.with(|past| past.as_ref().map(PastBroadcast::audio_only)) {
+            return offered;
+        }
         pipelines.get().iter().any(|pipeline| {
             pipeline.with(|pipeline| pipeline.key.channel == id && pipeline.audio_only)
         })
@@ -171,7 +180,7 @@ fn MenuPages(
             Some("The connection to the daemon is too slow for more. It goes back up when it can.")
         } else if automatic.get() && lowered.get().is_some() {
             Some("A small picture needs no more. It gets a better one when it is larger.")
-        } else if recording_keys(&pipelines.get(), id).is_empty() {
+        } else if past.with(Option::is_some) || recording_keys(&pipelines.get(), id).is_empty() {
             None
         } else {
             Some("The recording keeps its own quality. Another one here is a second download.")
@@ -232,7 +241,7 @@ fn MenuPages(
     view! {
         if move || page.get() == Page::Main {
             column(class = "menu-page") {
-                if move || live.get() {
+                if move || has_qualities.get() {
                     MenuRow(
                         label = "Quality",
                         value = quality_value,

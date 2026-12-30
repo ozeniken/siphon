@@ -261,14 +261,21 @@ in `app.rs`.
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s
   of the edge goes live.
-- Past recordings (`crates/ui/src/app/recordings.rs`) are under the live channels
-  while nothing is watched, and behind `Recordings` in the top bar while something
-  is: newest first, 50 at a time, of every channel or of the one picked above them.
-- A past recording plays in place of the wall
-  (`Wall.recording`). The live streams close, and come back with `Close recording`.
-  Its seek bar runs over the recording, the time reads `01:30 / 06:00`, and
-  everything about live (time behind, `Skip to live`, `Catch up`, quality, chat) is
-  gone. It stops on its last picture; Play then starts over.
+- The page of every channel (`StreamPicker`) is what Watch shows while nothing plays, and
+  what `Channels` in the top bar opens while something does (`Wall.browse`); `Back`
+  returns to it. Live channels come first, as cards that watch when clicked, then the
+  offline ones, then the recordings of every channel (`crates/ui/src/app/recordings.rs`).
+  Each channel has `Chat` and `VODs`.
+- `VODs` opens a page of its own (`crates/ui/src/app/vods.rs`): what Twitch lists, the
+  private VODs and Siphon's recordings together, newest first, 50 at a time. A mark in
+  the corner of the picture tells what is not public. Closing a VOD comes back here.
+- A past broadcast plays in place of the wall (`Wall.past`). The live streams close, and
+  come back when it is closed. Its seek bar runs over the broadcast, the time reads
+  `01:30 / 06:00`, and everything about live (time behind, `Skip to live`, `Catch up`)
+  is gone. A VOD keeps the choice of quality. It stops on its last picture; Play then
+  starts over.
+- The chat beside it is the one from then, and follows the seek bar. There is no box to
+  write in.
 - Keys, for the stream under the pointer or else the first primary one: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
   volume, End live, M mute, F full screen, Shift+F full screen with every stream, I the mini player, Shift+P
   the next video preset, Escape out of full screen and the mini player. Text fields keep

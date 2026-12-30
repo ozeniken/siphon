@@ -47,6 +47,7 @@ use siphon_shared::riffle::IdentityView;
 use siphon_shared::riffle::LaneView;
 use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::MessageId;
+use siphon_shared::riffle::Origin;
 use siphon_shared::riffle::Pairing;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::RecordingView;
@@ -64,6 +65,8 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::UpdateView;
+use siphon_shared::riffle::VodDetail;
+use siphon_shared::riffle::VodView;
 use siphon_shared::settings::ChannelPrefs;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::Connection;
@@ -135,7 +138,28 @@ pub enum UiEvent {
     },
     /// The recordings on the daemon's disk that can be played, newest first.
     Recordings(Vec<RecordingView>),
-    /// The daemon cannot play this recording, and why.
+    /// A channel's VODs, newest first, or why there is no list.
+    Vods {
+        channel: u64,
+        result: Result<Vec<VodView>, String>,
+    },
+    /// The daemon's answer to an `OpenVod`.
+    VodOpened {
+        stream_id: NonZeroU64,
+        result: Result<VodDetail, String>,
+    },
+    /// The picture of a VOD, or `None` when there is none.
+    VodPicture {
+        stream_id: NonZeroU64,
+        picture: Option<Vec<u8>>,
+    },
+    /// The chat of a past broadcast at the moment asked for. `None` when nobody
+    /// has it.
+    PastChat {
+        stream_id: NonZeroU64,
+        room: Option<Box<ChatRoomView>>,
+    },
+    /// The daemon cannot play this past broadcast, and why.
     Unplayable {
         key: StreamKey,
         reason: String,
@@ -614,6 +638,15 @@ impl Worker {
                     error: RpcError::Failed(OFFLINE.to_owned()),
                 });
             }
+            request @ (Request::GetVods { .. }
+            | Request::OpenVod { .. }
+            | Request::GetVodPicture { .. }
+            | Request::GetPastChat { .. }) => {
+                let refused = Err(RpcError::Failed(OFFLINE.to_owned()));
+                if let Some(event) = vod_answer(request, refused) {
+                    let _ = self.events.try_send(event);
+                }
+            }
             // The window sends these on its own, and again once it is connected.
             Request::ChatSetRooms { .. }
             | Request::GetChatEmotes { .. }
@@ -846,16 +879,40 @@ impl Worker {
                         })
                         .detach();
                     }
+                    Intent::Rpc(
+                        request @ (Request::GetVods { .. }
+                        | Request::OpenVod { .. }
+                        | Request::GetVodPicture { .. }
+                        | Request::GetPastChat { .. }),
+                    ) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let answer = client.request(request.clone()).await;
+                            if let Some(event) = vod_answer(&request, answer) {
+                                send_event(&events, event).await;
+                            }
+                        })
+                        .detach();
+                    }
                     // A file that is gone or broken is not one to try again, so
                     // the answer counts. Closing goes the same way as opening, or
                     // it could overtake it.
                     Intent::Rpc(
                         request @ (Request::StreamOpen {
-                            key: StreamKey { recorded: true, .. },
+                            key:
+                                StreamKey {
+                                    origin: Origin::Recording | Origin::Vod,
+                                    ..
+                                },
                             ..
                         }
                         | Request::StreamClose {
-                            key: StreamKey { recorded: true, .. },
+                            key:
+                                StreamKey {
+                                    origin: Origin::Recording | Origin::Vod,
+                                    ..
+                                },
                         }),
                     ) => {
                         let client = Rc::clone(client);
@@ -1210,7 +1267,9 @@ pub struct UiState {
     /// The recordings that can be played, newest first; `None` until the daemon
     /// has said.
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
-    /// The recordings that could not be opened, and why.
+    /// The VODs of the channels whose page was opened, and what is asked of them.
+    pub vods: Vods,
+    /// The past broadcasts that could not be opened, and why.
     pub unplayable: Rc<RefCell<HashMap<StreamKey, String>>>,
     /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
     /// shared with the media task. Not a signal: handles, not state the
@@ -1456,6 +1515,270 @@ impl Previews {
     }
 }
 
+/// What the answer to a request about past broadcasts is to the window.
+fn vod_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<UiEvent> {
+    let reason = |answer: Result<Response, RpcError>| match answer {
+        Ok(_) => "the daemon gave another answer".to_owned(),
+        Err(RpcError::Failed(reason)) => reason,
+        Err(error) => error.to_string(),
+    };
+    Some(match *request {
+        Request::GetVods { channel } => UiEvent::Vods {
+            channel,
+            result: match answer {
+                Ok(Response::Vods(vods)) => Ok(vods),
+                other => Err(reason(other)),
+            },
+        },
+        Request::OpenVod { stream_id, .. } => UiEvent::VodOpened {
+            stream_id,
+            result: match answer {
+                Ok(Response::Vod(detail)) => Ok(detail),
+                other => Err(reason(other)),
+            },
+        },
+        Request::GetVodPicture { stream_id, .. } => UiEvent::VodPicture {
+            stream_id,
+            picture: match answer {
+                Ok(Response::Preview(picture)) => Some(picture),
+                _ => None,
+            },
+        },
+        Request::GetPastChat { stream_id, .. } => UiEvent::PastChat {
+            stream_id,
+            room: match answer {
+                Ok(Response::PastChat(room)) => room,
+                _ => None,
+            },
+        },
+        _ => return None,
+    })
+}
+
+/// A channel's list of VODs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VodList {
+    /// The last one that came, newest first.
+    pub vods: Option<Rc<Vec<Rc<VodView>>>>,
+    pub loading: bool,
+    pub failure: Option<String>,
+}
+
+/// A VOD that was picked, until it plays.
+#[derive(Clone, PartialEq, Eq)]
+pub enum VodOpening {
+    Waiting(Rc<VodView>),
+    Ready(Rc<VodView>, Rc<VodDetail>),
+    Failed(Rc<VodView>, String),
+}
+
+/// The VODs of the channels whose page was opened.
+#[derive(Clone)]
+pub struct Vods {
+    pub lists: RwSignal<Rc<HashMap<u64, VodList>>, LocalStorage>,
+    pub opening: RwSignal<Option<VodOpening>, LocalStorage>,
+    pictures: RwSignal<Rc<HashMap<NonZeroU64, ImageBytes>>, LocalStorage>,
+    /// The pictures that were asked for.
+    asked: Rc<RefCell<HashSet<NonZeroU64>>>,
+    pub chat: PastChat,
+}
+
+impl Vods {
+    fn new() -> Self {
+        Self {
+            lists: RwSignal::new_local(Rc::default()),
+            opening: RwSignal::new_local(None),
+            pictures: RwSignal::new_local(Rc::default()),
+            asked: Rc::default(),
+            chat: PastChat {
+                rooms: RwSignal::new_local(Rc::default()),
+                missing: RwSignal::new_local(false),
+                asked: Rc::default(),
+            },
+        }
+    }
+
+    /// Asks for a channel's list. The one from before stays until it is here.
+    pub fn ask(&self, channel: u64, intents: &IntentSender) {
+        update_map(self.lists, |lists| {
+            let vods = lists.remove(&channel).and_then(|list| list.vods);
+            let list = VodList {
+                vods,
+                loading: true,
+                failure: None,
+            };
+            lists.insert(channel, list);
+        });
+        intents.send(Request::GetVods { channel });
+    }
+
+    fn answer(&self, channel: u64, result: Result<Vec<VodView>, String>) {
+        update_map(self.lists, |lists| {
+            let before = lists.remove(&channel).and_then(|list| list.vods);
+            let (vods, failure) = match result {
+                Ok(vods) => {
+                    let vods = vods.into_iter().map(Rc::new).collect();
+                    (Some(Rc::new(vods)), None)
+                }
+                Err(failure) => (before, Some(failure)),
+            };
+            let list = VodList {
+                vods,
+                loading: false,
+                failure,
+            };
+            lists.insert(channel, list);
+        });
+    }
+
+    /// Asks what a VOD can be played in, which is the first step of playing it.
+    pub fn open(&self, vod: Rc<VodView>, intents: &IntentSender) {
+        let request = Request::OpenVod {
+            channel: vod.channel,
+            stream_id: vod.stream_id,
+        };
+        self.opening.set(Some(VodOpening::Waiting(vod)));
+        intents.send(request);
+    }
+
+    fn opened(&self, stream_id: NonZeroU64, result: Result<VodDetail, String>) {
+        let waiting = self.opening.with_untracked(|opening| match opening {
+            Some(VodOpening::Waiting(vod)) if vod.stream_id == stream_id => Some(Rc::clone(vod)),
+            _ => None,
+        });
+        // Another one was picked meanwhile.
+        let Some(vod) = waiting else { return };
+        self.opening.set(Some(match result {
+            Ok(detail) => VodOpening::Ready(vod, Rc::new(detail)),
+            Err(reason) => VodOpening::Failed(vod, reason),
+        }));
+    }
+
+    /// Asks for the picture of a VOD once.
+    pub fn want_picture(&self, vod: &VodView, intents: &IntentSender) {
+        if self.asked.borrow_mut().insert(vod.stream_id) {
+            intents.send(Request::GetVodPicture {
+                channel: vod.channel,
+                stream_id: vod.stream_id,
+            });
+        }
+    }
+
+    /// The source for the image element that shows a VOD's picture.
+    pub fn picture(&self, stream_id: NonZeroU64) -> Option<String> {
+        self.pictures
+            .with(|pictures| pictures.get(&stream_id).map(ImageBytes::url))
+    }
+
+    /// Whatever was asked is not answered any more.
+    fn forget(&self) {
+        self.asked.borrow_mut().clear();
+        self.lists.set(Rc::default());
+        if self
+            .opening
+            .with_untracked(|opening| matches!(opening, Some(VodOpening::Waiting(_))))
+        {
+            self.opening.set(None);
+        }
+        self.chat.asked.set(None);
+    }
+}
+
+/// How long the chat of a moment stays before it is asked for again, while that
+/// moment is still the one: its pictures come later.
+const PAST_CHAT_AGAIN: Duration = Duration::from_secs(3);
+const PAST_CHAT_EVERY: Duration = Duration::from_secs(1);
+/// When an answer is given up on.
+const PAST_CHAT_LOST: Duration = Duration::from_secs(15);
+
+/// The chat at one moment of the past broadcast that plays.
+#[derive(Clone)]
+pub struct PastChat {
+    /// Its room alone, or none until it is here.
+    pub rooms: RwSignal<Rc<Vec<RwSignal<ChatRoomView, LocalStorage>>>, LocalStorage>,
+    /// Nobody has the chat of this broadcast.
+    pub missing: RwSignal<bool, LocalStorage>,
+    /// What was asked last, and when.
+    asked: Rc<Cell<Option<AskedChat>>>,
+}
+
+#[derive(Clone, Copy)]
+struct AskedChat {
+    stream_id: NonZeroU64,
+    position_ms: u64,
+    at: Instant,
+    answered: bool,
+}
+
+impl PastChat {
+    /// Keeps up with a broadcast that is at `position_ms`, which was on air at
+    /// `at_ms`. One question at a time.
+    pub fn follow(
+        &self,
+        (channel, stream_id): (u64, NonZeroU64),
+        position_ms: u64,
+        at_ms: i64,
+        intents: &IntentSender,
+    ) {
+        let now = Instant::now();
+        let last = self.asked.get().filter(|last| last.stream_id == stream_id);
+        if let Some(last) = last {
+            let wait = if !last.answered {
+                PAST_CHAT_LOST
+            } else if last.position_ms == position_ms {
+                PAST_CHAT_AGAIN
+            } else {
+                PAST_CHAT_EVERY
+            };
+            if now.duration_since(last.at) < wait {
+                return;
+            }
+        } else {
+            self.clear();
+        }
+        let sent = intents.send(Request::GetPastChat {
+            channel,
+            stream_id,
+            position_ms,
+            at_ms,
+        });
+        if sent {
+            self.asked.set(Some(AskedChat {
+                stream_id,
+                position_ms,
+                at: now,
+                answered: false,
+            }));
+        }
+    }
+
+    pub fn clear(&self) {
+        self.asked.set(None);
+        if self.rooms.with_untracked(|rooms| !rooms.is_empty()) {
+            self.rooms.set(Rc::default());
+        }
+        if self.missing.get_untracked() {
+            self.missing.set(false);
+        }
+    }
+
+    fn answer(&self, stream_id: NonZeroU64, room: Option<ChatRoomView>) {
+        let Some(asked) = self
+            .asked
+            .get()
+            .filter(|asked| asked.stream_id == stream_id)
+        else {
+            return;
+        };
+        self.asked.set(Some(AskedChat {
+            answered: true,
+            ..asked
+        }));
+        self.missing.set(room.is_none());
+        sync_rows(self.rooms, room.into_iter().collect(), |room| room.channel);
+    }
+}
+
 /// One entry of the notification center.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notice {
@@ -1673,6 +1996,7 @@ impl UiState {
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
+            vods: Vods::new(),
             unplayable: Rc::default(),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1708,6 +2032,7 @@ impl UiState {
         // And another disk has other recordings.
         self.recordings.set(None);
         self.unplayable.borrow_mut().clear();
+        self.vods.forget();
         // Lane numbers start again too, so nothing may reach a player that was
         // opened on the old connection. The window opens its players again when
         // it sees that their lanes are gone.
@@ -2681,6 +3006,26 @@ impl UiState {
                 self.started.borrow_mut().insert(key, started);
             }
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
+            UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
+            UiEvent::VodPicture { stream_id, picture } => {
+                if let Some(picture) = picture {
+                    let mut pictures = (*self.vods.pictures.get_untracked()).clone();
+                    pictures.insert(stream_id, ImageBytes::new(picture));
+                    self.vods.pictures.set(Rc::new(pictures));
+                }
+            }
+            UiEvent::PastChat { stream_id, room } => {
+                if let Some(room) = &room {
+                    for row in &room.recent {
+                        self.ensure_pictures(row);
+                    }
+                    if let Some(pinned) = &room.pinned {
+                        self.ensure_message_pictures(&pinned.message);
+                    }
+                }
+                self.vods.chat.answer(stream_id, room.map(|room| *room));
+            }
             UiEvent::Unplayable { key, reason } => {
                 self.unplayable.borrow_mut().insert(key, reason);
             }

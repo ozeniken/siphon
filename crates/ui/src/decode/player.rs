@@ -465,7 +465,7 @@ mod tests {
                 channel: 1,
                 stream_id: None,
                 quality: None,
-                recorded: false,
+                origin: siphon_shared::riffle::Origin::Live,
             },
             lanes: Lanes::default(),
             device: None,

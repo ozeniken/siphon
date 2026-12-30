@@ -730,6 +730,8 @@ impl App {
         } else {
             old_announced_id
         };
+        self.vods.note_live(&user);
+        self.vods.save();
         self.follow_rename(&user);
         let config = self.channel_config(id);
         let avatar_url = user.profile_image_url.clone();
@@ -1609,6 +1611,10 @@ impl App {
         );
         self.hermes_state.drop_retry(id);
         self.registry.stream_down(id);
+        if let Some(stream_id) = stream_id {
+            self.vods.note_ended(stream_id);
+            self.vods.save();
+        }
     }
 
     /// Starts one GQL fetch for a channel `stream-up` just announced (or a

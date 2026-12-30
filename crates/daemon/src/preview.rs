@@ -30,7 +30,8 @@ pub async fn fetch(client: &Client, login: &str) -> Option<Vec<u8>> {
     }
 }
 
-async fn download(client: &Client, url: &str) -> Result<Option<Vec<u8>>, GqlError> {
+/// The picture at `url`, or `None` when Twitch sends a placeholder instead.
+pub async fn download(client: &Client, url: &str) -> Result<Option<Vec<u8>>, GqlError> {
     let mut response = timeout(TIMEOUT, client.get(url))
         .await
         .map_err(|_| GqlError::Timeout)??;
