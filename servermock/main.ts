@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
-import { say, startChat } from "./chat.ts";
+import { SHARED_CHANNEL_ID, say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
 import { notifyEmotes, notifyPoints, startHermes } from "./hermes.ts";
 
@@ -1031,6 +1031,18 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
           }),
         },
       };
+    }
+    case "SiphonChatJoin":
+    case "SiphonSharedChat": {
+      const participant = (id: string, displayName: string) => ({
+        status: "ACTIVE",
+        channel: { id, owner: { displayName, profileImageURL: `${origin}/avatar.png?${id}` } },
+      });
+      const participants = [
+        participant(String(variables?.channelID), "Mock"),
+        participant(SHARED_CHANNEL_ID, "MockPartner"),
+      ];
+      return { data: { sharedChatSession: { status: "ACTIVE", participants } } };
     }
     case "SiphonChatStanding": {
       // A follower for a day who does not subscribe.

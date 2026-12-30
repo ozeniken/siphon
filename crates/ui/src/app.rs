@@ -3573,6 +3573,10 @@ fn msg_fingerprint(msg: &ChatMessageView) -> u64 {
     let mut mix = |bytes: &[u8]| hash = mixed(hash, bytes);
     mix(msg.text.as_bytes());
     mix(&[u8::from(msg.deleted)]);
+    if let Some(source) = &msg.source {
+        mix(source.display_name.as_bytes());
+        mix(&source.picture.unwrap_or(0).to_le_bytes());
+    }
     if let Some(line) = undelivered(msg.delivery) {
         mix(line.as_bytes());
     }
@@ -4844,7 +4848,7 @@ fn ChatSender(
     };
     view! {
         if move || seven_tv_badge.is_some() && show_badges() {
-            ChatBadgeView(picture = seven_tv_badge, label = String::new(), name = seven_tv_title.clone(), images = images)
+            ChatBadgeView(picture = seven_tv_badge, label = String::new(), name = seven_tv_title.clone(), round = false, images = images)
         }
         text(
             class = "chat-sender",
@@ -5085,10 +5089,11 @@ fn ChatMessageRow(
     let segments_sig = Signal::derive_local(move || segments.clone());
     let bits = msg.bits;
     let sent = msg.sent_at_ms;
-    let source_login = msg
-        .source
-        .as_ref()
-        .map(|source| source.channel_login.clone());
+    let source = msg.source.clone();
+    let from_elsewhere = source.is_some();
+    let source = source.unwrap_or_default();
+    // Its first letter stands in until the picture arrives.
+    let source_label: String = source.display_name.chars().take(1).collect();
     let reply_text = msg.reply.as_ref().map(|reply| {
         if item.reply_blocked {
             return "Replying to somebody you blocked".to_owned();
@@ -5117,8 +5122,6 @@ fn ChatMessageRow(
         .collect();
     let reply_cond = reply_text.clone();
     let headline_cond = headline.is_some();
-    let source_cond = source_login.clone();
-    let source_text = source_login.map_or_else(String::new, |source| format!("({source})"));
     let thread_root = msg
         .reply
         .as_ref()
@@ -5176,14 +5179,14 @@ fn ChatMessageRow(
                 if move || show_ts.get() {
                     text(class = "chat-time") {{crate::format::clock(sent)}}
                 }
+                if move || from_elsewhere {
+                    ChatBadgeView(picture = source.picture, label = source_label.clone(), name = source.display_name.clone(), round = true, images = images)
+                }
                 for chip in move || chips.clone(), key = |chip: &(usize, Option<u128>, String, String)| chip.0 {
-                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), images = images)
+                    ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), round = false, images = images)
                 }
                 if move || !nameless {
                     ChatSender(state = state.clone(), sender = sender.clone(), images = images)
-                }
-                if move || source_cond.is_some() {
-                    text(class = "chat-source") {{source_text.clone()}}
                 }
                 text(class = "chat-colon", class:hidden = move || nameless) {":"}
                 if move || changes_emotes {
@@ -5330,6 +5333,8 @@ fn ChatBadgeView(
     picture: Option<u128>,
     label: String,
     name: String,
+    /// For a channel's profile picture; Twitch's own badges are square.
+    round: bool,
     images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
 ) -> impl IntoView {
     let named = Named::badge(picture, name);
@@ -5341,6 +5346,7 @@ fn ChatBadgeView(
     view! {
         image(
             class = "chat-badge-image",
+            class:round = move || round,
             class:hidden = move || !loaded(),
             src = source,
             on:pointer_enter = enter,
@@ -5348,6 +5354,7 @@ fn ChatBadgeView(
         )
         text(
             class = "chat-badge",
+            class:round = move || round,
             class:hidden = move || unlabelled || loaded(),
             on:pointer_enter = chip_enter,
             on:pointer_leave = chip_leave

@@ -1790,6 +1790,9 @@ impl UiState {
     fn ensure_message_pictures(&self, message: &ChatMessageView) {
         self.ensure_emotes_in(&message.segments);
         self.ensure_badges(&message.sender);
+        if let Some(picture) = message.source.as_ref().and_then(|source| source.picture) {
+            self.ensure_emote(picture);
+        }
         if let ChatKind::Effect { falling, .. } = &message.kind {
             for image in falling {
                 self.ensure_emote(*image);

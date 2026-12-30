@@ -36,7 +36,7 @@ const QUERY: &str = "query SiphonChatJoin($channelID: ID!, $userID: ID!, $histor
 pub struct Joined {
     user: Option<UserPart>,
     channel: Option<ChannelPart>,
-    shared_with: Vec<String>,
+    shared_with: Vec<live::Sharer>,
     own_ban: Option<OwnBan>,
     standing: Option<OwnStanding>,
     /// Absent signed out: Twitch refuses anonymous callers.

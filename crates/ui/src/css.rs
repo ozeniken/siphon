@@ -3356,14 +3356,12 @@ pub const SHEET: &str = css!(
     padding: 1px 4px;
     margin-right: 4px;
 }
+.chat-badge.round {
+    border-radius: 999px;
+}
 .chat-sender {
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
-}
-.chat-source {
-    margin-left: 4px;
-    color: var(--ink-3);
-    font-size: 11px;
 }
 .chat-colon {
     color: var(--ink);
@@ -3606,6 +3604,14 @@ pub const SHEET: &str = css!(
     height: 16px;
     margin-right: 3px;
     vertical-align: middle;
+}
+/* A channel's profile picture: round, to tell it from the badges, and larger,
+   since a circle of their size looks smaller. */
+.chat-badge-image.round {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    object-fit: cover;
 }
 .chat-redeemed {
     margin: 0 5px 0 4px;

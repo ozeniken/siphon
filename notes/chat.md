@@ -244,9 +244,9 @@ against the room), `tmi-sent-ts`, `client-nonce` (own-send correlation, see
 Sending), and the reply set: `reply-parent-msg-id/-user-id/-user-login/
 -display-name/-msg-body` (direct parent; body may be truncated by Twitch)
 and `reply-thread-parent-msg-id/-user-login` (thread root). Shared chat:
-`source-id/-room-id/-badges/-badge-info/-only` — the message is stored per
-room under its room-local `id` with a `source` attribution; replies use the
-room-local id of the copy being answered.
+`source-room-id` — the message is stored per room under its room-local `id`
+with the other channel as its `source`; replies use the room-local id of the
+copy being answered.
 
 Emote range indices count the Unicode code points of the message text;
 `irc::byte_range` is the one helper that knows, and the unit tests pin it.
@@ -416,7 +416,10 @@ moderation payloads are known only from Twitch's own script.
 - Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
   end. The UI hides a train when its time is up, whether or not an end came.
 - Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels
-  by ID only, so each one makes the daemon ask GQL for the names.
+  by ID only, so each one makes the daemon ask GQL who they are. A message from
+  another channel starts with that channel's profile picture, round because
+  badges are square; the name is on its hover card. The room's own messages
+  have no picture. One from a channel nobody has named yet asks once more.
 - Own timeouts and bans (`chatrooms-user-v1.<account>`): the composer is off
   and says how long is left. A `CLEARCHAT` naming the account says the same, in
   case Hermes is down. Only the topic tells of an unban.
@@ -664,7 +667,7 @@ pub struct ChatMessageView { channel, id, sender, sent_at_ms, kind: ChatKind
                              (Normal|Action|Announcement|Notice{..}), text: String (raw, for search/copy),
                              segments, reply: Option<ReplyRef>, bits: Option<u32>,
                              first_msg: bool, deleted: bool,
-                             source: Option<SharedSource{channel_login}> }
+                             source: Option<SharedSource{display_name, picture}> }
 pub enum ModerationAction { Clear, Timeout { user, seconds: NonZeroU32 }, Ban(user) }
 pub struct ModerationView { channel, at_ms, action }
 pub struct RedemptionView { channel, id: u128, at_ms, user, reward, title, cost }
