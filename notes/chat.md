@@ -313,6 +313,15 @@ a reward. Only how it is submitted and how Twitch answers depend on that.
   that one leading mention for display (raw text stays in `text` for
   search), the same courtesy Chatterino's strip-reply-mention makes.
 
+Other things that cost points follow the same rule through `spending.rs`:
+redemptions, messages sent with a reward, and bets are taken off the balance the
+moment they are asked for, and a bet is on the prediction card at once. What
+Twitch last said is kept as it is and what is on its way is laid over it where
+it is shown, so a refusal has nothing to undo. A `points-spent` or
+`predictions-user-v1` push that comes before the answer takes its place in the
+overlay. "Claim bonus" goes away when it is pressed and comes back if the claim
+fails.
+
 ### Pins
 
 Display comes from Hermes `pinned-chat-updates-v1.<channel>` (public):

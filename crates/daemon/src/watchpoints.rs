@@ -40,6 +40,7 @@ use crate::constants;
 use crate::gql::fetch_renamed;
 use crate::http::Client;
 use crate::http::Replay;
+use crate::spending::Spending;
 use crate::utils::Generation;
 
 /// The `SmartTV` user agent measured working with the TV client: playback
@@ -101,10 +102,12 @@ pub struct StreakRow {
 pub struct Watchpoints {
     /// Each channel has its own points.
     balances: HashMap<u64, u64>,
+    pub(crate) spending: Spending,
     rows: HashMap<u64, StreakRow>,
     due: HashSet<u64>,
     slots: HashMap<u64, Slot>,
-    /// Channels whose chest the user asked for, whatever their rules say.
+    /// Channels whose chest the user asked for, whatever their rules say, until
+    /// Twitch has answered. It is shown as claimed.
     claims_asked: HashSet<u64>,
     claim_channels: HashSet<u64>,
     claim_in_flight: HashSet<String>,
@@ -121,6 +124,7 @@ impl Default for Watchpoints {
     fn default() -> Self {
         Self {
             balances: HashMap::new(),
+            spending: Spending::default(),
             rows: HashMap::new(),
             due: HashSet::new(),
             slots: HashMap::new(),
@@ -147,6 +151,11 @@ impl Watchpoints {
     #[must_use]
     pub const fn epoch(&self) -> Generation {
         self.epoch
+    }
+
+    /// What Twitch last said.
+    pub(crate) fn balance(&self, channel_id: u64) -> Option<u64> {
+        self.balances.get(&channel_id).copied()
     }
 }
 
@@ -852,6 +861,10 @@ impl App {
         if self.config.watchpoints_active {
             self.watchpoints.claims_asked.insert(channel_id);
             self.spawn_points_context(channel_id);
+            if !self.watchpoints.context_in_flight.contains(&channel_id) {
+                self.watchpoints.claims_asked.remove(&channel_id);
+            }
+            self.sync_points_detail(channel_id);
         }
     }
 
@@ -1079,20 +1092,22 @@ impl App {
                     target: "watchpoints",
                     "points context for channel {channel_id} failed: {error}"
                 );
+                self.sync_points_detail(channel_id);
                 return;
             }
         };
         self.set_balance(channel_id, context.balance);
-        match &context.claim_id {
-            Some(claim_id) => {
-                self.watchpoints.claim_channels.insert(channel_id);
-                self.enqueue_claim(channel_id, Some(claim_id.clone()));
-            }
-            None => {
-                self.watchpoints.claim_channels.remove(&channel_id);
-            }
+        let claiming = if let Some(claim_id) = context.claim_id {
+            self.watchpoints.claim_channels.insert(channel_id);
+            self.enqueue_claim(channel_id, Some(claim_id.clone()));
+            self.watchpoints.claim_in_flight.contains(&claim_id)
+        } else {
+            self.watchpoints.claim_channels.remove(&channel_id);
+            false
+        };
+        if !claiming {
+            self.watchpoints.claims_asked.remove(&channel_id);
         }
-        self.watchpoints.claims_asked.remove(&channel_id);
         self.sync_points_detail(channel_id);
     }
 
@@ -1138,6 +1153,7 @@ impl App {
             return;
         }
         self.watchpoints.claim_in_flight.remove(&claim_id);
+        self.watchpoints.claims_asked.remove(&channel_id);
         let login = self
             .channels_state
             .by_id
@@ -1190,6 +1206,9 @@ impl App {
                     return;
                 };
                 if let Some(balance) = balance {
+                    if kind == "points-spent" {
+                        self.watchpoints.spending.balance_has_one(channel_id);
+                    }
                     self.set_balance(channel_id, balance);
                 }
                 if kind == "points-spent" {
@@ -1307,8 +1326,10 @@ impl App {
         let streak = row.map(|row| row.value);
         let due = self.watchpoints.due.contains(&channel_id);
         let credited = self.watchpoints.slots.contains_key(&channel_id);
-        let claim = self.watchpoints.claim_channels.contains(&channel_id);
-        let balance = self.watchpoints.balances.get(&channel_id).copied();
+        let claim = self.watchpoints.claim_channels.contains(&channel_id)
+            && !self.watchpoints.claims_asked.contains(&channel_id);
+        let balance = self.watchpoints.balance(channel_id);
+        let balance = balance.map(|known| self.watchpoints.spending.left(channel_id, known));
         let config = self.channel_config(channel_id);
         let Some(detail) = self.channels_state.by_id.get_mut(&channel_id) else {
             return;

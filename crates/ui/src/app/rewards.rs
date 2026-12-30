@@ -513,10 +513,11 @@ fn RewardDetail(
         !waiting.get() && blocked.get().is_none() && matches!(input.get(), Some(Ok(_)))
     });
     let action = Signal::derive_local(move || {
-        if waiting.get() {
-            return "Redeeming…".to_owned();
-        }
-        if let Some(why) = blocked.get() {
+        // The points are off the balance by now, which may leave too few for
+        // another one.
+        if !waiting.get()
+            && let Some(why) = blocked.get()
+        {
             return why;
         }
         match input.get() {
@@ -613,7 +614,8 @@ fn RewardDetail(
                     _ => String::new(),
                 }}}
             }
-            if move || matches!(progress.get(), Some(Redemption::Done(_))) {
+            // Said at once. A refusal takes its place.
+            if move || matches!(progress.get(), Some(Redemption::Waiting | Redemption::Done(_))) {
                 text(class = "reward-done") {{move || match progress.get() {
                     Some(Redemption::Done(Some(emote))) => format!("Redeemed. You can use {emote} for 24 hours."),
                     _ => "Redeemed.".to_owned(),

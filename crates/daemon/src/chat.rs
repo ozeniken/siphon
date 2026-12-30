@@ -79,6 +79,7 @@ use crate::constants::CHAT_WELCOME_TIMEOUT;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::ws::WsStream;
 use crate::picture::PictureCache;
+use crate::spending::Bet;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 
@@ -619,7 +620,7 @@ impl App {
                 followed: room.followed_list(),
                 points_icon: self.points_icon(room),
                 pinned: self.pin_view(channel, room),
-                prediction: room.prediction.clone(),
+                prediction: self.shown_prediction(room),
                 poll: room.poll.clone(),
                 raid: room.raid.clone(),
                 train: room.train.clone(),
@@ -1347,9 +1348,9 @@ impl App {
                 // and unauthenticated snapshots, so they stay visible while
                 // signed out; only the own bet belongs to the signed-out
                 // session.
-                if let Some(prediction) = room.prediction.as_mut()
-                    && prediction.your_bet.take().is_some()
-                {
+                if let Some(prediction) = room.prediction.as_mut() {
+                    // One that Twitch had not answered goes too.
+                    prediction.your_bet = None;
                     bet_cleared = true;
                 }
                 room.own_mod = false;
@@ -2045,12 +2046,16 @@ impl App {
         Ok(Response::Ack)
     }
 
-    fn publish_prediction(&self, channel: u64) {
-        let prediction = self
-            .chat
-            .rooms
-            .get(&channel)
-            .and_then(|room| room.prediction.clone());
+    /// The channel's prediction with the bets Twitch has yet to answer.
+    fn shown_prediction(&self, room: &Room) -> Option<PredictionView> {
+        let mut prediction = room.prediction.clone()?;
+        self.watchpoints.spending.put_bets_on(&mut prediction);
+        Some(prediction)
+    }
+
+    pub(crate) fn publish_prediction(&self, channel: u64) {
+        let room = self.chat.rooms.get(&channel);
+        let prediction = room.and_then(|room| self.shown_prediction(room));
         self.bus.publish(Update::ChatPrediction {
             channel,
             prediction,
@@ -2119,6 +2124,7 @@ impl App {
             if let Some(current) = room.prediction.as_mut() {
                 current.your_bet = Some(bet);
             }
+            self.watchpoints.spending.prediction_has_one(event_id);
             true
         } else {
             false
@@ -2305,6 +2311,7 @@ impl App {
                 "that prediction is not accepting bets".to_owned(),
             ));
         }
+        let transaction = rand::random::<u128>();
         let transaction_id = format!("{}-{}", NanoId::random(), NanoId::random());
         let query = format!(
             "mutation {{ makePrediction(input: {{eventID: {}, outcomeID: {}, points: {points}, transactionID: {}}}) {{ __typename error }} }}",
@@ -2314,9 +2321,17 @@ impl App {
         );
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let result = run_gql_mutation(&client, &auth, "makePrediction", &query).await;
-            JobDone::ChatPredictionBetDone(channel, result)
+            let result = run_gql_mutation(&client, &auth, "makePrediction", &query)
+                .await
+                .map_err(|error| bet_refusal(&error).map_or(error, str::to_owned));
+            JobDone::ChatPredictionBetDone(channel, transaction, result)
         });
+        let bet = Bet {
+            prediction: prediction_id.to_owned(),
+            outcome: outcome_id.to_owned(),
+            points,
+        };
+        self.spend(channel, transaction, points, Some(bet));
         Ok(Response::Ack)
     }
 
@@ -3440,6 +3455,19 @@ fn pin_from_gql(channel_value: &sonic_rs::Value) -> Option<Pin> {
             .unwrap_or_default()
             .to_owned(),
         ends_at_ms: iso_ms(&node["endsAt"]),
+    })
+}
+
+/// Why Twitch did not take a bet, when it says.
+fn bet_refusal(error: &str) -> Option<&'static str> {
+    Some(match error.strip_prefix("makePrediction: ")? {
+        "NOT_ENOUGH_POINTS" => "You don't have enough points.",
+        "EVENT_NOT_ACTIVE" | "NOT_FOUND" => "This prediction is closed.",
+        "MULTIPLE_OUTCOMES" => "You already bet on the other outcome.",
+        "MUST_ACCEPT_TOS" => "Accept the prediction terms on Twitch's website first.",
+        "REGION_LOCKED" => "Predictions are not available in your region.",
+        "RATE_LIMITED" => "Too many bets. Try again in a moment.",
+        _ => return None,
     })
 }
 
@@ -4779,6 +4807,51 @@ mod tests {
         );
         assert!(view.locks_at_ms.is_some());
         assert!(view.your_bet.is_none(), "the user topic owns that merge");
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_bet_shows_before_twitch_answers() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (mut app, _server) = chatting().await;
+            let raw = sonic_rs::json!({ "data": { "event": {
+                "id": "p", "title": "?", "status": "ACTIVE", "outcomes": []
+            } } });
+            app.on_prediction_event(1, &raw);
+            app.set_balance(1, 500);
+            let shown = |app: &App| {
+                let prediction = app.shown_prediction(&app.chat.rooms[&1]);
+                let points = prediction
+                    .and_then(|p| p.your_bet)
+                    .map_or(0, |bet| bet.points);
+                let balance = app.watchpoints.balance(1).expect("set");
+                (points, app.watchpoints.spending.left(1, balance))
+            };
+            let bet = |points| {
+                Some(Bet {
+                    prediction: "p".to_owned(),
+                    outcome: "yes".to_owned(),
+                    points,
+                })
+            };
+            app.spend(1, 1, 100, bet(100));
+            app.spend(1, 2, 50, bet(50));
+            assert_eq!(shown(&app), (150, 350));
+            app.not_spent(2);
+            assert_eq!(shown(&app), (100, 400));
+
+            // Twitch's own word comes before its answer.
+            app.on_prediction_user(&sonic_rs::json!({ "data": { "prediction": {
+                "channel_id": "1", "event_id": "p", "outcome_id": "yes", "points": 100
+            } } }));
+            assert_eq!(shown(&app), (100, 400));
+            app.spent(1, None);
+            assert_eq!(shown(&app), (100, 400));
+
+            app.spend(1, 3, 10, bet(10));
+            app.spent(3, None);
+            assert_eq!(shown(&app), (110, 390));
+        });
     }
 
     #[test]

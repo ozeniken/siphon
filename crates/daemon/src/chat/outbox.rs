@@ -362,11 +362,12 @@ impl App {
         if epoch != self.watchpoints.epoch() {
             return;
         }
+        match &result {
+            Ok(left) => self.spent(nonce, left.points),
+            Err(_) => self.not_spent(nonce),
+        }
         match result {
             Ok(left) => {
-                if let Some(points) = left.points {
-                    self.set_balance(channel, points);
-                }
                 self.set_bits(left.bits);
                 self.log_payment(channel, reward);
                 if let Some(room) = self.chat.rooms.get_mut(&channel) {

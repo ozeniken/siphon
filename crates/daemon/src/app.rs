@@ -252,6 +252,7 @@ pub enum JobDone {
         Generation,
         u64,
         RewardId,
+        u128,
         Result<crate::rewards::Redeemed, String>,
     ),
     /// How the account looks in one channel was read.
@@ -339,7 +340,7 @@ pub enum JobDone {
     /// The other channels in a room's shared chat, `None` if asking failed.
     ChatSharedWith(u64, Option<Vec<String>>),
     /// A `makePrediction` bet finished.
-    ChatPredictionBetDone(u64, Result<(), String>),
+    ChatPredictionBetDone(u64, u128, Result<(), String>),
     /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
     ChatEventsConnectFinished(Generation, Option<Box<WsStream>>),
     /// Our own account's 7TV personal set ids lookup finished.
@@ -1368,8 +1369,8 @@ impl App {
             JobDone::RewardsRead(epoch, channel, result) => {
                 self.on_rewards_read(epoch, channel, result);
             }
-            JobDone::RewardRedeemed(epoch, channel, reward, result) => {
-                self.on_reward_redeemed(epoch, channel, reward, result);
+            JobDone::RewardRedeemed(epoch, channel, reward, transaction, result) => {
+                self.on_reward_redeemed(epoch, channel, reward, transaction, result);
             }
             JobDone::IdentityRead(epoch, channel, result) => {
                 self.on_identity_read(epoch, channel, result);
@@ -1471,16 +1472,18 @@ impl App {
                     self.set_shared_with(channel, names);
                 }
             }
-            JobDone::ChatPredictionBetDone(channel, result) => match result {
-                Ok(()) => {
-                    // Refresh the snapshot so the card shows the own bet
-                    // even if the user-topic event has not arrived yet.
-                    self.start_prediction_snapshot(channel);
+            JobDone::ChatPredictionBetDone(channel, transaction, result) => {
+                match result {
+                    Ok(()) => self.spent(transaction, None),
+                    Err(error) => {
+                        self.not_spent(transaction);
+                        self.chat_notice(channel, "bet", error);
+                        // The answer may be lost and the bet placed.
+                        self.spawn_points_context(channel);
+                    }
                 }
-                Err(error) => {
-                    self.chat_notice(channel, "bet", error);
-                }
-            },
+                self.start_prediction_snapshot(channel);
+            }
             JobDone::ChatPinActionDone(channel, result) => {
                 if let Err(error) = result {
                     self.chat_notice(channel, "pin action", error);

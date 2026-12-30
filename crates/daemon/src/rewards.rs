@@ -823,12 +823,13 @@ impl App {
         }
         let input = emote.map(RewardInput::Emote);
         let epoch = self.watchpoints.epoch();
+        let transaction = rand::random();
         let started = self
-            .redemption_job(channel, reward, cost, input.as_ref(), rand::random())
+            .redemption_job(channel, reward, cost, input.as_ref(), transaction)
             .map(|job| {
                 self.spawn_job(async move {
                     let result = job.await.map_err(Unsent::reason);
-                    JobDone::RewardRedeemed(epoch, channel, reward, result)
+                    JobDone::RewardRedeemed(epoch, channel, reward, transaction, result)
                 });
             });
         if let Err(error) = started {
@@ -881,7 +882,7 @@ impl App {
     }
 
     /// What redeems a reward, or why it cannot be tried. Twitch runs one
-    /// `transaction` once at most.
+    /// `transaction` once at most. Its points show as spent from here on.
     fn redemption_job(
         &mut self,
         channel: u64,
@@ -900,6 +901,9 @@ impl App {
             return Err(refusal("REWARD_COST_MISMATCH").to_owned());
         }
         let (body, field) = redemption(channel, listed, input, transaction)?;
+        if listed.view.currency == Currency::Points {
+            self.spend(channel, transaction, cost, None);
+        }
         let client = Rc::clone(&self.client);
         Ok(async move { redeem(&client, &auth, &body, field).await })
     }
@@ -930,16 +934,17 @@ impl App {
         epoch: Generation,
         channel: u64,
         reward: RewardId,
+        transaction: u128,
         result: Result<Redeemed, String>,
     ) {
         if epoch != self.watchpoints.epoch() {
             return;
         }
         if let Ok(redeemed) = &result {
-            if let Some(balance) = redeemed.balance {
-                self.set_balance(channel, balance);
-            }
+            self.spent(transaction, redeemed.balance);
             self.log_payment(channel, Some(reward));
+        } else {
+            self.not_spent(transaction);
         }
         let redeemed = result.is_ok();
         self.finish_redeeming(channel, reward, result.map(|redeemed| redeemed.emote));

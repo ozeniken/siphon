@@ -4087,7 +4087,8 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
             if move || streak.get().is_some() {
                 text(class = "pb-streak") {{move || format!("🔥 {}", streak.get().unwrap_or_default())}}
             }
-            if move || points.get().is_some_and(|points| points.credited) {
+            // The row has no room for both.
+            if move || claimable.get().is_none() && points.get().is_some_and(|points| points.credited) {
                 text(class = "pb-earning") {"Earning"}
             }
             if move || claimable.get().is_some() {
@@ -4340,6 +4341,7 @@ fn ChatBetForm(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVi
             let Ok(points) = wall.bet_amount.get_untracked().trim().parse::<u64>() else {
                 return;
             };
+            state.clear_chat_notice(channel);
             intents.send(Request::PredictionPlaceBet {
                 channel,
                 prediction_id,

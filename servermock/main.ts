@@ -956,6 +956,19 @@ function mockCustomReward(input: any) {
   return { error };
 }
 
+/** Mutations wait this long for their answer, to see what the window shows
+ * until then. */
+const MUTATION_ANSWER_MS = Number(process.env.MUTATION_ANSWER_MS ?? 0);
+
+/** The daemon writes this one out instead of naming a stored query. */
+function mockBet(query: string) {
+  const points = Number(/points: (\d+)/.exec(query)?.[1]);
+  // 13 points are refused, whatever the balance.
+  const taken = points <= mockBalance && points !== 13;
+  if (taken) mockBalance -= points;
+  return { data: { makePrediction: { error: taken ? null : "NOT_ENOUGH_POINTS" } } };
+}
+
 /** Takes Bits off the mock balance and puts the message in the chat, or answers
  * why not. */
 function mockPaidMessage(
@@ -1331,9 +1344,20 @@ const server = createServer(async (req, res) => {
     // The daemon posts its GQL here when `--debug` points the edge at the mock.
     if (req.method === "POST" && url.pathname === "/gql") {
       const body = await readBody(req);
-      const request = JSON.parse(body) as { operationName?: string; variables?: unknown };
+      const request = JSON.parse(body) as {
+        operationName?: string;
+        variables?: unknown;
+        query?: string;
+      };
+      const bet = request.query?.includes("makePrediction(") ? request.query : undefined;
+      if (bet || /^(Redeem|Claim|Send)/.test(request.operationName ?? "")) {
+        await new Promise((resolve) => setTimeout(resolve, MUTATION_ANSWER_MS));
+      }
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify(gqlResponse(request.operationName, request.variables, origin)));
+      const answer = bet
+        ? mockBet(bet)
+        : gqlResponse(request.operationName, request.variables, origin);
+      res.end(JSON.stringify(answer));
       return;
     }
 
