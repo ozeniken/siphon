@@ -1774,13 +1774,7 @@ pub const SHEET: &str = css!(
     object-fit: cover;
     filter: blur(32px);
 }
-/* Which of several streams the keys and the chat follow. There is nothing between
-   the tiles, and nothing is drawn on a picture to mark it. */
-.wall-tile.focused .tile-top .avatar {
-    box-shadow: 0 0 0 2px var(--paper), 0 0 0 4px oklch(0.68 0.17 255);
-}
-/* While a tile is dragged, only it and the one it would trade places with stay
-   bright. */
+/* While a tile is dragged over another, only those two stay bright. */
 .tile-drop {
     position: absolute;
     left: 0;
@@ -1792,8 +1786,63 @@ pub const SHEET: &str = css!(
     pointer-events: none;
     background-color: oklch(0 0 0 / 0.6);
 }
-.tile-drop.target {
-    background-color: transparent;
+/* The name of the dragged stream, beside the pointer. */
+.drag-ghost {
+    position: absolute;
+    pointer-events: none;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px 6px 6px;
+    border: 1px solid var(--line);
+    border-radius: 99px;
+    background-color: var(--raised);
+    color: var(--ink);
+    font-size: 13px;
+    font-variation-settings: "wght" 600, "wdth" 92;
+    font-weight: 600;
+    white-space: nowrap;
+}
+.drag-ghost .avatar {
+    width: 28px;
+    height: 28px;
+}
+/* The buttons for the whole wall while full screen hides the bars. */
+.wall-strip {
+    position: absolute;
+    right: 0;
+    top: 45%;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 10px 0 0 10px;
+    background-color: oklch(0.21 0.006 285.9 / 0.94);
+    transition-property: opacity;
+    transition-duration: 150ms;
+}
+.controls-idle .wall-strip {
+    opacity: 0;
+    pointer-events: none;
+}
+.controls-idle .wall-strip.open {
+    opacity: 1;
+    pointer-events: auto;
+}
+.strip-add.strip-add {
+    width: 32px;
+    height: 32px;
+    flex: none;
+    padding: 0;
+    border-radius: 6px;
+    color: var(--ink);
+}
+.strip-add.strip-add:hover {
+    background-color: oklch(1 0 0 / 0.18);
+}
+.strip-add .icon {
+    width: 18px;
+    height: 18px;
 }
 /* One pixel that changes with every video frame, so that ZGUI draws it. */
 .frame-pulse {
@@ -1962,13 +2011,14 @@ pub const SHEET: &str = css!(
 .wall-tile.mite .stream-title {
     display: none;
 }
-.wall-tile.tiny .tile-primary,
+.wall-tile.compact .tile-primary,
 .wall-tile.compact .tile-skip,
 .wall-tile.compact .tile-catch-up {
     width: 32px;
     padding: 0;
     justify-content: center;
 }
+.tile-primary .icon,
 .tile-skip .icon,
 .tile-catch-up .icon {
     width: 16px;
@@ -1992,6 +2042,7 @@ pub const SHEET: &str = css!(
     font-size: 11px;
     margin: 0 2px;
 }
+.wall-tile.mite .tile-primary .icon,
 .wall-tile.mite .tile-skip .icon,
 .wall-tile.mite .tile-catch-up .icon,
 .wall-tile.mite .tile-menu-btn .icon,
@@ -2102,10 +2153,15 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 4px;
 }
+.bar-btn .icon {
+    width: 16px;
+    height: 16px;
+}
 .bar-btn.bar-btn {
     flex: none;
+    gap: 6px;
     height: 32px;
-    padding: 0 13px;
+    padding: 0 11px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background-color: var(--raised);
@@ -2497,11 +2553,12 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 6px;
 }
+.chat-head .strip-add,
 .chat-head .icon-btn {
-    margin-left: auto;
     color: var(--ink-3);
 }
 .chat-title {
+    flex: 1;
     font-size: 13px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
@@ -2514,7 +2571,7 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-wrap: wrap;
     gap: 2px;
-    max-height: 88px;
+    max-height: 152px;
     overflow-y: auto;
 }
 .chat-pill {

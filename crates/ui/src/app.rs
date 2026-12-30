@@ -194,7 +194,6 @@ struct WatchState {
     paused_at: HashMap<u64, WantedSeek>,
     /// When a stream that just failed may be opened again.
     retry_at: HashMap<StreamKey, std::time::Instant>,
-    anchor: Option<StreamKey>,
     /// Why a stream last failed, shown on its tile until its next frame.
     failures: HashMap<u64, String>,
 }
@@ -205,7 +204,6 @@ impl WatchState {
             tiles: HashMap::new(),
             paused_at: HashMap::new(),
             retry_at: HashMap::new(),
-            anchor: None,
             failures: HashMap::new(),
         }
     }
@@ -415,7 +413,6 @@ struct WatchContext {
     video_slot: Arc<Mutex<HashMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
     video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
     mode: RwSignal<Mode, LocalStorage>,
-    watching: RwSignal<Option<StreamKey>, LocalStorage>,
     wall: Wall,
     device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
 }
@@ -794,7 +791,7 @@ impl WatchContext {
                     .wall
                     .quality
                     .with_untracked(|picked| !picked.contains_key(&id)),
-            focused: focused(&shown, self.wall.anchor.get_untracked()) == Some(id),
+            focused: self.wall.main_stream(&shown) == Some(id),
             lines: self.wall.lines_of(id),
             parked: false,
         }
@@ -816,16 +813,12 @@ impl WatchContext {
         self.intents.send(Request::StreamClose { key });
     }
 
-    /// Watches a stream: it becomes the wall's anchor, and starts now if no
+    /// Watches a stream: it goes on the wall, and starts now if no
     /// tile shows it yet. An offline channel shows its chat, and the tick starts
     /// its stream once there is one. Audio routing stays with each stream's Mute
     /// and Solo toggles.
     fn start(&self, id: u64) {
         if self.wall.recording.with_untracked(Option::is_some) {
-            // A click on the recording itself.
-            if self.mode.get_untracked() == Mode::Watch {
-                return;
-            }
             self.wall.recording.set(None);
             self.wall.set_paused(id, false);
         }
@@ -835,6 +828,7 @@ impl WatchContext {
         if self.wall.filled.with_untracked(Option::is_some) {
             self.wall.filled.set(Some(id));
         }
+        self.wall.mini_stream.set(Some(id));
         self.mode.set(Mode::Watch);
         let key = self.wall.stream_key(id);
         tracing::info!(target: "media", channel = key.channel, "watch start requested");
@@ -853,7 +847,6 @@ impl WatchContext {
             self.wall.set_paused(id, false);
             return;
         }
-        current.anchor = Some(key.clone());
         if !current.tiles.contains_key(&key) {
             let audible = audible_ids(&self.wall, &live).contains(&id);
             match self.open_tile(&key, audible) {
@@ -862,11 +855,9 @@ impl WatchContext {
                 }
                 Err(failure) => {
                     current.fail(&key, failure);
-                    return;
                 }
             }
         }
-        self.watching.set(Some(key));
     }
 
     /// Plays a recording from its start, in place of the wall. The tick opens it.
@@ -901,7 +892,6 @@ impl WatchContext {
                 self.close_tile(key, tile);
             }
         }
-        self.watching.set(None);
         self.wall.paused.set(HashSet::new());
         self.wall.playback.set(Rc::new(HashMap::new()));
     }
@@ -1221,7 +1211,6 @@ impl WatchContext {
     /// closed until then.
     fn reconcile(&self, current: &mut WatchState, shown: &[u64]) {
         let now = std::time::Instant::now();
-        let anchor = focused(shown, self.wall.anchor.get_untracked());
         // The live streams wait behind a recording.
         let mut kept = self.wall.live_members(&self.state.channels.get_untracked());
         kept.extend(shown);
@@ -1283,7 +1272,6 @@ impl WatchContext {
         }
         current.retry_at.retain(|_, at| *at > now);
         current.failures.retain(|id, _| shown.contains(id));
-        current.anchor = anchor.map(|id| key_of(current, id));
 
         for key in &desired {
             // It would fail again, so it waits for the person.
@@ -1327,14 +1315,6 @@ impl WatchContext {
 
         for (key, tile) in replaced {
             self.close_tile(key, tile);
-        }
-
-        let watching = current
-            .anchor
-            .clone()
-            .filter(|anchor| current.tiles.contains_key(anchor));
-        if self.watching.get_untracked() != watching {
-            self.watching.set(watching);
         }
     }
 
@@ -1607,12 +1587,13 @@ const fn has_ended(recording: &RecordingView, position_ms: u64, still: bool) -> 
     left_ms == 0 || still && left_ms <= RECORDING_SHORT_MS
 }
 
-/// The stream the keys, the chat and the bar under the video are about: the
-/// anchor, or the first on the wall while that one is offline.
-fn focused(members: &[u64], anchor: Option<u64>) -> Option<u64> {
-    anchor
-        .filter(|id| members.contains(id))
-        .or_else(|| members.first().copied())
+/// The one of `shown` that something about a single stream is for: the one under
+/// the pointer, or else the first primary one, or else the first.
+fn subject(shown: &[u64], pointed: Option<u64>, primary: &[u64]) -> Option<u64> {
+    pointed
+        .filter(|id| shown.contains(id))
+        .or_else(|| shown.iter().find(|id| primary.contains(id)).copied())
+        .or_else(|| shown.first().copied())
 }
 
 /// Whether the playhead moved more than two seconds away from where playing on
@@ -1763,10 +1744,12 @@ struct Wall {
     /// Where it is, in broadcast milliseconds: a new connection plays on from
     /// there.
     recording_at: Rc<Cell<u64>>,
-    anchor: RwSignal<Option<u64>, LocalStorage>,
-    selected: RwSignal<Vec<u64>, LocalStorage>,
+    /// The channels on it, in display order.
+    order: RwSignal<Vec<u64>, LocalStorage>,
+    /// The stream under the pointer.
+    pointed: RwSignal<Option<u64>, LocalStorage>,
     /// The primary streams, which are larger than the others: at most
-    /// [`layout::MAX_PRIMARY`], the last selected one at the end.
+    /// [`layout::MAX_PRIMARY`], the one made primary last at the end.
     primary: RwSignal<Vec<u64>, LocalStorage>,
     /// Channels with their chat open and no video. They are not members.
     chats: RwSignal<Vec<u64>, LocalStorage>,
@@ -1778,6 +1761,8 @@ struct Wall {
     back_to_all: Rc<Cell<bool>>,
     /// The tile being dragged onto another.
     drag: RwSignal<Option<TileDrag>, LocalStorage>,
+    /// Where the pointer is during that, in the window.
+    drag_at: RwSignal<(f32, f32), LocalStorage>,
     /// How many lines of picture each stream's tile has a use for.
     lines: Rc<RefCell<HashMap<u64, Option<NonZeroU16>>>>,
     /// The audio sync groups, one for each color (see [`sync`]).
@@ -1857,6 +1842,8 @@ struct Wall {
     restore_maximized: Rc<Cell<bool>>,
     /// The window as a small player above all others.
     mini: mini::MiniPlayer,
+    /// The stream it shows.
+    mini_stream: RwSignal<Option<u64>, LocalStorage>,
     /// Per-stream audio output taps, for sync-group listening and delays.
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
@@ -1872,14 +1859,15 @@ impl Wall {
         Self {
             recording: RwSignal::new_local(None),
             recording_at: Rc::default(),
-            anchor: RwSignal::new_local(None),
-            selected: RwSignal::new_local(Vec::new()),
+            order: RwSignal::new_local(Vec::new()),
+            pointed: RwSignal::new_local(None),
             primary: RwSignal::new_local(Vec::new()),
             chats: RwSignal::new_local(Vec::new()),
             chat_wanted: Rc::default(),
             filled: RwSignal::new_local(None),
             back_to_all: Rc::default(),
             drag: RwSignal::new_local(None),
+            drag_at: RwSignal::new_local((0.0, 0.0)),
             lines: Rc::default(),
             groups: RwSignal::new_local(Default::default()),
             paused: RwSignal::new_local(HashSet::new()),
@@ -1919,6 +1907,7 @@ impl Wall {
             frame_pulse: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
+            mini_stream: RwSignal::new_local(None),
             taps: Rc::new(RefCell::new(HashMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
             outputs: Outputs::new(),
@@ -1930,7 +1919,7 @@ impl Wall {
     /// tile's bounds from these for the renderer's per-tile video
     /// passes. Fresh per mount, never shared with the previous mount:
     /// sharing one handle let the old tile's disposal unbind the new
-    /// tile's element (measured: the anchor tile's surface unbound
+    /// tile's element (measured: the first tile's surface unbound
     /// when a second tile was added, rect gone, tile black while its
     /// decoder kept putting frames).
     fn surface_for(&self, id: u64) -> NodeRef {
@@ -1964,11 +1953,7 @@ impl Wall {
             .iter()
             .map(|row| row.with_untracked(|c| c.id))
             .collect();
-        wall_order(
-            &known,
-            self.anchor.get_untracked(),
-            &self.selected.get_untracked(),
-        )
+        wall_order(&known, &self.order.get_untracked())
     }
 
     /// The members that are live: the ones with a picture.
@@ -1982,7 +1967,10 @@ impl Wall {
     /// filling the screen. Read without subscribing.
     fn alone(&self, shown: &[u64]) -> Option<u64> {
         if self.mini.on().get_untracked() {
-            return focused(shown, self.anchor.get_untracked());
+            let stream = self.mini_stream.get_untracked();
+            return self
+                .primary
+                .with_untracked(|primary| subject(shown, stream, primary));
         }
         self.filled
             .get_untracked()
@@ -1993,6 +1981,14 @@ impl Wall {
     fn on_screen(&self, shown: &[u64]) -> Vec<u64> {
         self.alone(shown)
             .map_or_else(|| shown.to_vec(), |alone| vec![alone])
+    }
+
+    /// The one of `shown` that comes before the others, wherever the pointer is.
+    fn main_stream(&self, shown: &[u64]) -> Option<u64> {
+        self.alone(shown).or_else(|| {
+            self.primary
+                .with_untracked(|primary| subject(shown, None, primary))
+        })
     }
 
     /// How many lines a stream has a use for. One without a tile yet gets a small
@@ -2012,7 +2008,7 @@ impl Wall {
     }
 
     /// Makes a stream primary, or no longer. When there is no room for another,
-    /// it takes the place of the one selected last. `shown` are the streams with
+    /// it takes the place of the one made primary last. `shown` are the streams with
     /// a picture.
     fn toggle_primary(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
         let shown = self.live_members(channels);
@@ -2031,9 +2027,8 @@ impl Wall {
         self.primary.set(primary);
     }
 
-    /// Has an auxiliary stream and the primary one selected last trade places.
-    /// `false` when there is nothing to trade.
-    fn swap_with_primary(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) -> bool {
+    /// Has an auxiliary stream trade places with the stream made primary last.
+    fn swap_with_primary(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
         let shown = self.live_members(channels);
         let other = self.primary.with_untracked(|primary| {
             let mut shown_primary = primary.iter().filter(|other| shown.contains(other));
@@ -2044,7 +2039,21 @@ impl Wall {
         if let Some(other) = other {
             self.swap(channels, id, other);
         }
-        other.is_some()
+    }
+
+    /// Makes a stream large: in the place of the one made primary last, or as the
+    /// first primary one.
+    fn enlarge(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
+        let shown = self.live_members(channels);
+        let primary = self.primary.get_untracked();
+        if primary.contains(&id) {
+            return;
+        }
+        if primary.iter().any(|other| shown.contains(other)) {
+            self.swap_with_primary(channels, id);
+        } else {
+            self.toggle_primary(channels, id);
+        }
     }
 
     /// Has two streams trade places, which makes one primary that takes the place
@@ -2064,7 +2073,7 @@ impl Wall {
             return;
         }
         trade(&mut order);
-        self.selected.set(order);
+        self.order.set(order);
         self.primary.update(trade);
     }
 
@@ -2094,13 +2103,10 @@ impl Wall {
         }
         self.forget_chat(id);
         self.recall_volume(id);
-        if members.is_empty() {
-            self.anchor.set(Some(id));
-        }
         let mut order = members;
         order.push(id);
         make_room(&mut order, id, &live);
-        self.selected.set(order);
+        self.order.set(order);
     }
 
     fn remove(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
@@ -2113,9 +2119,7 @@ impl Wall {
             return;
         }
         let rest: Vec<u64> = members.into_iter().filter(|member| *member != id).collect();
-        let anchor = focused(&rest, self.anchor.get_untracked());
-        self.anchor.set(anchor);
-        self.selected.set(rest);
+        self.order.set(rest);
         self.primary
             .update(|primary| primary.retain(|other| *other != id));
         self.lines.borrow_mut().remove(&id);
@@ -2139,28 +2143,21 @@ impl Wall {
         self.set_catch_up(id, CatchUpWish::Auto);
         self.set_sync_color(id, None);
         if self.active_chat.get_untracked() == Some(id) {
-            self.active_chat.set(anchor);
+            self.active_chat.set(None);
         }
     }
 
-    /// Focuses a stream, adding it to the wall first if it is not there. It
-    /// keeps its place among the others.
+    /// Puts a stream on the wall, in front if it is not there yet, and opens its
+    /// chat.
     fn promote(&self, channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) {
         let mut order = self.members(channels);
         self.forget_chat(id);
         self.recall_volume(id);
-        self.primary.update(|primary| {
-            if let Some(at) = primary.iter().position(|other| *other == id) {
-                primary.remove(at);
-                primary.push(id);
-            }
-        });
         if !order.contains(&id) {
             order.insert(0, id);
             make_room(&mut order, id, &self.live_members(channels));
         }
-        self.selected.set(order);
-        self.anchor.set(Some(id));
+        self.order.set(order);
         self.active_chat.set(Some(id));
     }
 
@@ -2781,10 +2778,9 @@ fn App(
     let record_dir_draft = RwSignal::new_local(String::new());
     let wall = Wall::new(state.settings);
 
-    // Watching a lane: the player the Watch wall's anchor tile shows.
+    // Watching.
     // The signals and callbacks live here with the wall; `WatchContext` does
     // the work, on the tick armed below.
-    let watching = RwSignal::new_local(None::<StreamKey>);
     let narrow = Signal::derive_local({
         let window = window.clone();
         move || window.size().get().width.0 < 1020.0
@@ -2835,7 +2831,6 @@ fn App(
         video_slot,
         video_rect,
         mode,
-        watching,
         wall: wall.clone(),
         device: watch_device,
     });
@@ -2904,12 +2899,11 @@ fn App(
     let _opened_effect = StoredValue::new_local(opened_effect);
     let left_effect = RenderEffect::new({
         let state = state.clone();
-        let (selected, anchor, chats) = (wall.selected, wall.anchor, wall.chats);
+        let (order, chats) = (wall.order, wall.chats);
         move |_previous: Option<()>| {
-            let mut selected = selected.get();
-            selected.extend(chats.get());
-            let anchor = anchor.get();
-            state.leave_visits(|id| anchor == Some(id) || selected.contains(&id));
+            let mut open = order.get();
+            open.extend(chats.get());
+            state.leave_visits(|id| open.contains(&id));
         }
     });
     let _left_effect = StoredValue::new_local(left_effect);
@@ -3003,11 +2997,7 @@ fn App(
                 if matches!(ev.key, Key::Named(NamedKey::Escape))
                     && key_window.fullscreen().get_untracked().is_some()
                 {
-                    if key_view.wall.chat_open.get_untracked() {
-                        key_view.wall.chat_open.set(false);
-                    } else {
-                        watch::leave_fullscreen(&key_window, &key_view.wall);
-                    }
+                    watch::leave_fullscreen(&key_window, &key_view.wall);
                     ev.prevent_default();
                 } else if matches!(ev.key, Key::Named(NamedKey::Escape)) && mini_on.get_untracked() {
                     key_view.wall.mini.leave(&key_window);
@@ -4363,7 +4353,7 @@ fn ChatPill(
     let node = NodeRef::new();
     let on = Signal::derive_local(move || active.get() == Some(id));
     pill.follow(node, on);
-    // More chats than fit scroll, and a click on a stream opens its chat.
+    // More chats than fit scroll, and a stream that is opened opens its chat.
     let seen = RenderEffect::new(move |_: Option<()>| {
         if on.get() {
             node.scroll_to(ScrollTarget::IntoView, ScrollBehavior::Smooth);
@@ -4382,11 +4372,6 @@ fn ChatPill(
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             wall.active_chat.set(Some(id));
-            // With nothing to watch, the page follows the chat.
-            let channels = channels.get_untracked();
-            if wall.live_members(&channels).is_empty() && wall.members(&channels).contains(&id) {
-                wall.anchor.set(Some(id));
-            }
         }
     };
     let offline = offline_signal(channels, id);
@@ -6540,9 +6525,9 @@ fn is_live(channels: &[RwSignal<ChannelView, LocalStorage>], id: u64) -> bool {
         .any(|row| row.with_untracked(|channel| channel.id == id && channel.live))
 }
 
-/// The members with a tile: the live ones, or the focused one alone while none
-/// is. `members` holds each with whether it is live.
-fn shown_tiles(members: &[(u64, bool)], anchor: Option<u64>) -> Vec<u64> {
+/// The members with a tile: the live ones, or while none is, the one whose chat
+/// is open. `members` holds each with whether it is live.
+fn shown_tiles(members: &[(u64, bool)], chat: Option<u64>) -> Vec<u64> {
     let ids = |live_only: bool| -> Vec<u64> {
         members
             .iter()
@@ -6552,7 +6537,7 @@ fn shown_tiles(members: &[(u64, bool)], anchor: Option<u64>) -> Vec<u64> {
     };
     let live = ids(true);
     if live.is_empty() {
-        focused(&ids(false), anchor).into_iter().collect()
+        subject(&ids(false), chat, &[]).into_iter().collect()
     } else {
         live
     }
@@ -6569,12 +6554,10 @@ fn make_room(order: &mut Vec<u64>, keep: u64, live: &[u64]) {
     }
 }
 
-/// The wall's order for the channels in `known`: the chosen ones as they were
-/// arranged, with the anchor in front if it is not among them.
-fn wall_order(known: &[u64], anchor: Option<u64>, selected: &[u64]) -> Vec<u64> {
-    let missing = anchor.filter(|id| !selected.contains(id));
+/// The channels of `order` that are in `known`, each once.
+fn wall_order(known: &[u64], order: &[u64]) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
-    for id in missing.iter().chain(selected) {
+    for id in order {
         if out.len() < WALL_CAP && known.contains(id) && !out.contains(id) {
             out.push(*id);
         }
@@ -7188,13 +7171,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_chosen_anchor_is_never_replaced_by_an_unchosen_channel() {
-        let live = [1, 2, 3];
-        assert_eq!(wall_order(&live, None, &[]), [0; 0], "nothing chosen yet");
-        assert_eq!(wall_order(&live, Some(2), &[3, 2]), [3, 2], "it stays put");
-        assert_eq!(wall_order(&live, Some(2), &[3]), [2, 3]);
-        assert_eq!(wall_order(&live, Some(9), &[3]), [3], "the anchor left");
-        assert_eq!(wall_order(&live, Some(9), &[]), [0; 0]);
+    fn the_wall_holds_only_known_channels_in_their_order() {
+        let known = [1, 2, 3];
+        assert_eq!(wall_order(&known, &[]), [0; 0], "nothing chosen yet");
+        assert_eq!(wall_order(&known, &[3, 2, 3]), [3, 2]);
+        assert_eq!(wall_order(&known, &[9, 3]), [3], "one left");
     }
 
     #[test]
@@ -7236,10 +7217,12 @@ mod tests {
     }
 
     #[test]
-    fn something_is_focused_while_anything_is_on_the_wall() {
-        let wall = [1, 2, 3, 4, 5, 6];
-        assert_eq!(focused(&wall, Some(9)), Some(1), "the anchor went offline");
-        assert_eq!(focused(&[], Some(9)), None);
+    fn keys_are_for_the_stream_under_the_pointer_or_the_first_primary_one() {
+        let wall = [1, 2, 3, 4];
+        assert_eq!(subject(&wall, Some(4), &[3, 2]), Some(4));
+        assert_eq!(subject(&wall, None, &[3, 2]), Some(2), "in display order");
+        assert_eq!(subject(&wall, Some(9), &[]), Some(1), "it left the wall");
+        assert_eq!(subject(&[], Some(9), &[9]), None);
     }
 
     #[test]
