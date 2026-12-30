@@ -65,7 +65,6 @@ use crate::disk::library::Recording;
 use crate::gql;
 use crate::gql::Baseline;
 use crate::gql::ChannelDetail;
-use crate::gql::GqlError;
 use crate::hermes::BaselineOutcome;
 use crate::hermes::SubState;
 use crate::hermes::Topic;
@@ -74,6 +73,7 @@ use crate::http::ws::WsStream;
 use crate::lane::Lanes;
 use crate::lane::Start;
 use crate::media::lane::MediaSender;
+use crate::query::GqlError;
 use crate::registry::Job;
 use crate::registry::LanePlace;
 use crate::registry::Registry;
@@ -347,14 +347,11 @@ pub enum JobDone {
     /// `None` when the request failed.
     ChatCosmetics(Option<Vec<(u64, Option<crate::chat::cosmetics::Cosmetic>)>>),
     /// Whether the account follows a channel or subscribes to it.
-    ChatStanding(u64, NonZeroU64, Option<siphon_shared::riffle::OwnStanding>),
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A pin mutation finished; the error rides along for the composer notice.
     ChatPinActionDone(u64, Result<(), String>),
-    /// A prediction snapshot fetch finished.
-    ChatPredictionSnapshot(u64, Option<Box<siphon_shared::riffle::PredictionView>>),
     /// The other channels in a room's shared chat, `None` if asking failed.
-    ChatSharedWith(u64, Option<Vec<crate::chat::Sharer>>),
+    ChatSharers(Vec<crate::chat::Sharer>),
     /// Twitch answered joining or leaving this channel's raid.
     RaidAnswered(u64, Result<(), String>),
     /// Twitch answered a vote in this channel's poll.
@@ -1551,18 +1548,8 @@ impl App {
             JobDone::ChatEmoteSet(key, answer) => self.on_emote_set(key, answer),
             JobDone::ChatGlobalArtLoaded(art) => self.on_global_art_loaded(art),
             JobDone::ChatCosmetics(landed) => self.on_chat_cosmetics(landed),
-            JobDone::ChatStanding(channel, account, standing) => {
-                self.on_chat_standing(channel, account, standing);
-            }
             JobDone::ChatJoined(channel, joined) => self.on_chat_joined(channel, joined),
-            JobDone::ChatPredictionSnapshot(channel, prediction) => {
-                self.on_chat_prediction_snapshot(channel, prediction);
-            }
-            JobDone::ChatSharedWith(channel, sharers) => {
-                if let Some(sharers) = sharers {
-                    self.set_shared_with(channel, sharers);
-                }
-            }
+            JobDone::ChatSharers(sharers) => self.learn_sharers(sharers),
             JobDone::RaidAnswered(channel, result) => {
                 if let Err(error) = result {
                     self.chat_notice(channel, "raid", error);
@@ -1579,9 +1566,9 @@ impl App {
                         self.chat_notice(channel, "bet", error);
                         // The answer may be lost and the bet placed.
                         self.spawn_points_context(channel);
+                        self.start_join_query(channel);
                     }
                 }
-                self.start_prediction_snapshot(channel);
             }
             JobDone::ChatPinActionDone(channel, result) => {
                 if let Err(error) = result {

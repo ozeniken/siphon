@@ -38,6 +38,8 @@ use crate::media::SegmentMeta;
 use crate::playlist::Event;
 use crate::playlist::InitMap;
 use crate::playlist::Playlist;
+use crate::query;
+use crate::query::Operation;
 use crate::sha1;
 use crate::spool::ConsumerWake;
 use crate::time::parse_iso_ms;
@@ -47,16 +49,17 @@ use crate::utils::base64_encode;
 use crate::utils::hex;
 use crate::utils::query_string;
 use crate::utils::random_id;
+use crate::variant::PLAYBACK_TOKEN;
 use crate::variant::Variant;
 use crate::variant::VariantKind;
 use crate::variant::parse_resolution;
 use crate::variant::unavailable_media;
 use crate::watch::Watch;
 
-const RECENT_BROADCASTS_HASH: &str =
-    "a92c0ad34fdba9b3f5e6125dce4b0acc9373f2b2c06c74c92187749d12f73d4c";
-const PLAYBACK_TOKEN_HASH: &str =
-    "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9";
+const RECENT_BROADCASTS: Operation = Operation::new(
+    "FFZ_RecentBroadcasts",
+    "a92c0ad34fdba9b3f5e6125dce4b0acc9373f2b2c06c74c92187749d12f73d4c",
+);
 
 /// Twitch's VOD edge hosts. A private DVR lives on exactly one of them.
 const VOD_DOMAINS: [&str; 12] = [
@@ -457,11 +460,10 @@ async fn public_vod(
     owner: &Owner,
     stream_created_ms: i64,
 ) -> Option<Vec<DvrVariant>> {
-    let data = gql(
+    let data = ask(
         client,
-        "FFZ_RecentBroadcasts",
+        &RECENT_BROADCASTS,
         &sonic_rs::json!({ "id": owner.channel.to_string(), "type": "ARCHIVE", "sort": "TIME", "limit": 1 }),
-        RECENT_BROADCASTS_HASH,
     )
     .await?;
 
@@ -475,9 +477,9 @@ async fn public_vod(
         return None;
     }
 
-    let data = gql(
+    let data = ask(
         client,
-        "PlaybackAccessToken",
+        &PLAYBACK_TOKEN,
         &sonic_rs::json!({
             "isLive": false,
             "login": "",
@@ -486,7 +488,6 @@ async fn public_vod(
             "playerType": "site",
             "platform": "web"
         }),
-        PLAYBACK_TOKEN_HASH,
     )
     .await?;
 
@@ -604,22 +605,14 @@ fn dvr_path(login: &str, stream_id: NonZeroU64, start_secs: i64, offset: i64) ->
     (hash, vod_path)
 }
 
-/// One persisted query as the signed-out web client: its `data`.
-async fn gql(
+/// One query as the signed-out web client: its `data`.
+async fn ask(
     client: &Client,
-    name: &str,
+    operation: &Operation,
     variables: &sonic_rs::Value,
-    hash: &str,
 ) -> Option<sonic_rs::Value> {
-    let body = sonic_rs::to_vec(&sonic_rs::json!({
-        "operationName": name,
-        "variables": variables,
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } }
-    }))
-    .ok()?;
-    let payload = gql::post_anonymous(client, &body).await.ok()?;
-    let value: sonic_rs::Value = sonic_rs::from_slice(&payload).ok()?;
-    value.pointer(pointer!["data"]).cloned()
+    let answer = query::ask(client, None, &operation.body(variables)).await;
+    answer.ok()?.pointer(pointer!["data"]).cloned()
 }
 
 async fn fetch_text(client: &Client, url: &str, limit: usize) -> Option<String> {

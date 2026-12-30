@@ -37,16 +37,13 @@ use sonic_rs::json;
 
 use crate::app::App;
 use crate::app::JobDone;
-use crate::constants;
 use crate::gql::fetch_renamed;
 use crate::http::Client;
-use crate::http::Replay;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::spending::Spending;
 use crate::utils::Generation;
 
-/// The `SmartTV` user agent measured working with the TV client: playback
-/// tokens and points calls ride the user-bound TV identity.
-pub const TV_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 7.1; Smart Box C1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36";
 const SLOT_GATE_MS: i64 = 55_000;
 const SLOT_HOLD_MS: i64 = 60_000;
 const ROUND_EVENTS: u32 = 15;
@@ -59,27 +56,23 @@ const CONFIRM_AFTER_MS: i64 = 10 * 60 * 1_000;
 /// How long after its last event an attempt still speeds the streak reads up. One
 /// whose channel stays offline settles neither way, and is persisted.
 const CONFIRM_UNTIL_MS: i64 = 40 * 60 * 1_000;
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// `ChannelPointsContext` persisted hash, as Twitch's page sent it on 2026-12-27.
-const CONTEXT_HASH: &str = "33884dcfeab64eb44c2d61255145643cf69ea993e0c6c2ecb0fa46238586a111";
-/// `ClaimCommunityPoints` persisted hash from the queries catalog.
-const CLAIM_HASH: &str = "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0";
-
-// Twitch answers a hash it does not know with an error only at run time, and only
-// once a claim is waiting, so a mangled one is refused here.
-const _: () = assert!(is_sha256_hex(CONTEXT_HASH) && is_sha256_hex(CLAIM_HASH));
-
-pub const fn is_sha256_hex(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if !matches!(bytes[index], b'0'..=b'9' | b'a'..=b'f') {
-            return false;
-        }
-        index += 1;
-    }
-    bytes.len() == 64
-}
+const CONTEXT: Operation = Operation::new(
+    "ChannelPointsContext",
+    "33884dcfeab64eb44c2d61255145643cf69ea993e0c6c2ecb0fa46238586a111",
+);
+const CLAIM: Operation = Operation::new(
+    "ClaimCommunityPoints",
+    "46aaeebe02c99afdf4fc97c7c0cba964124bf6b0af229395f1f6d1feed05b3d0",
+);
+const STREAKS: Operation = Operation::new(
+    "BatchGetWatchStreaks",
+    "6a7c78de5fee645e9584a8be9e8e9b19b7d13dcf09451889a7215105b2a3609d",
+);
+/// Twitch's page writes this one out too, so there is no hash for it.
+const SEND_EVENTS: Operation = Operation::written(
+    "SendEvents",
+    "mutation SendEvents($input: SendSpadeEventsInput!) { sendSpadeEvents(input: $input) { statusCode } }",
+);
 
 /// One credited slot: when the channel last heartbeat and when the
 /// reservation lapses (60 s of quiet frees it for another channel).
@@ -319,76 +312,6 @@ fn record_event(attempt: &mut StreakAttempt, broadcast_id: u64, now_ms: i64) -> 
     true
 }
 
-/// One authed GQL POST for watchpoints: TV client id, the TV access
-/// token, the stable device id and this run's session id. Returns
-/// `(status, json)`; transport failures are strings. No body or header
-/// here ever carries a secret worth echoing into an error. A mutation passes
-/// [`Replay::Never`], so a lost answer cannot make it run twice.
-pub async fn post_authed(
-    client: &Client,
-    access_token: &str,
-    device_id: u128,
-    session_id: u128,
-    body: &Value,
-    replay: Replay,
-) -> Result<(u16, Value), String> {
-    let authorization = format!("OAuth {access_token}");
-    let device_header = format!("{device_id:032x}");
-    let session_header = format!("{session_id:032x}");
-    let headers: [(&str, &str); 5] = [
-        ("Client-Id", constants::TV_CLIENT_ID),
-        ("Authorization", authorization.as_str()),
-        ("X-Device-Id", &device_header),
-        ("User-Agent", TV_USER_AGENT),
-        ("Client-Session-Id", &session_header),
-    ];
-    let bytes = sonic_rs::to_vec(body).map_err(|error| error.to_string())?;
-    let mut response = crate::http::timeout(
-        REQUEST_TIMEOUT,
-        client.post_with(
-            constants::gql_endpoint(),
-            "application/json",
-            &bytes,
-            &headers,
-            replay,
-        ),
-    )
-    .await
-    .map_err(|_| "points request timed out".to_owned())?
-    .map_err(|error| error.to_string())?;
-    let status = response.status.as_u16();
-    let raw = crate::http::timeout(
-        REQUEST_TIMEOUT,
-        response.body.read_to_end(constants::MAX_JSON),
-    )
-    .await
-    .map_err(|_| "points response timed out".to_owned())?
-    .map_err(|error| error.to_string())?;
-    Ok((
-        status,
-        sonic_rs::from_slice::<Value>(&raw).unwrap_or_default(),
-    ))
-}
-
-/// The `data` of one answer. Twitch reports a query it refused, or a persisted hash
-/// it does not know, as a 200 with `errors`; reading on would take the missing
-/// fields for zeros and empty lists.
-pub fn answer_data<'a>(what: &str, status: u16, value: &'a Value) -> Result<&'a Value, String> {
-    if status != 200 {
-        return Err(format!("{what} returned {status}"));
-    }
-    if let Some(error) = value["errors"].as_array().and_then(|errors| errors.first()) {
-        let message = error["message"].as_str().unwrap_or("no reason given");
-        return Err(format!("{what} was refused: {message}"));
-    }
-    let data = &value["data"];
-    if data.is_object() {
-        Ok(data)
-    } else {
-        Err(format!("{what} answered without data"))
-    }
-}
-
 pub fn as_u32(value: u64) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
@@ -432,28 +355,20 @@ fn parse_streak_rows(rows: &Value) -> Vec<(u64, StreakRow)> {
 }
 
 /// Reads both streak lists (the heartbeat loop's authoritative input).
-async fn fetch_streaks(
-    client: &Client,
-    access: &str,
-    device_id: u128,
-    session_id: u128,
-) -> Result<StreaksData, String> {
-    let mut lists = Vec::with_capacity(2);
-    for filter in ["ALL", "NEEDS_PROGRESS"] {
-        let body = json!({
-            "operationName": "BatchGetWatchStreaks",
-            "variables": { "filter": filter },
-            "query": "query BatchGetWatchStreaks($filter: WatchStreakFilter) { batchGetWatchStreaks(filter: $filter) { channel { id owner { login } stream { id createdAt } } value achievedAt isSuspended state expiresAt } }",
-        });
-        let (status, value) =
-            post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
-        let data = answer_data("the streak read", status, &value)?;
-        lists.push(parse_streak_rows(&data["batchGetWatchStreaks"]));
-    }
-    let mut lists = lists.into_iter();
+async fn fetch_streaks(client: &Client, auth: &Auth) -> Result<StreaksData, String> {
+    let list = |filter: &str| {
+        (
+            "the streak read",
+            STREAKS.body(&json!({ "filter": filter })),
+        )
+    };
+    let lists = auth.read_all(client, [list("ALL"), list("NEEDS_PROGRESS")]);
+    let [all, needs_progress] = lists
+        .await?
+        .map(|data| parse_streak_rows(&data["batchGetWatchStreaks"]));
     Ok(StreaksData {
-        all: lists.next().unwrap_or_default(),
-        needs_progress: lists.next().unwrap_or_default(),
+        all,
+        needs_progress,
     })
 }
 
@@ -473,9 +388,7 @@ struct HeartbeatInput {
 /// confirmation is always a later authoritative read.
 async fn send_minute_watched(
     client: &Client,
-    access: &str,
-    device_id: u128,
-    session_id: u128,
+    auth: &Auth,
     event: &HeartbeatInput,
 ) -> Result<u16, String> {
     let payload = json!([{
@@ -501,20 +414,17 @@ async fn send_minute_watched(
     let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(&raw).map_err(|error| error.to_string())?;
     let gzipped = encoder.finish().map_err(|error| error.to_string())?;
-    let body = json!({
-        "operationName": "SendEvents",
-        "variables": {
-            "input": {
-                "data": crate::utils::base64_encode(&gzipped),
-                "repository": "twilight",
-                "encoding": "GZIP_B64",
-            }
-        },
-        "query": "mutation SendEvents($input: SendSpadeEventsInput!) { sendSpadeEvents(input: $input) { statusCode } }",
-    });
-    let (status, value) =
-        post_authed(client, access, device_id, session_id, &body, Replay::Never).await?;
-    let data = answer_data("the heartbeat", status, &value)?;
+    let body = SEND_EVENTS.body(&json!({
+        "input": {
+            "data": crate::utils::base64_encode(&gzipped),
+            "repository": "twilight",
+            "encoding": "GZIP_B64",
+        }
+    }));
+    let data = auth
+        .change(client, &body)
+        .await
+        .map_err(|error| error.about("the heartbeat"))?;
     Ok(
         u16::try_from(num_field(&data["sendSpadeEvents"], &["statusCode"]).unwrap_or(0))
             .unwrap_or(u16::MAX),
@@ -523,11 +433,7 @@ async fn send_minute_watched(
 
 /// The query for one channel's points: balance, bonus chest and rewards.
 pub fn points_context_query(login: &str) -> Value {
-    json!({
-        "operationName": "ChannelPointsContext",
-        "variables": { "channelLogin": login, "includeGoalTypes": ["CREATOR", "BOOST"] },
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CONTEXT_HASH } },
-    })
+    CONTEXT.body(&json!({ "channelLogin": login, "includeGoalTypes": ["CREATOR", "BOOST"] }))
 }
 
 /// Reads one channel's points context: balance plus any bonus claim
@@ -535,16 +441,12 @@ pub fn points_context_query(login: &str) -> Value {
 /// the one that has it.
 async fn fetch_points_context(
     client: &Client,
-    access: &str,
-    device_id: u128,
-    session_id: u128,
+    auth: &Auth,
     channel: u64,
     login: &str,
 ) -> Result<Option<PointsContext>, String> {
-    let body = points_context_query(login);
-    let (status, value) =
-        post_authed(client, access, device_id, session_id, &body, Replay::Safe).await?;
-    let data = answer_data("the points context", status, &value)?;
+    let query = points_context_query(login);
+    let data = auth.read(client, "the points context", &query).await?;
     let community = &data["community"];
     if num_field(community, &["id"]) != Some(channel) {
         return Ok(None);
@@ -561,19 +463,15 @@ async fn fetch_points_context(
 /// `status` field (a selection asking for one fails validation).
 async fn claim_community_points(
     client: &Client,
-    access: &str,
-    device_id: u128,
-    session_id: u128,
+    auth: &Auth,
     claim_id: &str,
 ) -> Result<ClaimOutcome, String> {
-    let body = json!({
-        "operationName": "ClaimCommunityPoints",
-        "variables": { "input": { "claimID": claim_id } },
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CLAIM_HASH } },
-    });
-    let (status, value) =
-        post_authed(client, access, device_id, session_id, &body, Replay::Never).await?;
-    parse_claim(answer_data("the claim", status, &value)?)
+    let body = CLAIM.body(&json!({ "input": { "claimID": claim_id } }));
+    let data = auth
+        .change(client, &body)
+        .await
+        .map_err(|error| error.about("the claim"))?;
+    parse_claim(&data)
 }
 
 /// A claim counts as settled only when the answer says what it paid and what the
@@ -710,18 +608,6 @@ impl App {
             self.watchpoints.session_id = Some(nanos);
         }
         self.watchpoints.session_id.unwrap_or_default()
-    }
-
-    /// Credentials snapshot for one job: access token, device id and
-    /// session id, cloned off the app so the job owns them.
-    pub(crate) fn authed_parts(&mut self) -> Option<(String, u128, u128)> {
-        if !self.watchpoints_ready() {
-            return None;
-        }
-        let access = self.login_state.access.clone()?;
-        let device_id = self.ensure_device_id();
-        let session_id = self.ensure_session_id();
-        Some((access, device_id, session_id))
     }
 
     /// The 20 s credit cycle, driven from the loop tick. Reads streaks
@@ -953,26 +839,24 @@ impl App {
     }
 
     fn spawn_streaks_fetch(&mut self) {
-        let Some((access, device_id, session_id)) = self.authed_parts() else {
+        let Some(auth) = self.auth() else {
             return;
         };
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch;
         self.spawn_job(async move {
-            let result = fetch_streaks(&client, &access, device_id, session_id).await;
+            let result = fetch_streaks(&client, &auth).await;
             JobDone::StreaksFetched(epoch, result)
         });
     }
 
     fn spawn_heartbeat(&mut self, event: HeartbeatInput) {
-        let Some((access, device_id, session_id)) = self.authed_parts() else {
+        let Some(auth) = self.auth() else {
             return;
         };
         let client = Rc::clone(&self.client);
         compio::runtime::spawn(async move {
-            if let Err(error) =
-                send_minute_watched(&client, &access, device_id, session_id, &event).await
-            {
+            if let Err(error) = send_minute_watched(&client, &auth, &event).await {
                 tracing::info!(
                     target: "watchpoints",
                     "heartbeat for {} failed: {error}",
@@ -1090,7 +974,7 @@ impl App {
             self.watchpoints.context_in_flight.remove(&channel_id);
             return;
         };
-        let Some((access, device_id, session_id)) = self.authed_parts() else {
+        let Some(auth) = self.auth() else {
             self.watchpoints.context_in_flight.remove(&channel_id);
             return;
         };
@@ -1099,10 +983,8 @@ impl App {
         let client_id = self.client_id.clone();
         let jobs = self.jobs_tx.clone();
         self.spawn_job(async move {
-            let context = async |login: &str| {
-                fetch_points_context(&client, &access, device_id, session_id, channel_id, login)
-                    .await
-            };
+            let context =
+                async |login: &str| fetch_points_context(&client, &auth, channel_id, login).await;
             let mut result = context(&login).await;
             if matches!(result, Ok(None))
                 && let Some(user) =
@@ -1172,15 +1054,14 @@ impl App {
         {
             return;
         }
-        let Some((access, device_id, session_id)) = self.authed_parts() else {
+        let Some(auth) = self.auth() else {
             self.watchpoints.claim_in_flight.remove(&claim_id);
             return;
         };
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch;
         self.spawn_job(async move {
-            let result =
-                claim_community_points(&client, &access, device_id, session_id, &claim_id).await;
+            let result = claim_community_points(&client, &auth, &claim_id).await;
             JobDone::ClaimFinished(epoch, channel_id, claim_id, result)
         });
     }
@@ -1545,20 +1426,6 @@ mod tests {
         assert!(resting(&att, NonZeroU64::new(99), 999));
         assert!(!resting(&att, NonZeroU64::new(99), 1_000));
         assert!(!resting(&att, NonZeroU64::new(100), 999));
-    }
-
-    /// A persisted hash Twitch dropped, or any other refused query, is a 200.
-    #[test]
-    fn a_refused_query_is_not_an_empty_answer() {
-        let answer = |json: &str| {
-            let value: Value = sonic_rs::from_str(json).expect("json");
-            answer_data("the read", 200, &value).map(|_| ())
-        };
-        assert!(answer(r#"{"data":{"ok":1}}"#).is_ok());
-        assert!(answer(r#"{"data":null}"#).is_err());
-        assert!(answer("null").is_err());
-        let error = answer(r#"{"errors":[{"message":"PersistedQueryNotFound"}]}"#).unwrap_err();
-        assert!(error.contains("PersistedQueryNotFound"), "{error}");
     }
 
     #[test]

@@ -58,6 +58,9 @@ pub const DEFAULT_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 /// client, not an OAuth device client — the device endpoint answers
 /// `invalid client` for it.) See `notes/points-and-drops.md` (Auth).
 pub const TV_CLIENT_ID: &str = "ue6666qo983tsx6so1t0vnawi233wa";
+/// The `SmartTV` user agent measured working with the TV client: playback
+/// tokens and points calls ride the user-bound TV identity.
+pub const TV_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 7.1; Smart Box C1) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.0.0 Safari/537.36";
 /// Scopes the TV enrollment requests: the set a working TV token was
 /// issued with (measured), space-delimited for the device endpoint.
 pub const TV_SCOPES: &str = "channel_read chat:edit chat:read user_blocks_edit user_blocks_read user_follows_edit user_read";

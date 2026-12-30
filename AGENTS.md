@@ -162,6 +162,7 @@ detail: `notes/architecture.md`.
 - `http/` — hand-rolled HTTP/1.1 over `rustls::unbuffered` (`notes/tls-client-api.md`); `http/ws.rs` is the RFC 6455 client Hermes uses.
 - `scheduler.rs` — manifest poll, Twitch tags, fetch dispatch, consumer fan-out; the `#EXT-X-TWITCH-*` quirks are in `notes.txt`.
 - `variant.rs` — master-playlist resolution through Twitch GQL + usher.
+- `query.rs` — every GraphQL request to Twitch and 7TV, by hash or written out (`notes/points-and-drops.md`).
 - `config.rs`, `gql.rs`, `hermes.rs`, `notify.rs`, `update.rs` — the Siphon backend: persisted config, GQL, Hermes pubsub, the Discord webhook, update check (`notes/riffle.md`). Toasts and the word filter are the UI's (`crates/ui/src/notify.rs`).
 - Both programs log through `crates/shared/src/logging.rs`, to `daemon.log` and
   `ui.log` in the per-user state dir (`%LOCALAPPDATA%`, `~/.local/state`), rotated

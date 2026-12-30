@@ -23,8 +23,8 @@ use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 use crate::chat::image::TwitchEmoteId;
 use crate::http::Client;
-use crate::persisted::Auth;
-use crate::persisted::Operation;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
 use crate::watchpoints::num_field;
@@ -126,13 +126,13 @@ async fn read(client: &Client, auth: &Auth, channel: u64) -> Result<Vec<EmoteSet
     let mut sets = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_PAGES {
-        let variables = json!({
+        let query = AVAILABLE.body(&json!({
             "channelID": channel.to_string(),
             "withOwner": true,
             "pageLimit": PAGE,
             "cursor": cursor,
-        });
-        let data = Box::pin(auth.read(client, "the account's emotes", &AVAILABLE, &variables));
+        }));
+        let data = Box::pin(auth.read(client, "the account's emotes", &query));
         cursor = parse_page(&data.await?, &mut sets)?;
         if cursor.is_none() {
             break;
