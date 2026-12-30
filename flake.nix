@@ -282,7 +282,6 @@
             # `packages` and `legacyPackages`: `.#checks.x86_64-linux.linux-clippy`
             # needs the system spelled out, `.#linux-clippy` does not.
             linux-clippy = linux.clippy;
-            linux-clippy-no-video = linux.clippyNoVideo;
             windows-clippy = windows.clippy;
             linux-tests = linux.tests;
 
@@ -295,7 +294,6 @@
           # derivation under the name that resolves without the system.
           checks = {
             linux-clippy = linux.clippy;
-            linux-clippy-no-video = linux.clippyNoVideo;
             windows-clippy = windows.clippy;
             linux-tests = linux.tests;
 

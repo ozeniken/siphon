@@ -290,7 +290,7 @@ hash-verified (there are few), so a torn map is detected rather than played.
 - `notify()` is for anything that contradicts the assumptions about Twitch:
   skipped 403s, a PDT/elapsed mismatch, a DVR that stops making progress, a DVR gone on resume, and the disk subsystem stopping.  It must
   not block the reactor: hand it to a channel/task.  `--notify <url>` is a flag
-  on both `record` and `daemon`, not a config field, and the recorder notifies
+  on `daemon`, not a config field, and the recorder notifies
   whenever it stops for any reason other than being finished.
 
 ## Muted segments

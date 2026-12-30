@@ -207,13 +207,11 @@ fn linux() {
     // builtin headers, instead of a GCC `cc` shadowing them (the failure
     // the include split above only works around for GCC).
     shim(&includes, &defines, Some("clang"));
-    if feature("libav") {
-        // libplacebo's libav glue includes the FFmpeg headers, which the caller
-        // is responsible for having (libavcodec-devel or an FFMPEG_DIR-style
-        // prefix). system-deps probes them, so a missing one is a clear error
-        // instead of 200 lines of clang diagnostics.
-        glue(&includes, &defines, "clang");
-    }
+    // libplacebo's libav glue includes the FFmpeg headers, which the caller is
+    // responsible for having (libavcodec-devel or an FFMPEG_DIR-style prefix).
+    // system-deps probes them, so a missing one is a clear error instead of 200
+    // lines of clang diagnostics.
+    glue(&includes, &defines, "clang");
 }
 
 // ---------------------------------------------------------------- Windows
@@ -245,14 +243,15 @@ fn windows() {
         .cloned()
         .unwrap_or_else(|| panic!("libplacebo resolved without an include path"));
     // `vulkan/vulkan.h` is part of libplacebo's public headers, so the Vulkan
-    // headers are always needed; FFmpeg's are only reachable behind `libav`.
+    // headers are needed too; FFmpeg's are for the libav glue.
     let vulkan = prefix("VULKAN_SDK", default_vulkan());
     let splat = prefix("LIBPLACEBO_SPLAT", default_splat());
 
-    let mut includes = vec![placebo, vulkan.join("Include")];
-    if feature("libav") {
-        includes.push(prefix("FFMPEG_DIR", default_ffmpeg()).join("include"));
-    }
+    let mut includes = vec![
+        placebo,
+        vulkan.join("Include"),
+        prefix("FFMPEG_DIR", default_ffmpeg()).join("include"),
+    ];
     includes.extend(splat_includes(&splat));
     let mut defines = deps.all_defines();
     // A static prefix has no pkg-config `Cflags.private` for system-deps to read
@@ -267,9 +266,7 @@ fn windows() {
 
     bindings(&includes, &defines);
     shim(&includes, &defines, None);
-    if feature("libav") {
-        glue(&includes, &defines, "clang-cl");
-    }
+    glue(&includes, &defines, "clang-cl");
 
     if link == Link::Dynamic
         && let Some(prefix) = dll_prefix(&deps)
@@ -498,12 +495,6 @@ fn profile_dir() -> Option<PathBuf> {
 
 fn out_dir() -> PathBuf {
     PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is set for build scripts"))
-}
-
-/// Whether a cargo feature is on, as the build script sees it.
-fn feature(name: &str) -> bool {
-    let key = format!("CARGO_FEATURE_{}", name.to_uppercase().replace('-', "_"));
-    env::var_os(key).is_some()
 }
 
 /// A path from `knob`, or `default` when it is not set.

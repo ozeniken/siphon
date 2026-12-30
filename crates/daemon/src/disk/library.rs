@@ -248,15 +248,13 @@ pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
                 continue;
             }
             // Its folder says whose it is, also when nothing else does.
-            let source = About::read(&path)
-                .map(|about| about.channel())
-                .or_else(|| {
-                    channel.map(|id| RecordedChannel {
-                        id,
-                        login: String::new(),
-                        title: String::new(),
-                    })
-                });
+            let source = About::read(&path).map(|about| about.channel()).or_else(|| {
+                channel.map(|id| RecordedChannel {
+                    id,
+                    login: String::new(),
+                    title: String::new(),
+                })
+            });
             for (variant, dir) in subfolders(&path) {
                 let listed = views
                     .iter()
@@ -503,7 +501,13 @@ pub mod tests {
         let folders = [temp.path().to_owned()];
         let mut listed: Vec<_> = list(&folders, &[])
             .iter()
-            .map(|view| (view.key().channel, view.stream_id.get(), view.variant.clone()))
+            .map(|view| {
+                (
+                    view.key().channel,
+                    view.stream_id.get(),
+                    view.variant.clone(),
+                )
+            })
             .collect();
         listed.sort_unstable();
         assert_eq!(

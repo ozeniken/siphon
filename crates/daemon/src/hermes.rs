@@ -97,7 +97,7 @@ pub struct HermesState {
 /// server (or any other stand-in) without a rebuild, which is how debug mode
 /// reaches the mock's socket: it listens on its own port, not beside the HTTP
 /// edge `--debug` names.
-pub fn url() -> String {
+fn url() -> String {
     std::env::var("SIPHON_HERMES_URL").unwrap_or_else(|_| crate::constants::HERMES_URL.to_owned())
 }
 use crate::constants::HERMES_KEEPALIVE_MISSES as KEEPALIVE_MISSED_LIMIT;
@@ -2183,7 +2183,7 @@ fn game_display_name(
 }
 
 /// The keepalive interval a welcome promises.
-pub fn welcome_keepalive(message: &Value) -> Duration {
+fn welcome_keepalive(message: &Value) -> Duration {
     message["welcome"]["keepaliveSec"]
         .as_u64()
         .map_or(DEFAULT_KEEPALIVE, Duration::from_secs)
