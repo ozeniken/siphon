@@ -348,7 +348,8 @@ those from before a change of speed count as well.
 - The floor starts at 0.15 s, rises 0.1 s each time the audio underruns (cap 1.5 s),
   and comes back 0.05 s after 20 s without one.
 - The first change of speed waits for 2 s of samples. The hysteresis deadzones are
-  0.08 s outer and 0.02 s inner, the speed moves in steps of at least 0.01.
+  0.08 s outer (plus a tenth of the up and down, as no two segments are equally
+  late) and 0.02 s inner, the speed moves in steps of at least 0.01.
 - The media is what was received. Listed media counts only when it is more than 3 s
   past that, as after going back.
 
@@ -362,8 +363,8 @@ It used to steer by an average, with a target of 0.15 s or 1.5 s by whether the
 newest video was past the listed edge. That changed many times a segment: with whole
 segments, each is there before it is listed, and with small pieces the listing
 sometimes gets ahead. On a live channel without prefetch segments the speed swung
-between 0.9× and 1.2× every 2 s for as long as it played. Replaying what arrived there, the
-rule above had one step of more than 0.03 in 90 s, where the old one had 62.
+between 0.9× and 1.2× every 2 s for as long as it played. Replaying what arrived
+there, the rule above holds 1× from about 25 s on, with no underrun in 6 minutes.
 
 Every stream is caught up by itself (`CatchUpWish`). It holds at 1× after the
 user goes back, or when the stream stays more than 30 s behind, until

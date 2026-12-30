@@ -500,6 +500,9 @@ const CATCH_UP_HALF_SPEED_AT: f64 = 2.0;
 const CATCH_UP_RISE_PER_SECOND: f64 = 0.25;
 const CATCH_UP_DEADZONE_OUTER: f64 = 0.08;
 const CATCH_UP_DEADZONE_INNER: f64 = 0.02;
+/// How much of the way the media goes up and down is added to the outer one: no
+/// two segments are equally late.
+const CATCH_UP_DEADZONE_SWING: f64 = 0.1;
 /// How far back the least is looked for: longer than a segment, so that there is
 /// always the end of one in it.
 const CATCH_UP_WINDOW: Duration = Duration::from_secs(4);
@@ -700,7 +703,8 @@ impl CatchUp {
             }
             return None;
         }
-        self.correction_active |= abs_error >= CATCH_UP_DEADZONE_OUTER;
+        self.correction_active |=
+            abs_error >= CATCH_UP_DEADZONE_SWING.mul_add(swing, CATCH_UP_DEADZONE_OUTER);
         let wanted = if self.correction_active {
             catch_up_speed(error)
         } else {
