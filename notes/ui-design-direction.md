@@ -165,6 +165,10 @@ in `app.rs`.
   flow, never an overlay). With nothing being watched, the page is a picker: a
   card for each live channel with Twitch's preview of it, refreshed every five
   minutes, and no dock.
+- Until a stream has shown a picture, its tile shows that preview blurred under
+  `Starting <name>…`. The tile asks for it itself, because a channel can be opened
+  from Home, where no preview was fetched. Without one, the tile keeps the
+  gradient of the channel's color.
 - The interface is drawn over the video. The renderer draws every tile's frame,
   then blends the interface on top, so `.app.over-video` and everything between
   it and a playing tile paint no background. `:root` paints none either. A new

@@ -584,6 +584,28 @@ fn WallTile(
             tile_gradient(hue.get())
         }
     });
+    // The channel may be opened from a list that shows no previews, so the tile
+    // asks for its own.
+    let previews = state.previews.clone();
+    let refresh = RenderEffect::new({
+        let previews = previews.clone();
+        let intents = Rc::clone(&view.intents);
+        let conn = state.conn;
+        move |_previous: Option<()>| {
+            conn.track();
+            if !playing.get() {
+                previews.refresh(&[id], &intents);
+            }
+        }
+    });
+    let _refresh = StoredValue::new_local(refresh);
+    let preview = Signal::derive_local(move || {
+        if playing.get() {
+            None
+        } else {
+            previews.source(id)
+        }
+    });
     let groups = wall.groups;
     let group_color = Signal::derive_local(move || {
         let color = groups.with(|groups| sync_color_of(groups, id))?;
@@ -713,6 +735,9 @@ fn WallTile(
                     node_ref = surface_ref,
                     style:background-image = move || Some(background.get())
                 ) {
+                    if move || preview.get().is_some() {
+                        image(class = "wall-preview", src = move || preview.get())
+                    }
                     if move || failure.get().is_some() {
                         text(class = "tile-note") {{move || failure.get().unwrap_or_default()}}
                     }
