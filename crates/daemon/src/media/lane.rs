@@ -2619,6 +2619,7 @@ mod tests {
                     rate,
                     buffer_ms,
                     adaptive: false,
+                    lines: None,
                     focused: false,
                 },
                 position_ms,

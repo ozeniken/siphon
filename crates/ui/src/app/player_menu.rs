@@ -47,7 +47,7 @@ pub(super) fn PlayerMenu(
     view: ViewState,
     /// Whether it is the only stream on the wall.
     alone: Signal<bool, LocalStorage>,
-    /// Whether it is the focused stream, which has a preset of its own.
+    /// Whether it is not an auxiliary stream: those have a preset of their own.
     main: Signal<bool, LocalStorage>,
     /// Whether the picture is too small for every button, so that the menu has
     /// what is left out.
@@ -140,6 +140,12 @@ fn MenuPages(
             lane.with(|lane| (lane.key.channel == id).then(|| lane.lowered.clone()))
         })?
     });
+    let slow = Signal::derive_local(move || {
+        let lanes = lanes.get();
+        lanes
+            .iter()
+            .any(|lane| lane.with(|lane| lane.key.channel == id && lane.slow))
+    });
     let playing = Signal::derive_local(move || {
         let offered = qualities.get();
         let picked = picked
@@ -165,8 +171,10 @@ fn MenuPages(
     let quality_note = Signal::derive_local(move || {
         if qualities.get().is_empty() {
             Some("Waiting for the stream…")
-        } else if automatic.get() && lowered.get().is_some() {
+        } else if automatic.get() && slow.get() {
             Some("The connection to the daemon is too slow for more. It goes back up when it can.")
+        } else if automatic.get() && lowered.get().is_some() {
+            Some("A small picture needs no more. It gets a better one when it is larger.")
         } else if recording_keys(&pipelines.get(), id).is_empty() {
             None
         } else {

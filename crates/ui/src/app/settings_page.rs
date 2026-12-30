@@ -1242,14 +1242,14 @@ fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
         )
         PresetSelect(
             name = "Preset",
-            sub = "How the main stream is scaled and tone mapped.",
+            sub = "How streams are scaled and tone mapped.",
             state = state.clone(),
             read = |settings: &ClientSettings| &settings.video_preset,
             write = |settings: &mut ClientSettings, preset: PresetRef| settings.video_preset = preset,
         )
         PresetSelect(
-            name = "Preset for small tiles",
-            sub = "The other streams on the wall.",
+            name = "Preset for auxiliary streams",
+            sub = "The ones beside a primary stream.",
             state = state.clone(),
             read = |settings: &ClientSettings| &settings.tile_preset,
             write = |settings: &mut ClientSettings, preset: PresetRef| settings.tile_preset = preset,

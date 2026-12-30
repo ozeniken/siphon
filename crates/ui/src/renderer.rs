@@ -492,9 +492,9 @@ impl UiRenderer {
     fn update_mapped_all(&mut self) {
         // Snapshot the slot map and visible channels first: the guards
         // borrow `self` immutably, and the per-key work below needs
-        // `&mut self`.
-        let mut snapshot: [Option<(StreamKey, Arc<VideoSlot>)>; 12] = [const { None }; 12];
-        let mut visible: [u64; 12] = [0; 12];
+        // `&mut self`. Tiles without a rect are not on screen: their frames
+        // stay queued (the slot bound recycles surfaces by eviction).
+        let on_screen: Vec<(StreamKey, Arc<VideoSlot>)>;
         let stale: Vec<StreamKey>;
         {
             let slots = self
@@ -505,12 +505,11 @@ impl UiRenderer {
                 .video_rect
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (entry, (key, slot)) in snapshot.iter_mut().zip(slots.iter()) {
-                *entry = Some((key.clone(), Arc::clone(slot)));
-            }
-            for (i, id) in rects.keys().take(visible.len()).enumerate() {
-                visible[i] = *id;
-            }
+            on_screen = slots
+                .iter()
+                .filter(|(key, _)| rects.contains_key(&key.channel))
+                .map(|(key, slot)| (key.clone(), Arc::clone(slot)))
+                .collect();
             drop(rects);
             // Prune mapped frames whose player has gone.
             stale = self
@@ -526,12 +525,7 @@ impl UiRenderer {
             self.mapped_slots.remove(&key);
             self.renderers.remove(&key);
         }
-        for (key, slot) in snapshot.iter().flatten() {
-            // Tiles without a rect are not on screen: leave their frames
-            // queued (the slot bound recycles surfaces by eviction).
-            if !visible.contains(&key.channel) {
-                continue;
-            }
+        for (key, slot) in &on_screen {
             let identity_changed = !self
                 .mapped_slots
                 .get(key)
@@ -836,7 +830,7 @@ impl UiRenderer {
 
 /// Most video passes one frame draws: every tile of a full wall.
 #[cfg(video_backend)]
-const MAX_PASSES: usize = 9;
+const MAX_PASSES: usize = crate::app::WALL_CAP;
 
 /// Letterboxes a `video_width`×`video_height` image into `area`
 /// (physical px), centered, preserving aspect.

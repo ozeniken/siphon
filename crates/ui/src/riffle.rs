@@ -2797,6 +2797,7 @@ mod tests {
             dropped_video: 0,
             recovering: false,
             lowered: None,
+            slow: false,
         }
     }
 

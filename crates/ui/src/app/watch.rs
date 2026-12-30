@@ -1,5 +1,5 @@
-//! The Watch page: the wall of videos with each stream's controls on its own
-//! picture, the bar under it, and the chat dock beside it.
+//! The Watch page: the wall of videos with everything about a stream on its own
+//! picture, and the chat dock beside it.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -38,11 +38,11 @@ use super::ICON_PLAY;
 use super::ICON_SPEAKER;
 use super::ICON_SPEAKER_MUTED;
 use super::PendingSeek;
-use super::TILE_GAP;
+use super::TileDrag;
 use super::ViewState;
 use super::WALL_CAP;
 use super::Wall;
-use super::WallLayout;
+use super::auxiliary;
 use super::channel_display_name;
 use super::chat_hue;
 use super::click;
@@ -50,9 +50,11 @@ use super::enter;
 use super::find_channel;
 use super::focused;
 use super::follow::FollowButtonProps;
-use super::grid_dims;
 use super::hue_signal;
 use super::is_live;
+use super::layout::Place;
+use super::layout::arrange;
+use super::layout::lines;
 use super::mini::ICON_MINI;
 use super::mini::ICON_MINI_LEAVE;
 use super::mini::MiniPlayer;
@@ -66,12 +68,11 @@ use super::recordings::recording_name;
 use super::seek_target;
 use super::settings_page::preset_options;
 use super::shown_tiles;
-use super::sync::SYNC_COLORS;
-use super::sync::sync_color_of;
 use super::tabs::TabPill;
 use super::tile_gradient;
 use super::unread_since;
 use super::wall_order;
+use super::with_chats;
 use crate::format::format_ago;
 use crate::format::format_count;
 use crate::format::format_duration_ms;
@@ -259,6 +260,40 @@ pub(super) fn toggle_fullscreen(window: &WindowHandle, wall: &Wall) {
     }
 }
 
+/// Has one video fill the screen, or gives the screen back to what had it before:
+/// the whole wall, or the window.
+fn toggle_fill(window: &WindowHandle, wall: &Wall, id: u64) {
+    if window.fullscreen().get_untracked().is_none() {
+        wall.filled.set(Some(id));
+        wall.back_to_all.set(false);
+        toggle_fullscreen(window, wall);
+    } else if wall.filled.get_untracked() == Some(id) {
+        leave_fullscreen(window, wall);
+    } else {
+        wall.filled.set(Some(id));
+        wall.back_to_all.set(true);
+    }
+}
+
+/// Goes one step out of full screen: from one video to the wall that filled the
+/// screen before it, or else to the window.
+pub(super) fn leave_fullscreen(window: &WindowHandle, wall: &Wall) {
+    if wall.filled.get_untracked().is_some() && wall.back_to_all.take() {
+        wall.filled.set(None);
+    } else {
+        toggle_fullscreen(window, wall);
+    }
+}
+
+/// Has the whole wall fill the screen, or takes it out of full screen.
+fn toggle_wall_fullscreen(window: &WindowHandle, wall: &Wall) {
+    if window.fullscreen().get_untracked().is_some() && wall.filled.get_untracked().is_some() {
+        wall.filled.set(None);
+    } else {
+        toggle_fullscreen(window, wall);
+    }
+}
+
 /// Makes the window the mini player, or gives it its size back.
 fn toggle_mini(window: &WindowHandle, wall: &Wall) {
     if wall.mini.on().get_untracked() {
@@ -314,11 +349,17 @@ pub(super) fn player_key(
             "k" if ev.repeat => {}
             "k" => wall.toggle_paused(id),
             "m" => wall.toggle_mute(id),
-            "f" => toggle_fullscreen(window, wall),
+            "f" => toggle_fill(window, wall, id),
             "i" => toggle_mini(window, wall),
             _ => return,
         },
-        Key::Character(key) if key.eq_ignore_ascii_case("p") => next_preset(state, toasts),
+        Key::Character(key) if key.eq_ignore_ascii_case("p") => {
+            let shown = wall.on_screen(&shown_tiles(&members, anchor));
+            next_preset(state, !wall.auxiliary(&shown).contains(&id), toasts);
+        }
+        Key::Character(key) if key.eq_ignore_ascii_case("f") => {
+            toggle_wall_fullscreen(window, wall);
+        }
         _ => return,
     }
     wall.keys_used.set(true);
@@ -326,11 +367,12 @@ pub(super) fn player_key(
     ev.prevent_default();
 }
 
-/// Gives the focused stream the next preset of the list, and says which.
-fn next_preset(state: &UiState, toasts: Option<&ToastQueue>) {
+/// Gives the auxiliary streams, or all others for `main`, the next preset of the
+/// list, and says which.
+fn next_preset(state: &UiState, main: bool, toasts: Option<&ToastQueue>) {
     let chosen = state
         .settings
-        .with_untracked(|settings| settings.preset(true).clone());
+        .with_untracked(|settings| settings.preset(main).clone());
     let options = preset_options(&state.presets, &chosen);
     let at = options.iter().position(|(name, _)| name == chosen.name());
     let next = at.map_or(0, |at| (at + 1) % options.len());
@@ -338,7 +380,7 @@ fn next_preset(state: &UiState, toasts: Option<&ToastQueue>) {
         return;
     };
     crate::settings::update(state.settings, |settings| {
-        settings.set_preset(true, PresetRef::from(name));
+        settings.set_preset(main, PresetRef::from(name));
     });
     if let Some(toasts) = toasts {
         toasts.push(Toast::new(label).duration(Duration::from_secs(2)));
@@ -357,19 +399,16 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let channels = state.channels;
     let timers = Timers::current();
     let anchor_sig = wall.anchor;
-    let selected_sig = wall.selected;
     let active_chat_sig = wall.active_chat;
 
     let recording = wall.recording;
-    let members = Signal::derive_local({
-        move || {
-            let known: Vec<u64> = channels
-                .get()
-                .iter()
-                .map(|row| row.with_untracked(|channel| channel.id))
-                .collect();
-            wall_order(&known, anchor_sig.get(), &selected_sig.get())
-        }
+    let members = members_of(channels, &wall);
+    let chats = wall.chats;
+    let rooms = Signal::derive_local(move || {
+        let known = channels.get();
+        let mut rooms = with_chats(members.get(), &chats.get());
+        rooms.retain(|id| known.iter().any(|row| row.with_untracked(|c| c.id == *id)));
+        rooms
     });
     let live_tiles = Signal::derive_local(move || {
         let members: Vec<(u64, bool)> = members
@@ -393,20 +432,25 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let focus = Signal::derive_local(move || focused(&tiles.get(), anchor_sig.get()));
     // The chats of the wall's channels, which stay open behind a recording.
     let active_chat = Signal::derive_local(move || {
-        let members = members.get();
+        let rooms = rooms.get();
         active_chat_sig
             .get()
-            .filter(|id| members.contains(id))
+            .filter(|id| rooms.contains(id))
             .or_else(|| focused(&live_tiles.get(), anchor_sig.get()))
+            .or_else(|| rooms.first().copied())
     });
     let empty = Signal::derive_local(move || tiles.get().is_empty());
     let mini_on = wall.mini.on();
     // The mini player has room for the focused one alone.
+    let filled = wall.filled;
     let tiles = Signal::derive_local(move || {
+        let tiles = tiles.get();
         if mini_on.get() {
             focus.get().into_iter().collect()
+        } else if let Some(filled) = filled.get().filter(|id| tiles.contains(id)) {
+            vec![filled]
         } else {
-            tiles.get()
+            tiles
         }
     });
 
@@ -416,9 +460,11 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         let window = window.clone();
         Signal::derive_local(move || window.size().get())
     };
-    let layout = Signal::derive_local(move || {
-        let count = tiles.get().len().clamp(1, WALL_CAP);
-        let (cols, rows) = grid_dims(count);
+    let scale = {
+        let window = window.clone();
+        Signal::derive_local(move || window.scale().get())
+    };
+    let area = Signal::derive_local(move || {
         let measured = wall_size.get().map(|size| {
             let scale = wall_ref.scale();
             let scale = if scale > 0.0 { scale } else { 1.0 };
@@ -426,28 +472,47 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         });
         // A freshly remounted Watch view has not received its border size
         // yet (and may not until the next resize); fall back to the window
-        // size minus the fixed top bar, stream bar and chat dock instead of
-        // collapsing every tile to the 80 px minimum.
-        let (area_w, area_h) = match measured {
+        // size minus the fixed top bar and chat dock instead of collapsing
+        // every tile.
+        match measured {
             Some((width, height)) if width > 1.0 && height > 1.0 => (width, height),
             _ => {
                 let size = window_size.get();
                 (
                     (size.width.0 - 340.0).max(0.0),
-                    (size.height.0 - 108.0).max(0.0),
+                    (size.height.0 - 44.0).max(0.0),
                 )
             }
-        };
-        let tile_w_by_w = (cols as f32 - 1.0).mul_add(-TILE_GAP, area_w) / cols as f32;
-        let tile_h_by_h = (rows as f32 - 1.0).mul_add(-TILE_GAP, area_h) / rows as f32;
-        let tile_w = tile_w_by_w.min(tile_h_by_h * 16.0 / 9.0).floor().max(80.0);
-        let tile_h = (tile_w * 9.0 / 16.0).floor();
-        WallLayout {
-            tile_w,
-            tile_h,
-            cols,
         }
     });
+    let layout = RwSignal::new_local(HashMap::<u64, Place>::new());
+    let layout_effect = RenderEffect::new({
+        let wall = wall.clone();
+        move |_previous: Option<()>| {
+            let tiles = tiles.get();
+            let primary = wall.primary.get();
+            let auxiliary = auxiliary(&tiles, &primary);
+            let any_primary = !auxiliary.is_empty();
+            let kinds: Vec<bool> = tiles.iter().map(|id| primary.contains(id)).collect();
+            let places: HashMap<u64, Place> = tiles
+                .iter()
+                .copied()
+                .zip(arrange(&kinds, area.get()))
+                .collect();
+            let scale = scale.get();
+            let mut wanted = wall.lines.borrow_mut();
+            for (id, place) in &places {
+                let height = place.height * scale;
+                let small = auxiliary.contains(id);
+                wanted.insert(*id, lines(small, any_primary, places.len(), height));
+            }
+            drop(wanted);
+            if layout.with_untracked(|shown| *shown != places) {
+                layout.set(places);
+            }
+        }
+    });
+    let _layout_effect = StoredValue::new_local(layout_effect);
 
     // The controls hide once the pointer has rested, and come back with it.
     let idle_slot: Rc<RefCell<Option<zgui::view::TimeoutHandle>>> = Rc::new(RefCell::new(None));
@@ -490,15 +555,15 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let _shown_effect = StoredValue::new_local(shown_effect);
 
     // The daemon joins the union of every connection's desired rooms, so
-    // this connection announces its wall members whenever they change.
+    // this connection announces its wall's chats whenever they change.
     let rooms_effect = RenderEffect::new({
         let intents = Rc::clone(&view.intents);
         move |previous: Option<Vec<u64>>| {
-            let members = members.get();
-            if previous.as_ref() != Some(&members) {
-                intents.send(Request::ChatSetRooms(members.clone()));
+            let rooms = rooms.get();
+            if previous.as_ref() != Some(&rooms) {
+                intents.send(Request::ChatSetRooms(rooms.clone()));
             }
-            members
+            rooms
         }
     });
     let _rooms_effect = StoredValue::new_local(rooms_effect);
@@ -510,7 +575,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         move |previous: Option<()>| {
             conn.track();
             if previous.is_some() {
-                intents.send(Request::ChatSetRooms(members.get_untracked()));
+                intents.send(Request::ChatSetRooms(rooms.get_untracked()));
             }
         }
     });
@@ -520,7 +585,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     // switching to a channel clears its count.
     let unread_effect = RenderEffect::new({
         let wall = wall.clone();
-        let rooms = state.chat_rooms;
+        let chat_rooms = state.chat_rooms;
         let settings = state.settings;
         move |_previous: Option<()>| {
             let active = active_chat.get();
@@ -528,7 +593,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             let mut changed = false;
             let hide_blocked = settings.with_untracked(|settings| settings.chat.hide_blocked);
             let mut seen = wall.seen_messages.borrow_mut();
-            for row in rooms.get().iter() {
+            for row in chat_rooms.get().iter() {
                 row.with(|room| {
                     let new = unread_since(&room.recent, seen.get(&room.channel), hide_blocked);
                     if active == Some(room.channel) {
@@ -550,10 +615,10 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
     let _unread_effect = StoredValue::new_local(unread_effect);
 
+    let drag = wall.drag;
+    let dragged = Signal::derive_local(move || drag.get().is_some());
     let row_state = StoredValue::new_local(state.clone());
     let row_view = StoredValue::new_local(view.clone());
-    let bar_state = state.clone();
-    let bar_view = view.clone();
     let pick_state = StoredValue::new_local(state.clone());
     let pick_view = StoredValue::new_local(view.clone());
     let chat_pill = TabPill::new();
@@ -565,7 +630,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let frame_pulse = wall.frame_pulse;
 
     view! {
-        row(class = "watch-wrap", class:picking = move || empty.get(), class:recorded = move || recording.with(Option::is_some), on:pointer_move = poke) {
+        row(class = "watch-wrap", class:picking = move || empty.get() && rooms.get().is_empty(), class:recorded = move || recording.with(Option::is_some), on:pointer_move = poke) {
             column(class = "video-col") {
                 if move || empty.get() {
                     if move || mini_on.get() {
@@ -575,17 +640,10 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                     }
                 } else {
                     box(class = "wall-wrap", node_ref = wall_ref) {
-                        column(class = "wall-grid", a11y:label = "Streams") {
-                            // Keyed by the whole row: any change to it remounts its
-                            // tiles, which binds their surface nodes again. A tile
-                            // kept across a rebuild lost its node, and its video.
-                            for row_ids in move || {
-                                let list = tiles.get();
-                                let cols = layout.get().cols.max(1);
-                                list.chunks(cols).map(<[u64]>::to_vec).collect::<Vec<_>>()
-                            }, key = |row_ids: &Vec<u64>| row_ids.clone() {
-                                WallRow(
-                                    ids = row_ids,
+                        box(class = "wall-grid", class:dragging = move || dragged.get(), a11y:label = "Streams") {
+                            for id in move || tiles.get(), key = |id: &u64| *id {
+                                WallTile(
+                                    id = id,
                                     state = row_state.get_value(),
                                     view = row_view.get_value(),
                                     layout = layout,
@@ -596,23 +654,17 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         // The change that makes ZGUI draw the next video frame.
                         box(class = "frame-pulse", class:odd = move || frame_pulse.get()) {}
                     }
-                    StreamBar(
-                        state = bar_state.clone(),
-                        view = bar_view.clone(),
-                        members = members,
-                        focus = focus
-                    )
                 }
             }
 
             column(class = "chat-dock", a11y:label = "Chat") {
                 row(class = "chat-head") {
-                    if move || members.get().len() < 2 {
+                    if move || rooms.get().len() < 2 && chats.get().is_empty() {
                         text(class = "chat-title") {"Chat"}
                     } else {
                         row(class = "chat-pills", a11y:role = Role::TabList, a11y:label = "Chats") {
                             { chat_pill.mark() }
-                            for id in move || members.get(), key = |id: &u64| *id {
+                            for id in move || rooms.get(), key = |id: &u64| *id {
                                 ChatPill(
                                     id = id,
                                     state = pill_state.get_value(),
@@ -648,28 +700,34 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
-#[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn WallRow(
-    ids: Vec<u64>,
-    state: UiState,
-    view: ViewState,
-    layout: Signal<WallLayout, LocalStorage>,
-    focus: Signal<Option<u64>, LocalStorage>,
-) -> impl IntoView {
-    view! {
-        row(class = "wall-row") {
-            for id in move || ids.clone(), key = |id: &u64| *id {
-                WallTile(
-                    id = id,
-                    state = state.clone(),
-                    view = view.clone(),
-                    layout = layout,
-                    focus = focus
-                )
-            }
-        }
-    }
+/// The wall's channels in display order, for a view to follow.
+fn members_of(
+    channels: RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>,
+    wall: &Wall,
+) -> Signal<Vec<u64>, LocalStorage> {
+    let (anchor, selected) = (wall.anchor, wall.selected);
+    Signal::derive_local(move || {
+        let known: Vec<u64> = channels
+            .get()
+            .iter()
+            .map(|row| row.with_untracked(|channel| channel.id))
+            .collect();
+        wall_order(&known, anchor.get(), &selected.get())
+    })
+}
+
+/// How far the pointer goes with the button down before that is a drag.
+const DRAG_SLOP: f32 = 6.0;
+
+/// The tile at a point of the window, in CSS pixels.
+fn tile_at(wall: &Wall, (x, y): (f32, f32)) -> Option<u64> {
+    wall.tile_surfaces().into_iter().find_map(|(id, node)| {
+        let area = node.window_bounds()?;
+        let (x, y) = (x * node.scale(), y * node.scale());
+        let inside = (area.origin.x.0..area.origin.x.0 + area.size.width.0).contains(&x)
+            && (area.origin.y.0..area.origin.y.0 + area.size.height.0).contains(&y);
+        inside.then_some(id)
+    })
 }
 
 /// One stream on the wall: its picture, and its own controls over it while the
@@ -684,7 +742,7 @@ fn WallTile(
     id: u64,
     state: UiState,
     view: ViewState,
-    layout: Signal<WallLayout, LocalStorage>,
+    layout: RwSignal<HashMap<u64, Place>, LocalStorage>,
     focus: Signal<Option<u64>, LocalStorage>,
 ) -> impl IntoView {
     let window = use_window();
@@ -715,8 +773,20 @@ fn WallTile(
         Signal::derive_local(move || playback.with(|playback| playback.recorded_from_ms));
     let behind = Signal::derive_local(move || playback.with(Playback::behind_ms));
     let has_lag = Signal::derive_local(move || playback.with(|playback| playback.lag_ms.is_some()));
-    let alone = Signal::derive_local(move || layout.get().cols == 1);
-    let main = Signal::derive_local(move || focus.get() == Some(id));
+    let place = Signal::derive_local(move || {
+        layout.with(|places| places.get(&id).copied().unwrap_or_default())
+    });
+    let alone = Signal::derive_local(move || layout.with(|places| places.len() < 2));
+    let primary_sig = wall.primary;
+    let primary = Signal::derive_local(move || primary_sig.with(|primary| primary.contains(&id)));
+    // Whether it is no auxiliary stream.
+    let main = Signal::derive_local(move || {
+        primary.get()
+            || layout.with(|places| {
+                primary_sig.with(|primary| !places.keys().any(|other| primary.contains(other)))
+            })
+    });
+    let selected = Signal::derive_local(move || focus.get() == Some(id));
     // Every tile binds its own surface handle from the wall registry;
     // the tick publishes each tile's bounds for the renderer's
     // per-tile video passes.
@@ -754,16 +824,10 @@ fn WallTile(
             tile_gradient(hue.get())
         }
     });
-    let groups = wall.groups;
-    let group_color = Signal::derive_local(move || {
-        let color = groups.with(|groups| sync_color_of(groups, id))?;
-        Some(SYNC_COLORS[color].1.to_owned())
-    });
-
     let hovered = RwSignal::new_local(false);
     let menu_open = RwSignal::new_local(false);
     let mini_on = wall.mini.on();
-    let tiny = Signal::derive_local(move || layout.get().tile_w < 380.0);
+    let tiny = Signal::derive_local(move || place.get().width < 380.0);
     let paused_sig = wall.paused;
     let paused = Signal::derive_local(move || paused_sig.with(|paused| paused.contains(&id)));
     let shown = Signal::derive_local({
@@ -819,6 +883,7 @@ fn WallTile(
         }
     });
 
+    let now = view.now;
     let start_watch = view.start_watch;
     let remove_stream = view.remove_stream;
     let seek_live = view.seek_live;
@@ -856,6 +921,8 @@ fn WallTile(
         let wall = wall.clone();
         let window = window.clone();
         move |_: &mut EventCx<'_, events::Click>| {
+            // It is this stream's button, whichever chat was open last.
+            wall.active_chat.set(Some(id));
             if window.fullscreen().get_untracked().is_some() {
                 wall.chat_open.update(|open| *open = !*open);
             } else {
@@ -863,12 +930,54 @@ fn WallTile(
             }
         }
     };
-    let fullscreen = {
+    let immersive = Signal::derive_local({
+        let window = window.clone();
+        move || window.fullscreen().get().is_some()
+    });
+    // Whether this video alone has the screen.
+    let fills = Signal::derive_local(move || immersive.get() && alone.get());
+    let fill = StoredValue::new_local({
         let wall = wall.clone();
         let window = window.clone();
-        move || toggle_fullscreen(&window, &wall)
+        move || {
+            if window.fullscreen().get_untracked().is_some() && alone.get_untracked() {
+                leave_fullscreen(&window, &wall);
+            } else {
+                // The keys and the chat are about the video on screen.
+                start_watch.run(id);
+                toggle_fill(&window, &wall, id);
+            }
+        }
+    });
+    let leave_wall = {
+        let wall = wall.clone();
+        let window = window.clone();
+        move |_: &mut EventCx<'_, events::Click>| toggle_wall_fullscreen(&window, &wall)
     };
-    let fullscreen_button = fullscreen.clone();
+    let toggle_primary = move |_: &mut EventCx<'_, events::Click>| {
+        stored_wall.with_value(|wall| wall.toggle_primary(&channels.get_untracked(), id));
+    };
+    let swap = move || {
+        stored_wall.with_value(|wall| wall.swap_with_primary(&channels.get_untracked(), id))
+    };
+    // A press on the picture, until it becomes a drag or a click.
+    let pressed = StoredValue::new_local(None::<(f32, f32)>);
+    let was_dragged = StoredValue::new_local(false);
+    let drag_sig = wall.drag;
+    let dragged = Signal::derive_local(move || drag_sig.get().is_some_and(|drag| drag.id == id));
+    let target =
+        Signal::derive_local(move || drag_sig.get().is_some_and(|drag| drag.over == Some(id)));
+    let drop_label = Signal::derive_local(move || {
+        let from = drag_sig.get().map_or(0, |drag| drag.id);
+        let from_primary = primary_sig.with(|primary| primary.contains(&from));
+        if primary.get() == from_primary {
+            "Trade places"
+        } else if primary.get() {
+            "Make primary"
+        } else {
+            "Make smaller"
+        }
+    });
     let mini = StoredValue::new_local(wall.mini.clone());
     let drag_window = window.clone();
     let mini_button = {
@@ -877,6 +986,8 @@ fn WallTile(
     };
     let mini_leave = mini_button.clone();
     let picture_window = use_window();
+    let facts_state = StoredValue::new_local(state.clone());
+    let facts_view = StoredValue::new_local(view.clone());
     // A press on a control is not one on the picture, which moves the mini player.
     let hold = move |ev: &mut EventCx<'_, events::PointerDown>| {
         if mini_on.get_untracked() {
@@ -893,12 +1004,15 @@ fn WallTile(
         column(
             class = "wall-tile",
             class:playing = move || playing.get(),
-            class:focused = move || !alone.get() && focus.get() == Some(id),
+            class:focused = move || !alone.get() && selected.get(),
             class:shown = move || shown.get(),
-            class:compact = move || layout.get().tile_w < 560.0,
+            class:compact = move || place.get().width < 600.0,
             class:tiny = move || tiny.get(),
-            style:width = move || Some(format!("{:.0}px", layout.get().tile_w)),
-            style:height = move || Some(format!("{:.0}px", layout.get().tile_h)),
+            class:mite = move || place.get().width < 260.0,
+            style:left = move || Some(format!("{:.0}px", place.get().x)),
+            style:top = move || Some(format!("{:.0}px", place.get().y)),
+            style:width = move || Some(format!("{:.0}px", place.get().width)),
+            style:height = move || Some(format!("{:.0}px", place.get().height)),
             on:pointer_enter = move |_| {
                 hovered.set(true);
                 wall_pointer.controls_idle.set(false);
@@ -915,14 +1029,70 @@ fn WallTile(
             control(
                 class = "wall-body",
                 tabindex = Focus::Sequential,
-                a11y:label = move || format!("Focus {}", display_name.get()),
-                on:click = move |_| start_watch.run(id),
+                a11y:label = move || format!("Select {}", display_name.get()),
+                on:pointer_down = move |ev: &mut EventCx<'_, events::PointerDown>| {
+                    was_dragged.set_value(false);
+                    let primary = ev.button == Some(PointerButton::Primary) && ev.primary;
+                    if primary && !alone.get_untracked() {
+                        pressed.set_value(Some((ev.position.x.0, ev.position.y.0)));
+                        // At once: a fast drag is past the tile by its first move.
+                        ev.capture_pointer();
+                    }
+                },
+                on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
+                    let at = (ev.position.x.0, ev.position.y.0);
+                    let Some(from) = pressed.get_value() else {
+                        return;
+                    };
+                    if !was_dragged.get_value() {
+                        if (at.0 - from.0).hypot(at.1 - from.1) < DRAG_SLOP {
+                            return;
+                        }
+                        was_dragged.set_value(true);
+                    }
+                    let over = stored_wall
+                        .with_value(|wall| tile_at(wall, at))
+                        .filter(|over| *over != id);
+                    let drag = Some(TileDrag { id, over });
+                    if drag_sig.get_untracked() != drag {
+                        drag_sig.set(drag);
+                    }
+                },
+                on:pointer_up = move |ev: &mut EventCx<'_, events::PointerUp>| {
+                    if pressed.get_value().is_some() {
+                        ev.release_pointer();
+                    }
+                    pressed.set_value(None);
+                    if was_dragged.get_value() {
+                        let over = drag_sig.get_untracked().and_then(|drag| drag.over);
+                        drag_sig.set(None);
+                        if let Some(over) = over {
+                            stored_wall.with_value(|wall| {
+                                wall.swap(&channels.get_untracked(), id, over);
+                            });
+                        }
+                    }
+                },
+                on:pointer_cancel = move |ev: &mut EventCx<'_, events::PointerCancel>| {
+                    if pressed.get_value().is_some() {
+                        ev.release_pointer();
+                    }
+                    pressed.set_value(None);
+                    if was_dragged.get_value() {
+                        drag_sig.set(None);
+                    }
+                },
+                on:click = move |_| {
+                    if !was_dragged.get_value() {
+                        start_watch.run(id);
+                    }
+                },
                 on:key_down = body_key,
                 on:double_click = move |_| {
                     if mini_on.get_untracked() {
                         mini.with_value(|mini| mini.leave(&picture_window));
-                    } else {
-                        fullscreen();
+                    } else if !swap() {
+                        fill.with_value(|fill| fill());
                     }
                 }
             ) {
@@ -956,16 +1126,34 @@ fn WallTile(
                 }
             }
             row(class = "tile-top") {
-                if move || group_color.get().is_some() {
-                    box(
-                        class = "tile-group",
-                        style:background-color = move || group_color.get()
-                    ) {}
+                for recording in move || recording.get(), key = |recording: &Rc<RecordingView>| recording.clone() {
+                    RecordingInfo(state = facts_state.get_value(), now = now, recording = recording)
                 }
-                box(class = "tile-name") {
-                    text {{move || display_name.get()}}
+                for channel in move || channel.get().filter(|_| !recorded.get()), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
+                    StreamInfo(state = facts_state.get_value(), now = now, channel = channel)
                 }
-                spacer()
+                if move || selected.get() && !recorded.get() && !tiny.get() && !mini_on.get() {
+                    StreamActions(id = id, state = facts_state.get_value(), view = facts_view.get_value())
+                }
+                if move || !alone.get() && !recorded.get() {
+                    control(
+                        class = "text-btn tile-primary",
+                        class:on = move || primary.get(),
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || if primary.get() {
+                            format!("Make {} the same size as the others", display_name.get())
+                        } else {
+                            format!("Make {} primary, larger than the others", display_name.get())
+                        },
+                        on:click = toggle_primary
+                    ) {
+                        if move || tiny.get() {
+                            vector(class = "icon", prop:svg = ICON_PRIMARY)
+                        } else {
+                            text {"Primary"}
+                        }
+                    }
+                }
                 if move || mini_on.get() {
                     control(
                         class = "icon-btn",
@@ -1081,9 +1269,9 @@ fn WallTile(
                             }}}
                         }
                     }
-                    if move || !recorded.get() && !mini_on.get() && focus.get() == Some(id) {
+                    if move || !recorded.get() && !mini_on.get() && selected.get() {
                         control(
-                            class = "icon-btn",
+                            class = "icon-btn tile-extra",
                             class:on = move || chat_shown.get(),
                             tabindex = Focus::Sequential,
                             a11y:label = move || if chat_shown.get() { "Hide chat" } else { "Show chat" },
@@ -1095,9 +1283,9 @@ fn WallTile(
                     if move || !offline.get() && !mini_on.get() {
                         PlayerMenu(id = id, state = menu_state.clone(), view = menu_view.clone(), alone = alone, main = main, tiny = tiny, open = menu_open)
                     }
-                    if move || focus.get() == Some(id) && !mini_on.get() {
+                    if move || selected.get() && !mini_on.get() {
                         control(
-                            class = "icon-btn",
+                            class = "icon-btn tile-extra",
                             tabindex = Focus::Sequential,
                             a11y:label = "Mini player",
                             on:click = mini_button.clone()
@@ -1105,14 +1293,34 @@ fn WallTile(
                             vector(class = "icon", prop:svg = ICON_MINI)
                         }
                     }
+                    if move || immersive.get() && !alone.get() && selected.get() {
+                        control(
+                            class = "icon-btn",
+                            tabindex = Focus::Sequential,
+                            a11y:label = "Leave full screen",
+                            on:click = leave_wall.clone()
+                        ) {
+                            vector(class = "icon", prop:svg = ICON_WALL_COMPRESS)
+                        }
+                    }
                     control(
                         class = "icon-btn",
                         tabindex = Focus::Sequential,
-                        a11y:label = "Full screen",
-                        on:click = move |_| fullscreen_button()
+                        a11y:label = move || if fills.get() { "Leave full screen" } else { "Full screen" },
+                        on:click = move |_| fill.with_value(|fill| fill())
                     ) {
-                        vector(class = "icon fs-expand", prop:svg = ICON_FS_EXPAND)
-                        vector(class = "icon fs-compress", prop:svg = ICON_FS_COMPRESS)
+                        if move || fills.get() {
+                            vector(class = "icon", prop:svg = ICON_FS_COMPRESS)
+                        } else {
+                            vector(class = "icon", prop:svg = ICON_FS_EXPAND)
+                        }
+                    }
+                }
+            }
+            if move || drag_sig.get().is_some() && !dragged.get() {
+                column(class = "tile-drop", class:target = move || target.get()) {
+                    if move || target.get() {
+                        text(class = "tile-note") {{move || drop_label.get()}}
                     }
                 }
             }
@@ -1244,92 +1452,97 @@ fn SeekBar(
     }
 }
 
-/// The bar under the video: what the focused stream is, and what is on the
-/// wall.
+/// What a stream is, at the top of its picture.
 #[component]
-#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn StreamBar(
+#[allow(clippy::needless_pass_by_value)]
+fn StreamInfo(
     state: UiState,
-    view: ViewState,
-    members: Signal<Vec<u64>, LocalStorage>,
-    focus: Signal<Option<u64>, LocalStorage>,
+    now: RwSignal<i64, LocalStorage>,
+    channel: RwSignal<ChannelView, LocalStorage>,
 ) -> impl IntoView {
+    view! {
+        ChannelAvatar(state = state, channel = channel)
+        column(class = "stream-info") {
+            box(class = "stream-title") {
+                text {{move || channel.with(|channel| {
+                    channel.title.clone().unwrap_or_else(|| "No title".to_owned())
+                })}}
+            }
+            box(class = "stream-meta") {
+                text(class = "stream-name") {{move || channel.with(channel_display_name)}}
+                text {{move || channel.with(|channel| stream_facts(channel, now.get()))}}
+            }
+        }
+    }
+}
+
+/// What the selected stream's channel can be told: follow it on Twitch, or keep it
+/// in the list.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn StreamActions(id: u64, state: UiState, view: ViewState) -> impl IntoView {
     let channels = state.channels;
-    let now = view.now;
-    let info_state = StoredValue::new_local(state.clone());
-    let info_view = StoredValue::new_local(view.clone());
     let intents = StoredValue::new_local(Rc::clone(&view.intents));
-    let recording = view.wall.recording;
-    let close = view.remove_stream;
-    let live_focus =
-        Signal::derive_local(move || focus.get().filter(|_| recording.with(Option::is_none)));
     let unlisted = Signal::derive_local(move || {
-        let id = live_focus.get()?;
-        find_channel(channels, id)?
-            .with(|channel| !channel.followed)
-            .then_some(id)
+        find_channel(channels, id).is_some_and(|row| row.with(|channel| !channel.followed))
     });
+    view! {
+        if move || unlisted.get() {
+            control(
+                class = "btn",
+                tabindex = Focus::Sequential,
+                a11y:label = "Add this channel to your channels",
+                on:click = move |_| intents.with_value(|intents| {
+                    intents.send(Request::AddChannel(id));
+                })
+            ) {"Add to channels"}
+        }
+        FollowButton(id = id, state = state, view = view, name = name_signal(channels, id))
+    }
+}
+
+/// What is about the whole wall, in the top bar: adding a stream or a chat, and
+/// full screen for all of them.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+pub(super) fn WallActions(state: UiState, view: ViewState) -> impl IntoView {
+    let window = use_window();
+    let no_drag = window.no_drag_handler();
+    let members = members_of(state.channels, &view.wall);
+    let recording = view.wall.recording;
+    let wall = StoredValue::new_local(view.wall.clone());
+    let list_state = StoredValue::new_local(state);
+    let list_view = StoredValue::new_local(view);
+    // With an empty wall, the page itself is the list.
+    let shown =
+        Signal::derive_local(move || recording.with(Option::is_none) && !members.get().is_empty());
 
     view! {
-        row(class = "stream-bar") {
-            for recording in move || recording.get(), key = |recording: &Rc<RecordingView>| recording.clone() {
-                RecordingInfo(state = info_state.get_value(), now = now, recording = recording)
-            }
-            for id in move || live_focus.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
-                for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
-                    ChannelAvatar(state = info_state.get_value(), channel = channel)
-                    column(class = "stream-info") {
-                        box(class = "stream-title") {
-                            text {{move || channel.with(|channel| {
-                                channel.title.clone().unwrap_or_else(|| "No title".to_owned())
-                            })}}
-                        }
-                        box(class = "stream-meta") {
-                            text(class = "stream-name") {{move || channel.with(channel_display_name)}}
-                            text {{move || channel.with(|channel| stream_facts(channel, now.get()))}}
-                        }
-                    }
-                }
-            }
-            spacer()
-            for id in move || unlisted.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
-                control(
-                    class = "btn",
-                    tabindex = Focus::Sequential,
-                    a11y:label = "Add this channel to your channels",
-                    on:click = move |_| intents.with_value(|intents| {
-                        intents.send(Request::AddChannel(id));
-                    })
-                ) {"Add to channels"}
-            }
-            for id in move || live_focus.get().into_iter().collect::<Vec<_>>(), key = |id: &u64| *id {
-                FollowButton(
-                    id = id,
-                    state = info_state.get_value(),
-                    view = info_view.get_value(),
-                    name = name_signal(channels, id)
-                )
-            }
-            if move || recording.with(Option::is_some) {
-                Button(
-                    variant = ButtonVariant::Outline,
-                    class = "bar-btn",
-                    on:click = move |_| close.run(focus.get_untracked().unwrap_or(0))
-                ) {"Close recording"}
-            }
-            if move || recording.with(Option::is_none) {
+        if move || shown.get() {
+            row(class = "wall-actions", on:pointer_down = no_drag) {
                 Popover {
                     PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn") {"Add stream"}
-                    PopoverContent(class = "add-pop", placement = Placement::new(Side::Top, Align::End)) {
-                        AddStreamList(state = info_state.get_value(), view = info_view.get_value(), members = members)
+                    PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
+                        AddStreamList(state = list_state.get_value(), view = list_view.get_value(), members = members)
                     }
+                }
+                control(
+                    class = "icon-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Full screen with every stream",
+                    on:click = {
+                        let window = window.clone();
+                        move |_| wall.with_value(|wall| toggle_wall_fullscreen(&window, wall))
+                    }
+                ) {
+                    vector(class = "icon", prop:svg = ICON_WALL_EXPAND)
                 }
             }
         }
     }
 }
 
-/// What the bar says of a recording.
+/// What a recording is, at the top of its picture.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn RecordingInfo(
@@ -1418,10 +1631,16 @@ fn typed_login(typed: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-/// A field that opens any channel by its name, without adding it.
+/// A field that opens any channel by its name, without adding it: its stream, or
+/// only its chat.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn OpenChannel(state: UiState, view: ViewState) -> impl IntoView {
+fn OpenChannel(
+    state: UiState,
+    view: ViewState,
+    /// Whether there is room for another video.
+    room: Signal<bool, LocalStorage>,
+) -> impl IntoView {
     let draft = view.open_draft;
     let opening = state.opening;
     // Why an earlier try failed is old news.
@@ -1429,11 +1648,23 @@ fn OpenChannel(state: UiState, view: ViewState) -> impl IntoView {
         opening.set(None);
     }
     let open_channel = view.open_channel;
-    let open: Rc<dyn Fn()> = Rc::new(move || {
+    let open_chat = view.open_chat;
+    let chat: Rc<dyn Fn()> = Rc::new(move || {
         if let Some(login) = typed_login(&draft.get_untracked()) {
-            open_channel.run(ChannelRef::Login(login));
+            open_chat.run(ChannelRef::Login(login));
         }
     });
+    let open: Rc<dyn Fn()> = Rc::new({
+        let chat = Rc::clone(&chat);
+        move || {
+            if !room.get_untracked() {
+                chat();
+            } else if let Some(login) = typed_login(&draft.get_untracked()) {
+                open_channel.run(ChannelRef::Login(login));
+            }
+        }
+    });
+    let watch = StoredValue::new_local(Rc::clone(&open));
     let status = Signal::derive_local(move || match opening.get()? {
         Opening::Waiting(ChannelRef::Login(login)) => Some(format!("Looking for {login}…")),
         Opening::Waiting(ChannelRef::Id(_)) => Some("Opening the channel…".to_owned()),
@@ -1446,16 +1677,24 @@ fn OpenChannel(state: UiState, view: ViewState) -> impl IntoView {
             row(class = "open-channel__form") {
                 Input(
                     value = draft,
-                    placeholder = "Watch any channel by name",
+                    placeholder = "Any channel by name",
                     class = "open-channel__input",
                     on:key_down = enter(&open)
                 )
+                if move || room.get() {
+                    control(
+                        class = "btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Watch this channel without adding it",
+                        on:click = move |_| watch.with_value(|watch| watch())
+                    ) {"Watch"}
+                }
                 control(
                     class = "btn",
                     tabindex = Focus::Sequential,
-                    a11y:label = "Watch this channel without adding it",
-                    on:click = click(&open)
-                ) {"Watch"}
+                    a11y:label = "Open only this channel's chat",
+                    on:click = click(&chat)
+                ) {"Chat"}
             }
             if move || status.get().is_some() {
                 text(class = "open-channel__status") {{move || status.get().unwrap_or_default()}}
@@ -1465,7 +1704,7 @@ fn OpenChannel(state: UiState, view: ViewState) -> impl IntoView {
 }
 
 /// What `Add stream` opens: one row for each live channel to put beside the
-/// others.
+/// others, with its video or only its chat.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn AddStreamList(
@@ -1486,22 +1725,23 @@ fn AddStreamList(
         };
         members.get().iter().filter(|id| live(id)).count() >= WALL_CAP
     });
+    let room = Signal::derive_local(move || !full.get());
 
     view! {
         column(class = "add-list") {
             if move || full.get() {
-                text(class = "pop-empty") {{format!("{WALL_CAP} streams is the most that fit.")}}
+                text(class = "pop-empty") {{format!("{WALL_CAP} streams is the most that fit. You can still add chats.")}}
             }
-            if move || !full.get() {
-                OpenChannel(state = open_state.clone(), view = open_view.clone())
-            }
-            if move || !full.get() && live.get().is_empty() {
+            OpenChannel(state = open_state, view = open_view, room = room)
+            if move || live.get().is_empty() {
                 text(class = "pop-empty") {"No other channel of yours is live."}
             }
-            for id in move || if full.get() { Vec::new() } else { live.get() }, key = |id: &u64| *id {
+            for id in move || live.get(), key = |id: &u64| *id {
                 for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
+                    row(class = "add-line") {
                     control(
                         class = "add-row",
+                        class:disabled = move || full.get(),
                         tabindex = Focus::Sequential,
                         a11y:label = move || format!("Add {}", channel.with(channel_display_name)),
                         on:click = move |_| wall.with_value(|wall| wall.add(&channels.get_untracked(), id))
@@ -1515,8 +1755,16 @@ fn AddStreamList(
                                 text {{move || channel.with(|channel| channel.game.clone().unwrap_or_default())}}
                             }
                         }
-                        spacer()
                         text(class = "add-row__viewers") {{move || channel.with(|channel| channel.viewers).map_or_else(String::new, format_count)}}
+                    }
+                    control(
+                        class = "icon-btn",
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || format!("Add only the chat of {}", channel.with(channel_display_name)),
+                        on:click = move |_| wall.with_value(|wall| wall.open_chat(&channels.get_untracked(), id))
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_CHAT)
+                    }
                     }
                 }
             }
@@ -1562,7 +1810,7 @@ fn StreamPicker(
                 if move || live.get().is_empty() {
                     text(class = "live-picker-empty") {"Channels you added under Home show up here when they go live."}
                 }
-                OpenChannel(state = open_state, view = open_view)
+                OpenChannel(state = open_state, view = open_view, room = Signal::stored_local(true))
                 row(class = "live-picker-grid") {
                     for id in move || live.get(), key = |id: &u64| *id {
                         for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
@@ -1608,6 +1856,9 @@ fn StreamPicker(
     }
 }
 
+const ICON_PRIMARY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 5h11v14H3z" fill="currentColor"/><path d="M17 5h4v3h-4zM17 10.5h4v3h-4zM17 16h4v3h-4z" fill="currentColor"/></svg>"#;
+const ICON_WALL_EXPAND: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M8 3H3v5M16 3h5v5M21 16v5h-5M8 21H3v-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M7 8h4v3H7zM13 8h4v3h-4zM7 13h4v3H7zM13 13h4v3h-4z" fill="currentColor"/></svg>"#;
+const ICON_WALL_COMPRESS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M3 7h4V3M21 7h-4V3M17 21v-4h4M7 21v-4H3" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/><path d="M8 9h3.5v2.5H8zM12.5 9H16v2.5h-3.5zM8 12.5h3.5V15H8zM12.5 12.5H16V15h-3.5z" fill="currentColor"/></svg>"#;
 const ICON_CHAT_HIDE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M5 6l6 6-6 6M12 6l6 6-6 6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 
 #[cfg(test)]

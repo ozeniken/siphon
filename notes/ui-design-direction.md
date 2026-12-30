@@ -166,20 +166,24 @@ plain tool labels, no explanatory narration.
 The code is `crates/ui/src/app/watch.rs`; the wall's state and the chat views are
 in `app.rs`.
 
-- Two columns: the wall with the stream bar under it, and a 340px chat dock (in
-  flow, never an overlay). With nothing being watched, the page is a picker: a
-  card for each live channel with Twitch's preview of it, refreshed every five
-  minutes, and no dock.
+- Two columns: the wall, and a 340px chat dock (in flow, never an overlay). There
+  is no bar: what is about one stream is on its picture, and what is about the
+  whole wall (`Add stream`, full screen with every stream) is in the top bar. With
+  nothing being watched, the page is a picker: a card for each live channel with
+  Twitch's preview of it, refreshed every five minutes, and no dock.
 - Any channel can be watched without adding it: the picker and `Add stream` have a
   field that takes a name or a twitch.tv link. Such a channel is in no list, and
-  closing its tile forgets it. The stream bar offers `Add to channels` for it.
+  closing its tile forgets it. The top of its picture offers `Add to channels`.
   There is no search and no browsing. In code, `ViewState::open_channel` opens any
   channel by id or login.
 - A channel stays on the wall when its stream ends. Its chat goes on, as a pill
   with a hollow dot and a × that closes it. The grid shows live channels only;
   while none is live it shows the focused one with a note that it is offline. The
-  stream starts again by itself. A tenth channel takes the place of an offline
-  one.
+  stream starts again by itself. Past the limit a channel takes the place of an
+  offline one.
+- A chat can be open without its video (`Wall.chats`): `Chat` in the picker and in
+  `Add stream`. Nothing of the stream is fetched, and it does not count towards
+  the limit. Its pill has a play button that adds the video, and a ×.
 - Until a stream has shown a picture, its tile shows that preview blurred under
   `Starting <name>…`. The tile asks for it itself, because a channel can be opened
   from Home, where no preview was fetched. Without one, the tile keeps the
@@ -190,12 +194,29 @@ in `app.rs`.
   element over the wall must stay transparent wherever the picture should show.
   ZGUI draws only on damage, so a one pixel `.frame-pulse` changes color with
   each video frame.
-- The wall is flex rows (no CSS grid): 1 stream 1×1, 2 streams 2×1, 3–4 2×2,
-  5–6 2×3, 7–9 3×3; exact 16:9 tiles sized from the wall-wrap border
-  observation, max 9 streams, centered. A click on a tile focuses it: the keys,
-  the stream bar and the chat follow it, and tiles keep their places.
+- **Layout** (`app/layout.rs`, a pure function): tiles are placed absolutely,
+  exactly 16:9, with nothing between them or around the wall. Without a primary
+  stream it is the grid with the largest tiles. A `Primary` button makes up to
+  three streams primary, and the layout follows from that; there is no layout
+  picker. It tries every way to join the primary ones with full rows or columns of
+  the others and takes the one with the best sizes and the least black. Beside the
+  chat, where the wall is narrower than 16:9, two primary ones always stand on top
+  of each other, with others between them and the chat. A fourth primary stream takes the place of the one
+  selected last. At most 32 streams.
+- **Primary and selected are two things.** Primary is the size. A click anywhere on
+  a tile that is no control selects it: the keys, the chat and the follow button
+  are about it. Nothing marks it on the picture itself; its profile picture has a
+  blue ring, which shows with the title, and its chat's pill is lit. A stream beside a primary one is *auxiliary*: those have a video preset of
+  their own. Without a primary stream none is auxiliary.
+- Dragging a tile onto another has the two trade places, which also trades which
+  one is primary (`Wall::swap`). Meanwhile every other tile is dimmed. A double click on an auxiliary stream trades it
+  with the primary one selected last; on any other it is full screen.
+- Every stream is decoded. An auxiliary one, or one of more than four equal ones,
+  tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
+  Auto gets the lowest quality with as many (see `riffle.md`).
 - Everything that belongs to one stream is on that stream's picture, shown while
-  the pointer is there: name and remove on top; seek bar, pause, mute, volume, Solo,
+  the pointer is there: profile picture, title, name, game, viewers and uptime,
+  Follow, `Primary` and remove on top; seek bar, pause, mute, volume, Solo,
   time behind live, `Skip to live`, `Catch up`, chat, settings and full screen
   at the bottom. They fade 2.5 s after the last pointer move or key. Small tiles drop
   the volume slider, then Solo, the word LIVE and `Catch up`, which the settings
@@ -229,7 +250,7 @@ in `app.rs`.
   then reads "Auto (480p)". Any other choice is kept however slow it is. A change by
   hand keeps the place in the broadcast and shows the starting picture for a moment.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
-  beside its name, and picking the color is the whole gesture: the group lines
+  in the settings menu, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).
 - The seek bar runs from the start of the broadcast to the live edge. A drag
   shows the time it would land on and seeks once, when it is let go. Presses of
@@ -241,13 +262,11 @@ in `app.rs`.
   everything about live (time behind, `Skip to live`, `Catch up`, quality, chat) is
   gone. It stops on its last picture; Play then starts over.
 - Keys, for the focused stream: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
-  volume, End live, M mute, F full screen, I the mini player, Shift+P
+  volume, End live, M mute, F full screen, Shift+F full screen with every stream, I the mini player, Shift+P
   the next video preset, Escape out of full screen and the mini player. Text fields keep
   their keys. Other letters with Shift are left free.
-- The stream bar names the focused stream and holds `Add stream`, the live
-  channels that are not on the wall.
-- Local wall state (`Wall` in `app.rs`): anchor (the focused stream) and selected
-  channels; the four sync groups with their members; per-stream pause, mute, solo, gain, pan and catch up; the
+- Local wall state (`Wall` in `app.rs`): anchor (the focused stream), selected
+  channels, primary ones and chats without a video; the four sync groups with their members; per-stream pause, mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
   background under the pointer. Copy, Reply, Thread and Pin stand on top of the
@@ -267,6 +286,10 @@ in `app.rs`.
   buttons on the right. The focus ring is on the box, not on the field in it.
   The emote picker opens above the box and takes room from the message list, so
   chat stays readable while picking. Reply puts the cursor in the box.
+- There are two full screens. The button on a video has that video fill the screen
+  (`Wall.filled`), with only its sound; the one in the top bar has the whole wall
+  fill it. From the wall, the button on a video goes to that video and back.
+  Escape goes one step back. The chat opens beside both.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
   the wall alone. The chat button brings the dock back beside it. On Windows,
