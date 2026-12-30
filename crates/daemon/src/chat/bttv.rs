@@ -17,7 +17,11 @@ use sonic_rs::json;
 
 use super::emote;
 use super::emote::EmoteMap;
-use super::link::Link;
+use crate::constants::CHAT_PATIENCE;
+use crate::link;
+use crate::link::Link;
+use crate::link::Peer;
+use crate::link::Ping;
 
 pub const SOCKET_URL: &str = "wss://sockets.betterttv.net/ws";
 
@@ -98,9 +102,25 @@ pub fn part_frame(channel: u64) -> String {
     .unwrap_or_default()
 }
 
+/// The protocol state of one live socket.
+#[derive(Default)]
+pub struct Session {
+    pub joined: Vec<u64>,
+}
+
+impl link::Session for Session {
+    const PEER: Peer = Peer::Bttv;
+    /// The server has no heartbeat of its own.
+    const PING: Option<Ping> = Some(Ping::Frame);
+    const WELCOME: Option<Duration> = None;
+
+    fn patience(&self) -> Duration {
+        CHAT_PATIENCE
+    }
+}
+
 pub struct ChatBttv {
-    /// The channels joined are the socket's own state.
-    pub socket: Link<HashSet<u64>>,
+    pub socket: Link<Session>,
     /// Queued `(channel, twitch user)` announcements waiting for the
     /// server's one-per-five-seconds `broadcast_me` budget.
     pub lookup_queue: VecDeque<(u64, u64)>,

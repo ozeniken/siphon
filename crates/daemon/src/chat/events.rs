@@ -9,14 +9,14 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 use sonic_rs::json;
 
-use super::link::Open;
+use crate::link;
+use crate::link::Peer;
 
 /// 7TV's public `EventAPI` WebSocket. `SIPHON_7TV_EVENT_URL` overrides it in
 /// dev, like the other endpoint overrides.
@@ -80,7 +80,6 @@ impl EventSub {
 
 /// The protocol state of one live `EventAPI` socket.
 pub struct Session {
-    pub welcomed: bool,
     pub heartbeat: Duration,
     pub subscribed: HashSet<EventSub>,
 }
@@ -88,21 +87,19 @@ pub struct Session {
 impl Session {
     pub fn new() -> Self {
         Self {
-            welcomed: false,
             heartbeat: EVENTS_DEFAULT_HEARTBEAT,
             subscribed: HashSet::new(),
         }
     }
 }
 
-impl Open<Session> {
-    /// When the socket counts as dead: no HELLO, or three heartbeats missed.
-    pub fn deadline(&self) -> Instant {
-        if self.state.welcomed {
-            self.socket.last_received() + self.state.heartbeat.saturating_mul(3)
-        } else {
-            self.since + EVENTS_WELCOME_TIMEOUT
-        }
+impl link::Session for Session {
+    const PEER: Peer = Peer::SevenTv;
+    const WELCOME: Option<Duration> = Some(EVENTS_WELCOME_TIMEOUT);
+
+    /// Three missed heartbeats.
+    fn patience(&self) -> Duration {
+        self.heartbeat.saturating_mul(3)
     }
 }
 

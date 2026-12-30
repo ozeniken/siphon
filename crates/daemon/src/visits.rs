@@ -45,7 +45,7 @@ impl App {
             .filter(|detail| self.visits.contains(detail.id) && !self.follows(detail.id))
     }
 
-    fn follows(&self, channel: u64) -> bool {
+    pub(crate) fn follows(&self, channel: u64) -> bool {
         self.config.channels.iter().any(|known| known.id == channel)
     }
 
