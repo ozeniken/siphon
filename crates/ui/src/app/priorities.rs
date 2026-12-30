@@ -23,12 +23,12 @@ use zgui::vocab::Key;
 use zgui::vocab::NamedKey;
 use zgui_ui::prelude::*;
 
-use super::ChannelAvatarProps;
-use super::ICON_GRIP;
-use super::ListThumbProps;
 use super::ViewState;
-use super::channel_display_name;
-use super::format_balance;
+use super::channels::ChannelAvatarProps;
+use super::channels::channel_display_name;
+use super::chat::format_balance;
+use super::home::ListThumbProps;
+use super::icons::ICON_GRIP;
 use super::settings_page::Place;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;

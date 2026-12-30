@@ -1,7 +1,7 @@
 //! The window styling: the zgui-ui theme tokens and the application sheet.
 //!
 //! `THEME_CSS` is the token block every zgui-ui control reads; `SHEET` is the
-//! hand-written CSS for the classes in `app.rs`. The palette follows the
+//! hand-written CSS for the classes in `app/`. The palette follows the
 //! Twitch desktop surfaces measured live: hinted greys for the neutral ramp,
 //! with the app's semantic colors (live red, recording violet, error orange)
 //! on top.

@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use siphon_shared::few::Few as _;
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::RaidView;
@@ -16,11 +17,11 @@ use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 
 use super::MessageId;
-use super::Room;
-use super::epoch_ms;
 use super::image::ImageKey;
 use super::irc;
-use super::iso_ms;
+use super::room::Room;
+use super::value::epoch_ms;
+use super::value::iso_ms;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::history::Event;
@@ -195,6 +196,16 @@ fn sharing_change(pubsub: &sonic_rs::Value, channel: u64) -> Option<Vec<u64>> {
     )
 }
 
+/// Who the channels in shared chats are.
+#[derive(Default)]
+pub(super) struct Sharers {
+    /// By channel ID. Kept when a shared chat ends, for the messages that came
+    /// from it.
+    pub(super) known: FewMap<u64, Sharer>,
+    /// The senders of shared messages that Twitch was asked about.
+    asked: Vec<u64>,
+}
+
 impl From<&ChannelDetail> for Sharer {
     fn from(channel: &ChannelDetail) -> Self {
         Self {
@@ -320,12 +331,12 @@ impl App {
         let mut known = Vec::new();
         let mut unknown = Vec::new();
         for &channel in channels {
-            if self.chat.sharers.contains_key(&channel) {
+            if self.chat.sharers.known.contains_key(&channel) {
                 continue;
             }
             if let Some(detail) = self.channels_state.by_id.get(&channel) {
                 known.push(Sharer::from(detail));
-            } else if self.chat.sharers_asked.add(channel) {
+            } else if self.chat.sharers.asked.add(channel) {
                 unknown.push(channel);
             }
         }
@@ -365,9 +376,9 @@ impl App {
         let mut changed: Vec<u64> = Vec::new();
         for sharer in sharers {
             let id = sharer.id;
-            if self.chat.sharers.get(&id) != Some(&sharer) {
+            if self.chat.sharers.known.get(&id) != Some(&sharer) {
                 self.record(|| Event::Sharer(sharer.clone()));
-                self.chat.sharers.insert(id, sharer);
+                self.chat.sharers.known.insert(id, sharer);
                 changed.add(id);
             }
         }
@@ -386,7 +397,7 @@ impl App {
     fn republish_shared(&mut self, sources: &[u64]) {
         let pictures: Vec<ImageKey> = sources
             .iter()
-            .filter_map(|source| self.chat.sharers.get(source)?.picture.clone())
+            .filter_map(|source| self.chat.sharers.known.get(source)?.picture.clone())
             .collect();
         for picture in &pictures {
             self.draw_picture(picture);

@@ -15,14 +15,14 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::SevenTvStyle;
 use siphon_shared::riffle::SharedSource;
 
-use super::ChatMsg;
 use super::ChatState;
-use super::RingRow;
-use super::Room;
 use super::Sharer;
 use super::emote;
-use super::enlarge;
 use super::image::ImageKey;
+use super::message::ChatMsg;
+use super::message::enlarge;
+use super::room::RingRow;
+use super::room::Room;
 use super::twitch_art;
 use crate::app::App;
 use crate::rewards::Rewards;
@@ -110,7 +110,7 @@ impl Viewer<'_> {
             falling,
         } = &mut kind
         {
-            *falling = self.chat.party.iter().map(ImageKey::id).collect();
+            *falling = self.chat.art.party.iter().map(ImageKey::id).collect();
         }
         if let ChatKind::Redeemed {
             reward,
@@ -203,7 +203,7 @@ impl Viewer<'_> {
             .collect();
         pictures.extend(msg.giant().map(|(key, _)| key));
         pictures.extend(self.sharer(msg).and_then(|sharer| sharer.picture.clone()));
-        let art = msg.art(&room.emotes, &self.chat.globals, &self.chat.party);
+        let art = msg.art(&room.emotes, &self.chat.globals, &self.chat.art.party);
         pictures.extend(art.cloned());
         if self.third_party {
             let owner = msg.sender.id;
@@ -221,7 +221,7 @@ impl Viewer<'_> {
     pub fn sharer_names(&self, room: &Room) -> Vec<String> {
         let sharers = room.shared_with.iter();
         sharers
-            .filter_map(|id| Some(self.chat.sharers.get(id)?.name.clone()))
+            .filter_map(|id| Some(self.chat.sharers.known.get(id)?.name.clone()))
             .collect()
     }
 
@@ -257,6 +257,6 @@ impl Viewer<'_> {
 
     /// The other channel a message came from, once it is known who that is.
     pub(super) fn sharer(&self, msg: &ChatMsg) -> Option<&Sharer> {
-        self.chat.sharers.get(&msg.source?)
+        self.chat.sharers.known.get(&msg.source?)
     }
 }

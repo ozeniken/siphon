@@ -70,11 +70,7 @@ use super::schema::shared_chat;
 use super::schema::visit;
 use super::write::find_scope;
 use super::write::int;
-use crate::chat::ChatMsg;
 use crate::chat::ChatState;
-use crate::chat::Pin;
-use crate::chat::RingRow;
-use crate::chat::Room;
 use crate::chat::Sharer;
 use crate::chat::cosmetics::Cosmetic;
 use crate::chat::emote::EmoteDef;
@@ -82,6 +78,10 @@ use crate::chat::emote::EmoteMap;
 use crate::chat::emote::Provider;
 use crate::chat::emote::ProviderSets;
 use crate::chat::image::ImageKey;
+use crate::chat::message::ChatMsg;
+use crate::chat::pins::Pin;
+use crate::chat::room::RingRow;
+use crate::chat::room::Room;
 use crate::chat::twitch_art::Badge;
 use crate::chat::twitch_art::TwitchArt;
 use crate::chat::view::Viewer;
@@ -203,7 +203,7 @@ impl Reader<'_> {
         sources.dedup();
         for source in sources {
             if let Some(sharer) = self.sharer(source)? {
-                state.sharers.insert(source, sharer);
+                state.sharers.known.insert(source, sharer);
             }
         }
         state.rooms.insert(self.room, room);

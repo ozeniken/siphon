@@ -60,13 +60,13 @@ use super::schema::scope_cheermote;
 use super::schema::scope_emote;
 use super::schema::shared_chat;
 use super::schema::visit;
-use crate::chat::ChatMsg;
-use crate::chat::Pin;
 use crate::chat::Sharer;
 use crate::chat::cosmetics::Cosmetic;
 use crate::chat::emote::EmoteMap;
 use crate::chat::emote::Provider;
 use crate::chat::image::ImageKey;
+use crate::chat::message::ChatMsg;
+use crate::chat::pins::Pin;
 use crate::chat::twitch_art::TwitchArt;
 use crate::constants::CHAT_RING_CAP;
 

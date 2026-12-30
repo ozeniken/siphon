@@ -5,7 +5,7 @@ use siphon_shared::riffle::Followed;
 use siphon_shared::riffle::OwnStanding;
 use sonic_rs::JsonValueTrait as _;
 
-use super::iso_ms;
+use super::value::iso_ms;
 use crate::app::App;
 use crate::watchpoints::num_field;
 use crate::watchpoints::push_fields;

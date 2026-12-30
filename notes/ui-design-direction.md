@@ -1,7 +1,7 @@
 # UI design direction
 
 Status: the `16-manage-b2` design is ported to the ZGUI window
-(`crates/ui/src/app.rs`, `crates/ui/src/css.rs`). Home is the notifier desk;
+(`crates/ui/src/app.rs`, `app/`, `crates/ui/src/css.rs`). Home is the notifier desk;
 Watch is the viewing stage.
 
 The target is a dense desktop tool: square panels, rounded controls and chips,
@@ -163,7 +163,7 @@ plain tool labels, no explanatory narration.
 ## Watch
 
 The code is `crates/ui/src/app/watch.rs`; the wall's state and the chat views are
-in `app.rs`.
+in `app/wall.rs` and `app/chat*.rs`.
 
 - Two columns: the wall, and a 340px chat dock (in flow, never an overlay). There
   is no bar: what is about one stream is on its picture, and what is about the
@@ -280,7 +280,7 @@ in `app.rs`.
   volume, End live, M mute, F full screen, Shift+F full screen with every stream, I the mini player, Shift+P
   the next video preset, Escape out of full screen and the mini player. Text fields keep
   their keys. Other letters with Shift are left free.
-- Local wall state (`Wall` in `app.rs`): which
+- Local wall state (`Wall` in `app/wall.rs`): which
   channels, primary ones and chats without a video; the four sync groups with their members; per-stream pause, mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light

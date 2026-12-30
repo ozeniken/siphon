@@ -1,6 +1,6 @@
 //! The IRC line parser and tag decoding: pure functions over one text frame,
 //! unit-tested with recorded lines. Nothing here knows about sockets or app
-//! state; `chat.rs` interprets the commands.
+//! state; `lines.rs` interprets the commands.
 //!
 //! Format per line: `@tags :prefix COMMAND params :trailing`. Tags take
 //! `IRCv3` escaping (`\:` for `;`, `\s` for a space, `\\` `\r` `\n`). Unknown tags and commands

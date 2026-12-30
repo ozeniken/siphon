@@ -1,20 +1,32 @@
-//! 7TV `EventAPI` (`wss://events.7tv.io/v3`) wire types and pure parsers.
+//! 7TV `EventAPI` (`wss://events.7tv.io/v3`) wire types and pure parsers, and what the app
+//! does with the socket: its lifecycle, subscriptions and dispatches.
 //!
-//! The socket lifecycle and dispatch handling live in `chat.rs` beside the
-//! IRC socket; this module owns the protocol shapes: opcodes, subscription
-//! frames, and the dispatches chat cares about (`emote_set.update` for live
+//! The protocol shapes are opcodes, subscription frames, and the dispatches chat cares about (`emote_set.update` for live
 //! channel/personal emote changes, `entitlement.create/delete` for chatters'
 //! personal emote sets).
+use std::num::NonZeroU64;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 use sonic_rs::json;
 
+use super::emote;
+use super::emote::Provider;
+use super::sets::SetKey;
+use crate::app::App;
+use crate::app::JobDone;
+use crate::http::ws::WsStream;
 use crate::link;
 use crate::link::Peer;
+use crate::link::Side;
+use crate::link::Step;
+use crate::utils::Generation;
 
 /// 7TV's public `EventAPI` WebSocket. `SIPHON_7TV_EVENT_URL` overrides it in
 /// dev, like the other endpoint overrides.
@@ -216,6 +228,217 @@ pub fn parse_dispatch(kind: &str, body: &Value) -> Dispatch {
             }
         }
         _ => Dispatch::Other(kind.to_owned()),
+    }
+}
+
+impl App {
+    /// The 7TV `EventAPI` socket's desired subscriptions: entitlement events
+    /// for each room plus `emote_set.update` for each known channel/personal
+    /// set. A set can come up more than once.
+    fn desired_event_subs(&self) -> impl Iterator<Item = EventSub> {
+        let channels = self.chat.rooms.keys().copied();
+        let room_sets = self.chat.rooms.values();
+        let room_sets = room_sets.filter_map(|room| room.emotes.seven_tv_set_id.as_ref());
+        let sets = room_sets.chain(self.chat.personal.by_set.keys()).cloned();
+        channels
+            .map(EventSub::Entitlements)
+            .chain(sets.map(EventSub::Set))
+            .filter(|_| self.config.chat_third_party_emotes)
+    }
+
+    /// Whether [`Self::desired_event_subs`] has `sub`.
+    fn wants_event_sub(&self, sub: &EventSub) -> bool {
+        let rooms = &self.chat.rooms;
+        self.config.chat_third_party_emotes
+            && match sub {
+                EventSub::Entitlements(channel) => rooms.contains_key(channel),
+                EventSub::Set(id) => {
+                    self.chat.personal.has_set(id)
+                        || rooms
+                            .values()
+                            .any(|room| room.emotes.seven_tv_set_id.as_ref() == Some(id))
+                }
+            }
+    }
+
+    /// Keeps the 7TV `EventAPI` socket going and its subscriptions in step with
+    /// the desired ones.
+    pub(super) fn chat_events_maintain(&mut self) {
+        let wanted = self.third_party_wanted();
+        match self.chat.events.step(wanted, Instant::now()) {
+            Step::Connect(generation) => self.connect(Peer::SevenTv, generation, url()),
+            Step::Wait | Step::Lost => {}
+            Step::Ready => self.chat_events_sync_subs(),
+        }
+    }
+
+    fn chat_events_sync_subs(&mut self) {
+        let Some(open) = self.chat.events.open() else {
+            return;
+        };
+        let subscribed = &open.state.subscribed;
+        let mut to_sub: Vec<EventSub> = self
+            .desired_event_subs()
+            .filter(|sub| !subscribed.contains(sub))
+            .collect();
+        let mut to_unsub: Vec<EventSub> = subscribed
+            .iter()
+            .filter(|sub| !self.wants_event_sub(sub))
+            .cloned()
+            .collect();
+        to_sub.sort();
+        to_sub.dedup();
+        to_unsub.sort();
+        let Some(open) = self.chat.events.open_mut() else {
+            return;
+        };
+        for sub in to_unsub {
+            open.socket.send_text(&sub.unsubscribe_frame());
+            open.state.subscribed.drop_item(&sub);
+        }
+        for sub in to_sub {
+            open.socket.send_text(&sub.subscribe_frame());
+            open.state.subscribed.add(sub);
+        }
+    }
+
+    pub(crate) fn complete_chat_events_connect(
+        &mut self,
+        generation: Generation,
+        socket: Option<Box<WsStream>>,
+    ) {
+        let session = Session::new();
+        self.chat.events.land(generation, socket, session);
+    }
+
+    /// Handles one 7TV `EventAPI` text frame.
+    pub(crate) fn handle_chat_events_text(&mut self, text: &str) {
+        let Some(frame) = parse_frame(text) else {
+            tracing::info!(target: "chat", "unparseable 7TV EventAPI frame: {text}");
+            return;
+        };
+        match frame {
+            Frame::Hello { heartbeat } => {
+                if let Some(open) = self.chat.events.open_mut() {
+                    open.state = Session {
+                        heartbeat,
+                        subscribed: Vec::new(),
+                    };
+                }
+                self.chat.events.welcome(Side::Current);
+                tracing::info!(
+                    target: "chat",
+                    "7TV EventAPI welcomed (heartbeat {:?})",
+                    heartbeat
+                );
+                self.chat_events_sync_subs();
+                self.refresh_all_seven_tv_sets();
+            }
+            Frame::Heartbeat | Frame::Ack | Frame::Other => {}
+            Frame::Reconnect => self.chat.events.lose("asked to reconnect"),
+            Frame::Error(message) => {
+                tracing::info!(target: "chat", "7TV EventAPI error: {message}");
+            }
+            Frame::EndOfStream => self.chat.events.lose("the server ended the stream"),
+            Frame::Dispatch(dispatch) => self.handle_seven_tv_dispatch(dispatch),
+        }
+    }
+
+    /// Re-fetches every known 7TV channel and personal set (after a welcome:
+    /// a fresh session may have missed dispatches while disconnected).
+    fn refresh_all_seven_tv_sets(&mut self) {
+        for channel in self.room_ids() {
+            self.refresh_set(SetKey::Room(channel, Provider::SevenTv));
+        }
+        let personal: Vec<Arc<str>> = self.chat.personal.by_set.keys().cloned().collect();
+        for set_id in personal {
+            self.refresh_set(SetKey::Personal(set_id.to_string()));
+        }
+    }
+
+    fn handle_seven_tv_dispatch(&mut self, dispatch: Dispatch) {
+        match dispatch {
+            Dispatch::EmoteSetUpdate { set_id } => {
+                // Several rooms may have the same set active.
+                let rooms: Vec<u64> = self
+                    .chat
+                    .rooms
+                    .iter()
+                    .filter(|(_, room)| {
+                        room.emotes.seven_tv_set_id.as_deref() == Some(set_id.as_str())
+                    })
+                    .map(|(&channel, _)| channel)
+                    .collect();
+                for channel in rooms {
+                    self.refresh_set(SetKey::Room(channel, Provider::SevenTv));
+                }
+                if self.chat.personal.has_set(&set_id) {
+                    self.refresh_set(SetKey::Personal(set_id));
+                }
+            }
+            Dispatch::EntitlementCreated { set_id, twitch_ids } => {
+                for owner in twitch_ids {
+                    self.entitle(owner, &set_id);
+                }
+            }
+            Dispatch::EntitlementDeleted { set_id, twitch_ids } => {
+                for owner in twitch_ids {
+                    if let Some(owner) = self.chat.personal.remove_entitlement(owner, &set_id) {
+                        tracing::info!(
+                            target: "chat",
+                            "7TV personal emote set {set_id} removed from {owner}"
+                        );
+                        self.record_personal(owner);
+                        self.republish_owner_messages(owner);
+                    }
+                }
+            }
+            Dispatch::Other(kind) => {
+                tracing::debug!(target: "chat", "7TV EventAPI ignored dispatch {kind}");
+            }
+        }
+    }
+
+    /// Gives a chatter a 7TV personal set, and loads it unless that is done or
+    /// under way.
+    fn entitle(&mut self, owner: u64, set_id: &str) {
+        let (affected, needs_load) = self.chat.personal.add_entitlement(owner, set_id);
+        for owner in affected {
+            self.republish_owner_messages(owner);
+        }
+        // Someone else's set, which is here already.
+        if !needs_load {
+            self.record_personal(owner);
+        }
+        let key = SetKey::Personal(set_id.to_owned());
+        if needs_load && !self.chat.set_loads.running(&key) {
+            self.refresh_set(key);
+        }
+    }
+
+    /// Fetches our own 7TV account's personal emote set ids (if the account
+    /// has a 7TV user with `flags & 4`).
+    pub(super) fn discover_own_seven_tv_personal(&self) {
+        let Some(owner) = self.chat.account_id.map(NonZeroU64::get) else {
+            return;
+        };
+        if !self.config.chat_third_party_emotes {
+            return;
+        }
+        let client = Rc::clone(&self.client);
+        self.spawn_job(async move {
+            let ids = emote::fetch_seven_tv_personal_set_ids(&client, owner).await;
+            JobDone::ChatSevenTvOwnSetsDiscovered(owner, ids)
+        });
+    }
+
+    pub(crate) fn on_seven_tv_own_sets_discovered(&mut self, owner: u64, ids: Option<Vec<String>>) {
+        let Some(ids) = ids else {
+            return;
+        };
+        for set_id in ids {
+            self.entitle(owner, &set_id);
+        }
     }
 }
 

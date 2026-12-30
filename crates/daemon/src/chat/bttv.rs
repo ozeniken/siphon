@@ -1,27 +1,33 @@
 //! `BetterTTV` live emote updates (`wss://sockets.betterttv.net/ws`) wire
-//! types and pure parsers. The socket lifecycle lives in `chat.rs` beside
-//! the 7TV `EventAPI` socket.
+//! types and pure parsers, and the life of the socket.
 //!
 //! BTTV only announces channel emote changes; the docs say the events miss
 //! some edits, so a channel event triggers a refetch of that channel's set.
-
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 use sonic_rs::json;
 
 use super::emote;
 use super::emote::EmoteMap;
+use super::emote::Provider;
+use super::sets::SetKey;
+use crate::app::App;
 use crate::constants::CHAT_PATIENCE;
+use crate::http::ws::WsStream;
 use crate::link;
+use crate::link::Landed;
 use crate::link::Link;
 use crate::link::Peer;
 use crate::link::Ping;
+use crate::link::Step;
+use crate::utils::Generation;
 
 pub const SOCKET_URL: &str = "wss://sockets.betterttv.net/ws";
 
@@ -188,6 +194,122 @@ impl ChatBttv {
         self.lookup_known.clear();
         self.lookup_order.clear();
         self.last_broadcast = None;
+    }
+}
+
+impl App {
+    /// Keeps the BTTV live-updates socket going and its joins in step with the
+    /// open rooms.
+    pub(super) fn chat_bttv_maintain(&mut self) {
+        let wanted = self.third_party_wanted();
+        match self.chat.bttv.socket.step(wanted, Instant::now()) {
+            Step::Connect(generation) => self.connect(Peer::Bttv, generation, url()),
+            Step::Wait | Step::Lost => {}
+            Step::Ready => {
+                self.chat_bttv_sync_joins();
+                self.chat_bttv_flush_lookups();
+            }
+        }
+    }
+
+    /// Sends one queued `broadcast_me` when the BTTV server's five-second
+    /// budget allows, so `lookup_user` announces that chatter's personal
+    /// emotes to us.
+    fn chat_bttv_flush_lookups(&mut self) {
+        if self
+            .chat
+            .bttv
+            .next_broadcast()
+            .is_none_or(|due| Instant::now() < due)
+        {
+            return;
+        }
+        while let Some((channel, twitch_id)) = self.chat.bttv.lookup_queue.pop_front() {
+            if !self.chat.rooms.contains_key(&channel) {
+                self.chat.bttv.forget_lookup(twitch_id);
+                continue;
+            }
+            let bttv = &mut self.chat.bttv;
+            let joined = bttv.socket.open_mut();
+            if let Some(open) = joined.filter(|open| open.state.joined.contains(&channel)) {
+                let frame = broadcast_frame(channel, twitch_id);
+                open.socket.send_text(&frame);
+                bttv.last_broadcast = Some(Instant::now());
+            } else {
+                bttv.lookup_queue.push_front((channel, twitch_id));
+            }
+            return;
+        }
+    }
+
+    pub(crate) fn complete_chat_bttv_connect(
+        &mut self,
+        generation: Generation,
+        socket: Option<Box<WsStream>>,
+    ) {
+        let bttv = &mut self.chat.bttv;
+        let session = Session::default();
+        if bttv.socket.land(generation, socket, session) != Landed::Current {
+            return;
+        }
+        let reconnected = bttv.socket.open().is_some_and(|open| open.attempt > 0);
+        bttv.last_broadcast = None;
+        if reconnected {
+            // The docs advise a refetch after a reconnect because events
+            // during the gap may have been missed.
+            for channel in self.room_ids() {
+                self.refresh_set(SetKey::Room(channel, Provider::Bttv));
+            }
+        }
+    }
+
+    fn chat_bttv_sync_joins(&mut self) {
+        let rooms = &self.chat.rooms;
+        let Some(open) = self.chat.bttv.socket.open_mut() else {
+            return;
+        };
+        let joined = &mut open.state.joined;
+        for left in joined.extract_if(.., |channel| !rooms.contains_key(channel)) {
+            open.socket.send_text(&part_frame(left));
+        }
+        let mut added = Vec::new();
+        for &channel in rooms.keys() {
+            if joined.add(channel) {
+                open.socket.send_text(&join_frame(channel));
+                added.push(channel);
+            }
+        }
+        if let Some(account_id) = self.chat.account_id {
+            for channel in added {
+                self.chat.bttv.request_lookup(channel, account_id);
+            }
+        }
+    }
+
+    pub(crate) fn handle_chat_bttv_text(&mut self, text: &str) {
+        match parse_frame(text) {
+            Some(Frame::ChannelChanged(channel)) => {
+                if self.chat.rooms.contains_key(&channel) {
+                    self.refresh_set(SetKey::Room(channel, Provider::Bttv));
+                }
+            }
+            Some(Frame::UserLookup(lookup)) => {
+                let UserLookup { twitch_id, emotes } = *lookup;
+                tracing::info!(
+                    target: "chat",
+                    "BTTV user lookup for {twitch_id}: {} personal emote(s)",
+                    emotes.len()
+                );
+                if self.chat.personal.set_bttv_personal(twitch_id, emotes) {
+                    self.record_personal(twitch_id);
+                    self.republish_owner_messages(twitch_id);
+                }
+            }
+            Some(Frame::Other) => {}
+            None => {
+                tracing::info!(target: "chat", "unparseable BTTV frame: {text}");
+            }
+        }
     }
 }
 

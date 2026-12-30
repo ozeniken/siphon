@@ -23,23 +23,23 @@ use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui_ui::prelude::*;
 
-use super::ActiveRoom;
-use super::AvatarOfProps;
-use super::Browse;
-use super::ChannelAvatarProps;
-use super::ChatItem;
-use super::ChatItemViewProps;
 use super::HoverCardProps;
-use super::ICON_CHEVRON_LEFT;
 use super::ViewState;
+use super::channels::AvatarOfProps;
+use super::channels::ChannelAvatarProps;
+use super::channels::find_channel;
+use super::channels::name_signal;
+use super::channels::tile_gradient;
+use super::chat::ActiveRoom;
+use super::chat_items::ChatItem;
+use super::chat_items::ChatItemViewProps;
 use super::chat_list::ChatListProps;
-use super::find_channel;
 use super::hover::Hover;
-use super::name_signal;
+use super::icons::ICON_CHEVRON_LEFT;
 use super::recordings::keep_recordings_listed;
 use super::recordings::quality_label;
 use super::recordings::recording_facts;
-use super::tile_gradient;
+use super::wall::Browse;
 use crate::format::format_ago;
 use crate::format::format_bytes;
 use crate::format::format_count;
@@ -371,7 +371,7 @@ fn VodCard(state: UiState, view: ViewState, card: Card) -> impl IntoView {
             Card::Vod(vod) => vod.channel,
             Card::Recording(recording) => recording.key().channel,
         };
-        super::hue_signal(channels, channel)
+        super::channels::hue_signal(channels, channel)
     };
     let is_vod = matches!(card, Card::Vod(_));
     let title = card.title();
