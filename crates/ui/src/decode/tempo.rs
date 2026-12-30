@@ -485,7 +485,7 @@ mod tests {
         let pcm = tone(80.0, 4.0);
         for speed in [0.9, 1.1, 1.2, 1.35, 1.5] {
             let out = played(&pcm, |_| speed);
-            for period in out.chunks_exact(600) {
+            for period in out.as_chunks::<600>().0 {
                 let peak = period.iter().fold(0.0f32, |peak, v| peak.max(v.abs()));
                 assert!(peak > 0.45, "{peak} at {speed}x");
             }
