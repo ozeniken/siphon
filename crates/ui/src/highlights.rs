@@ -249,7 +249,6 @@ mod tests {
                 expires_at_ms: 120_000,
                 golden_kappa: false,
             }),
-            recent: Vec::new(),
         }
     }
 

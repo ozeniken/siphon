@@ -67,9 +67,9 @@ pub(super) fn follow_joined(state: &UiState, view: &ViewState) -> [RenderEffect<
         let view = view.clone();
         move |_previous: Option<()>| {
             let raids: Vec<(u64, RaidView)> = rooms
-                .get()
+                .all()
                 .iter()
-                .filter_map(|room| room.with(|room| Some((room.channel, room.raid.clone()?))))
+                .filter_map(|room| Some((room.channel, room.view.with(|view| view.raid.clone())?)))
                 .collect();
             let known = joined.get_untracked();
             let (waiting, left) = sort_joined(&known, &raids);

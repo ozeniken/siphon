@@ -9,6 +9,8 @@ use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ModerationAction;
 use siphon_shared::settings::ChatClientPrefs;
 
+use crate::chat_rooms::ChatRows;
+
 /// How many rows up a timeout is looked for that the next one folds into.
 const FOLD_ROWS: usize = 20;
 /// How long after it the next one still does.
@@ -31,11 +33,7 @@ pub(super) struct Shown {
 }
 
 /// The rows to show, in order.
-pub(super) fn shown(
-    recent: &[ChatRow],
-    prefs: ChatClientPrefs,
-    account: Option<u64>,
-) -> Vec<Shown> {
+pub(super) fn shown(recent: &ChatRows, prefs: ChatClientPrefs, account: Option<u64>) -> Vec<Shown> {
     let mut rows: Vec<Shown> = Vec::with_capacity(recent.len());
     for (at, row) in recent.iter().enumerate() {
         let changes_emotes = row
@@ -89,7 +87,7 @@ const fn timed_out(row: &ChatRow) -> Option<NonZeroU64> {
 
 /// Whether a message says nearly what its sender just said. Mentions, the
 /// account's own messages and the ones of moderators always stay.
-fn is_repeat(recent: &[ChatRow], at: usize, account: Option<u64>) -> bool {
+fn is_repeat(recent: &ChatRows, at: usize, account: Option<u64>) -> bool {
     let Some(msg) = recent[at].message() else {
         return false;
     };
@@ -109,7 +107,7 @@ fn is_repeat(recent: &[ChatRow], at: usize, account: Option<u64>) -> bool {
     recent[..at]
         .iter()
         .rev()
-        .filter_map(ChatRow::message)
+        .filter_map(|row| row.message())
         .take_while(|before| msg.sent_at_ms - before.sent_at_ms <= REPEAT_MS)
         .filter(|before| before.sender.id == msg.sender.id)
         .take(REPEAT_LOOKBACK)
@@ -140,6 +138,7 @@ mod tests {
     use siphon_shared::riffle::ModerationView;
 
     use super::*;
+    use crate::shared::Shared;
 
     fn message(user: u64, sent_at_ms: i64, text: &str) -> ChatRow {
         ChatRow::Message(ChatMessageView {
@@ -183,7 +182,8 @@ mod tests {
     }
 
     fn places(recent: &[ChatRow], prefs: ChatClientPrefs) -> Vec<(usize, u32)> {
-        shown(recent, prefs, Some(9))
+        let recent: Vec<_> = recent.iter().cloned().map(Shared::new).collect();
+        shown(&recent, prefs, Some(9))
             .into_iter()
             .map(|row| (row.at, row.times))
             .collect()

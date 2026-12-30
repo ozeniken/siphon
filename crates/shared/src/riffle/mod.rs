@@ -62,6 +62,7 @@ pub use protocol::ChatBadge;
 pub use protocol::ChatColor;
 pub use protocol::ChatKind;
 pub use protocol::ChatMessageView;
+pub use protocol::ChatRoomSnapshot;
 pub use protocol::ChatRoomStatus;
 pub use protocol::ChatRoomView;
 pub use protocol::ChatRow;

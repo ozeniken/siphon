@@ -26,8 +26,6 @@ use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
-use siphon_shared::riffle::ChatRoomStatus;
-use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatRowId;
 use siphon_shared::riffle::ChatSegment;
@@ -75,10 +73,12 @@ use zgui::reactive::prelude::*;
 use zgui::runtime::image::ImageBytes;
 
 use crate::avatar::PictureKind;
+use crate::chat_rooms::ChatRooms;
 use crate::media::FeedMsg;
 use crate::media::LaneConfig;
 use crate::media::MediaView;
 use crate::presets::Library;
+use crate::shared::Shared;
 
 /// One snapshot, entity update, or fetched picture for the UI thread.
 ///
@@ -1232,7 +1232,7 @@ pub struct UiState {
     /// The notification center. Client state: it does not survive a window
     /// restart, and nothing in the daemon knows it exists.
     pub notices: RwSignal<Rc<Vec<Notice>>, LocalStorage>,
-    pub logs: RwSignal<Rc<Vec<LogEntry>>, LocalStorage>,
+    pub logs: RwSignal<Vec<Shared<LogEntry>>, LocalStorage>,
     /// Where each avatar's bytes live in this client's cache, keyed by the
     /// content id a row carries. A row draws its initials until its id is here.
     pub avatars: Pictures,
@@ -1245,7 +1245,7 @@ pub struct UiState {
     app_id: Option<&'static str>,
     /// Chat rooms by channel, each row replaced whole when its pin,
     /// prediction or modes move; messages upsert into the row's ring.
-    pub chat_rooms: RwSignal<Rc<Vec<RwSignal<ChatRoomView, LocalStorage>>>, LocalStorage>,
+    pub chat_rooms: ChatRooms,
     /// Where each emote's bytes live in this client's cache, keyed by the
     /// content id a segment carries. Mirrors `avatars`.
     pub emotes: Pictures,
@@ -1635,28 +1635,6 @@ fn pinned_ids(document: &ClientSettings) -> Vec<u64> {
         .collect()
 }
 
-/// A room nothing is known about yet.
-pub fn empty_chat_room(channel: u64) -> ChatRoomView {
-    ChatRoomView {
-        channel,
-        status: ChatRoomStatus::Joining,
-        room_state: siphon_shared::riffle::RoomModes::default(),
-        own_mod: false,
-        own_vip: false,
-        own_standing: siphon_shared::riffle::OwnStanding::default(),
-        own_ban: None,
-        shared_with: Vec::new(),
-        followed: Vec::new(),
-        points_icon: None,
-        pinned: None,
-        prediction: None,
-        poll: None,
-        raid: None,
-        train: None,
-        recent: Vec::new(),
-    }
-}
-
 impl UiState {
     /// The state a window starts with, before the first snapshot arrives.
     #[must_use]
@@ -1690,11 +1668,11 @@ impl UiState {
             media: RwSignal::new_local(None),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
-            logs: RwSignal::new_local(Rc::new(state.logs)),
+            logs: RwSignal::new_local(state.logs.into_iter().map(Shared::new).collect()),
             avatars: Pictures::new(PictureKind::Avatar, IntentSender::fetch_avatar),
             pair: RwSignal::new_local(PairPhase::Idle),
             app_id: Some(crate::service::APP_ID),
-            chat_rooms: RwSignal::new_local(Rc::new(Vec::new())),
+            chat_rooms: ChatRooms::new(),
             emotes: Pictures::new(PictureKind::Emote, IntentSender::fetch_emote),
             previews: Previews::new(),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
@@ -1826,18 +1804,19 @@ impl UiState {
         // Chat rooms resync whole: the snapshot's ring is authoritative, and
         // racing append-only updates dedupe by id as they land.
         for room in &state.chat_rooms {
-            if let Some(icon) = room.points_icon {
+            if let Some(icon) = room.view.points_icon {
                 self.ensure_emote(icon);
             }
             for row in &room.recent {
                 self.ensure_pictures(row);
             }
-            if let Some(pinned) = &room.pinned {
+            if let Some(pinned) = &room.view.pinned {
                 self.ensure_message_pictures(&pinned.message);
             }
         }
-        sync_rows(self.chat_rooms, state.chat_rooms, |room| room.channel);
-        self.logs.set(Rc::new(state.logs));
+        self.chat_rooms.reset(state.chat_rooms);
+        self.logs
+            .set(state.logs.into_iter().map(Shared::new).collect());
         self.bits.set(state.bits);
     }
 
@@ -2102,11 +2081,7 @@ impl UiState {
         }) else {
             return;
         };
-        let rooms = self.chat_rooms.get_untracked();
-        let Some(row) = rooms
-            .iter()
-            .find(|row| row.with_untracked(|room| room.channel == channel))
-        else {
+        let Some(room) = self.chat_rooms.get_untracked(channel) else {
             return;
         };
         let (mut kind, text) = how.shown(text);
@@ -2129,8 +2104,8 @@ impl UiState {
             SendAs::Chat { reply_to } => reply_to.as_ref(),
             _ => None,
         };
-        let message = row.with_untracked(|room| {
-            let messages = || room.recent.iter().rev().filter_map(ChatRow::message);
+        let message = room.rows.with_untracked(|rows| {
+            let messages = || rows.iter().rev().filter_map(|row| row.message());
             let sender = messages()
                 .find(|msg| msg.sender.id == Some(id))
                 .map_or_else(
@@ -2161,7 +2136,7 @@ impl UiState {
                     body: parent.text.clone(),
                     sender_blocked: parent.sender.blocked,
                 });
-            let newest = room.recent.last().map_or(0, ChatRow::at_ms);
+            let newest = rows.last().map_or(0, |row| row.at_ms());
             ChatMessageView {
                 channel,
                 id: MessageId::Local(nonce),
@@ -2185,29 +2160,20 @@ impl UiState {
 
     /// Twitch's own copy of a message shown by [`Self::show_sent`] is here.
     fn replace_sent(&self, nonce: u128, message: ChatMessageView) {
-        let row = ChatRow::Message(message);
-        let id = ChatRowId::Message(MessageId::Local(nonce));
-        self.upsert_chat_room(row.channel(), |room| {
-            // The row keeps its place; only its name changes.
-            if let Some(sent) = room.recent.iter_mut().find(|known| known.id() == id) {
-                *sent = row.clone();
-            }
-        });
-        self.apply_chat_row(row);
+        self.ensure_message_pictures(&message);
+        self.note_mention(&message);
+        let sent = ChatRowId::Message(MessageId::Local(nonce));
+        self.chat_rooms.rename(&sent, ChatRow::Message(message));
     }
 
     /// Marks a message shown by [`Self::show_sent`] that the daemon did not
     /// take, and says why at the composer.
     pub fn refuse_sent(&self, channel: u64, nonce: u128, error: &RpcError) {
         let id = MessageId::Local(nonce);
-        let sent = self.chat_rooms.with_untracked(|rooms| {
-            rooms.iter().find_map(|row| {
-                row.with_untracked(|room| {
-                    let mut messages = room.recent.iter().filter_map(ChatRow::message);
-                    (room.channel == channel)
-                        .then(|| messages.find(|msg| msg.id == id).cloned())
-                        .flatten()
-                })
+        let sent = self.chat_rooms.get_untracked(channel).and_then(|room| {
+            room.rows.with_untracked(|rows| {
+                let mut messages = rows.iter().filter_map(|row| row.message());
+                messages.find(|msg| msg.id == id).cloned()
             })
         });
         if let Some(mut message) = sent {
@@ -2224,28 +2190,6 @@ impl UiState {
         });
     }
 
-    /// Mutates one chat room row, creating it when the daemon's first word
-    /// about the room arrives before any snapshot carried it.
-    fn upsert_chat_room(&self, channel: u64, change: impl FnOnce(&mut ChatRoomView)) {
-        let rows = self.chat_rooms.get_untracked();
-        if let Some(row) = rows
-            .iter()
-            .find(|row| row.with_untracked(|room| room.channel == channel))
-        {
-            let mut room = row.get_untracked();
-            change(&mut room);
-            if row.with_untracked(|current| *current != room) {
-                row.set(room);
-            }
-            return;
-        }
-        let mut room = empty_chat_room(channel);
-        change(&mut room);
-        let mut next = (*rows).clone();
-        next.push(RwSignal::new_local(room));
-        self.chat_rooms.set(Rc::new(next));
-    }
-
     /// Makes sure the pictures one chat row draws are cached or asked for.
     fn ensure_pictures(&self, row: &ChatRow) {
         match row {
@@ -2258,18 +2202,9 @@ impl UiState {
     /// Puts a new mention in the notification list. The toast for it comes from
     /// [`crate::notify`]'s own thread.
     fn note_mention(&self, message: &ChatMessageView) {
-        let known = |room: &ChatRoomView| {
-            room.channel == message.channel
-                && room
-                    .recent
-                    .iter()
-                    .any(|old| old.message().is_some_and(|old| old.id == message.id))
-        };
-        if !message.mention
-            || self
-                .chat_rooms
-                .with_untracked(|rooms| rooms.iter().any(|room| room.with_untracked(known)))
-        {
+        let id = ChatRowId::Message(message.id.clone());
+        let room = self.chat_rooms.get_untracked(message.channel);
+        if !message.mention || room.is_some_and(|room| room.has(&id)) {
             return;
         }
         let name = self.channels.with_untracked(|rows| {
@@ -2291,27 +2226,11 @@ impl UiState {
     /// Applies one row to its room's ring: dedupe by id, cap the ring, and let
     /// a deletion tombstone replace the row in place.
     fn apply_chat_row(&self, row: ChatRow) {
-        const RING_CAP: usize = 200;
-
         self.ensure_pictures(&row);
         if let ChatRow::Message(message) = &row {
             self.note_mention(message);
         }
-        let id = row.id();
-        self.upsert_chat_room(row.channel(), |room| {
-            if let Some(existing) = room.recent.iter_mut().find(|known| known.id() == id) {
-                *existing = row;
-            } else {
-                let at = room
-                    .recent
-                    .partition_point(|known| known.at_ms() <= row.at_ms());
-                room.recent.insert(at, row);
-                if room.recent.len() > RING_CAP {
-                    let drop = room.recent.len() - RING_CAP;
-                    room.recent.drain(..drop);
-                }
-            }
-        });
+        self.chat_rooms.put(row);
     }
 
     /// Turns one stream transition into a notification-center entry, or drops
@@ -2443,7 +2362,7 @@ impl UiState {
             Update::ChannelRemove(id) => {
                 self.visited.borrow_mut().retain(|open| *open != id);
                 retain_rows(self.channels, |channel| channel.id != id);
-                retain_rows(self.chat_rooms, |room| room.channel != id);
+                self.chat_rooms.remove(id);
             }
             Update::Pending(pending) => {
                 if *self.pending.get_untracked() != pending {
@@ -2494,18 +2413,17 @@ impl UiState {
             }
             Update::StreamEvent(event) => self.on_stream_event(&event),
             Update::Log(entry) => {
-                let mut logs = (*self.logs.get_untracked()).clone();
                 // A reconnect replays the snapshot and then the updates that
                 // raced it, so the same seq can arrive twice.
-                if logs.last().is_some_and(|last| last.seq >= entry.seq) {
+                let last = |logs: &Vec<Shared<LogEntry>>| logs.last().map(|last| last.seq);
+                if self.logs.with_untracked(last) >= Some(entry.seq) {
                     return;
                 }
-                logs.push(entry);
-                if logs.len() > LOG_CAP {
-                    let drop = logs.len() - LOG_CAP;
-                    logs.drain(..drop);
-                }
-                self.logs.set(Rc::new(logs));
+                self.logs.update(|logs| {
+                    logs.push(Shared::new(entry));
+                    let excess = logs.len().saturating_sub(LOG_CAP);
+                    logs.drain(..excess);
+                });
             }
             Update::Error(error) => self.error.set(error),
             Update::Update(update) => self.update.set(update),
@@ -2528,22 +2446,23 @@ impl UiState {
                 if let Some(pinned) = &pinned {
                     self.ensure_message_pictures(&pinned.message);
                 }
-                self.upsert_chat_room(channel, |room| room.pinned = pinned);
+                self.chat_rooms.change(channel, |room| room.pinned = pinned);
             }
             Update::ChatPrediction {
                 channel,
                 prediction,
             } => {
-                self.upsert_chat_room(channel, |room| room.prediction = prediction);
+                self.chat_rooms
+                    .change(channel, |room| room.prediction = prediction);
             }
             Update::ChatPoll { channel, poll } => {
-                self.upsert_chat_room(channel, |room| room.poll = poll);
+                self.chat_rooms.change(channel, |room| room.poll = poll);
             }
             Update::ChatRaid { channel, raid } => {
-                self.upsert_chat_room(channel, |room| room.raid = raid);
+                self.chat_rooms.change(channel, |room| room.raid = raid);
             }
             Update::ChatHypeTrain { channel, train } => {
-                self.upsert_chat_room(channel, |room| room.train = train);
+                self.chat_rooms.change(channel, |room| room.train = train);
             }
             Update::ChatRoomState {
                 channel,
@@ -2560,7 +2479,7 @@ impl UiState {
                 if let Some(icon) = points_icon {
                     self.ensure_emote(icon);
                 }
-                self.upsert_chat_room(channel, |room| {
+                self.chat_rooms.change(channel, |room| {
                     room.status = status;
                     room.room_state = room_state;
                     room.own_mod = own_mod;
@@ -2776,6 +2695,8 @@ impl UiState {
 mod tests {
     use siphon_shared::riffle::ChatColor;
     use siphon_shared::riffle::ChatMessageView;
+    use siphon_shared::riffle::ChatRoomSnapshot;
+    use siphon_shared::riffle::ChatRoomView;
     use siphon_shared::riffle::ChatRowId;
     use siphon_shared::riffle::DropGoal;
     use siphon_shared::riffle::LaneState;
@@ -2784,6 +2705,7 @@ mod tests {
     use zgui::reactive::install;
 
     use super::*;
+    use crate::chat_rooms::empty_chat_room;
 
     /// Runs one test inside a reactive scope, as the window does.
     fn mounted(test: impl FnOnce()) {
@@ -3168,13 +3090,13 @@ mod tests {
     }
 
     fn room_row(state: &UiState, channel: u64) -> ChatRoomView {
-        state
-            .chat_rooms
-            .get_untracked()
-            .iter()
-            .find(|row| row.with_untracked(|room| room.channel == channel))
-            .expect("room row")
-            .get_untracked()
+        let room = state.chat_rooms.get_untracked(channel).expect("a room");
+        room.view.get_untracked()
+    }
+
+    fn rows(state: &UiState, channel: u64) -> Vec<Shared<ChatRow>> {
+        let room = state.chat_rooms.get_untracked(channel).expect("a room");
+        room.rows.get_untracked()
     }
 
     /// A sent message is there before the daemon answers, and its copy and a
@@ -3198,7 +3120,7 @@ mod tests {
             };
             state.show_sent(7, 5, "/me waves", &reply);
             state.show_sent(7, 6, "/pin this", &SendAs::Chat { reply_to: None });
-            let shown = room_row(&state, 7).recent;
+            let shown = rows(&state, 7);
             assert_eq!(shown.len(), 2);
             let sent = shown[1].message().expect("under the newest").clone();
             assert_eq!(sent.id, MessageId::Local(5));
@@ -3209,15 +3131,15 @@ mod tests {
             let mut copy = chat_msg("x", "waves", 7);
             copy.id = MessageId::Local(5);
             state.apply(Update::ChatRow(Box::new(ChatRow::Message(copy))));
-            assert_eq!(room_row(&state, 7).recent.len(), 2);
+            assert_eq!(rows(&state, 7).len(), 2);
 
             state.apply_event(UiEvent::ChatUnsent {
                 channel: 7,
                 nonce: 5,
                 error: RpcError::BadRequest("no".to_owned()),
             });
-            let room = room_row(&state, 7);
-            let refused = room.recent.iter().filter_map(ChatRow::message);
+            let rows = rows(&state, 7);
+            let refused = rows.iter().filter_map(|row| row.message());
             assert_eq!(
                 refused.map(|msg| msg.delivery).collect::<Vec<_>>(),
                 [Delivery::Sent, Delivery::Refused]
@@ -3244,8 +3166,7 @@ mod tests {
                     message: Box::new(echo.clone()),
                 });
             }
-            let room = room_row(&state, 7);
-            let ids: Vec<_> = room.recent.iter().map(ChatRow::id).collect();
+            let ids: Vec<_> = rows(&state, 7).iter().map(|row| row.id()).collect();
             assert_eq!(
                 ids,
                 [ChatRowId::Message(echo.id), ChatRowId::Message(after.id)]
@@ -3268,16 +3189,18 @@ mod tests {
             let mut edited = chat_msg("m1", "hello!", 7);
             edited.segments = vec![ChatSegment::Text("hello!".to_owned())];
             state.apply(Update::ChatRow(Box::new(ChatRow::Message(edited))));
-            let room = room_row(&state, 7);
-            assert_eq!(room.recent.len(), 2);
-            assert_eq!(room.recent[0].message().expect("a message").text, "hello!");
+            let before = rows(&state, 7);
+            assert_eq!(before.len(), 2);
+            assert_eq!(before[0].message().expect("a message").text, "hello!");
 
             let mut deleted = chat_msg("m2", "world", 7);
             deleted.deleted = true;
             state.apply(Update::ChatRow(Box::new(ChatRow::Message(deleted))));
-            let room = room_row(&state, 7);
-            assert_eq!(room.recent.len(), 2);
-            assert!(room.recent[1].message().expect("a message").deleted);
+            let after = rows(&state, 7);
+            assert_eq!(after.len(), 2);
+            assert!(after[1].message().expect("a message").deleted);
+            assert!(after[0] == before[0], "the other row was made again");
+            assert!(after[1] != before[1], "a changed row is a new one");
         });
     }
 
@@ -3308,30 +3231,16 @@ mod tests {
                 "live", "x", 7,
             )))));
             state.reset(Snapshot {
-                chat_rooms: vec![ChatRoomView {
-                    channel: 7,
-                    status: ChatRoomStatus::Joined,
-                    room_state: siphon_shared::riffle::RoomModes::default(),
-                    own_mod: false,
-                    own_vip: false,
-                    own_standing: siphon_shared::riffle::OwnStanding::default(),
-                    own_ban: None,
-                    shared_with: Vec::new(),
-                    followed: Vec::new(),
-                    points_icon: None,
-                    pinned: None,
-                    prediction: None,
-                    poll: None,
-                    raid: None,
-                    train: None,
+                chat_rooms: vec![ChatRoomSnapshot {
+                    view: empty_chat_room(7),
                     recent: vec![ChatRow::Message(chat_msg("snap", "from snapshot", 7))],
                 }],
                 ..Snapshot::default()
             });
-            let room = room_row(&state, 7);
-            assert_eq!(room.recent.len(), 1);
+            let rows = rows(&state, 7);
+            assert_eq!(rows.len(), 1);
             assert_eq!(
-                room.recent[0].id(),
+                rows[0].id(),
                 ChatRowId::Message(MessageId::from_twitch("snap"))
             );
         });
