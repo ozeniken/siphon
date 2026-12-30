@@ -506,15 +506,15 @@ impl App {
     /// Applies a finished socket attempt. Channel details are owned by the
     /// baseline job, so reconnecting never waits on a GQL round trip that may
     /// be the very thing failing.
-    pub(crate) async fn complete_connect(&mut self, socket: Option<Box<WsStream>>) {
+    pub(crate) fn complete_connect(&mut self, socket: Option<Box<WsStream>>) {
         let Hermes::Connecting { attempt } = self.hermes_state.socket else {
             tracing::warn!(target: "hermes", "a connect finished while no connect was running");
             return;
         };
         if self.channels_state.by_id.is_empty() {
             // The last channel was removed while the socket connected.
-            if let Some(mut stray) = socket {
-                let _ = stray.close(1000, "").await;
+            if let Some(stray) = socket {
+                stray.close();
             }
             self.schedule_reconnect(None, attempt);
             self.publish_no_channels();
@@ -536,7 +536,7 @@ impl App {
     /// Applies a finished GQL baseline. This is the only path that replaces a
     /// cached title/game/live wholesale, so a failed one is retried on its own
     /// minute deadline rather than at the socket reconnect's backoff.
-    pub(crate) async fn complete_baseline(&mut self, outcome: BaselineOutcome) {
+    pub(crate) fn complete_baseline(&mut self, outcome: BaselineOutcome) {
         let BaselineOutcome {
             epoch,
             started,
@@ -588,7 +588,7 @@ impl App {
                     // A baseline that lands after `welcome` must send its own
                     // subscribes, or the topics would sit Pending forever.
                     if self.hermes_state.socket.welcomed() {
-                        self.subscribe_channel(id).await;
+                        self.subscribe_channel(id);
                     }
                     if live {
                         self.spawn_points_context(id);
@@ -899,17 +899,17 @@ impl App {
     /// Drops the socket together with its session: after a sign-out nothing
     /// may resume what the old account authenticated, and a session that lost
     /// a subscription would lose it again.
-    pub(crate) async fn end_session(&mut self, cause: &'static str) {
+    pub(crate) fn end_session(&mut self, cause: &'static str) {
         self.forget_session();
         if self.hermes_state.socket.open().is_some() {
-            self.on_disconnect(cause).await;
+            self.on_disconnect(cause);
         }
     }
 
     /// Drops the socket and backs off, recording why — unless a connected
     /// make-before-break candidate is waiting, which is promoted instead
     /// and whose welcome decides whether subscriptions replay.
-    pub(crate) async fn on_disconnect(&mut self, cause: &'static str) {
+    pub(crate) fn on_disconnect(&mut self, cause: &'static str) {
         let (up, since_last, last_frame, frames, attempt) = match &self.hermes_state.socket {
             Hermes::Open(open) => (
                 Some(open.since.elapsed()),
@@ -922,8 +922,12 @@ impl App {
                 (None, Duration::ZERO, "none", 0, *attempt)
             }
         };
-        if let Hermes::Open(open) = &mut self.hermes_state.socket {
-            let _ = open.socket.close(1000, "").await;
+        let down = Hermes::Down {
+            retry_at: Instant::now(),
+            attempt,
+        };
+        if let Hermes::Open(open) = std::mem::replace(&mut self.hermes_state.socket, down) {
+            open.socket.close();
         }
         // The one line that says why a socket went away: `since_last_ms` is the
         // gap to the previous frame, `last_frame` what that frame was, `frames`
@@ -1047,18 +1051,14 @@ impl App {
     /// already dropped) closes its socket and changes nothing; a live one
     /// is stored, and adopted at once if the current socket has already
     /// gone away (its welcome then drives the normal welcome path).
-    pub(crate) async fn complete_pending_connect(
-        &mut self,
-        epoch: Generation,
-        socket: Option<WsStream>,
-    ) {
+    pub(crate) fn complete_pending_connect(&mut self, epoch: Generation, socket: Option<WsStream>) {
         let current = matches!(
             &self.hermes_state.pending,
             Some(PendingConnection::Connecting { epoch: live }) if *live == epoch
         );
         if !current {
-            if let Some(mut stray) = socket {
-                let _ = stray.close(1000, "").await;
+            if let Some(stray) = socket {
+                stray.close();
             }
             return;
         }
@@ -1113,11 +1113,11 @@ impl App {
     /// Fires once a second: re-reads the client-trust files for the QUIC
     /// verifier, enforces the welcome timeout and drops the connection after
     /// missed keepalives.
-    pub(crate) async fn on_tick(&mut self) {
+    pub(crate) fn on_tick(&mut self) {
         // The verifier only reads a snapshot, so the tick is the one place the
         // files become visible to it. This runs even when Hermes is down: a
         // remote client must be able to connect (or be revoked) regardless.
-        self.refresh_trust().await;
+        self.refresh_trust();
         // Once a second, and before the socket check: a UI watching recordings
         // must keep getting fresh counters even while Hermes is reconnecting.
         self.publish_telemetry();
@@ -1137,8 +1137,7 @@ impl App {
                 "no-keepalive"
             } else {
                 "no-welcome"
-            })
-            .await;
+            });
         }
         // A replacement socket that never welcomes is no use to anyone and
         // must not linger beside a healthy current one: drop it on the same
@@ -1150,8 +1149,8 @@ impl App {
             Some(PendingConnection::Connected(pending))
                 if Instant::now() > pending.open.dead_at()
         );
-        if pending_expired && let Some(mut pending) = self.take_pending_connected() {
-            let _ = pending.open.socket.close(1000, "").await;
+        if pending_expired && let Some(pending) = self.take_pending_connected() {
+            pending.open.socket.close();
             tracing::info!(
                 target: "hermes",
                 "replacement socket sent no welcome, dropped it (current socket kept)"
@@ -1159,7 +1158,7 @@ impl App {
         }
     }
 
-    pub(crate) async fn handle_message(&mut self, text: &str, source: SocketSource) {
+    pub(crate) fn handle_message(&mut self, text: &str, source: SocketSource) {
         // A superseded candidate's late frames are stale by definition: the
         // epoch is checked before anything they carry can act.
         if let SocketSource::Pending(epoch) = source
@@ -1209,19 +1208,18 @@ impl App {
             Some("PING") => {
                 // The pong goes back on the socket that was pinged: during
                 // the overlap a candidate must answer for itself.
-                let sent = self.send_on(source, r#"{"type":"PONG"}"#).await;
-                if let Err(error) = sent {
-                    tracing::info!(target: "hermes", "pong send failed: {error}");
-                    match source {
-                        SocketSource::Active => self.on_disconnect("pong-send-failed").await,
-                        SocketSource::Pending(epoch) => self.drop_pending(epoch),
-                    }
+                let pinged = match source {
+                    SocketSource::Active => self.hermes_state.socket.socket_mut(),
+                    SocketSource::Pending(epoch) => self.pending_socket_mut(epoch),
+                };
+                if let Some(socket) = pinged {
+                    socket.send_text(r#"{"type":"PONG"}"#);
                 }
             }
             Some("welcome") => match source {
-                SocketSource::Active => self.complete_active_welcome(&message).await,
+                SocketSource::Active => self.complete_active_welcome(&message),
                 // The epoch was checked on entry.
-                SocketSource::Pending(_) => self.complete_pending_welcome(&message).await,
+                SocketSource::Pending(_) => self.complete_pending_welcome(&message),
             },
             Some("reconnect") => {
                 // The server is rotating this socket away and hands us the
@@ -1265,7 +1263,7 @@ impl App {
                         "authenticated with the TV access token"
                     );
                     self.hermes_state.authenticated = true;
-                    self.subscribe_oauth_pending().await;
+                    self.subscribe_oauth_pending();
                 } else {
                     tracing::warn!(
                         target: "hermes",
@@ -1275,8 +1273,7 @@ impl App {
                     // rejected: it is dead for Hermes purposes, so take
                     // the one-way transition to "log in again" (which
                     // also drops this socket back to public-only).
-                    self.mark_login_again("Hermes authentication was rejected", false)
-                        .await;
+                    self.mark_login_again("Hermes authentication was rejected", false);
                 }
             }
             Some("keepalive") => {}
@@ -1346,8 +1343,8 @@ impl App {
                                 "unsubscribe": { "id": existing_id },
                                 "timestamp": now_iso(),
                             });
-                            self.send_message(&message).await;
-                            self.subscribe(&[(fresh, topic)]).await;
+                            self.send_message(&message);
+                            self.subscribe(&[(fresh, topic)]);
                             tracing::info!(
                                 target: "hermes",
                                 "subscription to {topic} already existed ({detail}), \
@@ -1407,23 +1404,6 @@ impl App {
         }
     }
 
-    /// Sends raw text on the socket a frame arrived on (a candidate answers
-    /// its own PINGs; everything else goes to the current socket).
-    async fn send_on(
-        &mut self,
-        source: SocketSource,
-        text: &str,
-    ) -> Result<(), crate::http::Error> {
-        let socket = match source {
-            SocketSource::Active => self.hermes_state.socket.socket_mut(),
-            SocketSource::Pending(epoch) => self.pending_socket_mut(epoch),
-        };
-        match socket {
-            Some(socket) => socket.send_text(text).await,
-            None => Ok(()),
-        }
-    }
-
     /// Drops every subscription handle for a fresh session: new ids, no
     /// send confirmed on this socket yet. The server-side session this
     /// follows is a different one, so the old handles mean nothing on it.
@@ -1443,20 +1423,20 @@ impl App {
     }
 
     /// Applies the current socket's welcome.
-    async fn complete_active_welcome(&mut self, message: &Value) {
+    fn complete_active_welcome(&mut self, message: &Value) {
         let Some(open) = self.hermes_state.socket.open_mut() else {
             return;
         };
         open.welcomed = true;
         open.keepalive = welcome_keepalive(message);
-        self.begin_session(message).await;
+        self.begin_session(message);
     }
 
     /// Applies the replacement socket's welcome: the make-before-break swap.
     /// The candidate becomes current, and the replaced socket is closed once
     /// the new one carries the session. Unlike the web client we do not orphan
     /// the old socket for the server to retire.
-    async fn complete_pending_welcome(&mut self, message: &Value) {
+    fn complete_pending_welcome(&mut self, message: &Value) {
         let Some(pending) = self.take_pending_connected() else {
             return;
         };
@@ -1471,9 +1451,9 @@ impl App {
             }),
         );
         tracing::info!(target: "hermes", "replacement socket welcomed; swapped over");
-        self.begin_session(message).await;
-        if let Hermes::Open(mut old) = replaced {
-            let _ = old.socket.close(1000, "").await;
+        self.begin_session(message);
+        if let Hermes::Open(old) = replaced {
+            old.socket.close();
             tracing::info!(target: "hermes", "closed replaced hermes socket");
         }
     }
@@ -1483,7 +1463,7 @@ impl App {
     /// confirmed is sent again. A fresh one gets everything, and owes a
     /// successful GQL baseline: live events alone cannot refresh a title that
     /// went stale while we were away.
-    async fn begin_session(&mut self, message: &Value) {
+    fn begin_session(&mut self, message: &Value) {
         let welcome = &message["welcome"];
         let (session_new, recovery_new) = welcome_session_fields(welcome);
         let resumed = self.session_resumed(session_new.as_deref());
@@ -1498,10 +1478,9 @@ impl App {
         self.publish_conn_health();
         if resumed {
             if !self.hermes_state.authenticated {
-                self.send_authenticate().await;
+                self.send_authenticate();
             }
-            self.resubscribe(|entry| entry.state == SubState::Pending)
-                .await;
+            self.resubscribe(|entry| entry.state == SubState::Pending);
             return;
         }
         self.reset_subscription_ids();
@@ -1509,15 +1488,15 @@ impl App {
         // Authenticate before the subscription batch (the protocol's order):
         // the OAuth topics gate on the answer.
         self.hermes_state.authenticated = false;
-        self.send_authenticate().await;
-        self.resubscribe(|_| true).await;
+        self.send_authenticate();
+        self.resubscribe(|_| true);
         self.channels_state.baseline = Baseline::Due { at: Instant::now() };
         self.maybe_baseline_refresh();
     }
 
     /// Sends the registered subscriptions `wanted` picks. OAuth topics wait
     /// for the authenticate response.
-    async fn resubscribe(&mut self, wanted: impl Fn(&SubEntry) -> bool) {
+    fn resubscribe(&mut self, wanted: impl Fn(&SubEntry) -> bool) {
         let pairs: Vec<(NanoId, Topic)> = self
             .hermes_state
             .sub_ids
@@ -1527,19 +1506,19 @@ impl App {
             })
             .map(|(topic, entry)| (entry.sub_id, *topic))
             .collect();
-        self.subscribe(&pairs).await;
+        self.subscribe(&pairs);
     }
 
     /// Subscribes a single channel's topics; used when a channel is added to an
     /// already-live session. Topics already sent on this socket are skipped: a
     /// baseline landing after `welcome` must not duplicate the replay's
     /// subscribes (the server answers the duplicate with `SUB004`).
-    pub(crate) async fn subscribe_channel(&mut self, id: u64) {
-        self.subscribe_topics(&Topic::for_channel(id)).await;
+    pub(crate) fn subscribe_channel(&mut self, id: u64) {
+        self.subscribe_topics(&Topic::for_channel(id));
     }
 
     /// Sends subscribes for registered topics never yet sent on this socket.
-    pub(crate) async fn subscribe_topics(&mut self, topics: &[Topic]) {
+    pub(crate) fn subscribe_topics(&mut self, topics: &[Topic]) {
         let pairs: Vec<(NanoId, Topic)> = topics
             .iter()
             .filter_map(|topic| {
@@ -1550,17 +1529,17 @@ impl App {
                     .map(|entry| (entry.sub_id, *topic))
             })
             .collect();
-        self.subscribe(&pairs).await;
+        self.subscribe(&pairs);
     }
 
     /// Registers one topic if absent and subscribes it when the live socket
     /// may carry it now (public topics immediately, OAuth after `ok`).
-    pub(crate) async fn register_topic(&mut self, topic: Topic) {
+    pub(crate) fn register_topic(&mut self, topic: Topic) {
         self.ensure_topic(topic);
         if self.hermes_state.socket.welcomed()
             && (!topic.is_oauth() || self.hermes_state.authenticated)
         {
-            self.subscribe_topics(&[topic]).await;
+            self.subscribe_topics(&[topic]);
         }
     }
 
@@ -1575,26 +1554,23 @@ impl App {
 
     /// Sends subscribes for already-registered topics and arms one confirmation
     /// deadline per topic.
-    pub(crate) async fn subscribe(&mut self, pairs: &[(NanoId, Topic)]) {
-        if !pairs.is_empty() {
-            tracing::info!(
-                target: "hermes",
-                "subscribing to {} topic(s)",
-                pairs.len()
-            );
+    pub(crate) fn subscribe(&mut self, pairs: &[(NanoId, Topic)]) {
+        // Without a socket they go out after the next welcome.
+        if pairs.is_empty() || self.hermes_state.socket.open().is_none() {
+            return;
         }
+        tracing::info!(
+            target: "hermes",
+            "subscribing to {} topic(s)",
+            pairs.len()
+        );
         for &(sub_id, topic) in pairs {
-            // A failed send drops the socket; the rest stay unsent and go out
-            // after the next welcome.
-            if self.hermes_state.socket.open().is_none() {
-                return;
-            }
             let attempt = self.hermes_state.sub_gen.bump();
             if let Some(entry) = self.hermes_state.sub_ids.get_mut(&topic) {
                 entry.attempt = attempt;
                 entry.state = SubState::Pending;
             }
-            self.send_subscribe(sub_id, topic).await;
+            self.send_subscribe(sub_id, topic);
             let timeout = async move {
                 compio::time::sleep(WELCOME_TIMEOUT).await;
                 JobDone::SubscribeCheckDue(topic, sub_id, attempt)
@@ -1603,7 +1579,7 @@ impl App {
         }
     }
 
-    async fn send_subscribe(&mut self, subscription_id: NanoId, topic: Topic) {
+    fn send_subscribe(&mut self, subscription_id: NanoId, topic: Topic) {
         tracing::info!(target: "hermes", "subscribing to {topic}");
         let id = NanoId::random();
         let timestamp = now_iso();
@@ -1617,22 +1593,19 @@ impl App {
             },
             "timestamp": timestamp,
         });
-        self.send_message(&message).await;
+        self.send_message(&message);
     }
 
-    pub(crate) async fn send_message(&mut self, message: &Value) {
+    pub(crate) fn send_message(&mut self, message: &Value) {
         let Some(socket) = self.hermes_state.socket.socket_mut() else {
             return;
         };
         let text = sonic_rs::to_string(message).unwrap_or_default();
-        if let Err(error) = socket.send_text(&text).await {
-            tracing::info!(target: "hermes", "send failed: {error}");
-            self.on_disconnect("send-failed").await;
-        }
+        socket.send_text(&text);
     }
 
     /// Sends the queued unsubscribe frames now that a socket is available.
-    pub(crate) async fn flush_unsubscribes(&mut self) {
+    pub(crate) fn flush_unsubscribes(&mut self) {
         if self.hermes_state.socket.open().is_none()
             || self.hermes_state.pending_unsubscribes.is_empty()
         {
@@ -1649,7 +1622,7 @@ impl App {
                 "unsubscribe": { "id": sub_id },
                 "timestamp": timestamp,
             });
-            self.send_message(&message).await;
+            self.send_message(&message);
         }
     }
 

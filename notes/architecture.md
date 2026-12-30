@@ -24,11 +24,21 @@ and lane producers, the downloader workers, HTTP requests. Tasks report back as 
 Because there is one owner, `snapshot` is a plain function: no reply channel, no
 timeout.
 
+The loop waits in one place, its select. What handles an event is a plain `fn`,
+not an `async fn`, so nothing in it can wait for a disk or a socket: a file or a
+request that a handler needs goes into a job, and the rest of the work into the
+handler of its `JobDone`. Files that more than one job writes, the credentials
+and the trust files, go through an `InOrder`.
+
 - **Sockets.** Each pass selects, sockets first, over the reads of Hermes (and
   its replacement while one is swapped in), chat, 7TV and BTTV, then a
   `FuturesUnordered` of connection reads and writes, jobs and the bus wake, then
   one deadline. The sockets are not in the set because one `WsStream` serves both
-  directions, and a send must not queue behind a read.
+  directions.
+- **Sends do not wait.** `WsStream::send_text` queues a frame, and the next
+  `next_text()`, which every pass polls, writes it out before it reads. A write
+  that fails or takes longer than `IO_TIMEOUT` is an error of that read, so there
+  is one path for a lost socket. `close` finishes in a task of its own.
 - **Reads must be cancel-safe.** Whenever another branch wins, the loop drops
   `next_text()`. The transport read therefore lives in the `WsStream`, and a
   frame is consumed only once it is whole. Otherwise a dropped TLS read loses its

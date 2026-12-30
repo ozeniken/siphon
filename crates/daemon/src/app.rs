@@ -74,6 +74,7 @@ use crate::http::Client;
 use crate::http::ws::WsStream;
 use crate::lane::Lanes;
 use crate::lane::Start;
+use crate::login::CredentialChange;
 use crate::media::lane::MediaSender;
 use crate::registry::Job;
 use crate::registry::LanePlace;
@@ -166,6 +167,75 @@ fn bus_op(bus: Rc<Bus>) -> Op {
 /// of a closed connection can still be in flight, and its result must not land
 /// on a connection that came later.
 type Conns = BTreeMap<usize, riffle::Conn>;
+
+/// Whether an accepted connection may still be served, and the record of when
+/// its key was last seen.
+///
+/// The listener checked the key at the handshake, but the client decides how
+/// long after that it opens its stream, and the key may be revoked by then.
+async fn still_trusted(trust: &Trust, peer: &quic::Pin) -> bool {
+    let mut peers = match Peers::load_async(trust.peers()).await {
+        Ok(peers) => peers,
+        Err(error) => {
+            warn!(target: "rpc", %error, "quic: refusing a client, peers.json is unreadable");
+            return false;
+        }
+    };
+    if !peers.allows(peer) {
+        return false;
+    }
+    if let Err(error) = peers.touch_async(peer).await {
+        warn!(target: "rpc", %error, "quic: could not record when a peer last connected");
+    }
+    true
+}
+
+/// Writes a client's key to `peers.json` if an operator approved its code, and
+/// closes the pairing window. See [`App::confirm_pairing`].
+async fn pair(
+    trust: &Trust,
+    shared: &SharedTrust,
+    sas: &quic::Sas,
+    spki: &quic::Pin,
+    name: &str,
+) -> bool {
+    let Some(pairing) = PairingWindow::read_async(trust.pairing()).await else {
+        warn!(target: "rpc", "quic: no pairing window is open");
+        return false;
+    };
+    if !pairing.is_open() {
+        warn!(target: "rpc", "quic: the pairing window has expired");
+        return false;
+    }
+    if !pairing.approved(sas, spki) {
+        warn!(target: "rpc", "quic: the pairing code was not approved by an operator");
+        return false;
+    }
+    let mut peers = match Peers::load_async(trust.peers()).await {
+        Ok(peers) => peers,
+        Err(error) => {
+            warn!(target: "rpc", %error, "quic: could not read peers.json to pair a client");
+            return false;
+        }
+    };
+    if let Err(error) = peers.add_async(name, spki).await {
+        warn!(target: "rpc", %error, "quic: could not write peers.json");
+        return false;
+    }
+    info!(target: "rpc", %name, %spki, "quic: paired a new client");
+    // The window has done its job: nothing else may be admitted with an unknown
+    // key.
+    if let Err(error) = PairingWindow::close_async(trust.pairing()).await {
+        warn!(target: "rpc", %error, "quic: could not close the pairing window");
+    }
+    // Publish both changes now rather than at the next refresh: the new key is
+    // allowed from here on, and the closed window must stop admitting unknown
+    // ones immediately.
+    if let Err(error) = trust.refresh(shared).await {
+        warn!(target: "rpc", %error, "quic: could not refresh the trust snapshot");
+    }
+    true
+}
 
 /// Everything the app needs at startup.
 pub struct AppInit {
@@ -306,6 +376,15 @@ pub enum JobDone {
     /// The folders being recorded to whose disk is nearly full.
     ShortOfSpace(Vec<PathBuf>),
     SaveFinished(Result<(), StoreError>),
+    CredentialsStored(CredentialChange, Result<(), crate::auth::StoreError>),
+    /// A QUIC connection was checked against `peers.json`, and whether it may be
+    /// served.
+    PeerChecked(Box<riffle::AdminStream>, bool),
+    /// A pairing attempt of this connection was looked at: the client's key if it
+    /// is allowed from now on.
+    Paired(usize, Option<quic::Pin>),
+    /// The trust files were read again, and whether they had changed.
+    TrustRefreshed(Result<bool, quic::Error>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
     SubscribeCheckDue(Topic, NanoId, Generation),
@@ -474,6 +553,32 @@ impl Save {
         let dirty = matches!(self, Self::Running { dirty: true });
         *self = Self::Idle;
         dirty
+    }
+}
+
+/// Jobs that run one after the other, in the order they were started. For files
+/// that more than one thing writes.
+#[derive(Default)]
+pub struct InOrder(Option<compio::runtime::JoinHandle<()>>);
+
+impl InOrder {
+    fn spawn(
+        &mut self,
+        jobs: &kanal::Sender<Box<JobDone>>,
+        job: impl Future<Output = JobDone> + 'static,
+    ) {
+        let before = self.0.take();
+        let jobs = jobs.clone();
+        self.0 = Some(compio::runtime::spawn(async move {
+            if let Some(before) = before {
+                let _ = before.await;
+            }
+            let _ = jobs.send(Box::new(job.await));
+        }));
+    }
+
+    fn busy(&self) -> bool {
+        self.0.as_ref().is_some_and(|last| !last.is_finished())
     }
 }
 
@@ -657,6 +762,7 @@ impl App {
                 epoch: Generation::default(),
                 access: seed_access,
                 refresh: seed_refresh,
+                files: InOrder::default(),
                 refreshing: false,
                 credential: Generation::default(),
                 check_at: has_tv_credential.then(Instant::now),
@@ -679,7 +785,8 @@ impl App {
             trust_state: riffle::TrustState {
                 trust,
                 shared: trust_shared,
-                refresh_at: Instant::now(),
+                refresh_at: Some(Instant::now()),
+                files: InOrder::default(),
             },
             media_wake: Rc::new(crate::media::lane::PipeSignal::default()),
         }
@@ -716,8 +823,7 @@ impl App {
             let event = {
                 // Biased, socket first: a completed read is never dropped for a
                 // connection event. The socket cannot move into the op set,
-                // because one `WsStream` serves both directions and a send must
-                // not queue behind a read.
+                // because one `WsStream` serves both directions.
                 // Disjoint field borrows, so both socket reads can be armed
                 // in one select: the pending replacement, when one is
                 // connected, is read alongside the current socket for the
@@ -777,20 +883,18 @@ impl App {
             match event {
                 Event::Conn(event) => self.handle_conn(event, &mut conns, &ops).await,
                 Event::Socket(SocketRead::Active(Ok(Some(text)))) => {
-                    self.handle_message(&text, crate::hermes::SocketSource::Active)
-                        .await;
+                    self.handle_message(&text, crate::hermes::SocketSource::Active);
                 }
                 Event::Socket(SocketRead::Active(Ok(None))) => {
                     tracing::info!(target: "hermes", "connection closed by peer");
-                    self.on_disconnect("peer-closed").await;
+                    self.on_disconnect("peer-closed");
                 }
                 Event::Socket(SocketRead::Active(Err(error))) => {
                     tracing::info!(target: "hermes", "socket read failed: {error}");
-                    self.on_disconnect("read-error").await;
+                    self.on_disconnect("read-error");
                 }
                 Event::Socket(SocketRead::Pending(epoch, Ok(Some(text)))) => {
-                    self.handle_message(&text, crate::hermes::SocketSource::Pending(epoch))
-                        .await;
+                    self.handle_message(&text, crate::hermes::SocketSource::Pending(epoch));
                 }
                 Event::Socket(SocketRead::Pending(epoch, Ok(None))) => {
                     tracing::info!(
@@ -807,42 +911,42 @@ impl App {
                     self.drop_pending(epoch);
                 }
                 Event::Chat(Ok(Some(text))) => {
-                    self.handle_chat_text(&text).await;
+                    self.handle_chat_text(&text);
                 }
                 Event::Chat(Ok(None)) => {
                     tracing::info!(target: "chat", "connection closed by peer");
-                    self.chat_disconnect("chat-peer-closed").await;
+                    self.chat_disconnect("chat-peer-closed");
                 }
                 Event::Chat(Err(error)) => {
                     tracing::info!(target: "chat", "socket read failed: {error}");
-                    self.chat_disconnect("chat-read-error").await;
+                    self.chat_disconnect("chat-read-error");
                 }
                 Event::ChatEvents(Ok(Some(text))) => {
-                    self.handle_chat_events_text(&text).await;
+                    self.handle_chat_events_text(&text);
                 }
                 Event::ChatEvents(Ok(None)) => {
                     tracing::info!(target: "chat", "7TV EventAPI closed by peer");
-                    self.chat_events_disconnect("events-peer-closed").await;
+                    self.chat_events_disconnect("events-peer-closed");
                 }
                 Event::ChatEvents(Err(error)) => {
                     tracing::info!(target: "chat", "7TV EventAPI read failed: {error}");
-                    self.chat_events_disconnect("events-read-error").await;
+                    self.chat_events_disconnect("events-read-error");
                 }
                 Event::ChatBttv(Ok(Some(text))) => {
                     self.handle_chat_bttv_text(&text);
                 }
                 Event::ChatBttv(Ok(None)) => {
                     tracing::info!(target: "chat", "BTTV live updates closed by peer");
-                    self.chat_bttv_disconnect("bttv-peer-closed").await;
+                    self.chat_bttv_disconnect("bttv-peer-closed");
                 }
                 Event::ChatBttv(Err(error)) => {
                     tracing::info!(target: "chat", "BTTV live updates read failed: {error}");
-                    self.chat_bttv_disconnect("bttv-read-error").await;
+                    self.chat_bttv_disconnect("bttv-read-error");
                 }
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => {
                     ops.push(job_op(&self.jobs));
-                    self.handle_job(*done, &mut conns).await;
+                    self.handle_job(*done, &mut conns, &ops);
                 }
                 Event::Bus => ops.push(bus_op(Rc::clone(&self.bus))),
                 // The frames are already queued: `flush_bus` below arms the
@@ -852,9 +956,8 @@ impl App {
             // Whichever event won the pass: a busy loop would otherwise never
             // let the timer win, and no deadline would be kept.
             if Instant::now() >= due {
-                self.on_tick().await;
+                self.on_tick();
                 self.expire_conns(&mut conns);
-                self.drop_revoked(&mut conns);
             }
 
             if Instant::now() >= self.adapt_at {
@@ -862,9 +965,9 @@ impl App {
                 self.adapt(&mut conns);
             }
 
-            self.chat_maintain().await;
+            self.chat_maintain();
             self.flush_bus(&mut conns, &ops);
-            self.flush_unsubscribes().await;
+            self.flush_unsubscribes();
         }
     }
 
@@ -936,8 +1039,10 @@ impl App {
         }
         // The verifier reads a snapshot, so somebody has to keep it in step
         // with the files: once a second while this daemon has a QUIC listener.
-        if self.trust_state.trust.is_some() {
-            at = at.min(self.trust_state.refresh_at);
+        if self.trust_state.trust.is_some()
+            && let Some(due) = self.trust_state.refresh_at
+        {
+            at = at.min(due);
         }
         // A pairing attempt has a real deadline of its own, shorter than the
         // minute the loop would otherwise sleep for.
@@ -957,17 +1062,14 @@ impl App {
         match event {
             riffle::ConnEvent::Accepted(Ok(stream)) => {
                 ops.push(accept_op(&self.accept));
-                let mut conn = riffle::Conn::new(stream);
-                if !self.still_trusted(&conn).await {
-                    conn.hang_up();
-                    return;
+                if let (Some(peer), Some(trust)) = (stream.peer, self.trust_state.trust.clone()) {
+                    self.trust_state.files.spawn(&self.jobs_tx, async move {
+                        let trusted = still_trusted(&trust, &peer).await;
+                        JobDone::PeerChecked(Box::new(stream), trusted)
+                    });
+                } else {
+                    self.admit(stream, conns, ops);
                 }
-                let id = self.next_conn;
-                self.next_conn += 1;
-                if let Some(read) = conn.take_reader() {
-                    ops.push(read_op(id, read));
-                }
-                conns.insert(id, conn);
             }
             // The listener is gone; do not re-arm into a spin.
             riffle::ConnEvent::Accepted(Err(_)) => {}
@@ -1023,29 +1125,20 @@ impl App {
         }
     }
 
-    /// Whether an accepted connection may still be served, and the record of
-    /// when its key was last seen.
-    ///
-    /// The listener checked the key at the handshake, but the client decides how
-    /// long after that it opens its stream, and the key may be revoked by then.
-    async fn still_trusted(&self, conn: &riffle::Conn) -> bool {
-        let (Some(peer), Some(trust)) = (&conn.peer, &self.trust_state.trust) else {
-            return true;
-        };
-        let mut peers = match Peers::load_async(trust.peers()).await {
-            Ok(peers) => peers,
-            Err(error) => {
-                warn!(target: "rpc", %error, "quic: refusing a client, peers.json is unreadable");
-                return false;
-            }
-        };
-        if !peers.allows(peer) {
-            return false;
+    /// Starts serving a connection.
+    fn admit(
+        &mut self,
+        stream: riffle::AdminStream,
+        conns: &mut Conns,
+        ops: &FuturesUnordered<Op>,
+    ) {
+        let mut conn = riffle::Conn::new(stream);
+        let id = self.next_conn;
+        self.next_conn += 1;
+        if let Some(read) = conn.take_reader() {
+            ops.push(read_op(id, read));
         }
-        if let Err(error) = peers.touch_async(peer).await {
-            warn!(target: "rpc", %error, "quic: could not record when a peer last connected");
-        }
-        true
+        conns.insert(id, conn);
     }
 
     /// Answers what one connection has sent, then arms its next read.
@@ -1118,7 +1211,7 @@ impl App {
             ) {
                 // Sent instead of `Hello`, and only on a provisional connection.
                 Ok(siphon_shared::riffle::ClientMessage::PairConfirm { sas, name }) => {
-                    if !self.confirm_pairing(conn, &sas, &name).await {
+                    if !self.confirm_pairing(id, conn, sas, name) {
                         close = true;
                         break;
                     }
@@ -1207,7 +1300,8 @@ impl App {
         queued
     }
 
-    /// Answers one `PairConfirm`. `false` closes the connection.
+    /// Looks at one `PairConfirm`; [`Self::complete_pairing`] answers it. `false`
+    /// closes the connection.
     ///
     /// Three things must hold: the connection is provisional, the code repeats
     /// the one the daemon derived for this handshake, and the operator approved
@@ -1216,65 +1310,54 @@ impl App {
     /// looked at. Only then is the key written to `peers.json`, and the
     /// connection becomes an ordinary one.
     ///
-    /// Both files are touched with `compio::fs`, because this runs on the
-    /// reactor. Pairing happens once, on a human's keystroke, but a blocking
-    /// read there would stall every other task all the same.
-    async fn confirm_pairing(&self, conn: &mut riffle::Conn, sas: &quic::Sas, name: &str) -> bool {
+    /// The files are read and written in a job, so the client has to wait: until
+    /// it is answered it may send nothing else.
+    fn confirm_pairing(
+        &mut self,
+        id: usize,
+        conn: &mut riffle::Conn,
+        sas: quic::Sas,
+        name: String,
+    ) -> bool {
         let Some(provisional) = conn.provisional() else {
             warn!(target: "rpc", "rpc: PairConfirm on a connection that was not pairing");
             return false;
         };
-        if *sas != provisional.sas {
+        if sas != provisional.sas {
             warn!(target: "rpc", "quic: the pairing code did not match");
             return false;
         }
-        let Some(trust) = self.trust_state.trust.as_ref() else {
+        if conn.confirming {
+            warn!(target: "rpc", "quic: a client sent its pairing code twice");
+            return false;
+        }
+        let Some(trust) = self.trust_state.trust.clone() else {
             warn!(target: "rpc", "quic: pairing is not configured on this daemon");
             return false;
         };
-        let Some(pairing) = PairingWindow::read_async(trust.pairing()).await else {
-            warn!(target: "rpc", "quic: no pairing window is open");
-            return false;
-        };
-        if !pairing.is_open() {
-            warn!(target: "rpc", "quic: the pairing window has expired");
-            return false;
-        }
-        if !pairing.approved(&provisional.sas, &provisional.spki) {
-            warn!(target: "rpc", "quic: the pairing code was not approved by an operator");
-            return false;
-        }
         let spki = provisional.spki;
-        let mut peers = match Peers::load_async(trust.peers()).await {
-            Ok(peers) => peers,
-            Err(error) => {
-                warn!(target: "rpc", %error, "quic: could not read peers.json to pair a client");
-                return false;
-            }
-        };
-        if let Err(error) = peers.add_async(name, &spki).await {
-            warn!(target: "rpc", %error, "quic: could not write peers.json");
-            return false;
-        }
-        info!(target: "rpc", %name, %spki, "quic: paired a new client");
+        conn.confirming = true;
+        let shared = self.trust_state.shared.clone();
+        self.trust_state.files.spawn(&self.jobs_tx, async move {
+            let paired = pair(&trust, &shared, &sas, &spki, &name).await;
+            JobDone::Paired(id, paired.then_some(spki))
+        });
+        true
+    }
 
+    /// Serves the client whose pairing was just written down, or drops the one
+    /// that was refused.
+    fn complete_pairing(&self, conns: &mut Conns, id: usize, paired: Option<quic::Pin>) -> bool {
+        let Some(conn) = conns.get_mut(&id) else {
+            return true;
+        };
+        let Some(spki) = paired else {
+            return false;
+        };
+        conn.confirming = false;
         conn.clear_provisional();
         conn.peer = Some(spki);
-        let queued = self.welcome(conn);
-        if queued {
-            // The window has done its job: nothing else may be admitted with an
-            // unknown key.
-            if let Err(error) = PairingWindow::close_async(trust.pairing()).await {
-                warn!(target: "rpc", %error, "quic: could not close the pairing window");
-            }
-            // Publish both changes now rather than at the next tick: the new
-            // key is allowed from here on, and the closed window must stop
-            // admitting unknown ones immediately.
-            if let Err(error) = trust.refresh(&self.trust_state.shared).await {
-                warn!(target: "rpc", %error, "quic: could not refresh the trust snapshot");
-            }
-        }
-        queued
+        self.welcome(conn)
     }
 
     /// Drops connections whose time ran out: a pairing attempt whose window has
@@ -1362,8 +1445,29 @@ impl App {
         .detach();
     }
 
-    async fn handle_job(&mut self, done: JobDone, conns: &mut Conns) {
+    fn handle_job(&mut self, done: JobDone, conns: &mut Conns, ops: &FuturesUnordered<Op>) {
         match done {
+            JobDone::PeerChecked(stream, true) => self.admit(*stream, conns, ops),
+            JobDone::PeerChecked(stream, false) => riffle::Conn::new(*stream).hang_up(),
+            JobDone::Paired(id, paired) => {
+                if !self.complete_pairing(conns, id, paired) {
+                    self.close_conn(conns, id);
+                }
+            }
+            JobDone::TrustRefreshed(result) => {
+                self.trust_state.refresh_at =
+                    Some(Instant::now() + crate::constants::TRUST_REFRESH);
+                match result {
+                    Ok(true) => info!(target: "rpc", "quic: the trust snapshot changed"),
+                    Ok(false) => {}
+                    Err(error) => warn!(
+                        target: "rpc",
+                        %error,
+                        "quic: keeping the last trust snapshot, the files did not parse"
+                    ),
+                }
+                self.drop_revoked(conns);
+            }
             JobDone::Lane {
                 conn,
                 request,
@@ -1384,10 +1488,10 @@ impl App {
                 }
             }
             JobDone::AddResolved(login, result) => {
-                self.complete_add_login(login, *result).await;
+                self.complete_add_login(&login, *result);
             }
             JobDone::ChannelFound(id, result) => {
-                self.complete_add_channel(id, result).await;
+                self.complete_add_channel(id, result);
             }
             JobDone::VisitFound {
                 conn,
@@ -1401,7 +1505,7 @@ impl App {
                 }
                 let answer = ServerMessage::Response {
                     id: request,
-                    result: self.complete_visit(conn, &channel, *result).await,
+                    result: self.complete_visit(conn, &channel, *result),
                 };
                 if conns.get_mut(&conn).is_some_and(|conn| !conn.push(&answer)) {
                     self.close_conn(conns, conn);
@@ -1424,14 +1528,13 @@ impl App {
                 self.on_login_poll_finished(epoch, result);
             }
             JobDone::LoginExchangeFinished(epoch, result) => {
-                self.on_login_exchange_finished(epoch, result).await;
+                self.on_login_exchange_finished(epoch, result);
             }
             JobDone::TvRefreshed(credential, result) => {
-                self.on_tv_refreshed(credential, result).await;
+                self.on_tv_refreshed(credential, result);
             }
             JobDone::TvAccessValidated(credential, access, result) => {
-                self.on_tv_access_validated(credential, access, result)
-                    .await;
+                self.on_tv_access_validated(credential, access, result);
             }
             JobDone::AccountAvatarResolved(user_id, avatar) => {
                 self.on_account_avatar_resolved(user_id, avatar);
@@ -1493,9 +1596,14 @@ impl App {
                 }
                 if owed {
                     self.queue_save();
-                } else if let Some(installer) = self.updates.ready.take() {
-                    self.launch_installer(&installer);
                 }
+                self.launch_ready_installer();
+            }
+            JobDone::CredentialsStored(change, result) => {
+                if let Err(error) = result {
+                    self.on_credentials_not_stored(change, &error);
+                }
+                self.launch_ready_installer();
             }
             JobDone::UpdateCheckFinished(result) => self.on_update_check_finished(result),
             JobDone::UpdateDownloadFinished(result) => self.finish_update_download(result),
@@ -1515,15 +1623,15 @@ impl App {
                         target: "hermes",
                         "subscription to {topic} not confirmed, reconnecting"
                     );
-                    self.end_session("subscription-unconfirmed").await;
+                    self.end_session("subscription-unconfirmed");
                 }
             }
-            JobDone::ConnectFinished(socket) => self.complete_connect(socket).await,
+            JobDone::ConnectFinished(socket) => self.complete_connect(socket),
             JobDone::PendingConnectFinished(epoch, socket) => {
-                self.complete_pending_connect(epoch, socket).await;
+                self.complete_pending_connect(epoch, socket);
             }
             JobDone::BaselineRefreshed(outcome) => {
-                self.complete_baseline(*outcome).await;
+                self.complete_baseline(*outcome);
             }
             JobDone::AvatarCached(id, avatar) => {
                 self.channels_state.avatars_pending.remove(&id);
@@ -1680,7 +1788,7 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::Logout => {
-                self.logout().await;
+                self.logout();
                 Ok(Response::Ack)
             }
             Request::ClaimPoints { channel } => {
@@ -1761,7 +1869,7 @@ impl App {
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
             Request::GetPreview { channel } => return self.get_preview(asker, channel),
             Request::ChatSetRooms(channels) => {
-                self.handle_chat_set_rooms(asker.conn, &channels).await;
+                self.handle_chat_set_rooms(asker.conn, &channels);
                 Ok(Response::Ack)
             }
             Request::ChatSend {
@@ -2652,27 +2760,33 @@ impl App {
     /// A file that does not parse keeps the previous snapshot. An edit in
     /// progress must not revoke every client, and a malformed allowlist is
     /// already an error at startup, where the operator is looking.
-    pub(crate) async fn refresh_trust(&mut self) {
+    pub(crate) fn refresh_trust(&mut self) {
         // The tick can be much faster than a second (a live connection's
         // keepalive and telemetry deadlines are shorter), so the snapshot has
         // its own due time rather than being re-read on every deadline.
-        let now = Instant::now();
-        let Some(trust) = self.trust_state.trust.as_ref() else {
+        let due = |at: &mut Instant| Instant::now() >= *at;
+        let Some(trust) = self.trust_state.trust.clone() else {
             return;
         };
-        if now < self.trust_state.refresh_at {
+        // The end of the read sets the next one.
+        if self.trust_state.refresh_at.take_if(due).is_none() {
             return;
         }
-        self.trust_state.refresh_at = now + crate::constants::TRUST_REFRESH;
-        match trust.refresh(&self.trust_state.shared).await {
-            Ok(true) => info!(target: "rpc", "quic: the trust snapshot changed"),
-            Ok(false) => {}
-            Err(error) => warn!(
-                target: "rpc",
-                %error,
-                "quic: keeping the last trust snapshot, the files did not parse"
-            ),
-        }
+        let shared = self.trust_state.shared.clone();
+        self.trust_state.files.spawn(&self.jobs_tx, async move {
+            JobDone::TrustRefreshed(trust.refresh(&shared).await)
+        });
+    }
+
+    /// Writes changed credentials to disk, after any earlier change.
+    pub(crate) fn store_credentials(
+        &mut self,
+        change: CredentialChange,
+        write: impl Future<Output = Result<(), crate::auth::StoreError>> + 'static,
+    ) {
+        self.login_state.files.spawn(&self.jobs_tx, async move {
+            JobDone::CredentialsStored(change, write.await)
+        });
     }
 
     /// Publishes telemetry, so a UI showing live counters updates without polling.
@@ -2726,9 +2840,9 @@ impl App {
         }
     }
 
-    /// Whether a config save is still running or owed.
-    pub(crate) const fn saving(&self) -> bool {
-        matches!(self.save, Save::Running { .. })
+    /// Whether a save of the config or the credentials is still running or owed.
+    pub(crate) fn saving(&self) -> bool {
+        matches!(self.save, Save::Running { .. }) || self.login_state.files.busy()
     }
 
     fn spawn_save(&self) {
@@ -2806,16 +2920,12 @@ impl App {
         });
     }
 
-    async fn complete_add_channel(
-        &mut self,
-        id: u64,
-        result: Result<gql::FetchedChannels, GqlError>,
-    ) {
+    fn complete_add_channel(&mut self, id: u64, result: Result<gql::FetchedChannels, GqlError>) {
         match result {
             Ok(fetched) => {
                 self.report_impossibles(fetched.impossibles);
                 match fetched.users.into_iter().find(|user| user.id == id) {
-                    Some(user) => self.follow(user).await,
+                    Some(user) => self.follow(user),
                     None => self.set_error(format!("Twitch no longer returns channel {id}")),
                 }
             }
@@ -2826,22 +2936,22 @@ impl App {
         }
     }
 
-    pub(crate) async fn complete_add_login(
+    pub(crate) fn complete_add_login(
         &mut self,
-        login: String,
+        login: &str,
         result: Result<gql::FetchedChannel, GqlError>,
     ) {
         if !self
             .channels_state
             .pending
             .iter()
-            .any(|pending| pending.eq_ignore_ascii_case(&login))
+            .any(|pending| pending.eq_ignore_ascii_case(login))
         {
             return;
         }
         self.channels_state
             .pending
-            .retain(|pending| !pending.eq_ignore_ascii_case(&login));
+            .retain(|pending| !pending.eq_ignore_ascii_case(login));
         self.publish_pending();
         match result {
             Ok(fetched) => {
@@ -2855,7 +2965,7 @@ impl App {
                         user.id,
                         user.display_name
                     );
-                    self.follow(user).await;
+                    self.follow(user);
                 } else {
                     tracing::info!(
                         target: "config",
@@ -2872,7 +2982,7 @@ impl App {
     }
 
     /// Adds a channel to the followed ones, unless it is there.
-    async fn follow(&mut self, user: ChannelDetail) {
+    fn follow(&mut self, user: ChannelDetail) {
         if self
             .config
             .channels
@@ -2901,7 +3011,7 @@ impl App {
         self.ensure_subs(id);
         self.sync_channels();
         if self.hermes_state.socket.welcomed() {
-            self.subscribe_channel(id).await;
+            self.subscribe_channel(id);
         }
     }
 
@@ -3227,6 +3337,36 @@ pub mod tests {
         });
     }
 
+    /// A sign-out right after a sign-in must not lose to the slower write of it.
+    #[test]
+    fn jobs_in_order_wait_for_the_one_before() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let (tx, rx) = kanal::unbounded();
+            let rx = rx.to_async();
+            let mut files = InOrder::default();
+            assert!(!files.busy());
+            files.spawn(&tx, async {
+                compio::time::sleep(Duration::from_millis(20)).await;
+                JobDone::CredentialsStored(CredentialChange::SignedIn, Ok(()))
+            });
+            files.spawn(&tx, async {
+                JobDone::CredentialsStored(CredentialChange::SignedOut, Ok(()))
+            });
+            assert!(files.busy());
+            let first = rx.recv().await.expect("first");
+            assert!(matches!(
+                *first,
+                JobDone::CredentialsStored(CredentialChange::SignedIn, _)
+            ));
+            let second = rx.recv().await.expect("second");
+            assert!(matches!(
+                *second,
+                JobDone::CredentialsStored(CredentialChange::SignedOut, _)
+            ));
+            assert!(!files.busy());
+        });
+    }
+
     /// A change that arrives mid-write does not start a second write; it marks
     /// the running one dirty and the completion starts exactly one more.
     #[test]
@@ -3257,14 +3397,14 @@ pub mod tests {
 
             app.hermes_state.socket = Hermes::Connecting { attempt: 2 };
             let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(Some(Box::new(socket))).await;
+            app.complete_connect(Some(Box::new(socket)));
             let Hermes::Open(open) = &app.hermes_state.socket else {
                 panic!("a live socket opens the phase");
             };
             assert_eq!(open.attempt, 2);
             assert!(!open.welcomed, "the welcome has not arrived yet");
 
-            app.on_disconnect("test").await;
+            app.on_disconnect("test");
             let Hermes::Down { attempt, .. } = app.hermes_state.socket else {
                 panic!("a disconnect backs off");
             };
@@ -3325,7 +3465,7 @@ pub mod tests {
 
     /// Hands the app the answer to a baseline it starts now, after `meanwhile`
     /// happened to the app while the request was out.
-    async fn baseline(app: &mut App, users: Vec<ChannelDetail>, meanwhile: impl FnOnce(&mut App)) {
+    fn baseline(app: &mut App, users: Vec<ChannelDetail>, meanwhile: impl FnOnce(&mut App)) {
         let started = Instant::now();
         let epoch = app.hermes_state.baseline_epoch.bump();
         meanwhile(app);
@@ -3337,8 +3477,7 @@ pub mod tests {
                 users,
                 impossibles: Vec::new(),
             }),
-        })
-        .await;
+        });
     }
 
     fn notify(app: &mut App, kind: &str) {
@@ -3405,22 +3544,22 @@ pub mod tests {
             let mut app = following("one", true);
             let presence = |app: &App| app.config.channels[0].presence;
             let others = || vec![channel(2, "other")];
-            baseline(&mut app, others(), |_| {}).await;
+            baseline(&mut app, others(), |_| {});
             assert_eq!(presence(&app), Presence::Found, "one odd answer");
             assert!(matches!(app.channels_state.baseline, Baseline::Due { .. }));
-            baseline(&mut app, others(), |_| {}).await;
+            baseline(&mut app, others(), |_| {});
             assert_eq!(presence(&app), Presence::Missing);
             assert!(matches!(app.channels_state.baseline, Baseline::Idle));
             assert!(app.snapshot(&Lanes::default()).channels[0].missing);
 
             app.apply_keep_channel(1).unwrap();
             for _ in 0..2 {
-                baseline(&mut app, others(), |_| {}).await;
+                baseline(&mut app, others(), |_| {});
             }
             assert_eq!(presence(&app), Presence::Kept, "not asked again");
             assert!(app.config.channels[0].record);
 
-            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            baseline(&mut app, vec![channel(1, "one")], |_| {});
             assert_eq!(presence(&app), Presence::Found);
         });
     }
@@ -3430,7 +3569,7 @@ pub mod tests {
         run(async {
             let mut app = following("one", false);
             for _ in 0..2 {
-                baseline(&mut app, Vec::new(), |_| {}).await;
+                baseline(&mut app, Vec::new(), |_| {});
             }
             assert_eq!(app.config.channels[0].presence, Presence::Missing);
         });
@@ -3441,7 +3580,7 @@ pub mod tests {
         run(async {
             let mut app = following("one", false);
             app.channels_state.by_id.get_mut(&1).unwrap().points_due = true;
-            baseline(&mut app, vec![channel(1, "renamed")], |_| {}).await;
+            baseline(&mut app, vec![channel(1, "renamed")], |_| {});
             assert_eq!(app.config.channels[0].login, "renamed");
             assert!(
                 app.channels_state.by_id[&1].points_due,
@@ -3461,7 +3600,7 @@ pub mod tests {
             row.live_announced = true;
             row.stream_id = broadcast(7);
             row.announced_stream_id = broadcast(7);
-            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            baseline(&mut app, vec![channel(1, "one")], |_| {});
             assert!(!app.channels_state.by_id[&1].live);
             assert!(!app.channels_state.by_id[&1].live_announced);
         });
@@ -3473,12 +3612,11 @@ pub mod tests {
             let mut app = following("one", false);
             baseline(&mut app, vec![channel(1, "one")], |app| {
                 notify(app, "stream-up");
-            })
-            .await;
+            });
             assert!(app.channels_state.by_id[&1].live);
             // GQL names a new broadcast late, so an offline answer that was
             // asked for after the notification does not end it either.
-            baseline(&mut app, vec![channel(1, "one")], |_| {}).await;
+            baseline(&mut app, vec![channel(1, "one")], |_| {});
             assert!(app.channels_state.by_id[&1].live);
 
             let mut live = channel(1, "one");
@@ -3486,8 +3624,7 @@ pub mod tests {
             live.stream_id = broadcast(7);
             baseline(&mut app, vec![live.clone()], |app| {
                 notify(app, "stream-down");
-            })
-            .await;
+            });
             assert!(!app.channels_state.by_id[&1].live);
             app.complete_live_refresh(
                 1,
@@ -3514,7 +3651,7 @@ pub mod tests {
             app.hermes_state.authenticated = true;
             app.hermes_state.socket = crate::hermes::Hermes::Connecting { attempt: 0 };
             let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(Some(Box::new(socket))).await;
+            app.complete_connect(Some(Box::new(socket)));
             let before = app.hermes_state.sub_ids[&confirmed].sub_id;
 
             let welcome = |session: &str| {
@@ -3522,22 +3659,20 @@ pub mod tests {
                     r#"{{"type":"welcome","welcome":{{"keepaliveSec":15,"sessionId":"{session}","recoveryUrl":"wss://r"}}}}"#
                 )
             };
-            app.handle_message(&welcome("s"), crate::hermes::SocketSource::Active)
-                .await;
+            app.handle_message(&welcome("s"), crate::hermes::SocketSource::Active);
             let entry = |app: &App, topic| app.hermes_state.sub_ids[&topic];
             assert!(entry(&app, confirmed).state == SubState::Accepted);
             assert_ne!(entry(&app, unsent).attempt, Generation::default());
             assert!(app.hermes_state.authenticated, "the session kept it");
 
             // Ending the session leaves nothing to resume.
-            app.end_session("logout").await;
+            app.end_session("logout");
             assert!(app.hermes_state.recovery_url.is_none());
             assert!(!app.hermes_state.authenticated);
             app.hermes_state.socket = crate::hermes::Hermes::Connecting { attempt: 0 };
             let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(Some(Box::new(socket))).await;
-            app.handle_message(&welcome("t"), crate::hermes::SocketSource::Active)
-                .await;
+            app.complete_connect(Some(Box::new(socket)));
+            app.handle_message(&welcome("t"), crate::hermes::SocketSource::Active);
             assert!(entry(&app, confirmed).sub_id != before);
             assert!(entry(&app, confirmed).state == SubState::Pending);
         });
@@ -3771,7 +3906,7 @@ pub mod tests {
                     key: key.clone(),
                     found,
                 };
-                app.handle_job(done, &mut conns).await;
+                app.handle_job(done, &mut conns, &FuturesUnordered::new());
             }
             assert!(conns[&1].lanes.contains(&key));
             assert_eq!(
@@ -3825,7 +3960,7 @@ pub mod tests {
                 key: key.clone(),
                 found: LaneFound::Open(playback, None),
             };
-            app.handle_job(done, &mut conns).await;
+            app.handle_job(done, &mut conns, &FuturesUnordered::new());
             assert!(!conns[&1].lanes.contains(&key));
             assert_eq!(answers(&conns[&1]).len(), 2);
         });

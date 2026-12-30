@@ -526,9 +526,9 @@ async fn watch_stream_up(
                     },
                     "timestamp": time::now_iso(),
                 });
-                socket.send_text(&sonic_rs::to_string(&subscribe)?).await?;
+                socket.send_text(&sonic_rs::to_string(&subscribe)?);
             }
-            Some("PING") => socket.send_text(r#"{"type":"PONG"}"#).await?,
+            Some("PING") => socket.send_text(r#"{"type":"PONG"}"#),
             Some("reconnect") => {
                 if let Some(next) = value["reconnect"]["url"].as_str() {
                     return Ok(Some(next.to_owned()));
