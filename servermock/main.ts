@@ -6,7 +6,7 @@ import { gunzipSync } from "node:zlib";
 import { xxh3 } from "@node-rs/xxhash";
 import { hold, SHARED_CHANNEL_ID, say, startChat } from "./chat.ts";
 import { type Fmp4Manifest, type GroupFixture, type LiveFixture, pad, type TsManifest } from "./fixtures.ts";
-import { notifyEmotes, notifyPoints, startHermes, votePoll } from "./hermes.ts";
+import { notifyEmotes, notifyPoints, pushToTopic, startHermes, votePoll } from "./hermes.ts";
 
 // The legacy TS fixtures are one flat segment set shared by both advertised
 // groups. fMP4 fixtures carry a real init + fragment set per group, so the mock
@@ -960,13 +960,29 @@ function mockCustomReward(input: any) {
  * until then. */
 const MUTATION_ANSWER_MS = Number(process.env.MUTATION_ANSWER_MS ?? 0);
 
-/** The daemon writes this one out instead of naming a stored query. */
-function mockBet(query: string) {
-  const points = Number(/points: (\d+)/.exec(query)?.[1]);
+function mockBet(input: any) {
+  const points = Number(input?.points);
   // 13 points are refused, whatever the balance.
   const taken = points <= mockBalance && points !== 13;
   if (taken) mockBalance -= points;
-  return { data: { makePrediction: { error: taken ? null : "NOT_ENOUGH_POINTS" } } };
+  return { data: { makePrediction: { error: taken ? null : { code: "NOT_ENOUGH_POINTS" } } } };
+}
+
+/** The pin mutations, by operation, and the field each answers in. */
+const PIN_FIELDS: Record<string, string> = {
+  PinChatMessage: "pinChatMessage",
+  SendPinnedChatMessage: "sendPinnedChatMessage",
+  UpdatePinnedChatMessage: "updatePinnedChatMessage",
+  unpinChatMessage: "unpinChatMessage",
+};
+
+/** What Twitch pushes when the account follows or unfollows a channel. */
+function pushFollow(channel: string, followed: boolean): void {
+  pushToTopic("follows.424242", {
+    type: followed ? "user-followed" : "user-unfollowed",
+    target_user_id: channel,
+    timestamp: new Date().toISOString(),
+  });
 }
 
 /** Takes Bits off the mock balance and puts the message in the chat, or answers
@@ -1098,8 +1114,7 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         },
       };
     }
-    case "SiphonChatJoin":
-    case "SiphonSharedChat": {
+    case "SiphonChatJoin": {
       const participant = (id: string, displayName: string) => ({
         status: "ACTIVE",
         channel: { id, owner: { displayName, profileImageURL: `${origin}/avatar.png?${id}` } },
@@ -1108,13 +1123,19 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         participant(String(variables?.channelID), "Mock"),
         participant(SHARED_CHANNEL_ID, "MockPartner"),
       ];
-      return { data: { sharedChatSession: { status: "ACTIVE", participants } } };
-    }
-    case "SiphonChatStanding": {
       // A follower for a day who does not subscribe.
       const followedAt = new Date(Date.now() - 86_400_000).toISOString();
-      return { data: { user: { self: { follower: { followedAt }, subscriptionBenefit: null } } } };
+      const standing = { self: { follower: { followedAt }, subscriptionBenefit: null } };
+      return { data: { sharedChatSession: { status: "ACTIVE", participants }, standing } };
     }
+    case "MakePrediction":
+      return mockBet(variables?.input);
+    case "PinChatMessage":
+    case "SendPinnedChatMessage":
+    case "UpdatePinnedChatMessage":
+    case "unpinChatMessage":
+      console.log(`pin: ${operation} ${JSON.stringify(variables?.input)}`);
+      return { data: { [PIN_FIELDS[operation]]: { error: null } } };
     case "SendEvents": {
       creditSendEvents(variables);
       return { data: { sendSpadeEvents: { statusCode: 204 } } };
@@ -1327,12 +1348,14 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
         return { data: { followUser: { follow: null, error: { code: "MOCK_REFUSED" } } } };
       }
       mockFollows.add(id);
+      pushFollow(id, true);
       const follow = { disableNotifications: false, user: mockFollowed(id) };
       return { data: { followUser: { follow, error: null } } };
     }
     case "FollowButton_UnfollowUser": {
       const id = String(variables?.input?.targetID);
       mockFollows.delete(id);
+      pushFollow(id, false);
       const follow = { disableNotifications: false, user: mockFollowed(id) };
       return { data: { unfollowUser: { follow } } };
     }
@@ -1406,20 +1429,20 @@ const server = createServer(async (req, res) => {
     // The daemon posts its GQL here when `--debug` points the edge at the mock.
     if (req.method === "POST" && url.pathname === "/gql") {
       const body = await readBody(req);
-      const request = JSON.parse(body) as {
-        operationName?: string;
-        variables?: unknown;
-        query?: string;
-      };
-      const bet = request.query?.includes("makePrediction(") ? request.query : undefined;
-      if (bet || /^(Redeem|Claim|Send|FollowButton_(F|Unf)ollow|ChannelPollContext_Vote)/.test(request.operationName ?? "")) {
+      type GqlRequest = { operationName?: string; variables?: unknown };
+      // Several operations in one request are an array, and so is the answer.
+      const parsed = JSON.parse(body) as GqlRequest | GqlRequest[];
+      const requests = Array.isArray(parsed) ? parsed : [parsed];
+      const mutation =
+        /^(MakePrediction|Redeem|Claim|Send|FollowButton_(F|Unf)ollow|ChannelPollContext_Vote)/;
+      if (requests.some((request) => mutation.test(request.operationName ?? ""))) {
         await new Promise((resolve) => setTimeout(resolve, MUTATION_ANSWER_MS));
       }
       res.setHeader("content-type", "application/json");
-      const answer = bet
-        ? mockBet(bet)
-        : gqlResponse(request.operationName, request.variables, origin);
-      res.end(JSON.stringify(answer));
+      const answers = requests.map((request) =>
+        gqlResponse(request.operationName, request.variables, origin),
+      );
+      res.end(JSON.stringify(Array.isArray(parsed) ? answers : answers[0]));
       return;
     }
 
