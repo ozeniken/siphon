@@ -607,7 +607,7 @@ mod tests {
                     r#"{{"type":"{kind}","data":{{"session":{{"session_id":"s","host_channel_id":"7","status":"{status}","participants":[{{"participant_id":"a","channel_id":"7","status":"ACTIVE"}},{{"participant_id":"b","channel_id":"8","status":"ACTIVE"}},{{"participant_id":"c","channel_id":"9","status":"INVITED"}}]}}}}}}"#
                 ))
             };
-            let names = |app: &App| app.chat_snapshot_rooms().remove(0).shared_with;
+            let names = |app: &App| app.chat_snapshot_rooms().remove(0).view.shared_with;
             app.on_shared_chat(7, &push("session-updated", "ACTIVE"));
             assert_eq!(names(&app), ["There"], "nobody had to be asked");
             app.on_shared_chat(7, &push("session-ended", "ENDED"));

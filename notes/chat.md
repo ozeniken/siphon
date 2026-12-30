@@ -719,8 +719,8 @@ pub struct PollView { id, title, active: bool, choices: Vec<PollChoiceView{id,ti
                              votes_total}>,
                       total_votes }
 pub enum ChatRoomStatus { Joining, Joined, Failed(String), SignedOut }
-pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll,
-                          recent: Vec<ChatRow> }   // snapshot only
+pub struct ChatRoomView { channel, status, room_state: RoomModes, pinned, prediction, poll }
+pub struct ChatRoomSnapshot { view: ChatRoomView, recent: Vec<ChatRow> }
 ```
 
 Updates (entity-level, coalescing keys in `bus.rs`): `ChatRow` keyed by
@@ -740,15 +740,16 @@ duration_secs: Option<u32> }`, `ChatUnpin { channel }`,
 `GetEmoteImage { id: u128 }` →
 `Response::EmoteImage(Vec<u8>)`.
 
-Snapshot gains `chat_rooms: Vec<ChatRoomView>`: recent = last 100 ring messages, so a reconnected UI resyncs
+Snapshot gains `chat_rooms: Vec<ChatRoomSnapshot>`: recent = last 100 ring messages, so a reconnected UI resyncs
 without replays. Append-only messages that raced the snapshot dedupe by id
 in the UI.
 
 ## UI design
 
 State in `crates/ui/src/riffle.rs` (`UiState`): one
-`chat_rooms: Rows<ChatRoomView>` keyed by channel (the channels/pipelines
-pattern), plus `emote_images` + in-flight set mirroring `avatars`
+`ChatRooms` (`chat_rooms.rs`), where each room has its rows apart from the rest
+of its view and shares each row, so a new message copies and compares no other
+one, plus `emote_images` + in-flight set mirroring `avatars`
 (`ensure_emote(id)` called whenever a `ChatRow` upsert lands; the
 existing avatar self-heal semantics — forget failed ids, retry on next
 publish — apply verbatim). Wall-local state stays on `Wall` in `app.rs`:

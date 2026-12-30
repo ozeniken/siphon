@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
 
-use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteScope;
 use siphon_shared::riffle::EmoteSetView;
@@ -22,6 +21,7 @@ use super::hover::Hover;
 use super::hover::Named;
 use crate::avatar::PictureKind;
 use crate::avatar::cached;
+use crate::chat_rooms::ChatRows;
 use crate::riffle::UiState;
 
 /// Entries the completion list shows.
@@ -181,7 +181,7 @@ impl Suggestion {
 pub(super) fn suggestions(
     query: &Query,
     groups: &[Group],
-    room: &ChatRoomView,
+    rows: &ChatRows,
     hide_blocked: bool,
 ) -> Vec<Suggestion> {
     match query.wanted {
@@ -196,8 +196,7 @@ pub(super) fn suggestions(
         Wanted::Name => {
             let wanted = query.text.to_lowercase();
             let mut seen = HashSet::new();
-            room.recent
-                .iter()
+            rows.iter()
                 .rev()
                 .filter_map(|row| Some(&row.message()?.sender))
                 .filter(|sender| {

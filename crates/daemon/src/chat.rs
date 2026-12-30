@@ -28,6 +28,7 @@ use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
@@ -690,8 +691,8 @@ impl App {
     }
 
     /// The snapshot's chat rooms: every desired room, recent ring last 100.
-    pub(crate) fn chat_snapshot_rooms(&self) -> Vec<ChatRoomView> {
-        let mut rooms: Vec<ChatRoomView> = Vec::with_capacity(self.chat.rooms.len());
+    pub(crate) fn chat_snapshot_rooms(&self) -> Vec<ChatRoomSnapshot> {
+        let mut rooms: Vec<ChatRoomSnapshot> = Vec::with_capacity(self.chat.rooms.len());
         for (&channel, room) in &self.chat.rooms {
             let recent: Vec<ChatRow> = room
                 .ring
@@ -699,7 +700,7 @@ impl App {
                 .skip(room.ring.len().saturating_sub(CHAT_SNAPSHOT_RECENT))
                 .filter_map(|row| self.viewer().row_view(channel, room, row))
                 .collect();
-            rooms.push(ChatRoomView {
+            let view = ChatRoomView {
                 channel,
                 status: room.status.clone(),
                 room_state: room.modes,
@@ -715,10 +716,10 @@ impl App {
                 poll: room.shown_poll(),
                 raid: room.raid.clone(),
                 train: room.train.clone(),
-                recent,
-            });
+            };
+            rooms.push(ChatRoomSnapshot { view, recent });
         }
-        rooms.sort_by_key(|view| view.channel);
+        rooms.sort_by_key(|room| room.view.channel);
         rooms
     }
 

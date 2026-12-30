@@ -25,7 +25,7 @@ use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
-use siphon_shared::riffle::ChatRoomView;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::EmoteSetView;
@@ -367,7 +367,7 @@ pub enum JobDone {
     PastChat(
         Asker,
         u64,
-        Option<Box<ChatRoomView>>,
+        Option<Box<ChatRoomSnapshot>>,
         Option<Vec<crate::chat::ChatMsg>>,
     ),
     /// Old recordings were deleted: which.

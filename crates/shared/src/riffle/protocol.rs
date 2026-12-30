@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 56; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 57; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1972,8 +1972,8 @@ pub enum ChatRoomStatus {
     Failed(String),
 }
 
-/// One chat room as a snapshot carries it: status, modes, the pin/prediction/
-/// poll cards, and the recent ring (last 100) for a reconnecting UI.
+/// What there is to know about one chat room besides its messages: status,
+/// modes, and the pin, prediction and poll cards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatRoomView {
     pub channel: u64,
@@ -2000,6 +2000,13 @@ pub struct ChatRoomView {
     pub raid: Option<RaidView>,
     /// Can outlive its `expires_at_ms`.
     pub train: Option<HypeTrainView>,
+}
+
+/// One chat room as a snapshot carries it, with the last 100 rows for a
+/// reconnecting UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRoomSnapshot {
+    pub view: ChatRoomView,
     pub recent: Vec<ChatRow>,
 }
 
@@ -2021,7 +2028,7 @@ pub struct Snapshot {
     pub auth: AuthView,
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
-    pub chat_rooms: Vec<ChatRoomView>,
+    pub chat_rooms: Vec<ChatRoomSnapshot>,
     /// The account's Bits, once read.
     pub bits: Option<u64>,
     /// The account's unclaimed drops, or `None` before they were first read.
@@ -2518,7 +2525,7 @@ pub enum Response {
     Vod(VodDetail),
     /// The newest rows at that moment. `None` when neither Siphon nor Twitch has
     /// the chat of that broadcast.
-    PastChat(Option<Box<ChatRoomView>>),
+    PastChat(Option<Box<ChatRoomSnapshot>>),
     /// The position the daemon will start serving a [`Request::StreamSeek`], or
     /// a recording's [`Request::StreamOpen`], from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),
@@ -2531,7 +2538,7 @@ pub enum Response {
     /// The room, with its newest rows, or `None` when its chat was not open
     /// then. What only concerned the account is left out, except for its bets
     /// and votes.
-    ChatAt(Option<Box<ChatRoomView>>),
+    ChatAt(Option<Box<ChatRoomSnapshot>>),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
@@ -2728,7 +2735,7 @@ mod tests {
         let back: ChatMessageView = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, message);
 
-        let room = ChatRoomView {
+        let view = ChatRoomView {
             channel: 7,
             status: ChatRoomStatus::Joined,
             room_state: RoomModes {
@@ -2808,6 +2815,9 @@ mod tests {
                 expires_at_ms: 6,
                 golden_kappa: false,
             }),
+        };
+        let room = ChatRoomSnapshot {
+            view,
             recent: vec![
                 ChatRow::Message(message),
                 ChatRow::Moderation(ModerationView {

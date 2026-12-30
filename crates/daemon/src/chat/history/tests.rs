@@ -90,7 +90,7 @@ struct Stage {
     /// Whether Twitch's history can bring something.
     past: bool,
     /// What the window would have been sent, by the time.
-    seen: BTreeMap<i64, ChatRoomView>,
+    seen: BTreeMap<i64, ChatRoomSnapshot>,
 }
 
 const ROOM: u64 = 1;
@@ -603,11 +603,11 @@ impl Stage {
     /// Remembers how the room looks now. What happens next is later.
     fn look(&mut self) {
         let mut room = self.app.chat_snapshot_rooms().remove(0);
-        room.own_mod = false;
-        room.own_vip = false;
-        room.own_standing = siphon_shared::riffle::OwnStanding::default();
-        room.own_ban = None;
-        room.followed.clear();
+        room.view.own_mod = false;
+        room.view.own_vip = false;
+        room.view.own_standing = siphon_shared::riffle::OwnStanding::default();
+        room.view.own_ban = None;
+        room.view.followed.clear();
         self.seen.insert(crate::time::now_ms(), room);
         wait();
     }
@@ -637,18 +637,18 @@ fn in_runtime(test: impl Future<Output = ()>) {
         .block_on(test);
 }
 
-fn read_back(db: &mut SqliteConnection, at_ms: i64) -> Option<ChatRoomView> {
+fn read_back(db: &mut SqliteConnection, at_ms: i64) -> Option<ChatRoomSnapshot> {
     replay::room_at(db, FAKE, ROOM, at_ms, true).expect("the database reads")
 }
 
-fn compare(folder: &Folder, seen: &BTreeMap<i64, ChatRoomView>) {
+fn compare(folder: &Folder, seen: &BTreeMap<i64, ChatRoomSnapshot>) {
     let mut db = folder.open();
     for (number, (&at_ms, live)) in seen.iter().enumerate() {
         let mut saved = read_back(&mut db, at_ms).expect("the room was open");
         // The test makes up another message for the pin than was said. The real
         // one is the same, so it does not matter which of the two is drawn once
         // it has left the room.
-        if let (Some(saved), Some(live)) = (&mut saved.pinned, &live.pinned)
+        if let (Some(saved), Some(live)) = (&mut saved.view.pinned, &live.view.pinned)
             && saved.message.id == live.message.id
             && saved.message.text != live.message.text
         {
@@ -662,24 +662,27 @@ fn compare(folder: &Folder, seen: &BTreeMap<i64, ChatRoomView>) {
 }
 
 /// The test is worth nothing if the stage was empty.
-fn assert_varied(seen: &BTreeMap<i64, ChatRoomView>) {
+fn assert_varied(seen: &BTreeMap<i64, ChatRoomSnapshot>) {
     let rows = || seen.values().flat_map(|room| &room.recent);
     let messages = || rows().filter_map(ChatRow::message);
     let some = |what: &str, there: bool| assert!(there, "no {what} on the stage");
-    let cards = |there: fn(&ChatRoomView) -> bool| seen.values().any(there);
-    some("prediction", cards(|room| room.prediction.is_some()));
-    some("poll", cards(|room| room.poll.is_some()));
-    some("shared chat", cards(|room| room.shared_with.len() == 2));
-    some("raid", cards(|room| room.raid.is_some()));
-    some("hype train", cards(|room| room.train.is_some()));
+    let cards = |there: fn(&ChatRoomSnapshot) -> bool| seen.values().any(there);
+    some("prediction", cards(|room| room.view.prediction.is_some()));
+    some("poll", cards(|room| room.view.poll.is_some()));
+    some(
+        "shared chat",
+        cards(|room| room.view.shared_with.len() == 2),
+    );
+    some("raid", cards(|room| room.view.raid.is_some()));
+    some("hype train", cards(|room| room.view.train.is_some()));
     some(
         "full room",
         seen.values().any(|room| room.recent.len() == 100),
     );
-    some("pin", seen.values().any(|room| room.pinned.is_some()));
+    some("pin", seen.values().any(|room| room.view.pinned.is_some()));
     some(
         "points icon",
-        seen.values().any(|room| room.points_icon.is_some()),
+        seen.values().any(|room| room.view.points_icon.is_some()),
     );
     some(
         "moderation",

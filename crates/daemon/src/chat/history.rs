@@ -18,8 +18,8 @@ use diesel::connection::TransactionManager as _;
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
-use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::MessageId;
@@ -175,7 +175,7 @@ enum Job {
         room: u64,
         at_ms: i64,
         third_party: bool,
-        answer: kanal::Sender<Result<Option<ChatRoomView>, String>>,
+        answer: kanal::Sender<Result<Option<ChatRoomSnapshot>, String>>,
     },
 }
 
