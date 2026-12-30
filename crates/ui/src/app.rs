@@ -149,7 +149,6 @@ use self::raid::ChatRaidProps;
 use self::raid::RaidsUi;
 use self::recording::Coverage;
 use self::recording::SavedPiece;
-use self::recordings::PastRecordingsProps;
 use self::rewards::RewardsPanelProps;
 use self::rewards::RewardsUi;
 use self::rewards::effect_class;
@@ -4008,8 +4007,6 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
     );
     let login_draft = view.once_login;
     let quality_draft = view.once_quality;
-    let past_state = state.clone();
-    let past_view = view.clone();
     let row_state = state.clone();
     let row_view = view.clone();
 
@@ -4029,10 +4026,9 @@ fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView {
                     }
                     if move || recordings(&pipelines.get()).is_empty() {
                         text(class = "empty-row") {
-                            "Nothing is recording. Press Record on a live channel, or turn on Record when live in its settings."
+                            "Nothing is recording. Press Record on a live channel, or turn on Record when live in its settings. The Watch page plays what was recorded before."
                         }
                     }
-                    PastRecordings(state = past_state.clone(), view = past_view.clone())
                 }
                 ListThumb()
             }
