@@ -299,7 +299,8 @@ pub struct Room {
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
     /// A vote in the poll is on its way.
-    voting: bool,
+    /// The vote that Twitch has yet to answer: its ID and the choice.
+    voting: Option<(u128, String)>,
     raid: Option<RaidView>,
     train: Option<HypeTrainView>,
     moved: Moved,
@@ -361,7 +362,7 @@ impl Room {
             redeemed: HashMap::new(),
             prediction: None,
             poll: None,
-            voting: false,
+            voting: None,
             raid: None,
             train: None,
             moved: Moved::default(),
@@ -634,7 +635,7 @@ impl App {
                 points_icon: self.points_icon(room),
                 pinned: self.pin_view(channel, room),
                 prediction: self.shown_prediction(room),
-                poll: room.poll.clone(),
+                poll: room.shown_poll(),
                 raid: room.raid.clone(),
                 train: room.train.clone(),
                 recent,

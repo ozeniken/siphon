@@ -2205,6 +2205,9 @@ pub const SHEET: &str = css!(
     font-size: 13px;
 }
 .follow-btn {
+    /* As wide as "Following", so that a click does not move it. A change of
+       width with a change of color also leaves a strip of the old one. */
+    min-width: 84px;
     flex: none;
 }
 .tile-menu-btn.tile-menu-btn {

@@ -281,10 +281,12 @@ impl MiniPlayer {
     }
 
     /// Gives the mini player the shape of the video again after it was resized
-    /// to `size`: Wayland and a window snapped to an edge do not keep it.
+    /// to `size` in one step, as when it is snapped to an edge. Only on Windows:
+    /// a Wayland compositor may still be resizing the window, and the two sizes
+    /// then replace each other without end.
     pub(super) fn resized(&self, window: &WindowHandle, size: (f32, f32)) {
         self.settle.take();
-        if self.before.get().is_none() {
+        if !cfg!(windows) || self.before.get().is_none() {
             return;
         }
         let Some((width, height)) = shaped(self.shape.get(), size) else {

@@ -365,6 +365,7 @@ pub enum JobDone {
         Generation,
         u64,
         String,
+        u128,
         Result<Vec<siphon_shared::riffle::PollVote>, crate::chat::poll::VoteRefused>,
     ),
     /// A `makePrediction` bet finished.
@@ -1568,8 +1569,8 @@ impl App {
                     self.chat_notice(channel, "raid", error);
                 }
             }
-            JobDone::PollVoted(epoch, channel, poll_id, result) => {
-                self.on_poll_voted(epoch, channel, &poll_id, result);
+            JobDone::PollVoted(epoch, channel, poll_id, id, result) => {
+                self.on_poll_voted(epoch, channel, &poll_id, id, result);
             }
             JobDone::ChatPredictionBetDone(channel, transaction, result) => {
                 match result {
