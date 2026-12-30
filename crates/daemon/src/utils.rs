@@ -25,6 +25,31 @@ impl Generation {
     }
 }
 
+/// A list of only a few different items, in no order. Looking through one is
+/// faster than hashing.
+pub trait Few<T> {
+    /// Adds an item. False when it was there already.
+    fn add(&mut self, item: T) -> bool;
+
+    /// Removes an item. False when it was not there.
+    fn drop_item(&mut self, item: &T) -> bool;
+}
+
+impl<T: PartialEq> Few<T> for Vec<T> {
+    fn add(&mut self, item: T) -> bool {
+        let new = !self.contains(&item);
+        if new {
+            self.push(item);
+        }
+        new
+    }
+
+    fn drop_item(&mut self, item: &T) -> bool {
+        let index = self.iter().position(|known| known == item);
+        index.map(|index| self.swap_remove(index)).is_some()
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NanoId(u128);
 impl NanoId {

@@ -26,6 +26,7 @@ mod identity;
 mod lane;
 mod login;
 mod media;
+mod menu;
 mod metrics;
 mod notify;
 mod own_emotes;
