@@ -178,7 +178,7 @@ in `app.rs`.
   channel by id or login.
 - A channel stays on the wall when its stream ends. Its chat goes on, as a pill
   with a hollow dot and a × that closes it. The grid shows live channels only;
-  while none is live it shows the focused one with a note that it is offline. The
+  while none is live it shows the one whose chat is open with a note that it is offline. The
   stream starts again by itself. Past the limit a channel takes the place of an
   offline one.
 - A chat can be open without its video (`Wall.chats`): `Chat` in the picker and in
@@ -202,15 +202,21 @@ in `app.rs`.
   the others and takes the one with the best sizes and the least black. Beside the
   chat, where the wall is narrower than 16:9, two primary ones always stand on top
   of each other, with others between them and the chat. A fourth primary stream takes the place of the one
-  selected last. At most 32 streams.
-- **Primary and selected are two things.** Primary is the size. A click anywhere on
-  a tile that is no control selects it: the keys, the chat and the follow button
-  are about it. Nothing marks it on the picture itself; its profile picture has a
-  blue ring, which shows with the title, and its chat's pill is lit. A stream beside a primary one is *auxiliary*: those have a video preset of
-  their own. Without a primary stream none is auxiliary.
+  made primary last. At most 32 streams.
+- **No stream is selected.** A click on a picture does nothing. The chat tabs alone
+  pick the chat. The keys act on the stream under the pointer, or else on the first
+  primary one, or else on the first (`subject`). A stream beside a primary one is
+  *auxiliary*: those have a video preset of their own. Without a primary stream
+  none is auxiliary.
+- Buttons for the whole wall never sit on a stream: `Add stream`, chat and full
+  screen are in the top bar. Full screen hides that, so there they are in a small
+  strip at the right edge, beside the middle of the tallest stream there, or in the
+  chat's header while the chat is open. The strip hides with the other controls.
 - Dragging a tile onto another has the two trade places, which also trades which
-  one is primary (`Wall::swap`). Meanwhile every other tile is dimmed. A double click on an auxiliary stream trades it
-  with the primary one selected last; on any other it is full screen.
+  one is primary (`Wall::swap`). Meanwhile a label with its name follows the pointer, and
+  over another tile all but the two are dimmed. A double click on a stream trades it
+  with the one made primary last, or makes it primary when none is; on the only
+  stream it is full screen.
 - Every stream is decoded. An auxiliary one, or one of more than four equal ones,
   tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
   Auto gets the lowest quality with as many (see `riffle.md`).
@@ -261,11 +267,11 @@ in `app.rs`.
   Its seek bar runs over the recording, the time reads `01:30 / 06:00`, and
   everything about live (time behind, `Skip to live`, `Catch up`, quality, chat) is
   gone. It stops on its last picture; Play then starts over.
-- Keys, for the focused stream: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
+- Keys, for the stream under the pointer or else the first primary one: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
   volume, End live, M mute, F full screen, Shift+F full screen with every stream, I the mini player, Shift+P
   the next video preset, Escape out of full screen and the mini player. Text fields keep
   their keys. Other letters with Shift are left free.
-- Local wall state (`Wall` in `app.rs`): anchor (the focused stream), selected
+- Local wall state (`Wall` in `app.rs`): which
   channels, primary ones and chats without a video; the four sync groups with their members; per-stream pause, mute, solo, gain, pan and catch up; the
   active chat.
 - Chat reads like Twitch's own: 13px lines, no box around a message, a light
@@ -292,9 +298,8 @@ in `app.rs`.
   Escape goes one step back. The chat opens beside both.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`
   and observes `window.fullscreen()` to drive the `immersive` class, which leaves
-  the wall alone. `Show chat` at the top of the selected video, there while
-  the chat is hidden, in the window too, brings the dock back beside it; the dock's
-  own button hides it. On Windows,
+  the wall alone. The strip brings the dock back beside it, and the
+  dock's own button hides it. On Windows,
   winit keeps an undecorated window that is maximized inside the work area also
   in full screen, so the taskbar's strip stays uncovered. The window is restored
   first and maximized again on the way out.
@@ -302,7 +307,7 @@ in `app.rs`.
 ### Mini player
 
 `crates/ui/src/app/mini.rs`. The button beside full screen, or I, turns the window
-itself into a small one above all others: the focused stream with every control it
+itself into a small one above all others: one stream with every control it
 has in the full window, the settings menu included. Only the chat is left out. It is
 not a second window, so there is one renderer and one swap chain, and the stream
 plays on without a break.
