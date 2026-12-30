@@ -4,8 +4,6 @@
 //! `notes/points-and-drops.md`. Rewards are read when a window asks for them,
 //! then again whenever Twitch says the streamer changed one.
 
-use std::collections::HashMap;
-use std::collections::HashSet;
 use std::rc::Rc;
 
 use siphon_shared::riffle::AutomaticReward;
@@ -35,6 +33,9 @@ use crate::chat::image::TwitchEmoteId;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::http::Client;
+use crate::menu::ChannelRead;
+use crate::menu::Menu;
+use crate::menu::Menus;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::utils::Generation;
@@ -89,8 +90,10 @@ const DEFAULT_COLOR: u32 = 0x0091_46ff;
 
 #[derive(Default)]
 pub struct Rewards {
-    channels: HashMap<u64, Channel>,
-    redeeming: HashSet<(u64, RewardId)>,
+    /// Every channel somebody asked about. Its list is empty until it is read.
+    lists: Menus<RewardList>,
+    reading: Vec<Reading>,
+    redeeming: Vec<(u64, RewardId)>,
     pub bits: Option<u64>,
 }
 
@@ -111,18 +114,16 @@ impl Rewards {
     }
 
     fn listed(&self, channel: u64, reward: RewardId) -> Option<&Reward> {
-        let mut rewards = self.channels.get(&channel)?.list.rewards.iter();
+        let mut rewards = self.lists.get(channel)?.rewards.iter();
         rewards.find(|known| known.view.id == reward)
     }
 }
 
-/// One channel somebody asked about.
-#[derive(Default)]
-struct Channel {
-    reading: bool,
-    /// Something changed while the list was being read.
+/// A channel whose rewards are being read.
+struct Reading {
+    channel: u64,
+    /// Something changed meanwhile.
     stale: bool,
-    list: RewardList,
 }
 
 /// What a channel offers. The views' pictures stay empty here; they are filled
@@ -131,6 +132,8 @@ struct Channel {
 pub struct RewardList {
     rewards: Vec<Reward>,
     emotes: Vec<RewardEmoteView>,
+    /// The emotes' pictures, in the same order.
+    emote_pictures: Vec<ImageKey>,
 }
 
 #[derive(Debug)]
@@ -138,7 +141,7 @@ struct Reward {
     view: RewardView,
     /// The price in points Twitch lists, also for one paid with Bits.
     points: Option<u64>,
-    picture: Option<String>,
+    picture: Option<ImageKey>,
 }
 
 /// One read of a channel's rewards.
@@ -186,33 +189,87 @@ async fn read_bits(client: &Client, auth: &Auth) -> Result<Option<u64>, String> 
     Ok(num_field(&data["currentUser"], &["bitsBalance"]))
 }
 
-async fn read_rewards(
-    client: &Client,
-    auth: &Auth,
-    channel: u64,
-    login: &str,
-) -> Result<RewardsRead, String> {
-    let queries = [
-        ("the rewards", points_context_query(login)),
-        (
-            "the subscription",
-            VIEWER.body(&json!({ "channelLogin": login })),
-        ),
-    ];
-    let [context, viewer] = auth.read_all(client, queries).await?;
-    let community = &context["community"];
-    if num_field(community, &["id"]) != Some(channel) {
-        return Err(format!("Twitch does not know {login} as this channel"));
+impl ChannelRead for RewardsRead {
+    const FAILED: &'static str = "The rewards could not be loaded.";
+    const NAME: &'static str = "rewards";
+    const SIGNED_OUT: &'static str = "Sign in to Twitch to use channel points.";
+
+    async fn read(client: &Client, auth: &Auth, channel: u64, login: &str) -> Result<Self, String> {
+        let queries = [
+            ("the rewards", points_context_query(login)),
+            (
+                "the subscription",
+                VIEWER.body(&json!({ "channelLogin": login })),
+            ),
+        ];
+        let [context, viewer] = auth.read_all(client, queries).await?;
+        let community = &context["community"];
+        if num_field(community, &["id"]) != Some(channel) {
+            return Err(format!("Twitch does not know {login} as this channel"));
+        }
+        let subscribed = !viewer["community"]["self"]["subscriptionBenefit"].is_null();
+        Ok(Self {
+            list: parse_rewards(&community["channel"], subscribed, crate::time::now_ms()),
+            balance: num_field(
+                &community["channel"]["self"]["communityPoints"],
+                &["balance"],
+            ),
+            bits: num_field(&viewer["currentUser"], &["bitsBalance"]),
+        })
     }
-    let subscribed = !viewer["community"]["self"]["subscriptionBenefit"].is_null();
-    Ok(RewardsRead {
-        list: parse_rewards(&community["channel"], subscribed, crate::time::now_ms()),
-        balance: num_field(
-            &community["channel"]["self"]["communityPoints"],
-            &["balance"],
-        ),
-        bits: num_field(&viewer["currentUser"], &["bitsBalance"]),
-    })
+
+    fn done(epoch: Generation, channel: u64, result: Result<Self, String>) -> JobDone {
+        JobDone::RewardsRead(epoch, channel, result)
+    }
+
+    fn failed(channel: u64, why: String) -> Update {
+        Update::Rewards {
+            channel,
+            rewards: Err(why),
+        }
+    }
+
+    fn keep(self, app: &mut App, channel: u64) {
+        if let Some(balance) = self.balance {
+            app.set_balance(channel, balance);
+        }
+        app.set_bits(self.bits);
+        app.keep_menu(channel, self.list);
+        app.republish_redeemed(channel);
+    }
+}
+
+impl Menu for RewardList {
+    fn menus(app: &mut App) -> &mut Menus<Self> {
+        &mut app.rewards.lists
+    }
+
+    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
+        let rewards = self
+            .rewards
+            .iter()
+            .filter_map(|reward| reward.picture.as_ref());
+        rewards.chain(&self.emote_pictures)
+    }
+
+    fn view(&self, channel: u64, picture: impl Fn(&ImageKey) -> Option<u128>) -> Update {
+        let rewards = self.rewards.iter().map(|reward| RewardView {
+            image: reward.picture.as_ref().and_then(&picture),
+            ..reward.view.clone()
+        });
+        let emotes = self.emotes.iter().zip(&self.emote_pictures);
+        let emotes = emotes.map(|(emote, key)| RewardEmoteView {
+            image: picture(key),
+            ..emote.clone()
+        });
+        Update::Rewards {
+            channel,
+            rewards: Ok(RewardsView {
+                rewards: rewards.collect(),
+                emotes: emotes.collect(),
+            }),
+        }
+    }
 }
 
 /// The rewards of a `ChannelPointsContext` answer's channel: the ones for
@@ -291,7 +348,7 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
             points: num_field(raw, &["cost"]),
             picture: str_field(&raw["image"], &["url2x", "url"])
                 .or_else(|| str_field(&raw["defaultImage"], &["url2x", "url"]))
-                .map(str::to_owned),
+                .map(ImageKey::from),
         });
     }
     rewards.sort_by_key(|reward| (reward.view.currency == Currency::Bits, reward.view.cost));
@@ -302,14 +359,18 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
             RewardId::Automatic(AutomaticReward::ChooseEmote | AutomaticReward::ModifyEmote)
         )
     });
-    let emotes = if offers_emotes {
+    let emotes: Vec<_> = if offers_emotes {
         array(&settings["emoteVariants"])
             .filter_map(parse_emote)
             .collect()
     } else {
         Vec::new()
     };
-    RewardList { rewards, emotes }
+    RewardList {
+        rewards,
+        emote_pictures: emotes.iter().map(emote_picture).collect(),
+        emotes,
+    }
 }
 
 pub fn array(value: &Value) -> impl Iterator<Item = &Value> {
@@ -648,31 +709,18 @@ impl App {
     /// Reads a channel's rewards, and once more when that is asked for while
     /// they are being read.
     pub(crate) fn read_rewards(&mut self, channel: u64) {
-        let login = self
-            .channels_state
-            .by_id
-            .get(&channel)
-            .map(|detail| detail.login.clone());
-        let (Some(login), Some(auth)) = (login, self.auth()) else {
-            self.bus.publish(Update::Rewards {
+        let mut reading = self.rewards.reading.iter_mut();
+        if let Some(reading) = reading.find(|reading| reading.channel == channel) {
+            reading.stale = true;
+        } else if self.start_read::<RewardsRead>(channel) {
+            self.rewards.reading.push(Reading {
                 channel,
-                rewards: Err("Sign in to Twitch to use channel points.".to_owned()),
+                stale: false,
             });
-            return;
-        };
-        let entry = self.rewards.channels.entry(channel).or_default();
-        if entry.reading {
-            entry.stale = true;
-            return;
+            if self.rewards.lists.get(channel).is_none() {
+                self.rewards.lists.insert(channel, RewardList::default());
+            }
         }
-        entry.reading = true;
-        entry.stale = false;
-        let client = Rc::clone(&self.client);
-        let epoch = self.watchpoints.epoch();
-        self.spawn_job(async move {
-            let result = Box::pin(read_rewards(&client, &auth, channel, &login)).await;
-            JobDone::RewardsRead(epoch, channel, result)
-        });
     }
 
     pub(crate) fn on_rewards_read(
@@ -684,39 +732,15 @@ impl App {
         if epoch != self.watchpoints.epoch() {
             return;
         }
-        let Some(entry) = self.rewards.channels.get_mut(&channel) else {
+        let mut reading = self.rewards.reading.iter();
+        let stale = reading
+            .position(|reading| reading.channel == channel)
+            .is_some_and(|index| self.rewards.reading.swap_remove(index).stale);
+        // Nobody asks about a channel that was dropped meanwhile.
+        if self.rewards.lists.get(channel).is_none() {
             return;
-        };
-        entry.reading = false;
-        let stale = entry.stale;
-        match result {
-            Ok(read) => {
-                for reward in &read.list.rewards {
-                    if let Some(url) = &reward.picture {
-                        self.kick_emote_image(&ImageKey::from(url.as_str()));
-                    }
-                }
-                for emote in &read.list.emotes {
-                    self.kick_emote_image(&emote_picture(emote));
-                }
-                if let Some(entry) = self.rewards.channels.get_mut(&channel) {
-                    entry.list = read.list;
-                }
-                if let Some(balance) = read.balance {
-                    self.set_balance(channel, balance);
-                }
-                self.set_bits(read.bits);
-                self.publish_rewards(channel);
-                self.republish_redeemed(channel);
-            }
-            Err(error) => {
-                tracing::info!(target: "rewards", "no rewards for {channel}: {error}");
-                self.bus.publish(Update::Rewards {
-                    channel,
-                    rewards: Err("The rewards could not be loaded.".to_owned()),
-                });
-            }
         }
+        self.finish_read(epoch, channel, result);
         if stale {
             self.read_rewards(channel);
         }
@@ -725,60 +749,8 @@ impl App {
     /// Reads what a channel's rewards cost, once, for the messages sent with
     /// them.
     pub(crate) fn want_reward_labels(&mut self, channel: u64) {
-        if self.auth().is_some() && !self.rewards.channels.contains_key(&channel) {
+        if self.auth().is_some() && self.rewards.lists.get(channel).is_none() {
             self.read_rewards(channel);
-        }
-    }
-
-    fn publish_rewards(&self, channel: u64) {
-        let Some(entry) = self.rewards.channels.get(&channel) else {
-            return;
-        };
-        let picture = |key: &ImageKey| self.chat.images.get(key).map(|image| image.id);
-        let rewards = entry
-            .list
-            .rewards
-            .iter()
-            .map(|reward| RewardView {
-                image: reward
-                    .picture
-                    .as_deref()
-                    .and_then(|url| picture(&ImageKey::from(url))),
-                ..reward.view.clone()
-            })
-            .collect();
-        let emotes = entry
-            .list
-            .emotes
-            .iter()
-            .map(|emote| RewardEmoteView {
-                image: picture(&emote_picture(emote)),
-                ..emote.clone()
-            })
-            .collect();
-        self.bus.publish(Update::Rewards {
-            channel,
-            rewards: Ok(RewardsView { rewards, emotes }),
-        });
-    }
-
-    /// A picture landed: the lists that show it get it.
-    pub(crate) fn on_reward_picture(&self, key: &ImageKey) {
-        for (&channel, entry) in &self.rewards.channels {
-            let shown = entry
-                .list
-                .rewards
-                .iter()
-                .filter_map(|reward| reward.picture.as_deref())
-                .any(|url| ImageKey::from(url) == *key)
-                || entry
-                    .list
-                    .emotes
-                    .iter()
-                    .any(|emote| emote_picture(emote) == *key);
-            if shown {
-                self.publish_rewards(channel);
-            }
         }
     }
 
@@ -794,13 +766,13 @@ impl App {
                     | "automatic-reward-updated"
             )
         );
-        if !changed || !self.rewards.channels.contains_key(&channel) {
+        if !changed || self.rewards.lists.get(channel).is_none() {
             return;
         }
         if self.chat.rooms.contains_key(&channel) {
             self.read_rewards(channel);
         } else {
-            self.rewards.channels.remove(&channel);
+            self.rewards.lists.remove(channel);
         }
     }
 
@@ -813,10 +785,11 @@ impl App {
         cost: u64,
         emote: Option<String>,
     ) {
-        if !self.rewards.redeeming.insert((channel, reward)) {
+        if self.rewards.redeeming.contains(&(channel, reward)) {
             // The one under way answers for both.
             return;
         }
+        self.rewards.redeeming.push((channel, reward));
         let input = emote.map(RewardInput::Emote);
         let epoch = self.watchpoints.epoch();
         let transaction = rand::random();
@@ -954,7 +927,9 @@ impl App {
         reward: RewardId,
         result: Result<Option<String>, String>,
     ) {
-        self.rewards.redeeming.remove(&(channel, reward));
+        self.rewards
+            .redeeming
+            .retain(|redeeming| *redeeming != (channel, reward));
         self.bus.publish(Update::RewardRedeemed {
             channel,
             reward,
@@ -1063,7 +1038,7 @@ mod tests {
         assert_eq!(list.emotes.len(), 0);
         let spice = &list.rewards[3];
         assert_eq!(spice.view.color, 0x00_f593);
-        assert_eq!(spice.picture.as_deref(), Some("https://example.com/2.png"));
+        assert_eq!(spice.picture, Some("https://example.com/2.png".into()));
     }
 
     #[test]
@@ -1252,13 +1227,13 @@ mod tests {
             let mut app = app();
             app.redeem_reward(7, RewardId::Custom(1), 10, None);
             assert!(matches!(outcomes(&app).as_slice(), [Err(_)]));
-            assert!(app.rewards.redeeming.is_empty());
+            assert_eq!(app.rewards.redeeming, []);
         }
 
         #[test]
         fn signing_out_answers_a_redemption_under_way() {
             let mut app = app();
-            app.rewards.redeeming.insert((7, RewardId::Custom(1)));
+            app.rewards.redeeming.push((7, RewardId::Custom(1)));
             app.rewards.bits = Some(5);
             app.reset_rewards();
             assert!(matches!(outcomes(&app).as_slice(), [Err(_)]));

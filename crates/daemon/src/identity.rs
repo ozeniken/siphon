@@ -22,6 +22,9 @@ use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 use crate::chat::irc::parse_color;
 use crate::http::Client;
+use crate::menu::ChannelRead;
+use crate::menu::Menu;
+use crate::menu::Menus;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::rewards::array;
@@ -57,11 +60,9 @@ const DROP_HERE: Operation = Operation::new(
     "ba0c75a2d924ecf9eafa78fae615c79930ebf34145a480b14084daf43ffbe484",
 );
 
-const SIGNED_OUT: &str = "Sign in to Twitch to change how you look in chat.";
-
 #[derive(Default)]
 pub struct Identities {
-    channels: HashMap<u64, Identity>,
+    channels: Menus<Identity>,
     /// The channel whose menu a change was made in, until Twitch answers.
     changing: Option<u64>,
 }
@@ -145,14 +146,62 @@ fn parse(badges: &Value, look: &Value) -> Option<Identity> {
     })
 }
 
-async fn read(client: &Client, auth: &Auth, login: &str) -> Result<Identity, String> {
-    let variables = json!({ "channelLogin": login });
-    let queries = [
-        ("the badges", BADGES.body(&variables)),
-        ("the chat identity", LOOK.body(&variables)),
-    ];
-    let [badges, look] = auth.read_all(client, queries).await?;
-    parse(&badges, &look).ok_or_else(|| "Twitch did not name the account".to_owned())
+impl ChannelRead for Identity {
+    const FAILED: &'static str = "Your badges could not be loaded.";
+    const NAME: &'static str = "chat identity";
+    const SIGNED_OUT: &'static str = "Sign in to Twitch to change how you look in chat.";
+
+    async fn read(client: &Client, auth: &Auth, _: u64, login: &str) -> Result<Self, String> {
+        let variables = json!({ "channelLogin": login });
+        let queries = [
+            ("the badges", BADGES.body(&variables)),
+            ("the chat identity", LOOK.body(&variables)),
+        ];
+        let [badges, look] = auth.read_all(client, queries).await?;
+        parse(&badges, &look).ok_or_else(|| "Twitch did not name the account".to_owned())
+    }
+
+    fn done(epoch: Generation, channel: u64, result: Result<Self, String>) -> JobDone {
+        JobDone::IdentityRead(epoch, channel, result)
+    }
+
+    fn failed(channel: u64, why: String) -> Update {
+        Update::Identity {
+            channel,
+            identity: Err(why),
+        }
+    }
+
+    fn keep(self, app: &mut App, channel: u64) {
+        app.set_own_look(channel, &self.view);
+        app.keep_menu(channel, self);
+    }
+}
+
+impl Menu for Identity {
+    fn menus(app: &mut App) -> &mut Menus<Self> {
+        &mut app.identities.channels
+    }
+
+    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
+        self.pictures.values()
+    }
+
+    fn view(&self, channel: u64, picture: impl Fn(&ImageKey) -> Option<u128>) -> Update {
+        let mut view = self.view.clone();
+        let badges = view
+            .worn
+            .iter_mut()
+            .chain(&mut view.global.offered)
+            .chain(&mut view.channel.offered);
+        for badge in badges {
+            badge.image = self.pictures.get(&id_of(badge)).and_then(&picture);
+        }
+        Update::Identity {
+            channel,
+            identity: Ok(Box::new(view)),
+        }
+    }
 }
 
 /// The mutation of a change, and the field that answers.
@@ -227,21 +276,6 @@ impl App {
         }
     }
 
-    pub(crate) fn read_identity(&mut self, channel: u64) {
-        let Some((login, auth)) = self.channel_auth(channel) else {
-            self.bus.publish(Update::Identity {
-                channel,
-                identity: Err(SIGNED_OUT.to_owned()),
-            });
-            return;
-        };
-        let client = Rc::clone(&self.client);
-        let epoch = self.watchpoints.epoch();
-        self.spawn_job(async move {
-            JobDone::IdentityRead(epoch, channel, read(&client, &auth, &login).await)
-        });
-    }
-
     pub(crate) fn on_identity_read(
         &mut self,
         epoch: Generation,
@@ -249,28 +283,9 @@ impl App {
         result: Result<Identity, String>,
     ) {
         // The read after a change knows more than one that began before it.
-        if epoch != self.watchpoints.epoch() || self.identities.changing.is_some() {
-            return;
+        if self.identities.changing.is_none() {
+            self.finish_read(epoch, channel, result);
         }
-        match result {
-            Ok(identity) => self.take_identity(channel, identity),
-            Err(error) => {
-                tracing::info!(target: "chat", "no chat identity for {channel}: {error}");
-                self.bus.publish(Update::Identity {
-                    channel,
-                    identity: Err("Your badges could not be loaded.".to_owned()),
-                });
-            }
-        }
-    }
-
-    fn take_identity(&mut self, channel: u64, identity: Identity) {
-        for picture in identity.pictures.values() {
-            self.kick_emote_image(picture);
-        }
-        self.set_own_look(channel, &identity.view);
-        self.identities.channels.insert(channel, identity);
-        self.publish_identity(channel);
     }
 
     /// Changes how the account looks. Whatever comes of it is one
@@ -285,12 +300,12 @@ impl App {
             let epoch = self.watchpoints.epoch();
             self.spawn_job(async move {
                 let result = change(&client, &auth, &body, field).await;
-                let identity = read(&client, &auth, &login).await;
+                let identity = Identity::read(&client, &auth, channel, &login).await;
                 JobDone::IdentityChanged(epoch, channel, result, identity)
             });
             return;
         } else {
-            SIGNED_OUT
+            Identity::SIGNED_OUT
         };
         self.bus.publish(Update::IdentityChanged {
             channel,
@@ -314,34 +329,6 @@ impl App {
         self.on_identity_read(epoch, channel, identity);
         self.bus
             .publish(Update::IdentityChanged { channel, result });
-    }
-
-    fn publish_identity(&self, channel: u64) {
-        let Some(identity) = self.identities.channels.get(&channel) else {
-            return;
-        };
-        let mut view = identity.view.clone();
-        let badges = view
-            .worn
-            .iter_mut()
-            .chain(&mut view.global.offered)
-            .chain(&mut view.channel.offered);
-        for badge in badges {
-            let picture = identity.pictures.get(&id_of(badge));
-            badge.image = picture.and_then(|key| Some(self.chat.images.get(key)?.id));
-        }
-        self.bus.publish(Update::Identity {
-            channel,
-            identity: Ok(Box::new(view)),
-        });
-    }
-
-    pub(crate) fn on_identity_picture(&self, key: &ImageKey) {
-        for (&channel, identity) in &self.identities.channels {
-            if identity.pictures.values().any(|picture| picture == key) {
-                self.publish_identity(channel);
-            }
-        }
     }
 }
 
