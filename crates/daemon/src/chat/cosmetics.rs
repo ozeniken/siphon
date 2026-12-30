@@ -15,6 +15,7 @@ use sonic_rs::Value;
 
 use crate::app::App;
 use crate::app::JobDone;
+use crate::chat::history::Event;
 use crate::chat::image::ImageKey;
 
 /// Chatters asked about in one request. 7TV refuses 12 as too complex.
@@ -39,7 +40,7 @@ pub struct Cosmetic {
 }
 
 impl Cosmetic {
-    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
+    pub(super) fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
         self.badge.iter().chain(&self.picture)
     }
 }
@@ -238,7 +239,10 @@ impl App {
             .iter()
             .filter_map(|(user, cosmetic)| cosmetic.is_some().then_some(*user))
             .collect();
-        cosmetics.known.extend(landed);
+        for (user, worn) in &landed {
+            self.record(|| Event::Cosmetic(*user, worn.clone()));
+        }
+        self.chat.cosmetics.known.extend(landed);
         let pictures: Vec<ImageKey> = dressed
             .iter()
             .filter_map(|&user| self.chat.cosmetics.get(user))

@@ -21,6 +21,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use emote::Provider;
+use history::Arrival;
+use history::Event;
+use history::Scope;
 use image::ImageKey;
 use image::TwitchEmoteId;
 use link::Link;
@@ -93,6 +96,7 @@ pub mod bttv;
 pub mod cosmetics;
 pub mod emote;
 pub mod events;
+pub mod history;
 pub mod irc;
 mod join;
 pub use join::Joined;
@@ -476,8 +480,9 @@ impl Room {
         })
     }
 
-    /// Adds a message from the history where its time puts it.
-    fn insert_past(&mut self, msg: ChatMsg) {
+    /// Adds a message from the history where its time puts it. Returns whether
+    /// it is in the room now and was not before.
+    fn insert_past(&mut self, msg: ChatMsg) -> bool {
         // Our own messages stand in the ring without Twitch's id.
         let echoed = |own: &ChatMsg| {
             own.id.is_local()
@@ -486,16 +491,31 @@ impl Room {
                 && own.sent_at_ms.abs_diff(msg.sent_at_ms) < 30_000
         };
         if self.messages.contains_key(&msg.id) || self.messages.values().any(echoed) {
-            return;
+            return false;
         }
         let at = self
             .ring
             .iter()
             .rposition(|row| self.row_at_ms(row) <= msg.sent_at_ms)
             .map_or(0, |before| before + 1);
-        self.ring.insert(at, RingRow::Message(msg.id.clone()));
-        self.messages.insert(msg.id.clone(), msg);
+        let id = msg.id.clone();
+        self.ring.insert(at, RingRow::Message(id.clone()));
+        self.messages.insert(id.clone(), msg);
         self.evict();
+        self.messages.contains_key(&id)
+    }
+
+    /// Marks what a chatter said as deleted, or with `None` what everybody did.
+    /// Returns what that changed.
+    fn take_down(&mut self, target: Option<NonZeroU64>) -> Vec<MessageId> {
+        let mut deleted = Vec::new();
+        for msg in self.messages.values_mut() {
+            if !msg.deleted && target.is_none_or(|user| msg.sender.id == Some(user)) {
+                msg.deleted = true;
+                deleted.push(msg.id.clone());
+            }
+        }
+        deleted
     }
 
     fn evict(&mut self) {
@@ -655,7 +675,7 @@ impl App {
                 own_vip: room.own_vip,
                 own_standing: room.standing,
                 own_ban: room.own_ban,
-                shared_with: self.sharer_names(room),
+                shared_with: self.viewer().sharer_names(room),
                 followed: room.followed_list(),
                 points_icon: self.viewer().points_icon(room),
                 pinned: self.viewer().pin_view(channel, room),
@@ -734,10 +754,11 @@ impl App {
             own_vip: room.own_vip,
             own_standing: room.standing,
             own_ban: room.own_ban,
-            shared_with: self.sharer_names(room),
+            shared_with: self.viewer().sharer_names(room),
             followed: room.followed_list(),
             points_icon: self.viewer().points_icon(room),
         });
+        self.record_room(channel);
     }
 
     /// Sets one connection's desired rooms. Rooms gaining their first
@@ -771,6 +792,7 @@ impl App {
                 ChatRoomStatus::Joining
             };
             self.chat.rooms.insert(*channel, Room::new(status));
+            self.record(|| Event::Opened(*channel));
             self.publish_room_state(*channel);
             if !over_limit {
                 self.load_global_art();
@@ -829,6 +851,7 @@ impl App {
     /// Drops a room's state. The next maintain pass parts it.
     fn chat_drop_room(&mut self, channel: u64) {
         if self.chat.rooms.remove(&channel).is_some() {
+            self.record(|| Event::Closed(channel));
             self.chat.set_loads.forget_room(channel);
             self.unregister_topic(crate::hermes::Topic::PinnedChatUpdates(channel));
             self.unregister_topic(crate::hermes::Topic::PredictionsChannel(channel));
@@ -1234,6 +1257,10 @@ impl App {
                 room.own_ban = None;
                 room.followed.clear();
             }
+            // Its rows are gone, so it starts over.
+            self.record(|| Event::Closed(channel));
+            self.record(|| Event::Opened(channel));
+            self.record_around(channel);
             self.publish_room_state(channel);
             self.forget_poll_votes(channel);
             if bet_cleared {
@@ -1245,6 +1272,7 @@ impl App {
     /// Kicks one emote image download (deduped against the landed map and
     /// the in-flight set).
     pub(crate) fn kick_emote_image(&mut self, image: &ImageKey) {
+        self.record_picture(image);
         if self.chat.images.contains_key(image)
             || self
                 .chat
@@ -1287,6 +1315,7 @@ impl App {
         let awaited = self.chat.images_pending.remove(key) == Some(true);
         if let Some(image) = cached {
             self.chat.images.insert(key.clone(), image);
+            self.record_landed(key);
         }
         self.on_preloaded(key);
         self.on_menu_picture::<RewardList>(key);
@@ -1347,9 +1376,15 @@ impl App {
                 return;
             };
             room.emotes.twitch = art;
+            let art = Box::new(room.emotes.twitch.clone());
+            self.record(|| Event::Art(Scope::Room(channel), art));
             vec![channel]
         } else {
             self.chat.globals.twitch = art;
+            self.record(|| {
+                let art = Box::new(self.chat.globals.twitch.clone());
+                Event::Art(Scope::Everywhere, art)
+            });
             self.room_ids()
         };
         for channel in channels {
@@ -1474,6 +1509,7 @@ impl App {
             }
         }
         self.chat.personal.set_ffz_personal(owner, map);
+        self.record_personal(owner);
     }
 
     /// Adds a row nobody wrote.
@@ -1500,9 +1536,11 @@ impl App {
         if let Some(sender) = msg.sender.id {
             self.want_cosmetic(sender);
         }
+        let id = msg.id.clone();
         if let Some(room) = self.chat.rooms.get_mut(&channel) {
             room.insert(msg);
         }
+        self.record_message(channel, &id, Arrival::Live);
     }
 
     /// Whether the current token was granted `chat:edit` (sending needs it;
@@ -1723,6 +1761,7 @@ impl App {
             .get(&channel)
             .and_then(|room| self.viewer().pin_view(channel, room));
         self.bus.publish(Update::ChatPin { channel, pinned });
+        self.record_pin(channel);
     }
 
     /// One Hermes pin-topic payload: upsert the pin, re-time it, or clear
@@ -1793,8 +1832,15 @@ impl App {
             return;
         };
         tracing::info!(target: "chat", "{} history messages for {channel}", history.len());
+        let mut added: Vec<MessageId> = Vec::new();
         for msg in history {
-            room.insert_past(msg);
+            let id = msg.id.clone();
+            if room.insert_past(msg) {
+                added.push(id);
+            }
+        }
+        for id in &added {
+            self.record_message(channel, id, Arrival::Past);
         }
         self.republish_room_messages(channel, None);
     }
@@ -1911,6 +1957,7 @@ impl App {
             channel,
             prediction,
         });
+        self.record_prediction(channel);
     }
 
     /// One Hermes prediction-channel payload: whole-object upsert, keeping
@@ -2001,6 +2048,7 @@ impl App {
             return;
         }
         room.push(RingRow::Redemption(Box::new(redemption.clone())));
+        self.record(|| Event::Redemption(Box::new(redemption.clone())));
         let view = self.viewer().redemption_view(&redemption);
         self.bus
             .publish(Update::ChatRow(Box::new(ChatRow::Redemption(view))));
@@ -2012,13 +2060,11 @@ impl App {
         let Some(room) = self.chat.rooms.get(&channel) else {
             return;
         };
-        let redeemed: Vec<MessageId> = room
-            .ring_messages()
-            .filter(|msg| matches!(msg.kind, ChatKind::Redeemed { .. }))
-            .map(|msg| msg.id.clone())
-            .collect();
-        for id in redeemed {
-            self.publish_chat_message(channel, &id);
+        for msg in room.ring_messages() {
+            if let ChatKind::Redeemed { reward, .. } = msg.kind {
+                self.record_label(channel, reward);
+                self.publish_chat_message(channel, &msg.id);
+            }
         }
     }
 
@@ -2300,6 +2346,7 @@ impl App {
                     emotes.len()
                 );
                 if self.chat.personal.set_bttv_personal(twitch_id, emotes) {
+                    self.record_personal(twitch_id);
                     self.republish_owner_messages(twitch_id);
                 }
             }
@@ -2512,6 +2559,7 @@ impl App {
                             target: "chat",
                             "7TV personal emote set {set_id} removed from {owner}"
                         );
+                        self.record_personal(owner);
                         self.republish_owner_messages(owner);
                     }
                 }
@@ -2528,6 +2576,10 @@ impl App {
         let (affected, needs_load) = self.chat.personal.add_entitlement(owner, set_id);
         for owner in affected {
             self.republish_owner_messages(owner);
+        }
+        // Someone else's set, which is here already.
+        if !needs_load {
+            self.record_personal(owner);
         }
         let key = SetKey::Personal(set_id.to_owned());
         if needs_load && !self.chat.set_loads.running(&key) {
@@ -2782,6 +2834,7 @@ impl App {
             && let Some(msg) = room.messages.get_mut(&target)
         {
             msg.deleted = true;
+            self.record(|| Event::Deleted(channel, target.clone()));
         }
         self.publish_chat_message(channel, &target);
     }
@@ -2799,14 +2852,7 @@ impl App {
         let Some(room) = self.chat.rooms.get_mut(&channel) else {
             return;
         };
-        let mut deleted: Vec<MessageId> = Vec::new();
-        for msg in room.messages.values_mut() {
-            if !msg.deleted && target.is_none_or(|user| msg.sender.id == Some(user)) {
-                msg.deleted = true;
-                deleted.push(msg.id.clone());
-            }
-        }
-        for id in deleted {
+        for id in room.take_down(target) {
             self.publish_chat_message(channel, &id);
         }
         self.note_clearchat(channel, target, line);
@@ -2849,6 +2895,7 @@ impl App {
             action,
         };
         room.push(RingRow::Moderation(moderation.clone()));
+        self.record(|| Event::Moderation(moderation.clone()));
         let view = self.viewer().moderation_view(&moderation);
         self.bus
             .publish(Update::ChatRow(Box::new(ChatRow::Moderation(view))));

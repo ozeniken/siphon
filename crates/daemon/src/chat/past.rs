@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use futures_util::future::join;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatRoomStatus;
@@ -320,18 +321,31 @@ impl App {
         channel: u64,
         stream_id: NonZeroU64,
         position_ms: u64,
+        at_ms: i64,
     ) -> Result<(), RpcError> {
         let (login, auth) = self.vod_channel(channel)?;
         let vods = Rc::clone(&self.vods);
+        // Refused while chat is not being saved.
+        let saved = self.chat_at(channel, at_ms).ok();
         self.spawn_job(async move {
-            let comments = vods
-                .comments(channel, &login, auth.as_ref(), stream_id)
-                .await;
-            let comments = match comments {
-                Some(comments) => Some(comments.at(position_ms).await),
-                None => None,
+            let saved = async {
+                match saved?.await {
+                    Ok(Response::ChatAt(room)) => room,
+                    Ok(_) => None,
+                    Err(error) => {
+                        debug!(%error, "chat: the saved chat could not be read");
+                        None
+                    }
+                }
             };
-            JobDone::PastChat(asker, channel, None, comments)
+            let comments = async {
+                let comments = vods
+                    .comments(channel, &login, auth.as_ref(), stream_id)
+                    .await?;
+                Some(comments.at(position_ms).await)
+            };
+            let (saved, comments) = join(saved, comments).await;
+            JobDone::PastChat(asker, channel, saved, comments)
         });
         Ok(())
     }
