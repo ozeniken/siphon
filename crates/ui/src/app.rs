@@ -2,6 +2,8 @@
 //! renderer setup.
 
 use std::cell::Cell;
+#[cfg(windows)]
+use std::cell::OnceCell;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -9,6 +11,10 @@ use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(windows)]
+use std::sync::atomic::AtomicBool;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use siphon_shared::riffle::APP_ID;
@@ -107,6 +113,10 @@ use crate::riffle::is_named;
 use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
+use crate::window_renderer::Graphics;
+use crate::window_renderer::Sleeper;
+use crate::window_renderer::Sources;
+use crate::window_renderer::WindowRenderer;
 
 mod chat_list;
 mod chat_rows;
@@ -892,6 +902,7 @@ impl WatchContext {
                 self.close_tile(key, tile);
             }
         }
+        *self.device.borrow_mut() = None;
         self.wall.paused.set(HashSet::new());
         self.wall.playback.set(Rc::new(HashMap::new()));
     }
@@ -1316,6 +1327,43 @@ impl WatchContext {
         for (key, tile) in replaced {
             self.close_tile(key, tile);
         }
+        // An open device holds video memory of its own.
+        if current.tiles.is_empty() {
+            *self.device.borrow_mut() = None;
+        }
+    }
+
+    /// Whether no stream is open, after closing the ones that have ended. For a
+    /// window in the tray, where no tick runs to do it.
+    #[cfg(windows)]
+    fn is_idle(&self) -> bool {
+        let now = std::time::Instant::now();
+        let lanes = self.state.lanes.get_untracked();
+        // Taken out, as the tick does.
+        let Some(mut current) = self.watch.borrow_mut().take() else {
+            return true;
+        };
+        let ended: Vec<StreamKey> = current
+            .tiles
+            .iter_mut()
+            .filter_map(|(key, tile)| {
+                let has_lane = lanes
+                    .iter()
+                    .any(|lane| lane.with_untracked(|lane| lane.key == *key));
+                tile.ended(has_lane, now).map(|_| key.clone())
+            })
+            .collect();
+        for key in ended {
+            if let Some(tile) = current.tiles.remove(&key) {
+                self.close_tile(key, tile);
+            }
+        }
+        let idle = current.tiles.is_empty();
+        if idle {
+            *self.device.borrow_mut() = None;
+        }
+        *self.watch.borrow_mut() = Some(current);
+        idle
     }
 
     /// Applies a seek's answer to the player (the discard target is the user's,
@@ -2485,35 +2533,25 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>> =
         Rc::new(RefCell::new(None));
 
+    let sleeper = Sleeper::default();
     let window = {
-        let (gpu, dmabuf) = crate::gpu::create()?;
-        // VA-API frames arrive as dmabufs; Windows imports D3D12 textures.
-        if cfg!(target_os = "linux") && !dmabuf.supported() {
-            // The window still works; only decoded video cannot reach it.
-            // The player reports the same pair again, with the remedy, when
-            // a lane is actually opened.
-            tracing::warn!(
-                target: "ui",
-                external_memory_dma_buf = dmabuf.external_memory_dma_buf,
-                image_drm_format_modifier = dmabuf.image_drm_format_modifier,
-                "this device cannot import decoded video frames"
-            );
-        }
-        let graphics = zgui_render_wgpu::SharedGraphics::with_gpu(Arc::clone(&gpu));
-        let factory_gpu = Arc::clone(&gpu);
-        let factory_display = Rc::clone(&display);
-        let factory_slot = Arc::clone(&video_slot);
-        let factory_rect = Arc::clone(&video_rect);
+        // The first window's device, opened here so that a machine without one
+        // is told so.
+        let first = Cell::new(Some(Graphics::open()?));
+        let sources = Sources {
+            display: Rc::clone(&display),
+            video: Arc::clone(&video_slot),
+            video_rect: Arc::clone(&video_rect),
+        };
+        let sleeper = sleeper.clone();
         window.with_renderer(Box::new(move |surface, target| {
-            crate::chain::renderer(
-                &graphics,
-                &factory_gpu,
-                surface,
-                target,
-                &factory_display,
-                Arc::clone(&factory_slot),
-                Arc::clone(&factory_rect),
-            )
+            let graphics = match first.take() {
+                Some(graphics) => graphics,
+                None => Graphics::open()
+                    .map_err(|error| crate::chain::gpu_error(format!("{error:?}")))?,
+            };
+            WindowRenderer::new(&graphics, surface, target, sources.clone(), &sleeper)
+                .map(|renderer| Box::new(renderer) as Box<dyn zgui::render::Renderer>)
         }))
     };
 
@@ -2528,6 +2566,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
             let video_rect = Arc::clone(&video_rect);
             let watch = Rc::clone(&watch);
             let watch_device = Rc::clone(&watch_device);
+            let sleeper = sleeper.clone();
             let dark = dark;
             view! {
                 TooltipProvider(delay = Duration::from_millis(400)) {
@@ -2545,6 +2584,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
                                 video_rect = Arc::clone(&video_rect),
                                 watch = Rc::clone(&watch),
                                 watch_device = Rc::clone(&watch_device),
+                                sleeper = sleeper.clone(),
                             )
                         }
                     }
@@ -2625,6 +2665,16 @@ thread_local! {
     static IN_TRAY: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Whether a window in the tray still has its graphics device. Written on the
+/// UI thread alone.
+#[cfg(windows)]
+static AWAKE_IN_TRAY: AtomicBool = AtomicBool::new(false);
+
+/// How often a window in the tray looks whether its last stream has ended. The
+/// first look also leaves Windows the time to fade the window out.
+#[cfg(windows)]
+const TRAY_LOOK: Duration = Duration::from_secs(2);
+
 /// Ends the app. Quit means quit: the daemon goes down with the UI instead of
 /// outliving it headless.
 fn quit(windows: &Windows) {
@@ -2638,6 +2688,9 @@ fn hide_to_tray(window: &WindowHandle) {
     IN_TRAY.set(true);
     window.set_visible(false);
     release_hidden_memory();
+    if !AWAKE_IN_TRAY.swap(true, Ordering::Relaxed) {
+        crate::tray::look_while(TRAY_LOOK, || AWAKE_IN_TRAY.load(Ordering::Relaxed));
+    }
 }
 
 #[component]
@@ -2657,6 +2710,7 @@ fn App(
     video_rect: Arc<Mutex<HashMap<u64, crate::renderer::VideoRect>>>,
     watch: Rc<RefCell<Option<WatchState>>>,
     watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
+    sleeper: Sleeper,
 ) -> impl IntoView {
     let intents = Rc::new(intents);
     let error_sig = state.error;
@@ -2667,16 +2721,34 @@ fn App(
     // and a tray click is what brings it back. Linux has neither, so the close
     // is the framework's default and the process ends with the window.
     #[cfg(windows)]
+    let tray_watch: Rc<OnceCell<Rc<WatchContext>>> = Rc::default();
+    #[cfg(not(windows))]
+    drop(sleeper);
+    #[cfg(windows)]
     {
         let windows = use_windows();
         crate::tray::set_action_handler({
+            let tray_watch = Rc::clone(&tray_watch);
+            let sleeper = sleeper.clone();
             let window = window.clone();
             let windows = windows.clone();
             move |action| match action {
                 TrayAction::Show => {
                     IN_TRAY.set(false);
+                    AWAKE_IN_TRAY.store(false, Ordering::Relaxed);
+                    // Before the window shows, so that it has a frame sooner.
+                    sleeper.wake();
                     window.set_visible(true);
                     window.focus();
+                }
+                TrayAction::Look => {
+                    if AWAKE_IN_TRAY.load(Ordering::Relaxed)
+                        && tray_watch.get().is_some_and(|watch| watch.is_idle())
+                    {
+                        AWAKE_IN_TRAY.store(false, Ordering::Relaxed);
+                        sleeper.sleep();
+                        release_hidden_memory();
+                    }
                 }
                 TrayAction::Quit => quit(&windows),
                 TrayAction::Restart => {
@@ -2847,6 +2919,8 @@ fn App(
         wall: wall.clone(),
         device: watch_device,
     });
+    #[cfg(windows)]
+    let _ = tray_watch.set(Rc::clone(&watch));
     // A volume set just before the window closes.
     on_cleanup_local({
         let wall = wall.clone();

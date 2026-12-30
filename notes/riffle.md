@@ -1354,6 +1354,26 @@ measured private working set goes from 134 MB to about 1 MB while hidden, and on
 ~2-5 MB faults back when the tray shows the window. Only a hidden window asks: on
 a visible one the same call would turn the next pointer move into faults.
 
+A window in the tray with no stream open also closes its graphics device
+(`window_renderer.rs`), because what the device holds (the window's buffers, the
+interface's textures, shaders) is video memory another program could use. Every
+two seconds the tray's timer thread asks the UI thread to look. It closes streams
+that have ended, and once none is left, the device goes. A stream that is open
+keeps playing, and keeps the device. The tray's Open builds the device again
+before it shows the window.
+
+ZGUI never learns of this. It holds a stand-in for the renderer, and its glyphs
+and pictures are read back into memory (`atlas_copy.rs`), since ZGUI rasterises
+them once and would draw from an empty atlas otherwise. Uploads made while there
+is no device go to that copy. The first frame on the new device answers
+`Recovered`, which makes ZGUI draw everything again.
+
+The decoder's own D3D12 device closes with the last stream, also in an open
+window.
+
+Not covered: a minimized window, and one that is covered by another, keep the
+device.
+
 Tray actions run in the tray's window procedure, not through a channel, for the
 same no-frames reason: an action queued for a frame would wait for the window it
 was meant to open.

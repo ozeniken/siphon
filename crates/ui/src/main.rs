@@ -23,6 +23,7 @@
 //! Nothing above the renderer knows which chain is linked.
 
 mod app;
+mod atlas_copy;
 mod avatar;
 mod chain;
 mod css;
@@ -44,6 +45,7 @@ mod settings;
 
 #[cfg(windows)]
 mod tray;
+mod window_renderer;
 
 fn main() {
     use crate::riffle::EVENT_QUEUE_CAP;
