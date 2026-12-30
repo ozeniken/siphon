@@ -37,9 +37,9 @@ pub struct Badge {
 #[derive(Debug, Default, Clone)]
 pub struct TwitchArt {
     /// By set, then version.
-    badges: HashMap<String, HashMap<String, Badge>>,
+    pub(super) badges: HashMap<String, HashMap<String, Badge>>,
     /// Lower-case prefix to its cheermote.
-    cheers: HashMap<String, Cheer>,
+    pub(super) cheers: HashMap<String, Cheer>,
     /// The channel's own points icon, when it has set one.
     pub points_icon: Option<ImageKey>,
 }

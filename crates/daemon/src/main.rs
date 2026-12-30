@@ -271,6 +271,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
         config,
         private,
         config_path,
+        chat_history_path: Some(siphon_shared::riffle::state_dir(config::APP_ID).join("chat.db")),
         client: Rc::clone(&client),
         registry,
         bus,

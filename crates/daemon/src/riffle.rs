@@ -1283,6 +1283,7 @@ mod tests {
             },
             private: crate::config::Private::default(),
             config_path: dir.join("config.json"),
+            chat_history_path: None,
             client: Rc::clone(&http),
             registry,
             bus,

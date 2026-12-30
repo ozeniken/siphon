@@ -127,14 +127,7 @@ impl Viewer<'_> {
             cost,
         } = &mut kind
         {
-            let seen = match reward {
-                RewardId::Custom(id) => room.redeemed.get(id),
-                RewardId::Automatic(_) => None,
-            };
-            (*title, *cost) = seen.map_or_else(
-                || self.rewards.label(channel, *reward),
-                |(title, cost)| (Some(title.clone()), Some(*cost)),
-            );
+            (*title, *cost) = self.reward_label(channel, room, *reward);
         }
         self.dress(&mut sender);
         sender.blocked = self.is_blocked(channel, sender.id);
@@ -165,6 +158,23 @@ impl Viewer<'_> {
             }),
             mention: self.is_mention(room, msg),
         }
+    }
+
+    /// What a reward is called and its price in points, as far as is known.
+    pub(super) fn reward_label(
+        &self,
+        channel: u64,
+        room: &Room,
+        reward: RewardId,
+    ) -> (Option<String>, Option<u64>) {
+        let seen = match reward {
+            RewardId::Custom(id) => room.redeemed.get(&id),
+            RewardId::Automatic(_) => None,
+        };
+        seen.map_or_else(
+            || self.rewards.label(channel, reward),
+            |(title, cost)| (Some(title.clone()), Some(*cost)),
+        )
     }
 
     /// Whether a message is for the signed-in account.
@@ -224,6 +234,15 @@ impl Viewer<'_> {
                         .is_some_and(|def| found(&def.image))
                 })
             })
+    }
+
+    /// The names of the channels a room shares its chat with, as far as they
+    /// are known.
+    pub fn sharer_names(&self, room: &Room) -> Vec<String> {
+        let sharers = room.shared_with.iter();
+        sharers
+            .filter_map(|id| Some(self.chat.sharers.get(id)?.name.clone()))
+            .collect()
     }
 
     /// The channel's own points icon, once downloaded.
