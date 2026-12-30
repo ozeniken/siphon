@@ -119,6 +119,7 @@ fn main() {
         // A window that never opened leaves a daemon that may be recording.
         Err(error) => tracing::error!(target: "app", "{error:?}"),
     }
+    decode::join_closed();
     #[cfg(windows)]
     {
         drop(tray);

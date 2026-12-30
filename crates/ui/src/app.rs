@@ -233,6 +233,18 @@ impl WatchState {
     }
 }
 
+/// What one tick sees of the wall, looked up once for all its streams.
+struct Look {
+    /// The members that are live.
+    live: Vec<u64>,
+    /// The streams with a picture (see [`Wall::shown_of`]).
+    shown: Vec<u64>,
+    /// The one of them that comes before the others.
+    main: Option<u64>,
+    /// The live edge the daemon reports of each channel, in milliseconds.
+    edges: HashMap<u64, u64>,
+}
+
 /// One stream being decoded.
 #[allow(clippy::struct_excessive_bools, reason = "each is its own small state")]
 struct Tile {
@@ -777,7 +789,8 @@ impl WatchContext {
     }
 
     /// Starts decoding one stream and asks the daemon for its lane.
-    fn open_tile(&self, key: &StreamKey, audible: bool) -> Result<Tile, String> {
+    /// `main` is the stream that comes before the others.
+    fn open_tile(&self, key: &StreamKey, audible: bool, main: Option<u64>) -> Result<Tile, String> {
         let device = self.device()?;
         let feed = self
             .state
@@ -798,7 +811,7 @@ impl WatchContext {
             .borrow_mut()
             .insert(key.channel, player.tap());
         self.wall.invalidate_member(key.channel);
-        let wish = self.wish(key.channel);
+        let wish = self.wish(key.channel, main);
         let mut tile = Tile::new(player, wish);
         let position = if key.recorded {
             let pts_ms = self.wall.recording_at.get();
@@ -817,15 +830,14 @@ impl WatchContext {
         Ok(tile)
     }
 
-    fn wish(&self, id: u64) -> Wish {
-        let shown = self.wall.shown(&self.state.channels.get_untracked());
+    fn wish(&self, id: u64, main: Option<u64>) -> Wish {
         Wish {
             adaptive: self.wall.recording.with_untracked(Option::is_none)
                 && self
                     .wall
                     .quality
                     .with_untracked(|picked| !picked.contains_key(&id)),
-            focused: self.wall.main_stream(&shown) == Some(id),
+            focused: main == Some(id),
             lines: self.wall.lines_of(id),
             parked: false,
         }
@@ -883,7 +895,7 @@ impl WatchContext {
         }
         if !current.tiles.contains_key(&key) {
             let audible = audible_ids(&self.wall, &live).contains(&id);
-            match self.open_tile(&key, audible) {
+            match self.open_tile(&key, audible, self.wall.main_stream(&live)) {
                 Ok(tile) => {
                     current.tiles.insert(key.clone(), tile);
                 }
@@ -985,7 +997,7 @@ impl WatchContext {
 
     /// Pauses or plays on as the wall says. It plays on from where it stopped,
     /// or from where it was sought to since, and never skips to live by itself.
-    fn steer_pause(&self, key: &StreamKey, tile: &mut Tile) {
+    fn steer_pause(&self, key: &StreamKey, tile: &mut Tile, look: &Look) {
         let now = std::time::Instant::now();
         let paused = self.wall.is_paused(key.channel);
         match tile.pause {
@@ -1022,7 +1034,7 @@ impl WatchContext {
                     });
                 }
                 // The seek first, so that nothing of the old place is heard.
-                self.send_seek(key, tile);
+                self.send_seek(key, tile, look);
                 tile.pause = None;
                 tile.player.set_paused(false);
             }
@@ -1066,7 +1078,7 @@ impl WatchContext {
         let Some((key, tile)) = guard.as_mut().and_then(|current| current.tile_mut(id)) else {
             return;
         };
-        let edge = self.live_edge(key, tile);
+        let edge = self.live_edge(key, tile, &self.listed_edges());
         let heading = tile
             .wanted_seek
             .map(|wanted| wanted.target)
@@ -1099,29 +1111,34 @@ impl WatchContext {
         }
     }
 
+    /// The live edge the daemon reports of each channel it fetches.
+    fn listed_edges(&self) -> HashMap<u64, u64> {
+        let mut edges = HashMap::new();
+        self.state.pipelines.with_untracked(|pipelines| {
+            for pipeline in pipelines.iter() {
+                pipeline.with_untracked(|pipeline| {
+                    if let Some(edge_ms) = pipeline.live_edge_ms {
+                        edges.entry(pipeline.key.channel).or_insert(edge_ms);
+                    }
+                });
+            }
+        });
+        edges
+    }
+
     /// The newest broadcast position there is to play. Media received can be
-    /// ahead of what the playlist lists. A recording has an end instead.
-    fn live_edge(&self, key: &StreamKey, tile: &Tile) -> Option<u64> {
+    /// ahead of what the playlist lists, which is in `edges` (see
+    /// [`Self::listed_edges`]). A recording has an end instead.
+    fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &HashMap<u64, u64>) -> Option<u64> {
         if key.recorded {
             let recording = self.wall.recording.get_untracked()?;
             return Some(recording.end_ms);
         }
-        let listed = self
-            .state
-            .pipelines
-            .get_untracked()
-            .iter()
-            .find_map(|pipeline| {
-                pipeline.with_untracked(|pipeline| {
-                    (pipeline.key.channel == key.channel)
-                        .then_some(pipeline.live_edge_ms)
-                        .flatten()
-                })
-            });
+        let listed = edges.get(&key.channel).copied();
         listed.max(tile.player.newest_pts())
     }
 
-    fn send_seek(&self, key: &StreamKey, tile: &mut Tile) {
+    fn send_seek(&self, key: &StreamKey, tile: &mut Tile, look: &Look) {
         // The answer to a seek is told from what came before it by the lane's
         // configuration, so the first one must be here already.
         if tile.player.newest_pts().is_none() && tile.opened_at.elapsed() < FIRST_MEDIA {
@@ -1137,7 +1154,7 @@ impl WatchContext {
             pause.since = std::time::Instant::now();
             if std::mem::take(&mut pause.parked) {
                 // Before the seek: the daemon must be sending again by then.
-                self.heartbeat(key, tile);
+                self.heartbeat(key, tile, look);
             }
         }
         let (discard, target) = match seek {
@@ -1156,33 +1173,53 @@ impl WatchContext {
         });
     }
 
+    /// What this tick sees of the wall.
+    fn look(&self) -> Look {
+        let live = self
+            .state
+            .channels
+            .with_untracked(|channels| self.wall.live_members(channels));
+        let shown = self.wall.shown_of(&live);
+        Look {
+            main: self.wall.main_stream(&shown),
+            edges: self.listed_edges(),
+            live,
+            shown,
+        }
+    }
+
     /// One watch tick (every 250 ms idle, every 16 ms while a lane is
     /// watched, the cadence that paces presented frames, see `arm_watch`):
     /// publishes the tile rects for the renderer, opens and closes tiles to
     /// match the wall, applies a seek's `StreamStarted`, steers catch-up,
     /// sends the playback heartbeat and refreshes what each tile's controls show.
     fn tick(&self) {
-        let shown = self.wall.shown(&self.state.channels.get_untracked());
-        for id in &shown {
+        let look = self.look();
+        let shown = &look.shown;
+        for id in shown {
             self.wall.recall_volume(*id);
         }
         self.wall.save_rested_volumes();
         self.wall.outputs.refresh();
-        self.publish_rects(&shown);
+        self.publish_rects(shown);
+        let gpu_stuck = crate::renderer::gpu_is_stuck();
+        if self.wall.gpu_stuck.get_untracked() != gpu_stuck {
+            self.wall.gpu_stuck.set(gpu_stuck);
+        }
         self.state.presets.refresh();
         self.state
             .presets
-            .set_auxiliary(self.wall.auxiliary(&self.wall.on_screen(&shown)));
+            .set_auxiliary(self.wall.auxiliary(&self.wall.on_screen(shown)));
 
         // Take the state out for the tick, so no borrow of the cell is held
         // across the work below.
         let Some(mut current) = self.watch.borrow_mut().take() else {
             return;
         };
-        self.reconcile(&mut current, &shown);
+        self.reconcile(&mut current, &look);
         let mut waiting = false;
         for (key, tile) in &mut current.tiles {
-            self.tend(key, tile);
+            self.tend(key, tile, &look);
             waiting |= tile.player.slot().is_waiting();
         }
         self.wall
@@ -1192,7 +1229,7 @@ impl WatchContext {
                     .find(|(key, _)| key.channel == id)
                     .map(|(_, tile)| tile.is_steady())
             });
-        self.report(&mut current, waiting);
+        self.report(&mut current, &look, waiting);
         // Only a draw takes a frame from its slot, and only a change on screen
         // makes ZGUI draw.
         if waiting && self.mode.get_untracked() == Mode::Watch {
@@ -1202,19 +1239,19 @@ impl WatchContext {
     }
 
     /// What one open stream needs at every tick.
-    fn tend(&self, key: &StreamKey, tile: &mut Tile) {
+    fn tend(&self, key: &StreamKey, tile: &mut Tile, look: &Look) {
         self.finish(key, tile);
-        self.steer_pause(key, tile);
-        self.send_seek(key, tile);
+        self.steer_pause(key, tile, look);
+        self.send_seek(key, tile, look);
         self.apply_seek(key, tile);
-        self.steer_catch_up(key, tile);
+        self.steer_catch_up(key, tile, look);
         // A gap in its audio moves it against the rest of its sync group.
         let gaps = tile.audio_gaps();
         if gaps != tile.known_gaps {
             tile.known_gaps = gaps;
             self.wall.invalidate_member(key.channel);
         }
-        self.heartbeat(key, tile);
+        self.heartbeat(key, tile, look);
     }
 
     /// Every wall tile's rect, for the renderer's per-tile video passes.
@@ -1249,13 +1286,13 @@ impl WatchContext {
     /// closes: the daemon forgets a channel nobody watches. A paused stream keeps
     /// its quality until it plays on, and one that closed while paused stays
     /// closed until then.
-    fn reconcile(&self, current: &mut WatchState, shown: &[u64]) {
+    fn reconcile(&self, current: &mut WatchState, look: &Look) {
         let now = std::time::Instant::now();
+        let shown = look.shown.as_slice();
         // The live streams wait behind a recording.
-        let mut kept = self.wall.live_members(&self.state.channels.get_untracked());
-        kept.extend(shown);
-        self.wall.keep_paused(&kept);
-        current.paused_at.retain(|id, _| kept.contains(id));
+        let kept = |id: &u64| look.live.contains(id) || shown.contains(id);
+        self.wall.keep_paused(kept);
+        current.paused_at.retain(|id, _| kept(id));
         let key_of = |current: &WatchState, id: u64| {
             let paused = self.wall.is_paused(id);
             let mut open = current
@@ -1334,7 +1371,7 @@ impl WatchContext {
                         .and_then(|(_, old)| old.resume(now))
                         .or_else(|| current.paused_at.remove(&key.channel))
                 };
-                match self.open_tile(key, audible && resumed.is_none()) {
+                match self.open_tile(key, audible && resumed.is_none(), look.main) {
                     Ok(mut tile) => {
                         tile.arriving = resumed.is_some();
                         tile.wanted_seek = resumed;
@@ -1437,10 +1474,11 @@ impl WatchContext {
                 self.close_tile(key, tile);
             }
         }
+        let look = self.look();
         for (key, tile) in &mut current.tiles {
-            self.tend(key, tile);
+            self.tend(key, tile, &look);
         }
-        self.report(&mut current, false);
+        self.report(&mut current, &look, false);
         let playing = !current.tiles.is_empty();
         *self.watch.borrow_mut() = Some(current);
         playing
@@ -1470,7 +1508,7 @@ impl WatchContext {
 
     /// Tracks the daemon's live edge and one stream's playhead, and steers its
     /// tempo with [`CatchUp`].
-    fn steer_catch_up(&self, key: &StreamKey, tile: &mut Tile) {
+    fn steer_catch_up(&self, key: &StreamKey, tile: &mut Tile, look: &Look) {
         if tile.pause.is_some() {
             return;
         }
@@ -1488,18 +1526,7 @@ impl WatchContext {
             // The pipeline's reported edge as it is: extrapolating it at 1x
             // between playlist updates overstates the available media and runs
             // the ring dry.
-            let edge = self
-                .state
-                .pipelines
-                .get_untracked()
-                .iter()
-                .find_map(|pipeline| {
-                    pipeline.with_untracked(|pipeline| {
-                        (pipeline.key.channel == key.channel)
-                            .then_some(pipeline.live_edge_ms)
-                            .flatten()
-                    })
-                });
+            let edge = look.edges.get(&key.channel).copied();
             let (Some(edge_ms), Some(position_ms)) = (edge, player.last_put_pts()) else {
                 return;
             };
@@ -1556,13 +1583,13 @@ impl WatchContext {
     /// without it paces against an estimate that races ahead of what is played.
     /// Every five seconds, or on a jump (a seek landed, a stall recovered), or
     /// when what the stream may be served changed.
-    fn heartbeat(&self, key: &StreamKey, tile: &mut Tile) {
+    fn heartbeat(&self, key: &StreamKey, tile: &mut Tile, look: &Look) {
         let position = tile.player.position();
         let now = std::time::Instant::now();
         let elapsed = now.duration_since(tile.last_heartbeat);
         let wish = Wish {
             parked: tile.pause.is_some_and(|pause| pause.parked),
-            ..self.wish(key.channel)
+            ..self.wish(key.channel, look.main)
         };
         let speed = if tile.pause.is_some() {
             0.0
@@ -1607,7 +1634,7 @@ impl WatchContext {
     /// Publishes what each tile's controls show, when it changed. The readouts go
     /// with the frames, as `drawing` says one is about to be drawn: on their own
     /// they would keep the window redrawing.
-    fn report(&self, current: &mut WatchState, drawing: bool) {
+    fn report(&self, current: &mut WatchState, look: &Look, drawing: bool) {
         let mut playback = HashMap::new();
         let mut readouts = HashMap::new();
         let mut refresh = drawing;
@@ -1618,7 +1645,7 @@ impl WatchContext {
             if playing {
                 current.failures.remove(&id);
             }
-            let edge = self.live_edge(key, tile);
+            let edge = self.live_edge(key, tile, &look.edges);
             let seeking = tile
                 .wanted_seek
                 .map(|wanted| wanted.target)
@@ -1739,9 +1766,11 @@ fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f3
 ///
 /// While a lane is watched the tick is the frame pacer: it flips
 /// `Wall::frame_pulse` while a slot has a frame, which is the damage that makes
-/// the (otherwise damage-driven) UI draw, and only a draw maps the slot's newest
+/// the (otherwise damage-driven) UI draw, and only a draw maps the slot's next
 /// frame. At the idle 250 ms cadence a 60 fps stream presents at ~4 fps no
-/// matter how fast the decoder puts.
+/// matter how fast the decoder puts. Each tick is timed from when the last one
+/// was due and not from its end: a tick that takes 1 ms would otherwise make it
+/// 59 a second, too few for a 60 fps stream.
 ///
 /// The timer only borrows the slot its handle is in. ZGUI drops a closing
 /// window's timers while it holds their list, so a timer that owned a handle
@@ -1749,9 +1778,10 @@ fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f3
 fn arm_watch(
     context: Rc<WatchContext>,
     slot: &Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
-    delay: Duration,
+    due: std::time::Instant,
 ) {
     let next = Rc::downgrade(slot);
+    let delay = due.saturating_duration_since(std::time::Instant::now());
     let handle = set_timeout(delay, move || {
         context.tick();
         let playing = context
@@ -1759,16 +1789,30 @@ fn arm_watch(
             .borrow()
             .as_ref()
             .is_some_and(|current| !current.tiles.is_empty());
-        let delay = if playing {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_millis(250)
-        };
+        let every = if playing { FRAME_TICK } else { IDLE_TICK };
         if let Some(slot) = next.upgrade() {
-            arm_watch(context, &slot, delay);
+            arm_watch(
+                context,
+                &slot,
+                next_tick(due, every, std::time::Instant::now()),
+            );
         }
     });
     *slot.borrow_mut() = Some(handle);
+}
+
+/// How often the watch tick runs while a stream plays, and while none does.
+const FRAME_TICK: Duration = Duration::from_millis(16);
+const IDLE_TICK: Duration = Duration::from_millis(250);
+
+/// When the tick after the one that was due at `due` is. Ticks that were missed
+/// are not made up for.
+fn next_tick(
+    due: std::time::Instant,
+    every: Duration,
+    now: std::time::Instant,
+) -> std::time::Instant {
+    (due + every).max(now)
 }
 
 /// The largest number of streams the wall holds.
@@ -1954,6 +1998,8 @@ struct Wall {
     readouts: RwSignal<HashMap<u64, Readout>, LocalStorage>,
     /// Flips for every frame there is to draw (see [`arm_watch`]).
     frame_pulse: RwSignal<bool, LocalStorage>,
+    /// Whether the graphics card stopped answering, and the videos stand still.
+    gpu_stuck: RwSignal<bool, LocalStorage>,
     /// Whether leaving full screen should maximize the window again.
     restore_maximized: Rc<Cell<bool>>,
     /// The window as a small player above all others.
@@ -2021,6 +2067,7 @@ impl Wall {
             playback: RwSignal::new_local(Rc::new(HashMap::new())),
             readouts: RwSignal::new_local(HashMap::new()),
             frame_pulse: RwSignal::new_local(false),
+            gpu_stuck: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
             mini_stream: RwSignal::new_local(None),
@@ -2055,11 +2102,12 @@ impl Wall {
 
     /// The streams with a picture: the recording that plays, or else the live
     /// members. Read without subscribing.
-    fn shown(&self, channels: &[RwSignal<ChannelView, LocalStorage>]) -> Vec<u64> {
-        self.recording.get_untracked().map_or_else(
-            || self.live_members(channels),
-            |recording| vec![recording.key().channel],
-        )
+    fn shown_of(&self, live: &[u64]) -> Vec<u64> {
+        self.recording.with_untracked(|recording| {
+            recording
+                .as_ref()
+                .map_or_else(|| live.to_vec(), |recording| vec![recording.key().channel])
+        })
     }
 
     /// The wall's channels in display order, read without subscribing. An
@@ -2069,13 +2117,21 @@ impl Wall {
             .iter()
             .map(|row| row.with_untracked(|c| c.id))
             .collect();
-        wall_order(&known, &self.order.get_untracked())
+        self.order.with_untracked(|order| wall_order(&known, order))
     }
 
     /// The members that are live: the ones with a picture.
     fn live_members(&self, channels: &[RwSignal<ChannelView, LocalStorage>]) -> Vec<u64> {
-        let mut members = self.members(channels);
-        members.retain(|id| is_live(channels, *id));
+        // Every channel is read once, and not once for each member.
+        let (known, live): (Vec<u64>, Vec<bool>) = channels
+            .iter()
+            .map(|row| row.with_untracked(|channel| (channel.id, channel.live)))
+            .unzip();
+        let mut members = self.order.with_untracked(|order| wall_order(&known, order));
+        members.retain(|id| {
+            let mut rows = known.iter().zip(&live);
+            rows.any(|(known, live)| known == id && *live)
+        });
         members
     }
 
@@ -2349,8 +2405,8 @@ impl Wall {
     }
 
     /// Forgets the pauses of streams that are gone: the next broadcast plays.
-    fn keep_paused(&self, members: &[u64]) {
-        let gone = |id: &u64| !members.contains(id);
+    fn keep_paused(&self, kept: impl Fn(&u64) -> bool) {
+        let gone = |id: &u64| !kept(id);
         if self.paused.with_untracked(|paused| paused.iter().any(gone)) {
             self.paused.update(|paused| paused.retain(|id| !gone(id)));
         }
@@ -2943,6 +2999,7 @@ fn App(
     let _restore_effect = StoredValue::new_local(restore_effect);
     let record_dir_draft = RwSignal::new_local(String::new());
     let wall = Wall::new(state.settings);
+    let gpu_stuck = wall.gpu_stuck;
 
     // Watching.
     // The signals and callbacks live here with the wall; `WatchContext` does
@@ -3098,7 +3155,7 @@ fn App(
         move |(id, target): (u64, u64)| watch.seek_to(id, target)
     });
     let watch_timer = Rc::new(RefCell::new(None));
-    arm_watch(watch, &watch_timer, Duration::from_millis(250));
+    arm_watch(watch, &watch_timer, std::time::Instant::now() + IDLE_TICK);
     let _watch_timer = StoredValue::new_local(watch_timer);
 
     let view_state = ViewState {
@@ -3191,6 +3248,13 @@ fn App(
                 view = view_state.clone()
             )
 
+            if move || gpu_stuck.get() {
+                row(class = "error") {
+                    text(class = "error__text") {
+                        "The graphics card stopped answering. The videos go on when it does. If they don't, restart Siphon."
+                    }
+                }
+            }
             if move || error_sig.get().is_some() {
                 row(class = "error") {
                     text(class = "error__text") {{move || error_sig.get().unwrap_or_default()}}
@@ -7164,6 +7228,17 @@ mod tests {
         assert!(!catch_up.stays_far(at(500), false));
         assert!(!catch_up.stays_far(at(1_200), true), "it starts over");
         assert!(catch_up.stays_far(at(2_300), true));
+    }
+
+    #[test]
+    fn ticks_keep_their_pace_and_missed_ones_are_not_made_up_for() {
+        let start = std::time::Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        // One that ran late or took a while does not move the next.
+        assert_eq!(next_tick(at(0), FRAME_TICK, at(3)), at(16));
+        // After a stall it goes on from there.
+        assert_eq!(next_tick(at(16), FRAME_TICK, at(500)), at(500));
+        assert_eq!(next_tick(at(500), FRAME_TICK, at(501)), at(516));
     }
 
     /// Plays from `behind` seconds behind the newest media, which comes `piece`
