@@ -1,0 +1,136 @@
+//! A past broadcast that is being played: a recording of Siphon's own, or what
+//! Twitch kept of it.
+//!
+//! Both are a list of pieces of media in time order. Only where the bytes of one
+//! come from differs.
+
+use std::io;
+
+use siphon_shared::riffle::StreamStarted;
+
+use crate::disk::library::Files;
+use crate::media::wire::Container;
+use crate::media::wire::SegmentSource;
+use crate::registry::LanePlace;
+use crate::vods::Chunks;
+
+/// One segment or archive chunk of a past broadcast.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Piece {
+    /// Which of the broadcast's init segments it needs.
+    pub init: Option<usize>,
+    /// Where it is in the broadcast.
+    pub start_ms: u64,
+    pub end_ms: u64,
+    /// What is missing between the first piece and this one.
+    pub missing_ms: u64,
+    /// The media's own clock starts over with it.
+    pub discontinuity: bool,
+}
+
+enum Store {
+    Disk(Files),
+    Twitch(Chunks),
+}
+
+pub struct Past {
+    store: Store,
+    /// Never empty.
+    pieces: Vec<Piece>,
+}
+
+impl Past {
+    /// A recording, whose `files` hold the bytes of `pieces`.
+    pub fn recorded(files: Files, pieces: Vec<Piece>) -> io::Result<Self> {
+        Self::new(Store::Disk(files), pieces)
+    }
+
+    /// A VOD, whose `chunks` are `pieces`.
+    pub fn vod(chunks: Chunks, pieces: Vec<Piece>) -> io::Result<Self> {
+        Self::new(Store::Twitch(chunks), pieces)
+    }
+
+    fn new(store: Store, pieces: Vec<Piece>) -> io::Result<Self> {
+        if pieces.is_empty() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        Ok(Self { store, pieces })
+    }
+
+    pub fn pieces(&self) -> &[Piece] {
+        &self.pieces
+    }
+
+    /// The media of the piece with this number.
+    pub async fn read_media(&self, piece: usize) -> io::Result<Vec<u8>> {
+        match &self.store {
+            Store::Disk(files) => files.media(piece).await,
+            Store::Twitch(chunks) => chunks.media(piece).await,
+        }
+    }
+
+    pub async fn read_init(&self, init: usize) -> io::Result<Vec<u8>> {
+        match &self.store {
+            Store::Disk(files) => files.init(init).await,
+            Store::Twitch(chunks) => chunks.init(init).await,
+        }
+    }
+
+    /// `position_ms` on a clock that stands still where media is missing. A lane
+    /// is paced by it, because playing over a gap takes no time.
+    #[must_use]
+    pub fn paced_ms(&self, position_ms: u64) -> u64 {
+        let after = self
+            .pieces
+            .partition_point(|piece| piece.start_ms <= position_ms);
+        after.checked_sub(1).map_or(position_ms, |at| {
+            let piece = &self.pieces[at];
+            position_ms
+                .min(piece.end_ms)
+                .saturating_sub(piece.missing_ms)
+        })
+    }
+
+    #[must_use]
+    pub fn end_ms(&self) -> u64 {
+        self.pieces.last().map_or(0, |piece| piece.end_ms)
+    }
+
+    #[must_use]
+    pub fn place(&self) -> LanePlace {
+        LanePlace {
+            position_ms: Some(self.end_ms()),
+            window_start_ms: None,
+            sequence: self.pieces.len().checked_sub(1).map(|last| last as u64),
+        }
+    }
+
+    /// Where playing from `target_ms` begins: the last keyframe before it, or
+    /// what follows when there is nothing there.
+    pub async fn seek_point(&self, target_ms: u64) -> io::Result<StreamStarted> {
+        let after = self
+            .pieces
+            .partition_point(|piece| piece.start_ms <= target_ms);
+        let within = after
+            .checked_sub(1)
+            .filter(|at| target_ms < self.pieces[*at].end_ms || after == self.pieces.len());
+        let at = within.unwrap_or(after);
+        let piece = &self.pieces[at];
+        let media = self.read_media(at).await?;
+        let init = match piece.init {
+            Some(init) if Container::detect(&media) == Some(Container::Fmp4) => {
+                Some(self.read_init(init).await?)
+            }
+            _ => None,
+        };
+        let keyframe = SegmentSource::open(&media, init.as_deref())
+            .ok()
+            .and_then(|source| source.seek_keyframe(piece.start_ms, target_ms));
+        let start_pts_ms = keyframe.unwrap_or(piece.start_ms);
+        Ok(StreamStarted {
+            start_pts_ms,
+            start_sequence: at as u64,
+            trimmed: start_pts_ms > target_ms,
+        })
+    }
+}

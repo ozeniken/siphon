@@ -18,7 +18,6 @@ use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::RecordedChannel;
 use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::StreamKey;
-use siphon_shared::riffle::StreamStarted;
 
 use super::index::HEADER_LEN;
 use super::index::InitRecord;
@@ -33,9 +32,8 @@ use super::plan::SEAM_MS;
 use super::resume::canonical_paths;
 use super::resume::run_numbers;
 use super::resume::run_paths;
-use crate::media::wire::Container;
-use crate::media::wire::SegmentSource;
-use crate::registry::LanePlace;
+use crate::media::past::Past;
+use crate::media::past::Piece;
 use crate::storage::About;
 use crate::storage::Broadcast;
 use crate::storage::broadcasts;
@@ -59,21 +57,6 @@ impl Extent {
     }
 }
 
-/// One segment or archive chunk of a recording.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Piece {
-    media: Extent,
-    /// Which of the recording's init segments it needs.
-    pub init: Option<usize>,
-    /// Where it is in the broadcast.
-    pub start_ms: u64,
-    pub end_ms: u64,
-    /// What is missing between the start of the recording and this piece.
-    pub missing_ms: u64,
-    /// The media's own clock starts over with it.
-    pub discontinuity: bool,
-}
-
 /// What a recording holds, in broadcast order.
 #[derive(Default)]
 struct Layout {
@@ -81,6 +64,8 @@ struct Layout {
     files: Vec<(PathBuf, u64)>,
     inits: Vec<Extent>,
     pieces: Vec<Piece>,
+    /// Where the bytes of each piece are.
+    media: Vec<Extent>,
     /// The next piece starts a new clock.
     discontinuity: bool,
     init: Option<usize>,
@@ -201,8 +186,8 @@ impl Layout {
         if self.recorded_at_ms.is_none() {
             self.recorded_at_ms = segment.pdt().and_then(|pdt| i64::try_from(pdt).ok());
         }
+        self.media.push(media);
         self.pieces.push(Piece {
-            media,
             init: self.init,
             start_ms,
             end_ms: start_ms + u64::from(segment.duration_ms),
@@ -229,11 +214,7 @@ impl Layout {
             recorded_at_ms: recorded_at_ms.unwrap_or_default(),
             start_ms: first.start_ms,
             end_ms: last.end_ms,
-            bytes: self
-                .pieces
-                .iter()
-                .map(|piece| u64::from(piece.media.len))
-                .sum(),
+            bytes: self.media.iter().map(|media| u64::from(media.len)).sum(),
         })
     }
 }
@@ -288,110 +269,52 @@ fn find(folders: &[PathBuf], key: &StreamKey) -> Option<Layout> {
         .find(|layout| !layout.pieces.is_empty())
 }
 
-/// A recording that is being played.
-pub struct Recording {
-    files: Vec<File>,
-    inits: Vec<Extent>,
-    pieces: Vec<Piece>,
+/// Opens the recording `key` names in one of `folders`, to be played.
+pub async fn open(folders: Vec<PathBuf>, key: StreamKey) -> io::Result<Past> {
+    let layout = compio::runtime::spawn_blocking(move || find(&folders, &key))
+        .await
+        .ok()
+        .flatten()
+        .ok_or(io::ErrorKind::NotFound)?;
+    let mut files = Vec::with_capacity(layout.files.len());
+    for (path, _) in &layout.files {
+        files.push(File::open(path).await?);
+    }
+    let files = Files {
+        handles: files,
+        inits: layout.inits,
+        media: layout.media,
+    };
+    Past::recorded(files, layout.pieces)
 }
 
-impl Recording {
-    /// Opens the recording `key` names in one of `folders`.
-    pub async fn open(folders: Vec<PathBuf>, key: StreamKey) -> io::Result<Self> {
-        let layout = compio::runtime::spawn_blocking(move || find(&folders, &key))
-            .await
-            .ok()
-            .flatten()
-            .ok_or(io::ErrorKind::NotFound)?;
-        let mut files = Vec::with_capacity(layout.files.len());
-        for (path, _) in &layout.files {
-            files.push(File::open(path).await?);
-        }
-        Ok(Self {
-            files,
-            inits: layout.inits,
-            pieces: layout.pieces,
-        })
-    }
+/// The files of a recording that is being played.
+pub struct Files {
+    handles: Vec<File>,
+    inits: Vec<Extent>,
+    /// Where the bytes of each piece are.
+    media: Vec<Extent>,
+}
 
-    pub fn pieces(&self) -> &[Piece] {
-        &self.pieces
-    }
-
+impl Files {
     async fn read(&self, extent: Extent) -> io::Result<Vec<u8>> {
         let len = usize::try_from(extent.len).unwrap_or(usize::MAX);
-        read_exact_at(&self.files[extent.file], extent.offset, len).await
+        read_exact_at(&self.handles[extent.file], extent.offset, len).await
     }
 
-    pub async fn read_media(&self, piece: &Piece) -> io::Result<Vec<u8>> {
-        self.read(piece.media).await
+    pub async fn media(&self, piece: usize) -> io::Result<Vec<u8>> {
+        self.read(self.media[piece]).await
     }
 
-    pub async fn read_init(&self, init: usize) -> io::Result<Vec<u8>> {
+    pub async fn init(&self, init: usize) -> io::Result<Vec<u8>> {
         self.read(self.inits[init]).await
-    }
-
-    /// `position_ms` on a clock that stands still where media is missing. A lane
-    /// is paced by it, because playing over a gap takes no time.
-    #[must_use]
-    pub fn paced_ms(&self, position_ms: u64) -> u64 {
-        let after = self
-            .pieces
-            .partition_point(|piece| piece.start_ms <= position_ms);
-        after.checked_sub(1).map_or(position_ms, |at| {
-            let piece = &self.pieces[at];
-            position_ms
-                .min(piece.end_ms)
-                .saturating_sub(piece.missing_ms)
-        })
-    }
-
-    #[must_use]
-    pub fn end_ms(&self) -> u64 {
-        self.pieces.last().map_or(0, |piece| piece.end_ms)
-    }
-
-    #[must_use]
-    pub fn place(&self) -> LanePlace {
-        LanePlace {
-            position_ms: Some(self.end_ms()),
-            window_start_ms: None,
-            sequence: self.pieces.len().checked_sub(1).map(|last| last as u64),
-        }
-    }
-
-    /// Where playing from `target_ms` begins: the last keyframe before it, or
-    /// what follows when the recording has nothing there.
-    pub async fn seek_point(&self, target_ms: u64) -> io::Result<StreamStarted> {
-        let after = self
-            .pieces
-            .partition_point(|piece| piece.start_ms <= target_ms);
-        let within = after
-            .checked_sub(1)
-            .filter(|at| target_ms < self.pieces[*at].end_ms || after == self.pieces.len());
-        let at = within.unwrap_or(after);
-        let piece = &self.pieces[at];
-        let media = self.read_media(piece).await?;
-        let init = match piece.init {
-            Some(init) if Container::detect(&media) == Some(Container::Fmp4) => {
-                Some(self.read_init(init).await?)
-            }
-            _ => None,
-        };
-        let keyframe = SegmentSource::open(&media, init.as_deref())
-            .ok()
-            .and_then(|source| source.seek_keyframe(piece.start_ms, target_ms));
-        let start_pts_ms = keyframe.unwrap_or(piece.start_ms);
-        Ok(StreamStarted {
-            start_pts_ms,
-            start_sequence: at as u64,
-            trimmed: start_pts_ms > target_ms,
-        })
     }
 }
 
 #[cfg(test)]
 pub mod tests {
+    use siphon_shared::riffle::Origin;
+
     use super::super::index::SOURCE_DVR;
     use super::super::index::SOURCE_LIVE;
     use super::super::index::encode_header;
@@ -432,7 +355,7 @@ pub mod tests {
     fn key(broadcast: u64, variant: &str) -> StreamKey {
         StreamKey {
             stream_id: NonZeroU64::new(broadcast),
-            recorded: true,
+            origin: Origin::Recording,
             ..StreamKey::new(7, Some(QualityRef::Exact(variant.into())))
         }
     }
@@ -564,8 +487,8 @@ pub mod tests {
         write(&run_paths(dir, 1), &encode(&[media(2_000, 0)]), &[0; 10]);
         let layout = Layout::read(dir);
         assert_eq!(starts(&layout), [(0, 0), (2_000, 0), (4_000, 0)]);
-        assert_eq!(layout.pieces[1].media.file, 1);
-        assert_eq!(layout.pieces[2].media.file, 0);
+        assert_eq!(layout.media[1].file, 1);
+        assert_eq!(layout.media[2].file, 0);
     }
 
     #[test]
@@ -646,9 +569,7 @@ pub mod tests {
         playable(&temp.path().join("42/source"));
         run(async {
             let folders = vec![temp.path().to_owned()];
-            let recording = Recording::open(folders, key(42, "source"))
-                .await
-                .expect("a recording");
+            let recording = open(folders, key(42, "source")).await.expect("a recording");
             let mut landed = Vec::new();
             for target in [0, 5_500, 6_000, 12_000, 17_500, 99_000] {
                 let point = recording.seek_point(target).await.expect("a point");

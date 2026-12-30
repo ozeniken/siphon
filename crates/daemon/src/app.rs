@@ -25,6 +25,7 @@ use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::Config;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::EmoteSetView;
@@ -32,6 +33,7 @@ use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MAX_AVATAR;
+use siphon_shared::riffle::Origin;
 use siphon_shared::riffle::PlaybackPosition;
 use siphon_shared::riffle::Presence;
 use siphon_shared::riffle::Request;
@@ -62,7 +64,6 @@ use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::cheers::CheerList;
 use crate::disk::library;
-use crate::disk::library::Recording;
 use crate::gql;
 use crate::gql::Baseline;
 use crate::gql::ChannelDetail;
@@ -78,6 +79,8 @@ use crate::link::Peer;
 use crate::link::Side;
 use crate::login::CredentialChange;
 use crate::media::lane::MediaSender;
+use crate::media::past::Past;
+use crate::query::Auth;
 use crate::query::GqlError;
 use crate::registry::Job;
 use crate::registry::LanePlace;
@@ -93,6 +96,8 @@ use crate::update;
 use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
+use crate::vods;
+use crate::vods::Vods;
 
 /// One thing the daemon loop wakes for.
 #[expect(
@@ -225,6 +230,8 @@ pub struct AppInit {
     pub config: Config,
     pub private: crate::config::Private,
     pub config_path: PathBuf,
+    /// Where the broadcasts that were seen are kept. `None` keeps none.
+    pub broadcasts_path: Option<PathBuf>,
     /// The database chat is saved in. `None` saves none, whatever the config
     /// says.
     pub chat_history_path: Option<PathBuf>,
@@ -355,6 +362,14 @@ pub enum JobDone {
     BlocksRead(Generation, Result<HashSet<NonZeroU64>, String>),
     /// The list of blocked people is due to be asked for again.
     BlocksDue(Generation),
+    /// The chat of a past broadcast was read: what Siphon saved of it, and what
+    /// Twitch has.
+    PastChat(
+        Asker,
+        u64,
+        Option<Box<ChatRoomSnapshot>>,
+        Option<Vec<crate::chat::ChatMsg>>,
+    ),
     /// Old recordings were deleted: which.
     Swept(Vec<crate::storage::About>),
     /// The folders being recorded to whose disk is nearly full.
@@ -434,8 +449,9 @@ pub enum JobDone {
 pub enum LaneFound {
     /// The channel to open a lane on was resolved.
     Channel(StreamPlayback, Resolved),
-    /// The recording to play was opened, and where the lane begins in it.
-    Recording(StreamPlayback, io::Result<(Rc<Recording>, StreamStarted)>),
+    /// The past broadcast to play was opened, and where the lane begins in it.
+    /// Or what to tell the user.
+    Past(StreamPlayback, Result<(Rc<Past>, StreamStarted), String>),
     /// Where a lane that opens at a position begins.
     Open(StreamPlayback, Option<StreamStarted>),
     /// Where a seek begins.
@@ -445,18 +461,18 @@ pub enum LaneFound {
 /// What a lane's media comes from.
 enum LaneSource {
     Pipeline(Rc<StreamRuntime>),
-    Recording(Rc<Recording>),
+    Past(Rc<Past>),
 }
 
 impl LaneSource {
     fn place(&self) -> LanePlace {
         match self {
             Self::Pipeline(runtime) => runtime.place(),
-            Self::Recording(recording) => recording.place(),
+            Self::Past(past) => past.place(),
         }
     }
 
-    /// Waits until there is something to seek in. A recording is all there.
+    /// Waits until there is something to seek in. A past broadcast is all there.
     async fn past_ready(&self, target_ms: u64) {
         if let Self::Pipeline(runtime) = self {
             runtime.past_ready(target_ms).await;
@@ -466,10 +482,10 @@ impl LaneSource {
     async fn seek_point(&self, target_ms: u64) -> Option<StreamStarted> {
         match self {
             Self::Pipeline(runtime) => runtime.seek_point(target_ms).await,
-            Self::Recording(recording) => recording
+            Self::Past(past) => past
                 .seek_point(target_ms)
                 .await
-                .inspect_err(|error| warn!(%error, "daemon: cannot read the recording"))
+                .inspect_err(|error| warn!(%error, "daemon: cannot read the past broadcast"))
                 .ok(),
         }
     }
@@ -477,9 +493,9 @@ impl LaneSource {
 
 /// The request a lane's work belongs to: the connection and the request's id.
 #[derive(Clone, Copy)]
-struct Asker {
-    conn: usize,
-    request: u64,
+pub struct Asker {
+    pub conn: usize,
+    pub request: u64,
 }
 
 /// Requests one lane may have waiting behind another. The UI sends an update
@@ -612,6 +628,8 @@ pub struct App {
     pub(crate) follows: crate::follows::Follows,
     pub(crate) cheers: crate::cheers::Cheers,
     pub(crate) own_emotes: crate::own_emotes::OwnEmotes,
+    /// The past broadcasts Twitch still has (`vods.rs`).
+    pub(crate) vods: Rc<Vods>,
 
     /// The update subsystem's state (offer, job in flight, next check);
     /// its handlers live in `update.rs`.
@@ -638,6 +656,7 @@ impl App {
             config,
             private,
             config_path,
+            broadcasts_path,
             chat_history_path,
             client,
             registry,
@@ -691,6 +710,7 @@ impl App {
         // A stored TV credential is validated once at startup (the loop's
         // first pass spawns it, via `refresh_due`), so the socket
         // authenticates and points can credit from the first cycle.
+        let vods_client = Rc::clone(&client);
         Self {
             config,
             private,
@@ -745,6 +765,7 @@ impl App {
             follows: crate::follows::Follows::default(),
             cheers: crate::cheers::Cheers::default(),
             own_emotes: crate::own_emotes::OwnEmotes::default(),
+            vods: Vods::new(vods_client, broadcasts_path),
             updates: update::Updates::default(),
             published_pipelines: Vec::new(),
             save: Save::Idle,
@@ -759,6 +780,7 @@ impl App {
     }
 
     pub async fn run(mut self) {
+        compio::runtime::spawn(Rc::clone(&self.vods).load()).detach();
         self.sync_chat_history();
         let mut conns = Conns::new();
         let mut ops: FuturesUnordered<Op> = FuturesUnordered::new();
@@ -1320,6 +1342,20 @@ impl App {
         .detach();
     }
 
+    /// Sends what a request waited for, unless its client is gone.
+    fn answer(&mut self, conns: &mut Conns, asker: Asker, result: Result<Response, RpcError>) {
+        let answer = ServerMessage::Response {
+            id: asker.request,
+            result,
+        };
+        if conns
+            .get_mut(&asker.conn)
+            .is_some_and(|conn| !conn.push(&answer))
+        {
+            self.close_conn(conns, asker.conn);
+        }
+    }
+
     fn handle_job(&mut self, done: JobDone, conns: &mut Conns, ops: &FuturesUnordered<Op>) {
         match done {
             JobDone::PeerChecked(stream, true) => self.admit(*stream, conns, ops),
@@ -1353,15 +1389,7 @@ impl App {
                 conn,
                 request,
                 result,
-            } => {
-                let answer = ServerMessage::Response {
-                    id: request,
-                    result,
-                };
-                if conns.get_mut(&conn).is_some_and(|conn| !conn.push(&answer)) {
-                    self.close_conn(conns, conn);
-                }
-            }
+            } => self.answer(conns, Asker { conn, request }, result),
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(&login, *result);
             }
@@ -1461,6 +1489,10 @@ impl App {
             }
             JobDone::BlocksRead(read, result) => self.on_blocks_read(read, result),
             JobDone::BlocksDue(read) => self.on_blocks_due(read),
+            JobDone::PastChat(asker, channel, saved, comments) => {
+                let result = Ok(self.past_chat(channel, saved, comments));
+                self.answer(conns, asker, result);
+            }
             JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
@@ -1721,6 +1753,27 @@ impl App {
                 self.get_recordings(asker);
                 return Ok(None);
             }
+            Request::GetVods { channel } => {
+                self.get_vods(asker, channel)?;
+                return Ok(None);
+            }
+            Request::OpenVod { channel, stream_id } => {
+                self.open_vod(asker, channel, stream_id)?;
+                return Ok(None);
+            }
+            Request::GetVodPicture { channel, stream_id } => {
+                self.get_vod_picture(asker, channel, stream_id);
+                return Ok(None);
+            }
+            Request::GetPastChat {
+                channel,
+                stream_id,
+                position_ms,
+                at_ms,
+            } => {
+                self.get_past_chat(asker, channel, stream_id, position_ms, at_ms)?;
+                return Ok(None);
+            }
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetAvatar { id } => get_avatar(id).await,
             Request::GetEmoteImage { id } => crate::chat::get_emote_image(id).await,
@@ -1815,7 +1868,7 @@ impl App {
     /// Answers a request for one lane, or puts it behind the one that is still
     /// being worked on.
     fn lane_request(
-        &self,
+        &mut self,
         conn: &mut riffle::Conn,
         asker: Asker,
         key: StreamKey,
@@ -1863,6 +1916,98 @@ impl App {
 
     fn recording_folders(&self) -> Vec<PathBuf> {
         crate::storage::folders(&self.config, self.registry.default_output())
+    }
+
+    /// Whose VODs are asked for: the channel's login now, and the sign-in.
+    pub(crate) fn vod_channel(&mut self, channel: u64) -> Result<(String, Option<Auth>), RpcError> {
+        let login = self
+            .channels_state
+            .by_id
+            .get(&channel)
+            .map(|channel| channel.login.clone())
+            .ok_or(RpcError::NotFound)?;
+        Ok((login, self.auth()))
+    }
+
+    fn answer_later(
+        &self,
+        asker: Asker,
+        work: impl Future<Output = Result<Response, RpcError>> + 'static,
+    ) {
+        self.spawn_job(async move {
+            JobDone::Answer {
+                conn: asker.conn,
+                request: asker.request,
+                result: work.await,
+            }
+        });
+    }
+
+    fn get_vods(&mut self, asker: Asker, channel: u64) -> Result<(), RpcError> {
+        let (login, auth) = self.vod_channel(channel)?;
+        let live = self.channels_state.by_id.get(&channel);
+        let live = live.and_then(|channel| channel.stream_id);
+        let vods = Rc::clone(&self.vods);
+        self.answer_later(asker, async move {
+            let listed = vods.list(channel, &login, auth.as_ref(), live).await;
+            vods.save();
+            listed.map(Response::Vods).map_err(|error| {
+                RpcError::Failed(format!("Couldn't get the VODs from Twitch: {error}"))
+            })
+        });
+        Ok(())
+    }
+
+    fn open_vod(
+        &mut self,
+        asker: Asker,
+        channel: u64,
+        stream_id: NonZeroU64,
+    ) -> Result<(), RpcError> {
+        let (login, auth) = self.vod_channel(channel)?;
+        let vods = Rc::clone(&self.vods);
+        self.answer_later(asker, async move {
+            let opened = vods.open(channel, &login, auth.as_ref(), stream_id).await;
+            opened
+                .map(Response::Vod)
+                .map_err(|error| RpcError::Failed(vods::refusal(&error)))
+        });
+        Ok(())
+    }
+
+    fn get_vod_picture(&self, asker: Asker, channel: u64, stream_id: NonZeroU64) {
+        let vods = Rc::clone(&self.vods);
+        self.answer_later(asker, async move {
+            let picture = vods.picture(channel, stream_id).await;
+            picture.map(Response::Preview).ok_or(RpcError::NotFound)
+        });
+    }
+
+    /// Opens the past broadcast `key` names, or says what to tell the user.
+    fn open_past(
+        &mut self,
+        key: StreamKey,
+    ) -> Result<impl Future<Output = Result<Past, String>> + 'static, RpcError> {
+        let vod = match key.origin {
+            Origin::Vod => Some(self.vod_channel(key.channel)?),
+            Origin::Live | Origin::Recording => None,
+        };
+        let folders = self.recording_folders();
+        let vods = Rc::clone(&self.vods);
+        Ok(async move {
+            let Some((login, auth)) = vod else {
+                let opened = library::open(folders, key).await;
+                return opened.map_err(|error| {
+                    if error.kind() == io::ErrorKind::NotFound {
+                        "This recording's files are gone.".to_owned()
+                    } else {
+                        format!("Couldn't open this recording: {error}")
+                    }
+                });
+            };
+            let opened = vods.play(&key, &login, auth.as_ref()).await;
+            opened.map_err(|error| vods::refusal(&error))
+        })
     }
 
     /// Looks through the recordings on a thread of its own.
@@ -1945,18 +2090,12 @@ impl App {
                 .registry
                 .attach_resolved(key, resolved)
                 .and_then(|_| self.open_attached(conn, asker, key.clone(), playback, true)),
-            LaneFound::Recording(playback, Ok((recording, point))) => {
-                conn.recordings.insert(key.clone(), recording);
+            LaneFound::Past(playback, Ok((past, point))) => {
+                conn.past.insert(key.clone(), past);
                 self.finish_open(conn, key, playback, true, Some(point))
                     .map(|_| Some(Response::StreamStarted(point)))
             }
-            LaneFound::Recording(_, Err(error)) => Err(RpcError::Failed(
-                if error.kind() == io::ErrorKind::NotFound {
-                    "This recording's files are gone.".to_owned()
-                } else {
-                    format!("Couldn't open this recording: {error}")
-                },
-            )),
+            LaneFound::Past(_, Err(error)) => Err(RpcError::Failed(error)),
             LaneFound::Open(playback, point) => self
                 .finish_open(conn, key, playback, claimed, point)
                 .map(Some),
@@ -2010,7 +2149,7 @@ impl App {
     /// Asking Twitch about the channel and reading the archive for the keyframe
     /// both take the network, so each is a [`LaneWork`] of its own.
     fn stream_open(
-        &self,
+        &mut self,
         conn: &mut riffle::Conn,
         asker: Asker,
         key: StreamKey,
@@ -2022,20 +2161,20 @@ impl App {
         if conn.lanes.contains(&key) {
             return self.open_attached(conn, asker, key, playback, false);
         }
-        if key.recorded {
-            let folders = self.recording_folders();
-            let wanted = key.clone();
+        if key.is_past() {
+            let open = self.open_past(key.clone())?;
             self.start_lane_work(conn, asker, key, false, async move {
                 let opened = async {
-                    let recording = Recording::open(folders, wanted).await?;
+                    let past = open.await?;
                     let target_ms = match playback.position {
-                        PlaybackPosition::Live => recording.end_ms(),
+                        PlaybackPosition::Live => past.end_ms(),
                         PlaybackPosition::Absolute { pts_ms } => pts_ms,
                     };
-                    let point = recording.seek_point(target_ms).await?;
-                    Ok((Rc::new(recording), point))
+                    let point = past.seek_point(target_ms).await;
+                    let point = point.map_err(|error| format!("Couldn't play this: {error}"))?;
+                    Ok((Rc::new(past), point))
                 };
-                LaneFound::Recording(playback, opened.await)
+                LaneFound::Past(playback, Box::pin(opened).await)
             });
             return Ok(None);
         }
@@ -2074,11 +2213,11 @@ impl App {
             .map(Some)
     }
 
-    /// What feeds `key`'s lane, or will: a recording it has open, or else the
+    /// What feeds `key`'s lane, or will: a past broadcast it has open, or else the
     /// pipeline.
     fn lane_source(&self, conn: &riffle::Conn, key: &StreamKey) -> Option<LaneSource> {
-        if let Some(recording) = conn.recordings.get(key) {
-            return Some(LaneSource::Recording(Rc::clone(recording)));
+        if let Some(past) = conn.past.get(key) {
+            return Some(LaneSource::Past(Rc::clone(past)));
         }
         self.registry
             .runtime(&conn.lanes.source(key))
@@ -2172,8 +2311,8 @@ impl App {
             return Err(RpcError::NotFound);
         };
         let wake = Rc::clone(&self.media_wake);
-        if let Some(recording) = conn.recordings.get(key).cloned() {
-            conn.start_recorded(key.clone(), handle, recording, Rc::new(media), wake);
+        if let Some(past) = conn.past.get(key).cloned() {
+            conn.start_past(key.clone(), handle, past, Rc::new(media), wake);
             return Ok(());
         }
         let consumer = self
@@ -2371,7 +2510,7 @@ impl App {
             return false;
         }
         conn.stop_lane(key);
-        if conn.recordings.remove(key).is_none() {
+        if conn.past.remove(key).is_none() {
             self.registry.detach(&source);
         }
         true
@@ -3074,13 +3213,13 @@ fn position_of(
     }
 }
 
-/// Paces a lane that plays a recording from `position_ms`, on the clock that
-/// the recording has for that.
+/// Paces a lane that plays a past broadcast from `position_ms`, on the clock
+/// that the broadcast has for that.
 fn pace(conn: &riffle::Conn, key: &StreamKey, position_ms: u64) {
-    if let Some(recording) = conn.recordings.get(key)
+    if let Some(past) = conn.past.get(key)
         && let Some(handle) = conn.lanes.handle(key)
     {
-        handle.pace_from(recording.paced_ms(position_ms));
+        handle.pace_from(past.paced_ms(position_ms));
     }
 }
 
@@ -3107,6 +3246,7 @@ pub mod tests {
             config: Config::default(),
             private: crate::config::Private::default(),
             config_path: std::env::temp_dir().join("siphon-test-config.json"),
+            broadcasts_path: None,
             chat_history_path: None,
             client: Rc::new(Client::new()),
             registry: Registry::new(

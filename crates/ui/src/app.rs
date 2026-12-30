@@ -52,6 +52,7 @@ use siphon_shared::riffle::Request;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
+use siphon_shared::riffle::VodView;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_PARTY;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_LEFT;
 use siphon_shared::riffle::protocol::BTTV_EFFECT_ROTATE_RIGHT;
@@ -143,6 +144,7 @@ mod sound;
 mod sync;
 mod tabs;
 mod tray;
+mod vods;
 mod watch;
 
 use self::chat_list::ChatListProps;
@@ -173,10 +175,12 @@ use self::tabs::Tab;
 use self::tabs::TabBarProps;
 use self::tabs::TabPill;
 use self::tray::TrayUi;
+use self::vods::PastBroadcast;
 use self::watch::Playback;
 use self::watch::Readout;
 use self::watch::WallActionsProps;
 use self::watch::WatchViewProps;
+use crate::riffle::VodOpening;
 
 /// Which workspace the window shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -813,8 +817,8 @@ impl WatchContext {
         self.wall.invalidate_member(key.channel);
         let wish = self.wish(key.channel, main);
         let mut tile = Tile::new(player, wish);
-        let position = if key.recorded {
-            let pts_ms = self.wall.recording_at.get();
+        let position = if key.is_past() {
+            let pts_ms = self.wall.past_at.get();
             // Its open is answered as a seek is.
             self.state.started.borrow_mut().remove(key);
             tile.pending_seek = Some(PendingSeek::Precise(pts_ms));
@@ -832,7 +836,7 @@ impl WatchContext {
 
     fn wish(&self, id: u64, main: Option<u64>) -> Wish {
         Wish {
-            adaptive: self.wall.recording.with_untracked(Option::is_none)
+            adaptive: self.wall.past.with_untracked(Option::is_none)
                 && self
                     .wall
                     .quality
@@ -864,10 +868,11 @@ impl WatchContext {
     /// its stream once there is one. Audio routing stays with each stream's Mute
     /// and Solo toggles.
     fn start(&self, id: u64) {
-        if self.wall.recording.with_untracked(Option::is_some) {
-            self.wall.recording.set(None);
+        if self.wall.past.with_untracked(Option::is_some) {
+            self.wall.past.set(None);
             self.wall.set_paused(id, false);
         }
+        self.wall.browse.set(None);
         let channels = self.state.channels.get_untracked();
         self.wall.promote(&channels, id);
         // A video that fills the screen makes way for the one asked for.
@@ -906,19 +911,22 @@ impl WatchContext {
         }
     }
 
-    /// Plays a recording from its start, in place of the wall. The tick opens it.
-    fn play(&self, recording: &Rc<RecordingView>) {
-        let key = recording.key();
+    /// Plays a past broadcast from its start, in place of the wall. The tick opens
+    /// it.
+    fn play(&self, past: PastBroadcast) {
+        let key = self.wall.past_key(&past);
         let playing = self
             .wall
-            .recording
-            .with_untracked(|playing| playing.as_ref() == Some(recording));
+            .past
+            .with_untracked(|playing| playing.as_ref() == Some(&past));
         let refused = self.state.unplayable.borrow_mut().remove(&key).is_some();
         if !playing || refused {
-            tracing::info!(target: "media", broadcast = recording.stream_id, "play a recording");
-            self.wall.recording_at.set(recording.start_ms);
-            self.wall.recording.set(Some(Rc::clone(recording)));
+            tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
+            self.wall.past_at.set(past.start_ms);
+            self.wall.past_chat.set(true);
+            self.wall.past.set(Some(past));
         }
+        self.wall.browse.set(None);
         self.wall.set_paused(key.channel, false);
         let mut guard = self.watch.borrow_mut();
         let current = guard.get_or_insert_with(WatchState::new);
@@ -947,9 +955,17 @@ impl WatchContext {
     /// place. Watching stops with the last one.
     fn remove(&self, id: u64) {
         let channels = self.state.channels.get_untracked();
-        if self.wall.recording.with_untracked(Option::is_some) {
+        if self.wall.past.with_untracked(Option::is_some) {
             self.wall.set_paused(id, false);
-            self.wall.recording.set(None);
+            // Back to where it was picked.
+            if self
+                .wall
+                .past
+                .with_untracked(|past| past.as_ref().is_some_and(PastBroadcast::is_vod))
+            {
+                self.wall.browse.set(Some(Browse::Vods(id)));
+            }
+            self.wall.past.set(None);
         } else {
             self.wall.remove(&channels, id);
         }
@@ -962,19 +978,19 @@ impl WatchContext {
     /// end.
     fn seek_live(&self, id: u64) {
         self.want_seek(id, |_, _| Some(PendingSeek::LiveEdge));
-        if self.wall.recording.with_untracked(Option::is_none) {
+        if self.wall.past.with_untracked(Option::is_none) {
             self.wall.set_paused(id, false);
         }
     }
 
     /// Pauses a recording that has played to its end.
     fn finish(&self, key: &StreamKey, tile: &mut Tile) {
-        let Some(recording) = self.wall.recording.get_untracked() else {
+        let Some(recording) = self.wall.past.get_untracked() else {
             return;
         };
         let position = tile.player.position().and_then(|ms| u64::try_from(ms).ok());
         let Some(position) = position.filter(|_| {
-            key.recorded
+            key.is_past()
                 && tile.pause.is_none()
                 && tile.wanted_seek.is_none()
                 && tile.pending_seek.is_none()
@@ -1016,7 +1032,7 @@ impl WatchContext {
             }
             Some(pause) if !paused => {
                 if std::mem::take(&mut tile.finished)
-                    && let Some(recording) = self.wall.recording.get_untracked()
+                    && let Some(recording) = self.wall.past.get_untracked()
                 {
                     tile.wanted_seek = Some(WantedSeek {
                         target: PendingSeek::Precise(recording.start_ms),
@@ -1088,7 +1104,7 @@ impl WatchContext {
             Some(PendingSeek::LiveEdge) => edge,
             None => tile.position_ms(),
         };
-        let recording = self.wall.recording.get_untracked().filter(|_| key.recorded);
+        let recording = self.wall.past.get_untracked().filter(|_| key.is_past());
         if let Some(target) = target(position, edge.filter(|_| recording.is_none())) {
             // After the end there is something to play again.
             if std::mem::take(&mut tile.finished) {
@@ -1104,7 +1120,7 @@ impl WatchContext {
                 }),
                 due: std::time::Instant::now() + SEEK_SETTLE,
             });
-            if !key.recorded {
+            if !key.is_past() {
                 let wish = self.wall.catch_up_wish(id);
                 self.wall.set_catch_up(id, wish.sought(target));
             }
@@ -1130,8 +1146,8 @@ impl WatchContext {
     /// ahead of what the playlist lists, which is in `edges` (see
     /// [`Self::listed_edges`]). A recording has an end instead.
     fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &HashMap<u64, u64>) -> Option<u64> {
-        if key.recorded {
-            let recording = self.wall.recording.get_untracked()?;
+        if key.is_past() {
+            let recording = self.wall.past.get_untracked()?;
             return Some(recording.end_ms);
         }
         let listed = edges.get(&key.channel).copied();
@@ -1315,7 +1331,7 @@ impl WatchContext {
             let refused = self.state.unplayable.borrow().contains_key(key);
             let ended = tile
                 .ended(has_lane, now)
-                .or_else(|| refused.then_some("the recording could not be opened"));
+                .or_else(|| refused.then_some("it could not be opened"));
             if ended.is_some() || !desired.contains(key) {
                 closing.push((key.clone(), ended));
             }
@@ -1324,18 +1340,18 @@ impl WatchContext {
         for (key, ended) in closing {
             if let Some(tile) = current.tiles.remove(&key) {
                 if ended.is_none()
-                    && !key.recorded
+                    && !key.is_past()
                     && desired.iter().any(|other| other.channel == key.channel)
                 {
                     replaced.push((key, tile));
                     continue;
                 }
                 // Another broadcast need not have the quality that was picked.
-                if ended.is_some() && !tile.saw_lane && !key.recorded {
+                if ended.is_some() && !tile.saw_lane && !key.is_past() {
                     self.wall.set_quality(key.channel, None);
                 }
                 if tile.pause.is_some()
-                    && !key.recorded
+                    && !key.is_past()
                     && let Some(seek) = tile.resume(now)
                 {
                     current.paused_at.insert(key.channel, seek);
@@ -1362,7 +1378,7 @@ impl WatchContext {
                 && !self.wall.is_paused(key.channel)
             {
                 // A recording opens where it was.
-                let resumed = if key.recorded {
+                let resumed = if key.is_past() {
                     None
                 } else {
                     replaced
@@ -1512,7 +1528,7 @@ impl WatchContext {
         if tile.pause.is_some() {
             return;
         }
-        let wish = if key.recorded {
+        let wish = if key.is_past() {
             CatchUpWish::Off
         } else {
             self.wall.catch_up_wish(key.channel)
@@ -1631,6 +1647,23 @@ impl WatchContext {
         tile.last_sent_ms = position;
     }
 
+    /// Asks for the chat at where the past broadcast is, while the chat is shown.
+    fn follow_past_chat(&self, position_ms: u64) {
+        let hidden = self.wall.chat_closed.get_untracked() && !self.wall.chat_open.get_untracked();
+        if hidden {
+            return;
+        }
+        let asked = self.wall.past.with_untracked(|past| {
+            let past = past.as_ref()?;
+            let broadcast = (past.channel(), past.stream_id());
+            Some((broadcast, past.on_air_ms(position_ms)))
+        });
+        if let Some((broadcast, at_ms)) = asked {
+            let chat = &self.state.vods.chat;
+            chat.follow(broadcast, position_ms, at_ms, &self.intents);
+        }
+    }
+
     /// Publishes what each tile's controls show, when it changed. The readouts go
     /// with the frames, as `drawing` says one is about to be drawn: on their own
     /// they would keep the window redrawing.
@@ -1655,11 +1688,12 @@ impl WatchContext {
                 Some(PendingSeek::LiveEdge) => edge,
                 None => tile.position_ms(),
             };
-            let recording = self.wall.recording.get_untracked().filter(|_| key.recorded);
+            let recording = self.wall.past.get_untracked().filter(|_| key.is_past());
             if recording.is_some()
                 && let Some(position) = position
             {
-                self.wall.recording_at.set(position);
+                self.wall.past_at.set(position);
+                self.follow_past_chat(position);
             }
             let live = edge
                 .filter(|_| recording.is_none())
@@ -1730,16 +1764,16 @@ fn seek_target(target_ms: u64, edge_ms: Option<u64>) -> PendingSeek {
 
 /// Where a seek to `target_ms` goes in a recording. The end itself is the moment
 /// after its last picture.
-fn within(recording: &RecordingView, target_ms: u64) -> u64 {
-    let last_ms = recording.end_ms.saturating_sub(RECORDING_TAIL_MS);
-    target_ms.min(last_ms).max(recording.start_ms)
+fn within(past: &PastBroadcast, target_ms: u64) -> u64 {
+    let last_ms = past.end_ms.saturating_sub(RECORDING_TAIL_MS);
+    target_ms.min(last_ms).max(past.start_ms)
 }
 
 /// Whether a recording at `position_ms` has nothing left to play. The media can
 /// be a little shorter than the playlist said, and then the clock is `still`; one
 /// without sound has a clock that runs on.
-const fn has_ended(recording: &RecordingView, position_ms: u64, still: bool) -> bool {
-    let left_ms = recording.end_ms.saturating_sub(position_ms);
+const fn has_ended(past: &PastBroadcast, position_ms: u64, still: bool) -> bool {
+    let left_ms = past.end_ms.saturating_sub(position_ms);
     left_ms == 0 || still && left_ms <= RECORDING_SHORT_MS
 }
 
@@ -1886,6 +1920,15 @@ struct Pinning {
     pinned: Option<MessageId>,
 }
 
+/// A page of the Watch tab where something to play is picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Browse {
+    /// Every channel.
+    Channels,
+    /// The past broadcasts of one.
+    Vods(u64),
+}
+
 /// A tile being dragged, and the one it would trade places with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct TileDrag {
@@ -1898,12 +1941,17 @@ struct TileDrag {
 /// groups are arranged.
 #[derive(Clone)]
 struct Wall {
-    /// The recording that plays in place of the live streams, which come back
-    /// once it is closed.
-    recording: RwSignal<Option<Rc<RecordingView>>, LocalStorage>,
+    /// The past broadcast that plays in place of the live streams, which come
+    /// back once it is closed.
+    past: RwSignal<Option<PastBroadcast>, LocalStorage>,
     /// Where it is, in broadcast milliseconds: a new connection plays on from
     /// there.
-    recording_at: Rc<Cell<u64>>,
+    past_at: Rc<Cell<u64>>,
+    /// The chat from then is on top, and not one of the channels'.
+    past_chat: RwSignal<bool, LocalStorage>,
+    /// The page that is open over what plays. With nothing playing there is
+    /// always one.
+    browse: RwSignal<Option<Browse>, LocalStorage>,
     /// The channels on it, in display order.
     order: RwSignal<Vec<u64>, LocalStorage>,
     /// The stream under the pointer.
@@ -2019,8 +2067,10 @@ impl Wall {
     fn new(settings: RwSignal<ClientSettings, LocalStorage>) -> Self {
         let chat_draft = RwSignal::new_local(String::new());
         Self {
-            recording: RwSignal::new_local(None),
-            recording_at: Rc::default(),
+            past: RwSignal::new_local(None),
+            past_at: Rc::default(),
+            past_chat: RwSignal::new_local(true),
+            browse: RwSignal::new_local(None),
             order: RwSignal::new_local(Vec::new()),
             pointed: RwSignal::new_local(None),
             primary: RwSignal::new_local(Vec::new()),
@@ -2103,10 +2153,9 @@ impl Wall {
     /// The streams with a picture: the recording that plays, or else the live
     /// members. Read without subscribing.
     fn shown_of(&self, live: &[u64]) -> Vec<u64> {
-        self.recording.with_untracked(|recording| {
-            recording
-                .as_ref()
-                .map_or_else(|| live.to_vec(), |recording| vec![recording.key().channel])
+        self.past.with_untracked(|past| {
+            past.as_ref()
+                .map_or_else(|| live.to_vec(), |past| vec![past.channel()])
         })
     }
 
@@ -2256,6 +2305,7 @@ impl Wall {
             self.chats.update(|chats| chats.push(id));
         }
         self.active_chat.set(Some(id));
+        self.past_chat.set(false);
         self.chat_closed.set(false);
     }
 
@@ -2413,11 +2463,20 @@ impl Wall {
     }
 
     /// The stream a channel's tile plays: the channel in the picked quality, or
-    /// in the default one. A recording is the only tile there is.
+    /// in the default one. A past broadcast is the only tile there is.
     fn stream_key(&self, id: u64) -> StreamKey {
-        if let Some(recording) = self.recording.get_untracked() {
-            return recording.key();
-        }
+        self.past.get_untracked().map_or_else(
+            || StreamKey::new(id, self.quality_of(id)),
+            |past| self.past_key(&past),
+        )
+    }
+
+    /// What a past broadcast is opened with.
+    fn past_key(&self, past: &PastBroadcast) -> StreamKey {
+        past.key(self.quality_of(past.channel()))
+    }
+
+    fn quality_of(&self, id: u64) -> Option<QualityRef> {
         let quality = self
             .quality
             .with_untracked(|picked| picked.get(&id).cloned());
@@ -2425,7 +2484,7 @@ impl Wall {
             self.settings
                 .with_untracked(|settings| settings.watch_quality.quality_ref())
         };
-        StreamKey::new(id, quality.map(QualityRef::Exact).or_else(default))
+        quality.map(QualityRef::Exact).or_else(default)
     }
 
     /// Picks a stream's quality; `None` is Auto. The tick opens it.
@@ -2554,6 +2613,9 @@ struct ViewState {
     open_draft: RwSignal<String, LocalStorage>,
     /// Plays a recording in place of the wall.
     play_recording: UnsyncCallback<Rc<RecordingView>>,
+    /// Plays a VOD in place of the wall. [`crate::riffle::Vods::opening`] says how
+    /// that goes.
+    play_vod: UnsyncCallback<Rc<VodView>>,
     wall: Wall,
     /// Takes a stream off the wall.
     remove_stream: UnsyncCallback<u64>,
@@ -3080,8 +3142,24 @@ fn App(
     });
     let play_recording = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
-        move |recording: Rc<RecordingView>| watch.play(&recording)
+        move |recording: Rc<RecordingView>| watch.play(PastBroadcast::recording(recording))
     });
+    let play_vod = UnsyncCallback::new({
+        let vods = state.vods.clone();
+        let intents = Rc::clone(&intents);
+        move |vod: Rc<VodView>| vods.open(vod, &intents)
+    });
+    let vod_effect = RenderEffect::new({
+        let watch = Rc::clone(&watch);
+        let opening = state.vods.opening;
+        move |_previous: Option<()>| {
+            if let Some(VodOpening::Ready(vod, detail)) = opening.get() {
+                opening.set(None);
+                watch.play(PastBroadcast::vod(vod, detail));
+            }
+        }
+    });
+    let _vod_effect = StoredValue::new_local(vod_effect);
     let remove_stream = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
         move |id: u64| watch.remove(id)
@@ -3181,6 +3259,7 @@ fn App(
         open_channel,
         open_draft,
         play_recording,
+        play_vod,
         wall: wall.clone(),
         remove_stream,
         seek_live,
@@ -4577,6 +4656,7 @@ fn ChatPill(
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             wall.active_chat.set(Some(id));
+            wall.past_chat.set(false);
         }
     };
     let offline = offline_signal(channels, id);
@@ -4788,6 +4868,28 @@ impl ActiveRoom {
         Some(room.rows.with(|rows| read(rows)))
     }
 
+    /// The rows to draw.
+    fn items(
+        self,
+        prefs: Memo<ChatClientPrefs>,
+        account_id: Signal<Option<u64>, LocalStorage>,
+    ) -> Memo<Vec<ChatItem>> {
+        let pinning = Memo::new(move |_| {
+            let id = account_id.get();
+            self.with(|room| Pinning {
+                allowed: room.own_mod || id == Some(room.channel),
+                pinned: room.pinned.as_ref().map(|pinned| pinned.message.id.clone()),
+            })
+            .unwrap_or_default()
+        });
+        Memo::new(move |_| {
+            let id = account_id.get();
+            pinning
+                .with(|pinning| self.rows(|rows| chat_items(rows, pinning, prefs.get(), id)))
+                .unwrap_or_default()
+        })
+    }
+
     /// The file of the channel's own points icon.
     fn points_icon(
         self,
@@ -4881,20 +4983,7 @@ fn ChatDockBody(
     let rewards_open = wall.rewards.open;
     let chat_following = wall.chat_following;
     let chat_away = wall.chat_away;
-    let pinning = Memo::new(move |_| {
-        let id = account_id.get();
-        room.with(|room| Pinning {
-            allowed: room.own_mod || id == Some(room.channel),
-            pinned: room.pinned.as_ref().map(|pinned| pinned.message.id.clone()),
-        })
-        .unwrap_or_default()
-    });
-    let items = Memo::new(move |_| {
-        let id = account_id.get();
-        pinning
-            .with(|pinning| room.rows(|rows| chat_items(rows, pinning, prefs.get(), id)))
-            .unwrap_or_default()
-    });
+    let items = room.items(prefs, account_id);
     let list_of = Signal::derive_local(move || room.with(|room| room.channel));
 
     view! {
@@ -7393,7 +7482,7 @@ mod tests {
 
     #[test]
     fn a_recording_ends_where_its_media_does() {
-        let recording = RecordingView {
+        let recording = PastBroadcast::recording(Rc::new(RecordingView {
             stream_id: NonZeroU64::MIN,
             variant: "source".into(),
             source: None,
@@ -7401,7 +7490,7 @@ mod tests {
             start_ms: 60_000,
             end_ms: 600_000,
             bytes: 0,
-        };
+        }));
         assert!(has_ended(&recording, 600_100, false), "past it");
         assert!(has_ended(&recording, 599_200, true), "short of it");
         assert!(!has_ended(&recording, 599_200, false), "still playing");

@@ -372,7 +372,7 @@ variant rather than grow a second path.
 past recordings. One in a channel's folder is that channel's, also without a
 `recording.json`; one that has neither names no channel.
 The daemon reads the media and sends it over the normal media lane
-(`notes/riffle.md`, "Recorded lanes"), so the window never needs the files, which
+(`notes/riffle.md`, "Past lanes"), so the window never needs the files, which
 may be on another machine.
 
 - The index is read once, when the recording is opened. What is still recorded is

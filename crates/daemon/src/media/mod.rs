@@ -18,6 +18,7 @@ pub mod dvr;
 pub mod fmp4;
 pub mod h264;
 pub mod lane;
+pub mod past;
 mod sample;
 mod segment;
 pub mod ts;

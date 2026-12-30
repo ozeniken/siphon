@@ -51,6 +51,7 @@ mod update;
 mod utils;
 mod variant;
 mod visits;
+mod vods;
 mod watch;
 mod watchpoints;
 
@@ -270,6 +271,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     }
     let mut app = App::new(AppInit {
         config,
+        broadcasts_path: Some(config_path.with_file_name("broadcasts.json")),
         private,
         config_path,
         chat_history_path: Some(siphon_shared::riffle::state_dir(config::APP_ID).join("chat.db")),

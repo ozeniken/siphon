@@ -38,7 +38,6 @@ use tracing::warn;
 
 use crate::adapt::Adapt;
 use crate::app::InOrder;
-use crate::disk::library::Recording;
 use crate::lane::Lanes;
 use crate::media::lane::ConfigSink;
 use crate::media::lane::LANE_ID_SPAN;
@@ -50,6 +49,7 @@ use crate::media::lane::ProducerHandle;
 use crate::media::lane::Sink;
 use crate::media::lane::SwitchOrder;
 use crate::media::lane::SwitchState;
+use crate::media::past::Past;
 
 /// The pairing-trust subsystem's state on `App`: the allowlist and
 /// pairing window, the snapshot the QUIC verifier consults, and when
@@ -277,7 +277,7 @@ pub struct Conn {
     /// its task.
     pub lane_work: HashMap<StreamKey, LaneWork>,
     /// What the lanes play that no pipeline feeds.
-    pub recordings: HashMap<StreamKey, Rc<Recording>>,
+    pub past: HashMap<StreamKey, Rc<Past>>,
     carrier: Carrier,
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
@@ -335,7 +335,7 @@ impl Conn {
             confirming: false,
             lanes: Lanes::default(),
             lane_work: HashMap::new(),
-            recordings: HashMap::new(),
+            past: HashMap::new(),
             carrier: stream.carrier,
             media: None,
             producers: HashMap::new(),
@@ -468,19 +468,18 @@ impl Conn {
         true
     }
 
-    /// [`Self::start_lane`] for a lane that plays a recording.
-    pub fn start_recorded<S: Sink + 'static>(
+    /// [`Self::start_lane`] for a lane that plays a past broadcast.
+    pub fn start_past<S: Sink + 'static>(
         &mut self,
         key: StreamKey,
         handle: crate::lane::LaneHandle,
-        recording: Rc<Recording>,
+        past: Rc<Past>,
         sink: Rc<S>,
         wake: Rc<PipeSignal>,
     ) {
         let (objects, config) = self.replace_producer(&key, wake);
         let ObjectLane { lane, ids } = objects.clone();
-        let producer =
-            LaneProducer::spawn_recorded(key.clone(), handle, recording, sink, lane, ids, config);
+        let producer = LaneProducer::spawn_past(key.clone(), handle, past, sink, lane, ids, config);
         self.producers
             .insert(key, Producing::new(objects, producer));
     }
@@ -1290,6 +1289,7 @@ mod tests {
             },
             private: crate::config::Private::default(),
             config_path: dir.join("config.json"),
+            broadcasts_path: None,
             chat_history_path: None,
             client: Rc::clone(&http),
             registry,

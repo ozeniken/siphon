@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 56; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 57; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -89,9 +89,18 @@ pub struct StreamKey {
     /// (`chunked`, `720p60`, `audio_only`, ...), a height cap, or the
     /// default (best) rendition when `None`.
     pub quality: Option<QualityRef>,
-    /// The broadcast as the daemon recorded it, and not as Twitch sends it: see
-    /// [`RecordingView::key`].
-    pub recorded: bool,
+    pub origin: Origin,
+}
+
+/// Where a lane's media comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Origin {
+    /// Twitch, as the broadcast goes on.
+    Live,
+    /// The daemon's own disk: see [`RecordingView::key`].
+    Recording,
+    /// What Twitch kept of a past broadcast: see [`VodView::key`].
+    Vod,
 }
 
 impl StreamKey {
@@ -102,8 +111,14 @@ impl StreamKey {
             channel,
             stream_id: None,
             quality,
-            recorded: false,
+            origin: Origin::Live,
         }
+    }
+
+    /// Whether it is a past broadcast: one with an end, that nothing is added to.
+    #[must_use]
+    pub const fn is_past(&self) -> bool {
+        !matches!(self.origin, Origin::Live)
     }
 
     /// The same key, pinned to the broadcast it turned out to be.
@@ -161,9 +176,60 @@ impl RecordingView {
             channel: self.source.as_ref().map_or(0, |source| source.id),
             stream_id: Some(self.stream_id),
             quality: Some(QualityRef::Exact(self.variant.clone())),
-            recorded: true,
+            origin: Origin::Recording,
         }
     }
+}
+
+/// One past broadcast that Twitch still has.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VodView {
+    pub channel: u64,
+    pub stream_id: NonZeroU64,
+    pub title: String,
+    pub game: Option<String>,
+    pub started_at_ms: i64,
+    /// `None` when Siphon did not see it end.
+    pub length_ms: Option<u64>,
+    pub views: Option<u64>,
+    pub access: VodAccess,
+}
+
+/// Who Twitch shows a VOD to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum VodAccess {
+    Public,
+    /// The signed-in account may not watch it.
+    Restricted,
+    /// It is not on the channel's page. Siphon knows of it because it saw the
+    /// broadcast.
+    Private,
+}
+
+impl VodView {
+    /// What a lane that plays this VOD is opened with, in one of
+    /// [`VodDetail::qualities`].
+    #[must_use]
+    pub const fn key(&self, quality: Option<QualityRef>) -> StreamKey {
+        StreamKey {
+            channel: self.channel,
+            stream_id: Some(self.stream_id),
+            quality,
+            origin: Origin::Vod,
+        }
+    }
+}
+
+/// What playing a VOD needs, which is only known once it is opened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VodDetail {
+    /// Best first.
+    pub qualities: Vec<QualityView>,
+    /// Whether it is offered without a picture too, as [`AUDIO_ONLY`].
+    pub audio_only: bool,
+    /// When its first moment was on air, in milliseconds since the Unix epoch.
+    pub started_at_ms: i64,
+    pub end_ms: u64,
 }
 
 /// Where a lane is playing.
@@ -2326,6 +2392,30 @@ pub enum Request {
     },
     /// Asks for [`Response::Recordings`].
     GetRecordings,
+    /// The past broadcasts of a channel that Twitch still has, for
+    /// [`Response::Vods`].
+    GetVods {
+        channel: u64,
+    },
+    /// What one of them can be played in, for [`Response::Vod`].
+    OpenVod {
+        channel: u64,
+        stream_id: NonZeroU64,
+    },
+    /// A picture of one of them, for [`Response::Preview`].
+    GetVodPicture {
+        channel: u64,
+        stream_id: NonZeroU64,
+    },
+    /// The chat of a past broadcast as it was at one moment of it, for
+    /// [`Response::PastChat`]. A VOD's and a recording's are the same.
+    GetPastChat {
+        channel: u64,
+        stream_id: NonZeroU64,
+        /// The moment, in broadcast milliseconds and since the Unix epoch.
+        position_ms: u64,
+        at_ms: i64,
+    },
     GetSnapshot,
     /// Fetch one avatar's bytes by content id (see
     /// [`ChannelView::avatar`]).
@@ -2430,6 +2520,12 @@ pub enum Response {
     Snapshot(Box<Snapshot>),
     /// The recordings that can be played, the newest first.
     Recordings(Vec<RecordingView>),
+    /// A channel's VODs, the newest first.
+    Vods(Vec<VodView>),
+    Vod(VodDetail),
+    /// The newest rows at that moment. `None` when neither Siphon nor Twitch has
+    /// the chat of that broadcast.
+    PastChat(Option<Box<ChatRoomSnapshot>>),
     /// The position the daemon will start serving a [`Request::StreamSeek`], or
     /// a recording's [`Request::StreamOpen`], from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),

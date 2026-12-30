@@ -171,6 +171,12 @@ impl ChatRooms {
         self.0.set(Rc::new(rooms));
     }
 
+    pub fn clear(self) {
+        if self.0.with_untracked(|rooms| !rooms.is_empty()) {
+            self.0.set(Rc::default());
+        }
+    }
+
     pub fn remove(self, channel: u64) {
         if self.get_untracked(channel).is_some() {
             let mut rooms = (*self.0.get_untracked()).clone();

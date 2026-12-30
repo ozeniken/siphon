@@ -110,6 +110,7 @@ pub use join::Joined;
 pub use live::Sharer;
 mod live;
 pub mod outbox;
+pub mod past;
 pub mod poll;
 mod preload;
 mod sets;
