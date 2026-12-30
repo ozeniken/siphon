@@ -49,3 +49,10 @@ The window asks for the chat at a moment, about once a second while it plays
   kept, since it knows more: replies, rewards, colors of 7TV.
 
 Twitch keeps no chat for a private VOD, so that has only what Siphon saved.
+
+A live stream that is behind has the same chat. It goes back exactly when the controls
+show the stream as behind (`Playback::behind_ms`), and the live chat returns with the
+stream. The window knows that moment only by the clock, so it sends no position, and the
+daemon counts from the start of the VOD that Twitch makes meanwhile. Where nothing was
+saved, the open room's own messages count too, as far back as they go. The chat box is
+away meanwhile; "Show live chat" brings it and the live chat back.
