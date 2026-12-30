@@ -20,8 +20,8 @@ Windows-only.
   however it was closed. A second UI on the same daemon loses it too. Stop and
   restart are process-level: the PID file under
   `dirs::data_local_dir()/<app id>/daemon.pid`, verified against `/proc/<pid>/exe`,
-  gets `SIGTERM` and then `SIGKILL`. Nothing is killed by name, so a
-  `siphon-daemon record` in a terminal is left alone.
+  gets `SIGTERM` and then `SIGKILL`. Nothing is killed by name, so
+  another build's daemon is left alone.
 - **Errors are eros.** No `anyhow` in the UI crate. `{}` is the message plus the
   `caused by:` block, `{:#}` the message alone, `{:?}` the full report: logs want
   `{:?}`, strings handed to `AppError` want `{}`.
@@ -103,7 +103,7 @@ before its swapchain.
 
 `libplacebo-sys` builds on both platforms, and `system-deps` owns discovery:
 `[package.metadata.system-deps]` names libplacebo, Vulkan (optional, for the
-headers) and, behind the `libav` feature, the FFmpeg libraries. Both platforms
+headers) and the FFmpeg libraries. Both platforms
 use pkg-config; the Windows install prefix's `.pc` lives in the machine's
 pkgconf path (this checkout's is in
 `scoop/persist/pkgconf/lib/pkgconfig`), and `LIBPLACEBO_PREFIX` names a prefix
@@ -122,8 +122,8 @@ Fedora's libclang derives its resource dir from `libclang.so.22.1` and misses
 expanding to `pl_log_create_<PL_API_VER>`, so the shim expands it against the
 headers it compiles with and exports one `siphon_pl_log_create`. Fields added after
 7.360 (`pl_vulkan_queue.flags`) are handled with `..Default::default()` so one
-source builds against both. The header-only libav glue sits behind the `libav`
-feature, which only the video path enables; the UI build needs no FFmpeg headers.
+source builds against both. The header-only libav glue is always built, so
+FFmpeg's headers are needed too.
 
 A Windows cross-check of the UI needs a Windows libplacebo, not a Linux one.
 `nix develop .#windows` provides it: `nix/msvc.nix` cross-builds libplacebo (and
@@ -131,12 +131,12 @@ the static shaderc it links, so the prefix can compile shaders rather than only
 type-check) against the pinned CRT/SDK, and the shell exports
 `LIBPLACEBO_PREFIX`/`VULKAN_SDK`/`CARGO_BUILD_TARGET`:
 
-    nix develop .#windows -c cargo clippy --workspace --all-targets --features siphon-ui/video
+    nix develop .#windows -c cargo clippy --workspace --all-targets
 
 Cargo has no per-target `env` table and exporting `LIBPLACEBO_PREFIX` globally
 would send native builds at a Windows library, which is why that environment
 lives in a separate shell rather than the default one. The shell also names the
-pinned FFmpeg in `FFMPEG_DIR`, which `libav` needs.
+pinned FFmpeg in `FFMPEG_DIR`, which the libav glue needs.
 
 ## Video
 

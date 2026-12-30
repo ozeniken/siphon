@@ -236,7 +236,6 @@ mod tests {
             raid: Some(RaidView {
                 id: "raid".to_owned(),
                 target: 8,
-                target_login: "other".to_owned(),
                 target_display_name: "Other".to_owned(),
                 viewers: 3,
                 goes_at_ms: 90_000,

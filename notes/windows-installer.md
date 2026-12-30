@@ -144,7 +144,7 @@ they are. The Visual C++ runtime is the one thing the two have in common.
   Vulkan headers are in the same image too; every one of their texts lands in the
   payload beside `LICENSE-libplacebo.txt`, and `README.md` has the component
   table.
-- **FFmpeg.** The UI's `video` feature links it dynamically, and the three DLLs
+- **FFmpeg.** The UI links it dynamically, and the three DLLs
   `siphon.exe` needs come unmodified from the BtbN `win64-lgpl-shared` build
   pinned in `nix/sources.nix` (`notes/video-decode.md`). `nix/windows.nix` puts
   them in the payload's `bin/`; the packaging derivation copies them with

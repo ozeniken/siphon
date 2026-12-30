@@ -2,8 +2,8 @@
 //!
 //! A frozen daemon cannot answer an RPC restart, so this path is strictly
 //! process-level: the daemon records its PID, the UI terminates that process and
-//! starts a fresh one. Nothing is ever killed by name: `siphon-daemon record`
-//! and another build's daemon run under the same one.
+//! starts a fresh one. Nothing is ever killed by name: another build's daemon
+//! can run under the same one.
 
 use std::path::PathBuf;
 use std::process::Command;

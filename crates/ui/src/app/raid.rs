@@ -197,7 +197,6 @@ mod tests {
         RaidView {
             id: id.to_owned(),
             target: 9,
-            target_login: "target".to_owned(),
             target_display_name: "Target".to_owned(),
             viewers: 1,
             goes_at_ms: 0,

@@ -33,6 +33,7 @@ use crate::gql::StreamGame;
 use crate::http::ws::WsStream;
 use crate::query::GqlError;
 use crate::time::now_iso;
+use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 use crate::utils::encode_component;
@@ -96,7 +97,7 @@ pub struct HermesState {
 /// server (or any other stand-in) without a rebuild, which is how debug mode
 /// reaches the mock's socket: it listens on its own port, not beside the HTTP
 /// edge `--debug` names.
-pub fn url() -> String {
+fn url() -> String {
     std::env::var("SIPHON_HERMES_URL").unwrap_or_else(|_| crate::constants::HERMES_URL.to_owned())
 }
 use crate::constants::HERMES_KEEPALIVE_MISSES as KEEPALIVE_MISSED_LIMIT;
@@ -585,7 +586,7 @@ impl App {
                 let seen: HashSet<u64> = fresh.iter().map(|channel| channel.id).collect();
                 for mut channel in fresh {
                     let id = channel.id;
-                    self.channels_state.unseen.remove(&id);
+                    self.channels_state.unseen.drop_item(&id);
                     self.set_presence(id, Presence::Found);
                     if !self.reconcile_baseline(&mut channel, started) {
                         continue;
@@ -666,7 +667,7 @@ impl App {
             if channel.presence != Presence::Found {
                 continue;
             }
-            if self.channels_state.unseen.insert(id) {
+            if self.channels_state.unseen.add(id) {
                 unconfirmed = true;
                 continue;
             }
@@ -732,7 +733,7 @@ impl App {
 
     /// Starts one avatar download, if this channel does not have one.
     fn ensure_avatar(&mut self, id: u64, url: &str) {
-        if url.is_empty() || !self.channels_state.avatars_pending.insert(id) {
+        if url.is_empty() || !self.channels_state.avatars_pending.add(id) {
             return;
         }
         let client = std::rc::Rc::clone(&self.client);
@@ -2182,7 +2183,7 @@ fn game_display_name(
 }
 
 /// The keepalive interval a welcome promises.
-pub fn welcome_keepalive(message: &Value) -> Duration {
+fn welcome_keepalive(message: &Value) -> Duration {
     message["welcome"]["keepaliveSec"]
         .as_u64()
         .map_or(DEFAULT_KEEPALIVE, Duration::from_secs)

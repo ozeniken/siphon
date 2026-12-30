@@ -689,7 +689,7 @@ impl App {
         // transition without knowing that the stored tokens are dead too.
         if clear_tokens {
             self.login_state.refresh = None;
-            if let Err(error) = auth::clear_tv().await {
+            if let Err(error) = auth::clear().await {
                 tracing::error!(target: "auth", "could not clear the dead TV token: {error}");
             }
         }

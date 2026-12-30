@@ -41,7 +41,6 @@ impl Display {
 
     /// The preset a stream is drawn with now: the main one for the wall's main
     /// stream, the cheap one for the tiles beside it.
-    #[cfg(video_backend)]
     #[must_use]
     pub fn preset(&self, main: bool) -> siphon_shared::settings::PresetRef {
         self.settings

@@ -277,7 +277,7 @@ impl App {
 
     /// What a request about one channel needs: its login and the credentials.
     pub(crate) fn channel_auth(&mut self, channel: u64) -> Option<(String, Auth)> {
-        let login = self.channels_state.by_id.get(&channel)?.login.clone();
+        let login = self.room_login(channel)?.to_owned();
         Some((login, self.auth()?))
     }
 }
