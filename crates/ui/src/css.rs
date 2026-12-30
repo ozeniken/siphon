@@ -1746,7 +1746,10 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     align-items: stretch;
 }
+/* The tile's body holds the pointer from the press on. ZGUI makes a click of
+   that only if the body itself was pressed, not something in it. */
 .wall-video {
+    pointer-events: none;
     position: relative;
     display: flex;
     align-items: center;
