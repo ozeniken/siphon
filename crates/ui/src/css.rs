@@ -3319,11 +3319,16 @@ pub const SHEET: &str = css!(
 .chat-send.disabled {
     opacity: 0.45;
 }
+/* One line high: an item that does not fit wraps below it, out of sight. */
 .points-bar {
+    flex: 1 1 0;
     display: flex;
-    align-items: center;
-    gap: 7px;
+    flex-wrap: wrap;
+    align-content: flex-start;
+    height: 28px;
     min-width: 0;
+    margin-left: -4px;
+    overflow: hidden;
     font-size: 13px;
     color: var(--ink-3);
 }
@@ -3342,12 +3347,16 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
-.pb-open {
+.pb-item {
+    flex: none;
     display: inline-flex;
     align-items: center;
-    gap: 7px;
+    gap: 4px;
     height: 28px;
-    padding: 0 6px;
+    padding: 0 4px;
+    white-space: nowrap;
+}
+.pb-open {
     border: 0;
     border-radius: 6px;
     background-color: transparent;
@@ -3355,11 +3364,6 @@ pub const SHEET: &str = css!(
 .pb-open:hover,
 .pb-open.open {
     background-color: var(--raised);
-}
-.pb-bits {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
 }
 .rewards {
     flex: 0 1 auto;
@@ -3540,17 +3544,20 @@ pub const SHEET: &str = css!(
     color: var(--ink-2);
 }
 .pb-claim {
-    height: 26px;
-    padding: 0 9px;
+    flex: none;
+    width: 30px;
+    height: 30px;
     border: 0;
     border-radius: 6px;
     background-color: oklch(0.80 0.17 155);
     color: var(--paper);
-    font-size: 12.5px;
-    font-variation-settings: "wght" 700, "wdth" 92;
-    font-weight: 700;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
+}
+.pb-claim .icon {
+    width: 18px;
+    height: 18px;
 }
 .chat-msg-list {
     display: flex;
