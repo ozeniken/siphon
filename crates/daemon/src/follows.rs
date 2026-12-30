@@ -172,6 +172,8 @@ impl App {
                 let result = change(&client, &auth, channel, follow).await;
                 JobDone::FollowChanged(epoch, channel, follow, result)
             });
+            // Shown as done until Twitch says otherwise.
+            self.publish_follow(channel, Some(follow));
             return;
         } else {
             "Sign in to Twitch to follow a channel."
@@ -197,6 +199,7 @@ impl App {
         if result.is_ok() {
             self.publish_follow(channel, Some(follow));
         } else {
+            self.publish_follow(channel, Some(!follow));
             // An answer that got lost can still have made the change.
             self.read_follow(channel);
         }

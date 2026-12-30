@@ -1412,7 +1412,7 @@ const server = createServer(async (req, res) => {
         query?: string;
       };
       const bet = request.query?.includes("makePrediction(") ? request.query : undefined;
-      if (bet || /^(Redeem|Claim|Send)/.test(request.operationName ?? "")) {
+      if (bet || /^(Redeem|Claim|Send|FollowButton_(F|Unf)ollow|ChannelPollContext_Vote)/.test(request.operationName ?? "")) {
         await new Promise((resolve) => setTimeout(resolve, MUTATION_ANSWER_MS));
       }
       res.setHeader("content-type", "application/json");
