@@ -2236,28 +2236,28 @@ pub const SHEET: &str = css!(
 }
 
 /* The live channels, while nothing is being watched. */
-.streams {
+.live-picker {
     flex: 1;
     min-height: 0;
     background-color: var(--paper);
 }
-.streams-body {
+.live-picker-body {
     display: flex;
     flex-direction: column;
     gap: 14px;
     padding: 22px 24px;
 }
-.streams-title {
+.live-picker-title {
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
     font-size: 20px;
 }
-.streams-empty {
+.live-picker-empty {
     font-size: 13.5px;
     color: var(--ink-3);
 }
-.streams-grid {
+.live-picker-grid {
     display: flex;
     flex-wrap: wrap;
     gap: 18px 14px;
@@ -2312,7 +2312,9 @@ pub const SHEET: &str = css!(
     min-width: 0;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    /* Not flex-start: that makes a long title as wide as its text. */
+    align-items: stretch;
+    text-align: left;
 }
 .pick-viewers {
     position: absolute;
@@ -3021,6 +3023,7 @@ pub const SHEET: &str = css!(
 .picker-row.picker-title {
     height: 30px;
     align-items: center;
+    font-family: BrandFont, Chillax, sans-serif;
     font-size: 12px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;

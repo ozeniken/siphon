@@ -1395,16 +1395,16 @@ fn StreamPicker(
     let state = StoredValue::new_local(state);
 
     view! {
-        ScrollArea(class = "streams") {
-            column(class = "streams-body") {
-                text(class = "streams-title") {
+        ScrollArea(class = "live-picker") {
+            column(class = "live-picker-body") {
+                text(class = "live-picker-title") {
                     {move || if live.get().is_empty() { "Nobody is live" } else { "Live now" }}
                 }
                 if move || live.get().is_empty() {
-                    text(class = "streams-empty") {"Channels you added under Home show up here when they go live."}
+                    text(class = "live-picker-empty") {"Channels you added under Home show up here when they go live."}
                 }
                 OpenChannel(state = open_state, view = open_view)
-                row(class = "streams-grid") {
+                row(class = "live-picker-grid") {
                     for id in move || live.get(), key = |id: &u64| *id {
                         for channel in move || find_channel(channels, id).into_iter().collect::<Vec<_>>(), key = move |_| id {
                             control(
