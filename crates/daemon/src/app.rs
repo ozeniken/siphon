@@ -74,6 +74,8 @@ use crate::http::ws::WsStream;
 use crate::identity::Identity;
 use crate::lane::Lanes;
 use crate::lane::Start;
+use crate::link::Peer;
+use crate::link::Side;
 use crate::login::CredentialChange;
 use crate::media::lane::MediaSender;
 use crate::query::GqlError;
@@ -92,27 +94,16 @@ use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 
-/// One Hermes socket read outcome, tagged with the socket it came from so
-/// the make-before-break overlap can keep both serviced until the swap.
-enum SocketRead {
-    /// The current socket produced a text frame, closed cleanly, or failed.
-    Active(Result<Option<String>, crate::http::Error>),
-    /// The pending replacement (by epoch) did one of the same.
-    Pending(Generation, Result<Option<String>, crate::http::Error>),
-}
-
 /// One thing the daemon loop wakes for.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is one at a time, and a box would be allocated per pipe read"
+)]
 enum Event {
     /// One admin connection produced input or finished a write.
     Conn(riffle::ConnEvent),
-    /// Hermes produced a text frame, closed cleanly, or failed the read.
-    Socket(SocketRead),
-    /// The chat (IRC) socket produced a frame, closed, or failed the read.
-    Chat(Result<Option<String>, crate::http::Error>),
-    /// The 7TV `EventAPI` socket produced a frame, closed, or failed the read.
-    ChatEvents(Result<Option<String>, crate::http::Error>),
-    /// The BTTV live-updates socket did the same.
-    ChatBttv(Result<Option<String>, crate::http::Error>),
+    /// A websocket brought a message, or is gone and says why.
+    Link(Peer, Side, Result<String, &'static str>),
     /// A background job finished.
     Job(Option<Box<JobDone>>),
     /// Something published on the bus.
@@ -146,16 +137,6 @@ fn read_op(conn: usize, (reader, buf): (riffle::AdminReader, Vec<u8>)) -> Op {
 
 fn write_op(conn: usize, writer: riffle::AdminWriter, buf: Vec<u8>) -> Op {
     Box::pin(async move { Event::Conn(riffle::write(conn, writer, buf).await) })
-}
-
-/// The next text frame of one socket, or never when there is no socket.
-async fn next_or_pending(
-    socket: Option<&mut WsStream>,
-) -> Result<Option<String>, crate::http::Error> {
-    match socket {
-        Some(socket) => socket.next_text().await,
-        None => std::future::pending().await,
-    }
 }
 
 fn bus_op(bus: Rc<Bus>) -> Op {
@@ -391,10 +372,8 @@ pub enum JobDone {
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
     SubscribeCheckDue(Topic, NanoId, Generation),
-    ConnectFinished(Option<Box<WsStream>>),
-    /// A make-before-break replacement socket finished connecting (or
-    /// failed, `None`); the epoch says which attempt it belongs to.
-    PendingConnectFinished(Generation, Option<WsStream>),
+    /// A websocket attempt finished, or failed (`None`).
+    Connected(Peer, Generation, Option<Box<WsStream>>),
     /// The GQL baseline finished. Unlike the socket, it is retried on a minute
     /// clock until it succeeds.
     BaselineRefreshed(Box<BaselineOutcome>),
@@ -419,8 +398,6 @@ pub enum JobDone {
         key: StreamKey,
         found: LaneFound,
     },
-    /// A chat socket connect attempt finished (or failed, `socket: None`).
-    ChatConnectFinished(Generation, Option<Box<WsStream>>),
     /// One emote image download finished: its URL and picture, if any.
     EmoteImageCached(
         crate::chat::image::ImageKey,
@@ -449,12 +426,8 @@ pub enum JobDone {
     ),
     /// A `makePrediction` bet finished.
     ChatPredictionBetDone(u64, u128, Result<(), String>),
-    /// A 7TV `EventAPI` connect attempt finished (or failed, `socket: None`).
-    ChatEventsConnectFinished(Generation, Option<Box<WsStream>>),
     /// Our own account's 7TV personal set ids lookup finished.
     ChatSevenTvOwnSetsDiscovered(u64, Option<Vec<String>>),
-    /// A BTTV live-updates connect attempt finished.
-    ChatBttvConnectFinished(Generation, Option<Box<WsStream>>),
 }
 
 /// What a lane request waited for, with the rest of what it asked.
@@ -746,26 +719,7 @@ impl App {
             visits: crate::visits::Visits::default(),
             conn,
             error: None,
-            hermes_state: crate::hermes::HermesState {
-                socket: crate::hermes::Hermes::Down {
-                    retry_at: Instant::now(),
-                    attempt: 0,
-                },
-                pending: None,
-                pending_epoch: Generation::default(),
-                authenticated: false,
-                session_id: None,
-                recovery_url: None,
-                socket_closed_at: None,
-                last_message_id: None,
-                envelopes: crate::hermes::EnvelopeCache::new(),
-                retries: HashMap::new(),
-                transitions: HashMap::new(),
-                baseline_epoch: Generation::default(),
-                sub_ids: HashMap::new(),
-                sub_gen: Generation::default(),
-                pending_unsubscribes: Vec::new(),
-            },
+            hermes_state: crate::hermes::HermesState::new(),
             login_state: crate::login::LoginState {
                 flow: crate::login::LoginFlow::Idle,
                 epoch: Generation::default(),
@@ -824,7 +778,7 @@ impl App {
                 self.login_state.avatar_due = false;
                 self.request_account_avatar_backfill();
             }
-            self.maybe_reconnect();
+            self.hermes_maintain();
             if Instant::now() >= self.updates.check_at {
                 self.push_update_check();
             }
@@ -834,56 +788,35 @@ impl App {
             // An owned clone, so the select does not borrow `self` twice.
             let media_wake = Rc::clone(&self.media_wake);
             let event = {
-                // Biased, socket first: a completed read is never dropped for a
-                // connection event. The socket cannot move into the op set,
-                // because one `WsStream` serves both directions.
-                // Disjoint field borrows, so both socket reads can be armed
-                // in one select: the pending replacement, when one is
-                // connected, is read alongside the current socket for the
-                // whole overlap — both are serviced every pass, so no frame
-                // waits for the swap. Its epoch rides along so a superseded
-                // candidate's late completion is recognizable in the handler.
+                // Biased, sockets first: a busy pipe must not keep a message
+                // waiting. They stay outside the op set, because one socket
+                // serves both directions and a send must not wait for a read.
                 let hermes = &mut self.hermes_state.socket;
-                let chat_socket = &mut self.chat.socket;
-                let chat_events_socket = &mut self.chat.events;
-                let chat_bttv_socket = &mut self.chat.bttv.socket;
-                let pending_hermes = &mut self.hermes_state.pending;
-                let socket_fut = next_or_pending(hermes.socket_mut())
-                    .map(SocketRead::Active)
-                    .fuse();
-                let pending_fut = async {
-                    match pending_hermes {
-                        Some(pending) => SocketRead::Pending(
-                            pending.epoch(),
-                            next_or_pending(pending.socket_mut()).await,
-                        ),
-                        None => std::future::pending().await,
-                    }
-                }
-                .fuse();
-                let chat_fut = next_or_pending(chat_socket.socket_mut()).fuse();
-                let chat_events_fut = next_or_pending(chat_events_socket.socket_mut()).fuse();
-                let chat_bttv_fut = next_or_pending(chat_bttv_socket.socket_mut()).fuse();
+                let irc = &mut self.chat.socket;
+                let seven_tv = &mut self.chat.events;
+                let bttv = &mut self.chat.bttv.socket;
+                let hermes_fut = hermes.next().fuse();
+                let irc_fut = irc.next().fuse();
+                let seven_tv_fut = seven_tv.next().fuse();
+                let bttv_fut = bttv.next().fuse();
                 let ops_fut = ops.next().fuse();
                 let media_fut = media_wake.wait().fuse();
                 let timer = compio::time::sleep(deadline).fuse();
 
                 futures_util::pin_mut!(
-                    socket_fut,
-                    pending_fut,
-                    chat_fut,
-                    chat_events_fut,
-                    chat_bttv_fut,
+                    hermes_fut,
+                    irc_fut,
+                    seven_tv_fut,
+                    bttv_fut,
                     ops_fut,
                     media_fut,
                     timer
                 );
                 futures_util::select_biased! {
-                    message = socket_fut => Event::Socket(message),
-                    message = pending_fut => Event::Socket(message),
-                    message = chat_fut => Event::Chat(message),
-                    message = chat_events_fut => Event::ChatEvents(message),
-                    message = chat_bttv_fut => Event::ChatBttv(message),
+                    (side, read) = hermes_fut => Event::Link(Peer::Hermes, side, read),
+                    (side, read) = irc_fut => Event::Link(Peer::Irc, side, read),
+                    (side, read) = seven_tv_fut => Event::Link(Peer::SevenTv, side, read),
+                    (side, read) = bttv_fut => Event::Link(Peer::Bttv, side, read),
                     some = ops_fut => match some {
                         Some(event) => event,
                         None => break,
@@ -895,67 +828,7 @@ impl App {
 
             match event {
                 Event::Conn(event) => self.handle_conn(event, &mut conns, &ops).await,
-                Event::Socket(SocketRead::Active(Ok(Some(text)))) => {
-                    self.handle_message(&text, crate::hermes::SocketSource::Active);
-                }
-                Event::Socket(SocketRead::Active(Ok(None))) => {
-                    tracing::info!(target: "hermes", "connection closed by peer");
-                    self.on_disconnect("peer-closed");
-                }
-                Event::Socket(SocketRead::Active(Err(error))) => {
-                    tracing::info!(target: "hermes", "socket read failed: {error}");
-                    self.on_disconnect("read-error");
-                }
-                Event::Socket(SocketRead::Pending(epoch, Ok(Some(text)))) => {
-                    self.handle_message(&text, crate::hermes::SocketSource::Pending(epoch));
-                }
-                Event::Socket(SocketRead::Pending(epoch, Ok(None))) => {
-                    tracing::info!(
-                        target: "hermes",
-                        "replacement socket closed by peer before the swap"
-                    );
-                    self.drop_pending(epoch);
-                }
-                Event::Socket(SocketRead::Pending(epoch, Err(error))) => {
-                    tracing::info!(
-                        target: "hermes",
-                        "replacement socket read failed: {error}"
-                    );
-                    self.drop_pending(epoch);
-                }
-                Event::Chat(Ok(Some(text))) => {
-                    self.handle_chat_text(&text);
-                }
-                Event::Chat(Ok(None)) => {
-                    tracing::info!(target: "chat", "connection closed by peer");
-                    self.chat_disconnect("chat-peer-closed");
-                }
-                Event::Chat(Err(error)) => {
-                    tracing::info!(target: "chat", "socket read failed: {error}");
-                    self.chat_disconnect("chat-read-error");
-                }
-                Event::ChatEvents(Ok(Some(text))) => {
-                    self.handle_chat_events_text(&text);
-                }
-                Event::ChatEvents(Ok(None)) => {
-                    tracing::info!(target: "chat", "7TV EventAPI closed by peer");
-                    self.chat_events_disconnect("events-peer-closed");
-                }
-                Event::ChatEvents(Err(error)) => {
-                    tracing::info!(target: "chat", "7TV EventAPI read failed: {error}");
-                    self.chat_events_disconnect("events-read-error");
-                }
-                Event::ChatBttv(Ok(Some(text))) => {
-                    self.handle_chat_bttv_text(&text);
-                }
-                Event::ChatBttv(Ok(None)) => {
-                    tracing::info!(target: "chat", "BTTV live updates closed by peer");
-                    self.chat_bttv_disconnect("bttv-peer-closed");
-                }
-                Event::ChatBttv(Err(error)) => {
-                    tracing::info!(target: "chat", "BTTV live updates read failed: {error}");
-                    self.chat_bttv_disconnect("bttv-read-error");
-                }
+                Event::Link(peer, side, read) => self.on_link(peer, side, read),
                 Event::Job(None) => break,
                 Event::Job(Some(done)) => {
                     ops.push(job_op(&self.jobs));
@@ -984,44 +857,40 @@ impl App {
         }
     }
 
-    /// When the next Hermes connect is due, if one is wanted. It waits for a
-    /// resolved channel to subscribe to, and a make-before-break candidate is
-    /// already the reconnect in flight.
-    fn reconnect_at(&self) -> Option<Instant> {
-        match self.hermes_state.socket {
-            crate::hermes::Hermes::Down { retry_at, .. }
-                if self.hermes_state.pending.is_none() && !self.channels_state.by_id.is_empty() =>
-            {
-                Some(retry_at)
+    /// Takes in what one websocket brought.
+    fn on_link(&mut self, peer: Peer, side: Side, read: Result<String, &'static str>) {
+        match (peer, read) {
+            (Peer::Hermes, Ok(text)) => self.handle_message(&text, side),
+            (Peer::Hermes, Err(cause)) if side == Side::Spare => {
+                self.hermes_state.socket.drop_spare(cause);
             }
-            _ => None,
+            (Peer::Hermes, Err(cause)) => self.on_disconnect(cause),
+            (Peer::Irc, Ok(text)) => self.handle_chat_text(&text),
+            (Peer::Irc, Err(cause)) => self.chat_disconnect(cause),
+            (Peer::SevenTv, Ok(text)) => self.handle_chat_events_text(&text),
+            (Peer::SevenTv, Err(cause)) => self.chat.events.lose(cause),
+            (Peer::Bttv, Ok(text)) => self.handle_chat_bttv_text(&text),
+            (Peer::Bttv, Err(cause)) => self.chat.bttv.socket.lose(cause),
         }
     }
 
-    /// Starts a Hermes connection if one is due. Called once per loop pass; it
-    /// is cheap and makes the reconnect deadline a plain deadline.
-    fn maybe_reconnect(&mut self) {
-        if self.reconnect_at().is_some_and(|at| Instant::now() >= at) {
-            self.start_connect();
-        }
+    /// Starts one connect attempt. [`JobDone::Connected`] brings its outcome.
+    pub(crate) fn connect(&self, peer: Peer, generation: Generation, url: String) {
+        self.spawn_job(async move {
+            JobDone::Connected(peer, generation, crate::link::connect(peer, &url).await)
+        });
     }
 
     fn next_deadline(&self, conns: &Conns) -> Duration {
         let now = Instant::now();
         let mut at = now + Duration::from_mins(1);
         if let Baseline::Due { at: due } = self.channels_state.baseline
-            && !matches!(
-                self.hermes_state.socket,
-                crate::hermes::Hermes::Connecting { .. }
-            )
+            && !self.hermes_state.socket.is_connecting()
         {
             at = at.min(due);
         }
-        if let Some(due) = self.reconnect_at() {
+        if let Some(due) = self.hermes_deadline() {
             at = at.min(due);
-        }
-        if let Some(open) = self.hermes_state.socket.open() {
-            at = at.min(open.dead_at());
         }
         if let Some(check) = self.login_state.check_at {
             at = at.min(check);
@@ -1034,13 +903,6 @@ impl App {
         }
         if let Some(due) = self.chat_deadline() {
             at = at.min(due);
-        }
-        // A connected replacement waiting on its welcome gets the same
-        // deadline the tick enforces for it.
-        if let Some(crate::hermes::PendingConnection::Connected(pending)) =
-            &self.hermes_state.pending
-        {
-            at = at.min(pending.open.dead_at());
         }
         at = at.min(self.updates.check_at);
         at = at.min(self.storage_deadline());
@@ -1638,10 +1500,12 @@ impl App {
                     self.end_session("subscription-unconfirmed");
                 }
             }
-            JobDone::ConnectFinished(socket) => self.complete_connect(socket),
-            JobDone::PendingConnectFinished(epoch, socket) => {
-                self.complete_pending_connect(epoch, socket);
-            }
+            JobDone::Connected(peer, generation, socket) => match peer {
+                Peer::Hermes => self.complete_connect(generation, socket),
+                Peer::Irc => self.complete_chat_connect(generation, socket),
+                Peer::SevenTv => self.complete_chat_events_connect(generation, socket),
+                Peer::Bttv => self.complete_chat_bttv_connect(generation, socket),
+            },
             JobDone::BaselineRefreshed(outcome) => {
                 self.complete_baseline(*outcome);
             }
@@ -1663,9 +1527,6 @@ impl App {
                 }
             }
             JobDone::Registry(job) => self.registry.apply(job),
-            JobDone::ChatConnectFinished(generation, outcome) => {
-                self.complete_chat_connect(generation, outcome);
-            }
             JobDone::EmoteImageCached(image, cached) => {
                 self.on_emote_image_cached(&image, cached);
             }
@@ -1699,14 +1560,8 @@ impl App {
                     self.chat_notice(channel, "pin action", error);
                 }
             }
-            JobDone::ChatEventsConnectFinished(generation, outcome) => {
-                self.complete_chat_events_connect(generation, outcome);
-            }
             JobDone::ChatSevenTvOwnSetsDiscovered(owner, ids) => {
                 self.on_seven_tv_own_sets_discovered(owner, ids);
-            }
-            JobDone::ChatBttvConnectFinished(generation, outcome) => {
-                self.complete_chat_bttv_connect(generation, outcome);
             }
         }
     }
@@ -3240,6 +3095,7 @@ pub mod tests {
     use super::*;
     use crate::arena::ArenaSet;
     use crate::gql::ChannelDetail;
+    use crate::link::Step;
     use crate::registry::Options as RegistryOptions;
     use crate::registry::Recording;
 
@@ -3401,27 +3257,30 @@ pub mod tests {
     #[test]
     fn the_hermes_phase_walks_down_connecting_open_down() {
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            use crate::hermes::Hermes;
-
             let mut app = app();
             app.channels_state.by_id.insert(1, channel(1, "one"));
-            assert!(matches!(app.hermes_state.socket, Hermes::Down { .. }));
+            assert!(app.hermes_state.socket.is_down());
 
-            app.hermes_state.socket = Hermes::Connecting { attempt: 2 };
-            let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(Some(Box::new(socket)));
-            let Hermes::Open(open) = &app.hermes_state.socket else {
-                panic!("a live socket opens the phase");
-            };
-            assert_eq!(open.attempt, 2);
-            assert!(!open.welcomed, "the welcome has not arrived yet");
+            let _server = open_hermes(&mut app).await;
+            assert!(!app.hermes_state.socket.welcomed(), "no welcome yet");
+            assert!(app.hermes_state.socket.open().is_some());
 
             app.on_disconnect("test");
-            let Hermes::Down { attempt, .. } = app.hermes_state.socket else {
-                panic!("a disconnect backs off");
-            };
-            assert_eq!(attempt, 3, "a short-lived socket advances the attempt");
+            assert!(app.hermes_state.socket.is_down());
+            let retry_at = app.hermes_deadline().expect("the next attempt");
+            assert!(retry_at > Instant::now(), "a short-lived socket backs off");
         });
+    }
+
+    /// Connects Hermes to a loopback server, which stays open as long as the
+    /// returned end of it.
+    async fn open_hermes(app: &mut App) -> compio::net::TcpStream {
+        let Step::Connect(generation) = app.hermes_state.socket.step(true, Instant::now()) else {
+            panic!("an attempt is due");
+        };
+        let (socket, server) = crate::http::ws::test_loopback().await;
+        app.complete_connect(generation, Some(Box::new(socket)));
+        server
     }
 
     /// An app that follows one channel, with its row resolved.
@@ -3505,12 +3364,12 @@ pub mod tests {
     #[test]
     fn the_first_channel_added_while_running_starts_hermes() {
         let mut app = app();
-        assert!(app.reconnect_at().is_none(), "nothing to watch");
+        assert!(app.hermes_deadline().is_none(), "nothing to watch");
         app = following("one", false);
-        assert!(app.reconnect_at().is_some());
+        assert!(app.hermes_deadline().is_some());
         app.channels_state.by_id.clear();
         assert!(
-            app.reconnect_at().is_none(),
+            app.hermes_deadline().is_none(),
             "a socket without a resolved channel has nothing to subscribe to"
         );
     }
@@ -3661,9 +3520,8 @@ pub mod tests {
             app.hermes_state.sub_ids.get_mut(&confirmed).unwrap().state = SubState::Accepted;
             app.hermes_state.session_id = Some("s".to_owned());
             app.hermes_state.authenticated = true;
-            app.hermes_state.socket = crate::hermes::Hermes::Connecting { attempt: 0 };
-            let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(Some(Box::new(socket)));
+            app.hermes_state.socket.retry_now();
+            let _server = open_hermes(&mut app).await;
             let before = app.hermes_state.sub_ids[&confirmed].sub_id;
 
             let welcome = |session: &str| {
@@ -3671,7 +3529,7 @@ pub mod tests {
                     r#"{{"type":"welcome","welcome":{{"keepaliveSec":15,"sessionId":"{session}","recoveryUrl":"wss://r"}}}}"#
                 )
             };
-            app.handle_message(&welcome("s"), crate::hermes::SocketSource::Active);
+            app.handle_message(&welcome("s"), Side::Current);
             let entry = |app: &App, topic| app.hermes_state.sub_ids[&topic];
             assert!(entry(&app, confirmed).state == SubState::Accepted);
             assert_ne!(entry(&app, unsent).attempt, Generation::default());
@@ -3681,10 +3539,9 @@ pub mod tests {
             app.end_session("logout");
             assert!(app.hermes_state.recovery_url.is_none());
             assert!(!app.hermes_state.authenticated);
-            app.hermes_state.socket = crate::hermes::Hermes::Connecting { attempt: 0 };
-            let (socket, _server) = crate::http::ws::test_loopback().await;
-            app.complete_connect(Some(Box::new(socket)));
-            app.handle_message(&welcome("t"), crate::hermes::SocketSource::Active);
+            app.hermes_state.socket.retry_now();
+            let _server = open_hermes(&mut app).await;
+            app.handle_message(&welcome("t"), Side::Current);
             assert!(entry(&app, confirmed).sub_id != before);
             assert!(entry(&app, confirmed).state == SubState::Pending);
         });

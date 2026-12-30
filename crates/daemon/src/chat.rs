@@ -7,12 +7,9 @@
 //! `(channel, id)`, so an enrich republish or a deletion replaces in place.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
-use std::iter;
 use std::num::NonZeroU16;
 use std::num::NonZeroU32;
 use std::num::NonZeroU64;
@@ -26,8 +23,6 @@ use history::Event;
 use history::Scope;
 use image::ImageKey;
 use image::TwitchEmoteId;
-use link::Link;
-use link::Open;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChatBadge;
@@ -74,19 +69,30 @@ use crate::chat::outbox::Via;
 use crate::cheers::CheerList;
 use crate::constants::CHAT_JOIN_TIMEOUT;
 use crate::constants::CHAT_JOIN_TIMEOUT_MAX;
+use crate::constants::CHAT_PATIENCE;
 use crate::constants::CHAT_RING_CAP;
 use crate::constants::CHAT_ROOM_LIMIT;
 use crate::constants::CHAT_SNAPSHOT_RECENT;
 use crate::constants::CHAT_WELCOME_TIMEOUT;
 use crate::constants::MAX_MESSAGE_CHARS;
+use crate::hermes::Topic;
 use crate::http::ws::WsStream;
 use crate::identity::Identity;
+use crate::link;
+use crate::link::Landed;
+use crate::link::Link;
+use crate::link::Open;
+use crate::link::Peer;
+use crate::link::Ping;
+use crate::link::Side;
+use crate::link::Step;
 use crate::own_emotes::OwnEmotes;
 use crate::picture::PictureCache;
 use crate::query::Auth;
 use crate::query::Operation;
 use crate::rewards::RewardList;
 use crate::spending::Bet;
+use crate::utils::Few as _;
 use crate::utils::Generation;
 use crate::utils::NanoId;
 
@@ -101,7 +107,6 @@ pub mod irc;
 mod join;
 pub use join::Joined;
 pub use live::Sharer;
-mod link;
 mod live;
 pub mod outbox;
 pub mod poll;
@@ -157,8 +162,6 @@ pub struct ChatState {
     pub socket: Link<Irc>,
     /// Desired rooms only, by channel id.
     pub rooms: HashMap<u64, Room>,
-    /// Each connection's desired set (slot index -> channel ids).
-    pub conn_rooms: HashMap<usize, HashSet<u64>>,
     /// The content id and size of each picture, once downloaded.
     pub images: HashMap<ImageKey, emote::CachedImage>,
     /// Image downloads in flight, and whether anything on screen waits for
@@ -188,7 +191,7 @@ pub struct ChatState {
     /// chat ends, for the messages that came from it.
     sharers: HashMap<u64, Sharer>,
     /// The senders of shared messages that Twitch was asked about.
-    sharers_asked: HashSet<u64>,
+    sharers_asked: Vec<u64>,
 }
 
 /// One queued outbound `PRIVMSG` line.
@@ -233,7 +236,6 @@ impl ChatState {
             party: party_pictures(),
             socket: Link::new(Duration::from_secs(15)),
             rooms: HashMap::new(),
-            conn_rooms: HashMap::new(),
             images: HashMap::new(),
             images_pending: HashMap::new(),
             preload: preload::Preload::default(),
@@ -247,27 +249,34 @@ impl ChatState {
             events: Link::new(Duration::from_secs(60)),
             bttv: bttv::ChatBttv::new(),
             sharers: HashMap::new(),
-            sharers_asked: HashSet::new(),
+            sharers_asked: Vec::new(),
         }
-    }
-
-    /// The union of every connection's desired set.
-    fn desired(&self) -> HashSet<u64> {
-        self.conn_rooms.values().flatten().copied().collect()
     }
 }
 
 /// The protocol state of one live IRC socket.
 #[derive(Default)]
 pub struct Irc {
-    /// `001` arrived, so `JOIN`s may go out.
-    welcomed: bool,
     /// Rooms a `JOIN` has been sent for on this socket.
-    joined: HashMap<u64, Join>,
+    joined: Vec<Join>,
+}
+
+impl link::Session for Irc {
+    const PEER: Peer = Peer::Irc;
+    /// Twitch pings only every few minutes, so a quiet room looks like a dead
+    /// connection until something asks for an answer.
+    const PING: Option<Ping> = Some(Ping::Text("PING :siphon"));
+    /// The welcome is `001`; `JOIN`s may go out after it.
+    const WELCOME: Option<Duration> = Some(CHAT_WELCOME_TIMEOUT);
+
+    fn patience(&self) -> Duration {
+        CHAT_PATIENCE
+    }
 }
 
 /// The last `JOIN` sent for a room.
 struct Join {
+    channel: u64,
     /// The login it named: a channel removed from the config still has to be
     /// parted.
     login: String,
@@ -278,11 +287,12 @@ struct Join {
 }
 
 impl Join {
-    fn new(login: String, unanswered: u32, now: Instant) -> Self {
+    fn new(channel: u64, login: String, unanswered: u32, now: Instant) -> Self {
         let wait = CHAT_JOIN_TIMEOUT
             .saturating_mul(1 << unanswered.min(10))
             .min(CHAT_JOIN_TIMEOUT_MAX);
         Self {
+            channel,
             login,
             unanswered,
             retry_at: now + wait,
@@ -301,6 +311,8 @@ struct OwnLook {
 /// One room's daemon-side state. `ChatMsg` keeps the raw text and Twitch
 /// ranges verbatim so a late-arriving emote set can re-segment the ring.
 pub struct Room {
+    /// The connections that have it open.
+    windows: Vec<usize>,
     pub status: ChatRoomStatus,
     pub ring: VecDeque<RingRow>,
     pub messages: HashMap<MessageId, ChatMsg>,
@@ -319,11 +331,11 @@ pub struct Room {
     /// The other channels in this room's shared chat.
     shared_with: Vec<u64>,
     /// The first messages of the threads followed here.
-    followed: HashSet<MessageId>,
+    followed: Vec<MessageId>,
     pinned: Option<Pin>,
     /// The title and price of the custom rewards redeemed with a message here,
     /// by their id.
-    redeemed: HashMap<u128, (String, u64)>,
+    redeemed: Vec<(u128, (String, u64))>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
     /// A vote in the poll is on its way.
@@ -373,6 +385,7 @@ pub struct Pin {
 impl Room {
     fn new(status: ChatRoomStatus) -> Self {
         Self {
+            windows: Vec::new(),
             status,
             ring: VecDeque::new(),
             messages: HashMap::new(),
@@ -385,9 +398,9 @@ impl Room {
             own_look: None,
             own_ban: None,
             shared_with: Vec::new(),
-            followed: HashSet::new(),
+            followed: Vec::new(),
             pinned: None,
-            redeemed: HashMap::new(),
+            redeemed: Vec::new(),
             prediction: None,
             poll: None,
             voting: None,
@@ -398,8 +411,27 @@ impl Room {
         }
     }
 
+    /// What a custom reward is called and costs, if one was redeemed here.
+    fn known_reward(&self, reward: u128) -> Option<&(String, u64)> {
+        let mut known = self.redeemed.iter();
+        known.find_map(|(id, label)| (*id == reward).then_some(label))
+    }
+
+    /// Notes what a custom reward is called and costs. False when that was
+    /// known.
+    fn learn_reward(&mut self, reward: u128, label: (String, u64)) -> bool {
+        let known = self.redeemed.iter_mut().find(|(id, _)| *id == reward);
+        let Some((_, known)) = known else {
+            self.redeemed.push((reward, label));
+            return true;
+        };
+        let changed = *known != label;
+        *known = label;
+        changed
+    }
+
     fn followed_list(&self) -> Vec<MessageId> {
-        let mut followed: Vec<MessageId> = self.followed.iter().cloned().collect();
+        let mut followed = self.followed.clone();
         followed.sort_unstable();
         followed
     }
@@ -652,8 +684,8 @@ impl App {
         let joined = &self.chat.socket.open()?.state.joined;
         joined
             .iter()
-            .find(|(_, join)| join.login.eq_ignore_ascii_case(login))
-            .map(|(&channel, _)| channel)
+            .find(|join| join.login.eq_ignore_ascii_case(login))
+            .map(|join| join.channel)
     }
 
     /// The snapshot's chat rooms: every desired room, recent ring last 100.
@@ -717,6 +749,15 @@ impl App {
         }
     }
 
+    /// The rooms we are in or trying to join.
+    pub(crate) fn joined_rooms(&self) -> Vec<u64> {
+        let rooms = self.chat.rooms.iter();
+        rooms
+            .filter(|(_, room)| !matches!(room.status, ChatRoomStatus::Failed(_)))
+            .map(|(&channel, _)| channel)
+            .collect()
+    }
+
     fn room_ids(&self) -> Vec<u64> {
         self.chat.rooms.keys().copied().collect()
     }
@@ -760,102 +801,77 @@ impl App {
         self.record_room(channel);
     }
 
-    /// Sets one connection's desired rooms. Rooms gaining their first
-    /// watcher are created (and their join-side tasks started); rooms losing
-    /// their last watcher are parted and dropped.
-    pub(crate) fn handle_chat_set_rooms(&mut self, conn_id: usize, channels: &[u64]) {
-        let before = self.chat.desired();
-        let wanted: HashSet<u64> = channels.iter().copied().collect();
-        if wanted.is_empty() {
-            self.chat.conn_rooms.remove(&conn_id);
-        } else {
-            self.chat.conn_rooms.insert(conn_id, wanted);
+    /// Sets the rooms that one connection has open.
+    pub(crate) fn handle_chat_set_rooms(&mut self, conn: usize, channels: &[u64]) {
+        self.leave_rooms(conn, channels);
+        let mut opened = false;
+        for &channel in channels {
+            if !self.chat.rooms.contains_key(&channel) {
+                opened |= self.open_room(channel);
+            }
+            if let Some(room) = self.chat.rooms.get_mut(&channel) {
+                room.windows.add(conn);
+            }
         }
-        let after = self.chat.desired();
-        // Sorted so the room-limit cut is deterministic.
-        let mut gained: Vec<u64> = after.difference(&before).copied().collect();
-        gained.sort_unstable();
-        if !gained.is_empty() {
+        if opened {
             self.read_blocks();
         }
-        for (index, channel) in gained.iter().enumerate() {
-            if self.room_login(*channel).is_none() {
-                tracing::info!(target: "chat", "room {channel} has no known login, not joining");
-                continue;
-            }
-            let over_limit = after.len() > CHAT_ROOM_LIMIT && index >= CHAT_ROOM_LIMIT;
-            let status = if over_limit {
-                tracing::info!(target: "chat", "room {channel} is past the {CHAT_ROOM_LIMIT}-room limit");
-                ChatRoomStatus::Failed("chat room limit".to_owned())
-            } else {
-                ChatRoomStatus::Joining
-            };
-            self.chat.rooms.insert(*channel, Room::new(status));
-            self.record(|| Event::Opened(*channel));
-            self.publish_room_state(*channel);
-            if !over_limit {
-                self.load_global_art();
-            }
-            if self.config.chat_third_party_emotes && !over_limit {
-                self.start_room_emote_loads(*channel);
-            }
-            if !over_limit {
-                self.register_topic(crate::hermes::Topic::PinnedChatUpdates(*channel));
-                self.register_topic(crate::hermes::Topic::PredictionsChannel(*channel));
-                self.register_topic(crate::hermes::Topic::Polls(*channel));
-                self.register_topic(crate::hermes::Topic::PointsChannel(*channel));
-                self.register_topic(crate::hermes::Topic::Raid(*channel));
-                self.register_topic(crate::hermes::Topic::HypeTrain(*channel));
-                self.register_topic(crate::hermes::Topic::SharedChat(*channel));
-                if let Some(topic) = self.held_topic(*channel) {
-                    self.register_topic(topic);
-                }
-                self.start_join_query(*channel);
-                self.spawn_points_context(*channel);
-            }
-        }
-        let mut lost: Vec<u64> = before.difference(&after).copied().collect();
-        lost.sort_unstable();
-        for channel in lost {
-            self.chat_drop_room(channel);
-        }
     }
 
-    /// Drops one connection's desired set (its slot is going away).
-    pub(crate) fn chat_conn_closed(&mut self, conn_id: usize) {
-        let Some(wanted) = self.chat.conn_rooms.remove(&conn_id) else {
-            return;
-        };
-        let still = self.chat.desired();
-        for channel in wanted {
-            if !still.contains(&channel) {
-                self.chat_drop_room(channel);
+    /// Closes what one connection had open (its slot is going away).
+    pub(crate) fn chat_conn_closed(&mut self, conn: usize) {
+        self.leave_rooms(conn, &[]);
+    }
+
+    /// Takes a connection out of every room but the ones to `keep`. A room that
+    /// nobody has open any more is dropped, and the next maintain pass parts it.
+    fn leave_rooms(&mut self, conn: usize, keep: &[u64]) {
+        let mut empty = Vec::new();
+        for (&channel, room) in &mut self.chat.rooms {
+            let left = !keep.contains(&channel) && room.windows.drop_item(&conn);
+            if left && room.windows.is_empty() {
+                empty.push(channel);
             }
         }
-    }
-
-    /// What tells of the account's own messages that `AutoMod` holds in a room.
-    fn held_topic(&self, channel: u64) -> Option<crate::hermes::Topic> {
-        let account = self.chat.account_id?.get();
-        Some(crate::hermes::Topic::HeldMessages { account, channel })
-    }
-
-    /// Drops a room's state. The next maintain pass parts it.
-    fn chat_drop_room(&mut self, channel: u64) {
-        if self.chat.rooms.remove(&channel).is_some() {
+        for channel in empty {
+            self.chat.rooms.remove(&channel);
             self.record(|| Event::Closed(channel));
             self.chat.set_loads.forget_room(channel);
-            self.unregister_topic(crate::hermes::Topic::PinnedChatUpdates(channel));
-            self.unregister_topic(crate::hermes::Topic::PredictionsChannel(channel));
-            self.unregister_topic(crate::hermes::Topic::Polls(channel));
-            self.unregister_topic(crate::hermes::Topic::PointsChannel(channel));
-            self.unregister_topic(crate::hermes::Topic::Raid(channel));
-            self.unregister_topic(crate::hermes::Topic::HypeTrain(channel));
-            self.unregister_topic(crate::hermes::Topic::SharedChat(channel));
-            if let Some(topic) = self.held_topic(channel) {
+            for topic in Topic::for_room(channel, self.chat.account_id) {
                 self.unregister_topic(topic);
             }
         }
+    }
+
+    /// Creates a room and starts what it needs. False when that is not possible.
+    fn open_room(&mut self, channel: u64) -> bool {
+        if self.room_login(channel).is_none() {
+            tracing::info!(target: "chat", "room {channel} has no known login, not joining");
+            return false;
+        }
+        if self.joined_rooms().len() >= CHAT_ROOM_LIMIT {
+            tracing::info!(target: "chat", "room {channel} is past the {CHAT_ROOM_LIMIT}-room limit");
+            let status = ChatRoomStatus::Failed("chat room limit".to_owned());
+            self.chat.rooms.insert(channel, Room::new(status));
+            self.record(|| Event::Opened(channel));
+            self.publish_room_state(channel);
+            return false;
+        }
+        self.chat
+            .rooms
+            .insert(channel, Room::new(ChatRoomStatus::Joining));
+        self.record(|| Event::Opened(channel));
+        self.publish_room_state(channel);
+        self.load_global_art();
+        if self.config.chat_third_party_emotes {
+            self.start_room_emote_loads(channel);
+        }
+        for topic in Topic::for_room(channel, self.chat.account_id) {
+            self.register_topic(topic);
+        }
+        self.start_join_query(channel);
+        self.spawn_points_context(channel);
+        true
     }
 
     /// Called on every loop pass: keeps each chat socket in step with the open
@@ -876,111 +892,55 @@ impl App {
 
     /// When [`Self::chat_maintain`] next has something to do.
     pub(crate) fn chat_deadline(&self) -> Option<Instant> {
-        let irc = !self.chat.rooms.is_empty();
-        let third_party = self.third_party_wanted();
-        let irc = irc.then(|| match self.chat.socket.open() {
-            Some(open) if !open.state.welcomed => Some(open.since + CHAT_WELCOME_TIMEOUT),
-            // Only a live socket can flush queued sends.
-            Some(open) => iter::once(open.check_at())
-                .chain(self.chat.send_gate.next_due())
-                .chain(self.answer_deadline())
-                .chain(self.unanswered_joins(open).map(|(_, join)| join.retry_at))
-                .min(),
-            None => self.chat.socket.retry_at(),
+        let irc = &self.chat.socket;
+        let bttv = &self.chat.bttv;
+        let joins = irc.open().into_iter().flat_map(|open| {
+            let joins = self.unanswered_joins(open);
+            joins.map(|join| join.retry_at)
         });
-        let events = third_party.then(|| {
-            let open = self.chat.events.open();
-            open.map(Open::deadline)
-                .or_else(|| self.chat.events.retry_at())
-        });
-        let bttv = third_party.then(|| {
-            let bttv = &self.chat.bttv;
-            bttv.socket.open().map_or_else(
-                || bttv.socket.retry_at(),
-                |open| {
-                    iter::once(open.check_at())
-                        .chain(bttv.next_broadcast())
-                        .min()
-                },
-            )
-        });
-        let sets = third_party.then(|| self.chat.set_loads.next_retry());
-        [irc, events, bttv, sets]
+        // Only a welcomed socket can flush queued sends.
+        let sends = [self.chat.send_gate.next_due(), self.answer_deadline()];
+        let sends = sends.into_iter().flatten().chain(joins);
+        let irc = irc
+            .deadline()
+            .into_iter()
+            .chain(sends.filter(|_| irc.welcomed()))
+            .filter(|_| !self.chat.rooms.is_empty());
+        let broadcast = bttv.next_broadcast().filter(|_| bttv.socket.welcomed());
+        let third_party = [
+            self.chat.events.deadline(),
+            bttv.socket.deadline(),
+            broadcast,
+            self.chat.set_loads.next_retry(),
+        ];
+        let third_party = third_party
             .into_iter()
             .flatten()
-            .flatten()
-            .min()
+            .filter(|_| self.third_party_wanted());
+        irc.chain(third_party).min()
     }
 
     fn chat_irc_maintain(&mut self) {
         let now = Instant::now();
-        if self.chat.rooms.is_empty() {
-            if !self.chat.socket.is_down() {
-                self.chat.socket.shut();
+        let wanted = !self.chat.rooms.is_empty();
+        match self.chat.socket.step(wanted, now) {
+            Step::Connect(generation) => self.connect(Peer::Irc, generation, url()),
+            Step::Lost => self.chat_lost(),
+            Step::Wait => {}
+            Step::Ready => {
+                self.expire_answers(now);
+                self.chat_sync_joins(now);
+                self.chat_flush_sends();
             }
-            return;
-        }
-        if let Some(generation) = self.chat.socket.begin(now) {
-            self.start_chat_connect(generation);
-            return;
-        }
-        let Some(open) = self.chat.socket.open_mut() else {
-            return;
-        };
-        if !open.state.welcomed {
-            if now >= open.since + CHAT_WELCOME_TIMEOUT {
-                self.chat_disconnect("chat-no-welcome");
-            }
-            return;
-        }
-        if open.dead(now) {
-            self.chat_disconnect("chat-idle");
-            return;
-        }
-        self.expire_answers(now);
-        let Some(open) = self.chat.socket.open_mut() else {
-            return;
-        };
-        // Twitch pings only every few minutes, so a quiet room looks like a
-        // dead connection until something asks for an answer.
-        if open.take_ping(now) {
-            open.socket.send_text("PING :siphon");
-        }
-        self.chat_sync_joins(now);
-        self.chat_flush_sends();
-    }
-
-    /// Sends one IRC line, if there is a socket.
-    fn chat_send_line(&mut self, line: &str) {
-        if let Some(socket) = self.chat.socket.socket_mut() {
-            socket.send_text(line);
         }
     }
 
     /// The `JOIN`s Twitch has not answered yet.
-    fn unanswered_joins<'a>(
-        &'a self,
-        open: &'a Open<Irc>,
-    ) -> impl Iterator<Item = (u64, &'a Join)> {
-        open.state
-            .joined
-            .iter()
-            .map(|(&channel, join)| (channel, join))
-            .filter(|(channel, _)| {
-                self.chat
-                    .rooms
-                    .get(channel)
-                    .is_some_and(|room| room.status == ChatRoomStatus::Joining)
-            })
-    }
-
-    /// The joined rooms whose channel has another login by now.
-    fn renamed_joins(&self, open: &Open<Irc>) -> Vec<u64> {
-        let renamed = |(&channel, join): (&u64, &Join)| {
-            let login = self.room_login(channel)?;
-            (self.chat.rooms.contains_key(&channel) && login != join.login).then_some(channel)
-        };
-        open.state.joined.iter().filter_map(renamed).collect()
+    fn unanswered_joins<'a>(&'a self, open: &'a Open<Irc>) -> impl Iterator<Item = &'a Join> {
+        open.state.joined.iter().filter(|join| {
+            let room = self.chat.rooms.get(&join.channel);
+            room.is_some_and(|room| room.status == ChatRoomStatus::Joining)
+        })
     }
 
     /// Sends the `PART`s and `JOIN`s that bring the live socket to the open
@@ -991,118 +951,96 @@ impl App {
         let Some(open) = self.chat.socket.open() else {
             return;
         };
-        let renamed = self.renamed_joins(open);
-        let overdue: BTreeMap<u64, (String, u32)> = self
-            .unanswered_joins(open)
-            .filter(|(_, join)| now >= join.retry_at)
-            .map(|(channel, join)| (channel, (join.login.clone(), join.unanswered + 1)))
-            .collect();
-        let parts: BTreeMap<u64, String> = open
-            .state
-            .joined
-            .iter()
-            .filter(|(channel, _)| {
-                !self.chat.rooms.contains_key(channel)
-                    || overdue.contains_key(channel)
-                    || renamed.contains(channel)
-            })
-            .map(|(&channel, join)| (channel, join.login.clone()))
-            .collect();
-        let mut joins: BTreeMap<u64, (String, u32)> = self
-            .chat
-            .rooms
-            .iter()
-            .filter(|(channel, room)| {
-                !open.state.joined.contains_key(channel)
-                    && !matches!(room.status, ChatRoomStatus::Failed(_))
-            })
-            .map(|(&channel, _)| channel)
-            .chain(renamed.iter().copied())
-            .filter_map(|channel| Some((channel, (self.room_login(channel)?.to_owned(), 0))))
-            .collect();
-        for (channel, (login, unanswered)) in overdue {
-            tracing::info!(target: "chat", "JOIN #{login} unanswered ({unanswered}); joining again");
-            joins.entry(channel).or_insert((login, unanswered));
+        let joined = &open.state.joined;
+        let mut parts = Vec::new();
+        let mut renamed = Vec::new();
+        let mut joins: Vec<(u64, String, u32)> = Vec::new();
+        for (&channel, room) in &self.chat.rooms {
+            let is_joined = joined.iter().any(|join| join.channel == channel);
+            if !is_joined
+                && !matches!(room.status, ChatRoomStatus::Failed(_))
+                && let Some(login) = self.room_login(channel)
+            {
+                joins.push((channel, login.to_owned(), 0));
+            }
+        }
+        for join in joined {
+            let Join { channel, login, .. } = join;
+            let room = self.chat.rooms.get(channel);
+            let new_login = self.room_login(*channel).filter(|new| new != login);
+            if room.is_none() {
+                parts.push(*channel);
+            } else if let Some(new) = new_login {
+                tracing::info!(target: "chat", "room {channel} has another login; joining it again");
+                parts.push(*channel);
+                renamed.push(*channel);
+                joins.push((*channel, new.to_owned(), 0));
+            } else if room.is_some_and(|room| room.status == ChatRoomStatus::Joining)
+                && now >= join.retry_at
+            {
+                let unanswered = join.unanswered + 1;
+                tracing::info!(target: "chat", "JOIN #{login} unanswered ({unanswered}); joining again");
+                parts.push(*channel);
+                joins.push((*channel, login.clone(), unanswered));
+            }
         }
         for channel in renamed {
-            tracing::info!(target: "chat", "room {channel} has another login; joining it again");
             // Joining again, so that an unanswered `JOIN` is noticed.
             if let Some(room) = self.chat.rooms.get_mut(&channel) {
                 room.status = ChatRoomStatus::Joining;
             }
             self.publish_room_state(channel);
         }
-        for (channel, login) in parts {
-            self.chat_send_line(&format!("PART #{login}"));
-            if let Some(open) = self.chat.socket.open_mut() {
-                open.state.joined.remove(&channel);
-            }
+        let Some(open) = self.chat.socket.open_mut() else {
+            return;
+        };
+        for left in open
+            .state
+            .joined
+            .extract_if(.., |join| parts.contains(&join.channel))
+        {
+            open.socket.send_text(&format!("PART #{}", left.login));
         }
-        for (channel, (login, unanswered)) in joins {
-            self.chat_send_line(&format!("JOIN #{login}"));
-            if let Some(open) = self.chat.socket.open_mut() {
-                let join = Join::new(login, unanswered, now);
-                open.state.joined.insert(channel, join);
-            }
+        joins.sort_unstable();
+        for (channel, login, unanswered) in joins {
+            open.socket.send_text(&format!("JOIN #{login}"));
+            let join = Join::new(channel, login, unanswered, now);
+            open.state.joined.push(join);
         }
     }
 
-    /// Starts one IRC connect: handshake, then `PASS`/`NICK`/`CAP REQ` on
-    /// the live socket (inside the job, so a slow greeting never stalls the
-    /// loop's read arm).
-    fn start_chat_connect(&self, generation: Generation) {
-        let login = self
-            .login_state
-            .access
-            .as_ref()
-            .zip(self.chat.account_login.as_ref())
-            .map(|(token, nick)| [format!("PASS oauth:{token}"), format!("NICK {nick}")]);
-        // Twitch lets anyone read under a name of this shape.
-        let login = login
-            .into_iter()
-            .flatten()
-            .chain(
-                (!self.chat_ready())
-                    .then(|| format!("NICK justinfan{}", rand::random_range(10_000..100_000))),
-            )
-            .chain(iter::once(
-                "CAP REQ :twitch.tv/commands twitch.tv/tags".to_owned(),
-            ));
-        let endpoint = url();
-        self.spawn_job(async move {
-            tracing::info!(target: "chat", "connecting to {endpoint}");
-            let greet = async {
-                let mut socket = WsStream::connect(&endpoint).await?;
-                for line in login {
-                    socket.send_text(&line);
-                }
-                Ok::<_, crate::http::Error>(socket)
-            };
-            let socket = greet
-                .await
-                .inspect_err(|error| tracing::info!(target: "chat", "connect failed: {error}"))
-                .ok();
-            JobDone::ChatConnectFinished(generation, socket.map(Box::new))
-        });
-    }
-
-    /// Applies a finished connect attempt.
+    /// Takes in a finished connect, and signs in on it.
     pub(crate) fn complete_chat_connect(
         &mut self,
         generation: Generation,
         socket: Option<Box<WsStream>>,
     ) {
         let landed = self.chat.socket.land(generation, socket, Irc::default());
-        if landed.is_some() {
-            tracing::info!(target: "chat", "connected, waiting for 001");
+        if landed != Landed::Current {
+            return;
         }
+        let account = self.chat.account_login.as_ref();
+        if let Some((token, nick)) = self.login_state.access.as_ref().zip(account) {
+            self.chat.socket.send(&format!("PASS oauth:{token}"));
+            self.chat.socket.send(&format!("NICK {nick}"));
+        } else {
+            // Twitch lets anyone read under a name of this shape.
+            let guest = rand::random_range(10_000..100_000);
+            self.chat.socket.send(&format!("NICK justinfan{guest}"));
+        }
+        self.chat
+            .socket
+            .send("CAP REQ :twitch.tv/commands twitch.tv/tags");
     }
 
-    /// Drops the chat socket and backs off; joined rooms fall back to
-    /// `Joining` (they rejoin on the next welcome).
     pub(crate) fn chat_disconnect(&mut self, cause: &'static str) {
-        tracing::info!(target: "chat", cause, "chat disconnect");
-        self.chat.socket.drop_and_retry();
+        self.chat.socket.lose(cause);
+        self.chat_lost();
+    }
+
+    /// The chat socket is gone; joined rooms fall back to `Joining` (they rejoin
+    /// on the next welcome).
+    fn chat_lost(&mut self) {
         self.lose_answers();
         for channel in self.room_ids() {
             if let Some(room) = self.chat.rooms.get_mut(&channel)
@@ -1139,13 +1077,7 @@ impl App {
         self.chat.personal.own = self.chat.account_id;
         self.chat.socket.shut();
         self.lose_answers();
-        let rooms: Vec<u64> = self
-            .chat
-            .rooms
-            .iter()
-            .filter(|(_, room)| !matches!(room.status, ChatRoomStatus::Failed(_)))
-            .map(|(&channel, _)| channel)
-            .collect();
+        let rooms = self.joined_rooms();
         for &channel in &rooms {
             if let Some(room) = self.chat.rooms.get_mut(&channel) {
                 room.status = ChatRoomStatus::Joining;
@@ -1157,19 +1089,6 @@ impl App {
         if self.login_state.access.is_some() {
             for &channel in &rooms {
                 self.start_join_query(channel);
-            }
-        }
-        // Own bets, timeouts, bans, follows and subscriptions ride OAuth-gated
-        // user topics.
-        if let Some(account_id) = self.chat.account_id.map(NonZeroU64::get) {
-            self.register_topic(crate::hermes::Topic::PredictionsUser(account_id));
-            self.register_topic(crate::hermes::Topic::ChatUser(account_id));
-            self.register_topic(crate::hermes::Topic::Follows(account_id));
-            self.register_topic(crate::hermes::Topic::Subscriptions(account_id));
-            for channel in rooms {
-                if let Some(topic) = self.held_topic(channel) {
-                    self.register_topic(topic);
-                }
             }
         }
         self.read_blocks();
@@ -1190,17 +1109,8 @@ impl App {
     /// Sign-out teardown: the socket closes, rooms are joined again without an account.
     pub(crate) fn chat_on_logout(&mut self) {
         self.chat.socket.shut();
-        for channel in self.room_ids() {
-            if let Some(topic) = self.held_topic(channel) {
-                self.unregister_topic(topic);
-            }
-        }
-        if let Some(account_id) = self.chat.account_id.map(NonZeroU64::get) {
-            self.unregister_topic(crate::hermes::Topic::PredictionsUser(account_id));
-            self.unregister_topic(crate::hermes::Topic::ChatUser(account_id));
-            self.unregister_topic(crate::hermes::Topic::Follows(account_id));
-            self.unregister_topic(crate::hermes::Topic::Subscriptions(account_id));
-            self.chat.personal.remove_owner(account_id);
+        if let Some(account_id) = self.chat.account_id {
+            self.chat.personal.remove_owner(account_id.get());
         }
         self.chat.account_login = None;
         self.chat.account_id = None;
@@ -1543,9 +1453,9 @@ impl App {
             .get_mut(&channel)
             .ok_or(RpcError::NotFound)?;
         if follow {
-            room.followed.insert(thread);
+            room.followed.add(thread);
         } else {
-            room.followed.remove(&thread);
+            room.followed.drop_item(&thread);
         }
         self.publish_room_state(channel);
         Ok(Response::Ack)
@@ -1627,7 +1537,7 @@ impl App {
         }
         if let Some(reply) = &own.reply
             && let Some(room) = self.chat.rooms.get_mut(&channel)
-            && room.followed.insert(reply.root().clone())
+            && room.followed.add(reply.root().clone())
         {
             self.publish_room_state(channel);
         }
@@ -1729,7 +1639,7 @@ impl App {
         }
         // Part of a line that fails may have gone out, so it is not sent again:
         // the disconnect marks the message.
-        self.chat_send_line(&send.line);
+        self.chat.socket.send(&send.line);
     }
 
     fn publish_pinned(&self, channel: u64) {
@@ -2006,7 +1916,7 @@ impl App {
         if let Some((reward, label)) = redeemed_with_message(pubsub) {
             // The message itself comes over IRC, before or after this.
             if let Some(room) = self.chat.rooms.get_mut(&channel)
-                && room.redeemed.insert(reward, label.clone()) != Some(label)
+                && room.learn_reward(reward, label)
             {
                 self.republish_redeemed(channel);
             }
@@ -2165,43 +2075,17 @@ impl App {
         Ok(Response::Ack)
     }
 
-    /// Connects/reconnects the BTTV live-updates socket and keeps its joins
-    /// in step with the open rooms.
+    /// Keeps the BTTV live-updates socket going and its joins in step with the
+    /// open rooms.
     fn chat_bttv_maintain(&mut self) {
-        let now = Instant::now();
-        if !self.third_party_wanted() {
-            if !self.chat.bttv.socket.is_down() {
-                self.chat.bttv.socket.shut();
+        let wanted = self.third_party_wanted();
+        match self.chat.bttv.socket.step(wanted, Instant::now()) {
+            Step::Connect(generation) => self.connect(Peer::Bttv, generation, bttv::url()),
+            Step::Wait | Step::Lost => {}
+            Step::Ready => {
+                self.chat_bttv_sync_joins();
+                self.chat_bttv_flush_lookups();
             }
-            return;
-        }
-        if let Some(generation) = self.chat.bttv.socket.begin(now) {
-            let connect = connect_updates("BTTV live updates", bttv::url());
-            self.spawn_job(
-                async move { JobDone::ChatBttvConnectFinished(generation, connect.await) },
-            );
-            return;
-        }
-        let Some(open) = self.chat.bttv.socket.open_mut() else {
-            return;
-        };
-        if open.dead(now) {
-            self.chat_bttv_disconnect("bttv-idle");
-            return;
-        }
-        // The server has no heartbeat of its own, so a half-open connection
-        // looks like a quiet room until something asks for an answer.
-        if open.take_ping(now) {
-            open.socket.ping();
-        }
-        self.chat_bttv_sync_joins();
-        self.chat_bttv_flush_lookups();
-    }
-
-    /// Sends one BTTV frame, if there is a socket.
-    fn chat_bttv_send(&mut self, frame: &str) {
-        if let Some(socket) = self.chat.bttv.socket.socket_mut() {
-            socket.send_text(frame);
         }
     }
 
@@ -2222,17 +2106,14 @@ impl App {
                 self.chat.bttv.forget_lookup(twitch_id);
                 continue;
             }
-            let joined = self
-                .chat
-                .bttv
-                .socket
-                .open()
-                .is_some_and(|open| open.state.contains(&channel));
-            if joined {
-                self.chat_bttv_send(&bttv::broadcast_frame(channel, twitch_id));
-                self.chat.bttv.last_broadcast = Some(Instant::now());
+            let bttv = &mut self.chat.bttv;
+            let joined = bttv.socket.open_mut();
+            if let Some(open) = joined.filter(|open| open.state.joined.contains(&channel)) {
+                let frame = bttv::broadcast_frame(channel, twitch_id);
+                open.socket.send_text(&frame);
+                bttv.last_broadcast = Some(Instant::now());
             } else {
-                self.chat.bttv.lookup_queue.push_front((channel, twitch_id));
+                bttv.lookup_queue.push_front((channel, twitch_id));
             }
             return;
         }
@@ -2243,17 +2124,13 @@ impl App {
         generation: Generation,
         socket: Option<Box<WsStream>>,
     ) {
-        let landed = self
-            .chat
-            .bttv
-            .socket
-            .land(generation, socket, HashSet::new());
-        let Some(open) = landed else {
+        let bttv = &mut self.chat.bttv;
+        let session = bttv::Session::default();
+        if bttv.socket.land(generation, socket, session) != Landed::Current {
             return;
-        };
-        let reconnected = open.attempt > 0;
-        self.chat.bttv.last_broadcast = None;
-        tracing::info!(target: "chat", "BTTV live updates connected");
+        }
+        let reconnected = bttv.socket.open().is_some_and(|open| open.attempt > 0);
+        bttv.last_broadcast = None;
         if reconnected {
             // The docs advise a refetch after a reconnect because events
             // during the gap may have been missed.
@@ -2263,30 +2140,24 @@ impl App {
         }
     }
 
-    pub(crate) fn chat_bttv_disconnect(&mut self, cause: &'static str) {
-        tracing::info!(target: "chat", cause, "BTTV live updates disconnect");
-        self.chat.bttv.socket.drop_and_retry();
-    }
-
     fn chat_bttv_sync_joins(&mut self) {
-        let Some(open) = self.chat.bttv.socket.open() else {
+        let rooms = &self.chat.rooms;
+        let Some(open) = self.chat.bttv.socket.open_mut() else {
             return;
         };
-        let rooms: BTreeSet<u64> = self.chat.rooms.keys().copied().collect();
-        let joined: BTreeSet<u64> = open.state.iter().copied().collect();
-        for &channel in joined.difference(&rooms) {
-            self.chat_bttv_send(&bttv::part_frame(channel));
-            if let Some(open) = self.chat.bttv.socket.open_mut() {
-                open.state.remove(&channel);
+        let joined = &mut open.state.joined;
+        for left in joined.extract_if(.., |channel| !rooms.contains_key(channel)) {
+            open.socket.send_text(&bttv::part_frame(left));
+        }
+        let mut added = Vec::new();
+        for &channel in rooms.keys() {
+            if joined.add(channel) {
+                open.socket.send_text(&bttv::join_frame(channel));
+                added.push(channel);
             }
         }
-        let account_id = self.chat.account_id;
-        for &channel in rooms.difference(&joined) {
-            self.chat_bttv_send(&bttv::join_frame(channel));
-            if let Some(open) = self.chat.bttv.socket.open_mut() {
-                open.state.insert(channel);
-            }
-            if let Some(account_id) = account_id {
+        if let Some(account_id) = self.chat.account_id {
+            for channel in added {
                 self.chat.bttv.request_lookup(channel, account_id);
             }
         }
@@ -2347,56 +2218,14 @@ impl App {
             }
     }
 
-    /// Connects/reconnects the 7TV `EventAPI` socket, enforces its deadlines,
-    /// and keeps its subscriptions in step with the desired ones.
+    /// Keeps the 7TV `EventAPI` socket going and its subscriptions in step with
+    /// the desired ones.
     fn chat_events_maintain(&mut self) {
-        let now = Instant::now();
-        if !self.third_party_wanted() {
-            if !self.chat.events.is_down() {
-                self.chat.events.shut();
-            }
-            return;
-        }
-        if let Some(generation) = self.chat.events.begin(now) {
-            let connect = connect_updates("7TV EventAPI", events::url());
-            self.spawn_job(
-                async move { JobDone::ChatEventsConnectFinished(generation, connect.await) },
-            );
-            return;
-        }
-        let Some(open) = self.chat.events.open() else {
-            return;
-        };
-        if now >= open.deadline() {
-            self.chat_events_disconnect("events-idle");
-        } else if open.state.welcomed {
-            self.chat_events_sync_subs();
-        }
-    }
-
-    pub(crate) fn complete_chat_events_connect(
-        &mut self,
-        generation: Generation,
-        socket: Option<Box<WsStream>>,
-    ) {
-        let landed = self
-            .chat
-            .events
-            .land(generation, socket, events::Session::new());
-        if landed.is_some() {
-            tracing::info!(target: "chat", "7TV EventAPI connected, waiting for HELLO");
-        }
-    }
-
-    pub(crate) fn chat_events_disconnect(&mut self, cause: &'static str) {
-        tracing::info!(target: "chat", cause, "7TV EventAPI disconnect");
-        self.chat.events.drop_and_retry();
-    }
-
-    /// Sends one `EventAPI` frame, if there is a socket.
-    fn chat_events_send(&mut self, frame: &str) {
-        if let Some(socket) = self.chat.events.socket_mut() {
-            socket.send_text(frame);
+        let wanted = self.third_party_wanted();
+        match self.chat.events.step(wanted, Instant::now()) {
+            Step::Connect(generation) => self.connect(Peer::SevenTv, generation, events::url()),
+            Step::Wait | Step::Lost => {}
+            Step::Ready => self.chat_events_sync_subs(),
         }
     }
 
@@ -2417,18 +2246,26 @@ impl App {
         to_sub.sort();
         to_sub.dedup();
         to_unsub.sort();
+        let Some(open) = self.chat.events.open_mut() else {
+            return;
+        };
         for sub in to_unsub {
-            self.chat_events_send(&sub.unsubscribe_frame());
-            if let Some(open) = self.chat.events.open_mut() {
-                open.state.subscribed.remove(&sub);
-            }
+            open.socket.send_text(&sub.unsubscribe_frame());
+            open.state.subscribed.remove(&sub);
         }
         for sub in to_sub {
-            self.chat_events_send(&sub.subscribe_frame());
-            if let Some(open) = self.chat.events.open_mut() {
-                open.state.subscribed.insert(sub);
-            }
+            open.socket.send_text(&sub.subscribe_frame());
+            open.state.subscribed.insert(sub);
         }
+    }
+
+    pub(crate) fn complete_chat_events_connect(
+        &mut self,
+        generation: Generation,
+        socket: Option<Box<WsStream>>,
+    ) {
+        let session = events::Session::new();
+        self.chat.events.land(generation, socket, session);
     }
 
     /// Handles one 7TV `EventAPI` text frame.
@@ -2441,11 +2278,11 @@ impl App {
             events::Frame::Hello { heartbeat } => {
                 if let Some(open) = self.chat.events.open_mut() {
                     open.state = events::Session {
-                        welcomed: true,
                         heartbeat,
                         subscribed: HashSet::new(),
                     };
                 }
+                self.chat.events.welcome(Side::Current);
                 tracing::info!(
                     target: "chat",
                     "7TV EventAPI welcomed (heartbeat {:?})",
@@ -2455,11 +2292,11 @@ impl App {
                 self.refresh_all_seven_tv_sets();
             }
             events::Frame::Heartbeat | events::Frame::Ack | events::Frame::Other => {}
-            events::Frame::Reconnect => self.chat_events_disconnect("events-reconnect"),
+            events::Frame::Reconnect => self.chat.events.lose("asked to reconnect"),
             events::Frame::Error(message) => {
                 tracing::info!(target: "chat", "7TV EventAPI error: {message}");
             }
-            events::Frame::EndOfStream => self.chat_events_disconnect("events-eos"),
+            events::Frame::EndOfStream => self.chat.events.lose("the server ended the stream"),
             events::Frame::Dispatch(dispatch) => self.handle_seven_tv_dispatch(dispatch),
         }
     }
@@ -2576,11 +2413,11 @@ impl App {
         match line.command {
             "PING" => {
                 let arg = line.trailing.unwrap_or("tmi.twitch.tv");
-                self.chat_send_line(&format!("PONG :{arg}"));
+                self.chat.socket.send(&format!("PONG :{arg}"));
             }
             "001" => {
+                self.chat.socket.welcome(Side::Current);
                 if let Some(open) = self.chat.socket.open_mut() {
-                    open.state.welcomed = true;
                     open.state.joined.clear();
                 }
                 tracing::info!(target: "chat", "welcomed; joining rooms");
@@ -3024,16 +2861,6 @@ fn timed_pin(
         }
     }
     Ok(input)
-}
-
-/// Connects one provider's live-updates socket.
-async fn connect_updates(name: &'static str, endpoint: String) -> Option<Box<WsStream>> {
-    tracing::info!(target: "chat", "connecting to {name} at {endpoint}");
-    WsStream::connect(&endpoint)
-        .await
-        .inspect_err(|error| tracing::info!(target: "chat", "{name} connect failed: {error}"))
-        .ok()
-        .map(Box::new)
 }
 
 /// The emotes an `emotes` tag names, in text order. It counts from the text as
@@ -3645,6 +3472,46 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
+    #[test]
+    fn a_room_stays_until_the_last_window_leaves_it() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut app = crate::app::tests::app();
+            app.config.chat_third_party_emotes = false;
+            for (id, login) in [(1, "nas"), (2, "sunny")] {
+                app.config.channels.push(siphon_shared::riffle::Channel {
+                    login: login.to_owned(),
+                    id,
+                    ..Default::default()
+                });
+            }
+            let rooms = |app: &App| {
+                let mut rooms = app.room_ids();
+                rooms.sort_unstable();
+                rooms
+            };
+            let topics = |app: &App, channel| {
+                let known = &app.hermes_state.sub_ids;
+                Topic::for_room(channel, None)
+                    .filter(|topic| known.contains_key(topic))
+                    .count()
+            };
+            app.handle_chat_set_rooms(1, &[1, 2, 2]);
+            app.handle_chat_set_rooms(2, &[2, 3]);
+            assert_eq!(rooms(&app), [1, 2], "nobody knows a login for 3");
+            assert_eq!(topics(&app, 1), 7);
+
+            app.handle_chat_set_rooms(1, &[]);
+            assert_eq!(rooms(&app), [2], "the other window has it open");
+            assert_eq!(topics(&app, 1), 0);
+            assert_eq!(topics(&app, 2), 7);
+
+            app.chat_conn_closed(2);
+            assert_eq!(rooms(&app), [] as [u64; 0]);
+            assert_eq!(topics(&app, 2), 0);
+        });
+    }
+
     #[test]
     fn the_send_gate_spaces_every_send() {
         let mut gate = SendGate::default();
@@ -3668,18 +3535,31 @@ mod tests {
         let now = Instant::now();
         let waits: Vec<u64> = [0, 1, 2, 3, 4, 5, u32::MAX]
             .into_iter()
-            .map(|unanswered| (Join::new(String::new(), unanswered, now).retry_at - now).as_secs())
+            .map(|unanswered| {
+                (Join::new(1, String::new(), unanswered, now).retry_at - now).as_secs()
+            })
             .collect();
         assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300]);
     }
 
-    /// The lines the client sent, one per frame. They are all short.
+    /// Starts a connect attempt without connecting.
+    #[cfg(not(miri))]
+    fn irc_attempt(app: &mut App) -> Generation {
+        let Step::Connect(generation) = app.chat.socket.step(true, Instant::now()) else {
+            panic!("an attempt is due");
+        };
+        generation
+    }
+
+    /// The lines the client has queued, one per frame. They are all short.
     #[cfg(not(miri))]
     async fn sent_lines(app: &mut App, server: &mut compio::net::TcpStream) -> Vec<String> {
         use compio::io::AsyncRead as _;
 
-        app.chat.socket.socket_mut().expect("open").flush().await;
-        let compio::buf::BufResult(read, bytes) = server.read(Vec::with_capacity(4096)).await;
+        let open = app.chat.socket.open_mut().expect("open");
+        open.socket.flush().await;
+        let sent = server.read(Vec::with_capacity(4096)).await;
+        let compio::buf::BufResult(read, bytes) = sent;
         let mut bytes = &bytes[..read.expect("read")];
         let mut lines = Vec::new();
         while let [_, len, a, b, c, d, rest @ ..] = bytes {
@@ -3715,11 +3595,13 @@ mod tests {
             }
             app.login_state.access = Some("token".to_owned());
             app.chat.account_login = Some("me".to_owned());
-            let generation = app.chat.socket.begin(Instant::now()).expect("due");
+            let generation = irc_attempt(&mut app);
             let (socket, mut server) = crate::http::ws::test_loopback().await;
             app.complete_chat_connect(generation, Some(Box::new(socket)));
             app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
 
+            let greeting = sent_lines(&mut app, &mut server).await;
+            assert_eq!(greeting[..2], ["PASS oauth:token", "NICK me"]);
             let now = Instant::now();
             app.chat_sync_joins(now);
             assert_eq!(
@@ -3736,7 +3618,7 @@ mod tests {
                 ["PART #sunny", "JOIN #sunny"]
             );
             assert_eq!(
-                app.chat.socket.open().expect("open").state.joined[&2].retry_at,
+                app.chat.socket.open().expect("open").state.joined[1].retry_at,
                 due + CHAT_JOIN_TIMEOUT * 2
             );
 
@@ -3763,7 +3645,7 @@ mod tests {
             app.login_state.access = Some("token".to_owned());
             app.login_state.scopes = vec!["chat:edit".to_owned()];
             app.chat.account_login = Some("me".to_owned());
-            let generation = app.chat.socket.begin(Instant::now()).expect("due");
+            let generation = irc_attempt(&mut app);
             let (socket, _server) = crate::http::ws::test_loopback().await;
             app.complete_chat_connect(generation, Some(Box::new(socket)));
             app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
@@ -3851,7 +3733,7 @@ mod tests {
             ..Default::default()
         });
         app.chat.rooms.insert(1, Room::new(ChatRoomStatus::Joined));
-        let generation = app.chat.socket.begin(Instant::now()).expect("due");
+        let generation = irc_attempt(&mut app);
         let (socket, server) = crate::http::ws::test_loopback().await;
         app.complete_chat_connect(generation, Some(Box::new(socket)));
         app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
@@ -4144,10 +4026,12 @@ mod tests {
             app.chat.rooms.insert(1, Room::new(ChatRoomStatus::Joining));
             app.login_state.access = Some("token".to_owned());
             app.chat.account_login = Some("me".to_owned());
-            let generation = app.chat.socket.begin(Instant::now()).expect("due");
+            let generation = irc_attempt(&mut app);
             let (socket, mut server) = crate::http::ws::test_loopback().await;
             app.complete_chat_connect(generation, Some(Box::new(socket)));
             app.handle_chat_text(":tmi.twitch.tv 001 me :Welcome");
+            let greeting = sent_lines(&mut app, &mut server).await;
+            assert_eq!(greeting[..2], ["PASS oauth:token", "NICK me"]);
             app.chat_sync_joins(Instant::now());
             assert_eq!(sent_lines(&mut app, &mut server).await, ["JOIN #nas"]);
             app.handle_chat_text(":me!me@me.tmi.twitch.tv JOIN #nas");

@@ -38,6 +38,7 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::gql::fetch_renamed;
+use crate::hermes::Topic;
 use crate::http::Client;
 use crate::query::Auth;
 use crate::query::Operation;
@@ -1294,14 +1295,14 @@ impl App {
         let Some(user_id) = self.config.account.as_ref().map(|a| a.user_id) else {
             return;
         };
-        for topic in [
-            crate::hermes::Topic::CommunityPointsUser(user_id),
-            crate::hermes::Topic::ViewerMilestones(user_id),
-            crate::hermes::Topic::UserDrops(user_id),
-            crate::hermes::Topic::UserBits(user_id),
-            crate::hermes::Topic::UserEmotes(user_id),
-        ] {
-            self.ensure_topic(topic);
+        for topic in Topic::for_account(user_id) {
+            self.register_topic(topic);
+        }
+        let account = NonZeroU64::new(user_id);
+        for channel in self.joined_rooms() {
+            for topic in Topic::for_room(channel, account) {
+                self.register_topic(topic);
+            }
         }
         self.spawn_bits_read();
     }
@@ -1309,7 +1310,7 @@ impl App {
     /// Sends the registered OAuth subscriptions that have not been sent
     /// on this session yet (auth gate opened).
     pub(crate) fn subscribe_oauth_pending(&mut self) {
-        let pairs: Vec<(crate::utils::NanoId, crate::hermes::Topic)> = self
+        let pairs: Vec<(crate::utils::NanoId, Topic)> = self
             .hermes_state
             .sub_ids
             .iter()
@@ -1323,16 +1324,9 @@ impl App {
     /// topics name that user, and keeping them would resubscribe
     /// another account's feeds after the next login.
     pub(crate) fn drop_oauth_subs(&mut self) {
-        self.hermes_state.sub_ids.retain(|topic, _| {
-            !matches!(
-                topic,
-                crate::hermes::Topic::CommunityPointsUser(_)
-                    | crate::hermes::Topic::ViewerMilestones(_)
-                    | crate::hermes::Topic::UserDrops(_)
-                    | crate::hermes::Topic::UserBits(_)
-                    | crate::hermes::Topic::UserEmotes(_)
-            )
-        });
+        self.hermes_state
+            .sub_ids
+            .retain(|topic, _| !topic.is_oauth());
     }
 }
 
