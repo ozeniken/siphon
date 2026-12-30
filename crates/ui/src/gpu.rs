@@ -53,14 +53,16 @@ const WIN32_EXTENSIONS: [&CStr; 2] = [
     c"VK_KHR_external_semaphore_win32",
 ];
 
-/// The adapter the device was created on, for D3D12 to open the same one.
+/// The adapter the last device was created on, for D3D12 to open the same one.
 #[cfg(windows)]
-static ADAPTER_LUID: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
+static ADAPTER_LUID: std::sync::Mutex<Option<[u8; 8]>> = std::sync::Mutex::new(None);
 
 /// The LUID of the adapter [`create`] picked.
 #[cfg(windows)]
 pub fn adapter_luid() -> Option<[u8; 8]> {
-    ADAPTER_LUID.get().copied()
+    *ADAPTER_LUID
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Records the adapter's LUID and returns which of [`WIN32_EXTENSIONS`] it has.
@@ -73,7 +75,9 @@ fn win32_support(adapter: &wgpu::hal::vulkan::Adapter) -> Vec<&'static CStr> {
     // SAFETY: `physical` belongs to `instance`.
     unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
     if id.device_luid_valid == vk::TRUE {
-        let _ = ADAPTER_LUID.set(id.device_luid);
+        *ADAPTER_LUID
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.device_luid);
     }
     let advertised = extensions(adapter);
     WIN32_EXTENSIONS
