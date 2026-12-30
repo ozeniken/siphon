@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::num::NonZeroU16;
+use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -1659,7 +1660,37 @@ impl WatchContext {
         });
         if let Some((broadcast, at_ms)) = asked {
             let chat = &self.state.vods.chat;
-            chat.follow(broadcast, position_ms, at_ms, &self.intents);
+            chat.follow(broadcast, Some(position_ms), at_ms, &self.intents);
+        }
+    }
+
+    /// Takes the chat of a live stream that is behind to the moment on screen.
+    /// `behind` has every one of them, with how far that is.
+    fn follow_rewound_chat(&self, behind: &HashMap<u64, u64>) {
+        let hidden = self.wall.chat_closed.get_untracked() && !self.wall.chat_open.get_untracked();
+        let of = self
+            .wall
+            .dock_chat
+            .get_untracked()
+            .filter(|_| !hidden)
+            .and_then(|id| Some((id, *behind.get(&id)?)))
+            .and_then(|(id, lag_ms)| {
+                let channel = find_channel(self.state.channels, id)?;
+                let stream_id = channel.with_untracked(|channel| channel.stream_id)?;
+                Some(((id, stream_id), lag_ms))
+            });
+        let broadcast = of.map(|(broadcast, _)| broadcast);
+        if self.wall.rewound.get_untracked() != broadcast {
+            self.wall.rewound.set(broadcast);
+            self.wall.keep_live_chat.set(false);
+        }
+        let chat = &self.state.vods.chat;
+        match of {
+            Some((broadcast, lag_ms)) => {
+                let at_ms = crate::format::now_ms().saturating_sub_unsigned(lag_ms);
+                chat.follow(broadcast, None, at_ms, &self.intents);
+            }
+            None => chat.clear(),
         }
     }
 
@@ -1669,6 +1700,7 @@ impl WatchContext {
     fn report(&self, current: &mut WatchState, look: &Look, drawing: bool) {
         let mut playback = HashMap::new();
         let mut readouts = HashMap::new();
+        let mut behind = HashMap::new();
         let mut refresh = drawing;
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
@@ -1712,21 +1744,27 @@ impl WatchContext {
                 Readout::new(lag_ms, tile.catch_up.current_speed, position, edge),
             );
             let start_ms = recording.map(|recording| recording.start_ms);
-            playback.insert(
-                id,
-                Playback::new(
-                    playing,
-                    position,
-                    edge,
-                    tile.lag.map(|(_, lag)| lag),
-                    tile.player.error(),
-                )
-                .sought_back(tile.wanted_seek.map_or(tile.sought_back, |wanted| {
-                    wanted.target != PendingSeek::LiveEdge
-                }))
-                .recorded_from(start_ms)
-                .sound_only(tile.player.is_sound_only()),
-            );
+            let shown = Playback::new(
+                playing,
+                position,
+                edge,
+                tile.lag.map(|(_, lag)| lag),
+                tile.player.error(),
+            )
+            .sought_back(tile.wanted_seek.map_or(tile.sought_back, |wanted| {
+                wanted.target != PendingSeek::LiveEdge
+            }))
+            .recorded_from(start_ms)
+            .sound_only(tile.player.is_sound_only());
+            if shown.behind_ms().is_some()
+                && let Some(lag_ms) = lag_ms
+            {
+                behind.insert(id, lag_ms);
+            }
+            playback.insert(id, shown);
+        }
+        if self.wall.past.with_untracked(Option::is_none) {
+            self.follow_rewound_chat(&behind);
         }
         for (id, failure) in &current.failures {
             playback
@@ -1964,6 +2002,13 @@ struct Wall {
     past_at: Rc<Cell<u64>>,
     /// The chat from then is on top, and not one of the channels'.
     past_chat: RwSignal<bool, LocalStorage>,
+    /// The channel whose chat is in the dock.
+    dock_chat: RwSignal<Option<u64>, LocalStorage>,
+    /// That channel and its broadcast, while its live stream is behind: its chat
+    /// then goes back with it.
+    rewound: RwSignal<Option<(u64, NonZeroU64)>, LocalStorage>,
+    /// The live chat is wanted all the same, until the stream is live again.
+    keep_live_chat: RwSignal<bool, LocalStorage>,
     /// The page that is open over what plays. With nothing playing there is
     /// always one.
     browse: RwSignal<Option<Browse>, LocalStorage>,
@@ -2085,6 +2130,9 @@ impl Wall {
             past: RwSignal::new_local(None),
             past_at: Rc::default(),
             past_chat: RwSignal::new_local(true),
+            dock_chat: RwSignal::new_local(None),
+            rewound: RwSignal::new_local(None),
+            keep_live_chat: RwSignal::new_local(false),
             browse: RwSignal::new_local(None),
             order: RwSignal::new_local(Vec::new()),
             pointed: RwSignal::new_local(None),

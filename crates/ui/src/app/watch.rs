@@ -169,7 +169,7 @@ impl Playback {
     }
 
     /// How far behind the live edge it is, or `None` where that reads as live.
-    fn behind_ms(&self) -> Option<u64> {
+    pub(super) fn behind_ms(&self) -> Option<u64> {
         let behind = self.lag_ms?;
         let live_within = if self.sought_back {
             CAUGHT_UP_WITHIN_MS
@@ -464,6 +464,22 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let past_plays = Signal::derive_local(move || past.with(Option::is_some));
     let past_chat_on = wall.past_chat;
     let past_chat = Signal::derive_local(move || past_plays.get() && past_chat_on.get());
+    let dock_chat = wall.dock_chat;
+    let dock_effect = RenderEffect::new(move |_: Option<()>| dock_chat.set(active_chat.get()));
+    let _dock_effect = StoredValue::new_local(dock_effect);
+    // The chat of a live stream that is behind goes back with it. The live one stays
+    // until the other is here.
+    let keep_live_chat = wall.keep_live_chat;
+    let rewound_sig = wall.rewound;
+    let rewound = Signal::derive_local(move || {
+        let rewound = rewound_sig.get().map(|(channel, _)| channel);
+        !past_plays.get() && rewound.is_some() && rewound == active_chat.get()
+    });
+    let then = state.vods.chat.clone();
+    let rewound_chat = Signal::derive_local(move || {
+        let here = then.missing.get() || then.rooms.with(|rooms| !rooms.is_empty());
+        rewound.get() && !keep_live_chat.get() && here
+    });
     let pill_active = Signal::derive_local(move || active_chat.get().filter(|_| !past_chat.get()));
     // The mini player has room for one alone.
     let mini_stream = wall.mini_stream;
@@ -847,7 +863,19 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         vector(class = "icon", prop:svg = ICON_CHAT_HIDE)
                     }
                 }
-                if move || past_chat.get() {
+                if move || rewound.get() {
+                    row(class = "chat-moment") {
+                        text {{move || if keep_live_chat.get() { "Live chat" } else { "Chat at this moment" }}}
+                        control(
+                            class = "chat-moment__switch",
+                            tabindex = Focus::Sequential,
+                            on:click = move |_| keep_live_chat.update(|keep| *keep = !*keep)
+                        ) {
+                            {move || if keep_live_chat.get() { "Follow the video" } else { "Show live chat" }}
+                        }
+                    }
+                }
+                if move || past_chat.get() || rewound_chat.get() {
                     PastChatBody(state = dock_state.get_value(), view = dock_view.get_value())
                 } else {
                     ChatDockBody(

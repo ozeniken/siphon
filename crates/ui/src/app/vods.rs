@@ -485,16 +485,22 @@ pub(super) fn past_name(channels: super::recordings::Channels, past: &PastBroadc
     }
 }
 
-/// The chat of the past broadcast that plays, at the moment that is on screen.
+/// The chat of the past broadcast that plays, or of the live stream that is behind,
+/// at the moment that is on screen.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
     let past = view.wall.past;
+    let rewound = view.wall.rewound;
+    let broadcast = Signal::derive_local(move || {
+        let past = past.with(|past| Some((past.as_ref()?.channel(), past.as_ref()?.stream_id())));
+        past.or_else(|| rewound.get())
+    });
     let chat = state.vods.chat.clone();
     let missing = chat.missing;
     let room = ActiveRoom {
         rooms: chat.rooms,
-        active: Signal::derive_local(move || past.with(|past| Some(past.as_ref()?.channel()))),
+        active: Signal::derive_local(move || Some(broadcast.get()?.0)),
     };
     let settings = state.settings;
     let account_id = Signal::derive_local({
@@ -511,9 +517,7 @@ pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
         room.with(|room| chat_row_items(room, prefs.get(), id))
             .unwrap_or_default()
     });
-    let of = Signal::derive_local(move || {
-        past.with(|past| past.as_ref().map(|past| past.stream_id().get()))
-    });
+    let of = Signal::derive_local(move || Some(broadcast.get()?.1.get()));
     let following = RwSignal::new_local(true);
     let away = RwSignal::new_local(false);
     let hover = Hover::new();

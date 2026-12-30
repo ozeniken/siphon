@@ -2626,6 +2626,27 @@ pub const SHEET: &str = css!(
     width: 380px;
     padding: 6px 10px;
 }
+.chat-moment {
+    flex: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    font-size: 12.5px;
+    color: var(--ink-3);
+    border-bottom: 1px solid var(--line);
+}
+.chat-moment__switch {
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 5px;
+    background-color: transparent;
+    color: var(--ink);
+    font-size: 12.5px;
+}
+.chat-moment__switch:hover {
+    background-color: oklch(1 0 0 / 0.12);
+}
 .past-chat .chat-msg-actions {
     display: none;
 }

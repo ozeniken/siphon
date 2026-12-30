@@ -14,6 +14,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
+use std::time::Instant;
 
 use futures_util::FutureExt as _;
 use futures_util::StreamExt as _;
@@ -80,6 +81,8 @@ const LOOKED_FOR_AT_ONCE: usize = 4;
 
 /// One chunk is at most 12 s of the best quality.
 const MAX_CHUNK: usize = 64 * 1024 * 1024;
+/// When the list is read again for the chat of a broadcast that was not in it.
+const UNLISTED_AGAIN: Duration = Duration::from_secs(60);
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_TRIES: u32 = 3;
 /// Enough of a chunk to hold its first picture's size.
@@ -160,6 +163,10 @@ pub struct Vods {
     opened: RefCell<HashMap<NonZeroU64, Rc<Opened>>>,
     /// The chat of the VODs that play, by the video's id.
     comments: RefCell<HashMap<String, Rc<Comments>>>,
+    /// The broadcasts that were not in the list when their chat was wanted, and when
+    /// the list was read for them. One that goes on gets its VOD a moment after it
+    /// starts, or never.
+    unlisted: RefCell<HashMap<NonZeroU64, Instant>>,
 }
 
 impl Vods {
@@ -173,6 +180,7 @@ impl Vods {
             saving: Cell::new(false),
             lists: RefCell::default(),
             opened: RefCell::default(),
+            unlisted: RefCell::default(),
             comments: RefCell::default(),
         })
     }
@@ -543,19 +551,51 @@ impl Vods {
         auth: Option<&Auth>,
         stream_id: NonZeroU64,
     ) -> Option<Rc<Comments>> {
-        let listed = self.find(channel, login, auth, stream_id).await.ok()?;
-        let Place::Page(video) = listed.place else {
-            return None;
-        };
+        let (video, started_at_ms) = self.page_of(channel, login, auth, stream_id).await?;
         let mut comments = self.comments.borrow_mut();
         // The one that plays, and one more window's.
         if comments.len() > 1 && !comments.contains_key(&video) {
             comments.clear();
         }
-        let of_this = comments
-            .entry(video)
-            .or_insert_with_key(|video| Comments::new(Rc::clone(&self.client), video.clone()));
+        let of_this = comments.entry(video).or_insert_with_key(|video| {
+            Comments::new(Rc::clone(&self.client), video.clone(), started_at_ms)
+        });
         Some(Rc::clone(of_this))
+    }
+
+    /// The video of a broadcast and when that starts, if the channel's page has one.
+    async fn page_of(
+        &self,
+        channel: u64,
+        login: &str,
+        auth: Option<&Auth>,
+        stream_id: NonZeroU64,
+    ) -> Option<(String, i64)> {
+        let in_list = || {
+            let lists = self.lists.borrow();
+            let listed = lists.get(&channel)?;
+            let listed = listed
+                .iter()
+                .find(|listed| listed.view.stream_id == stream_id)?;
+            Some((listed.place.clone(), listed.view.started_at_ms))
+        };
+        if in_list().is_none() {
+            let now = Instant::now();
+            let asked = self.unlisted.borrow().get(&stream_id).copied();
+            if asked.is_some_and(|at| now.duration_since(at) < UNLISTED_AGAIN) {
+                return None;
+            }
+            {
+                let mut unlisted = self.unlisted.borrow_mut();
+                unlisted.retain(|_, at| now.duration_since(*at) < UNLISTED_AGAIN);
+                unlisted.insert(stream_id, now);
+            }
+            self.read_list(channel, login, auth, None).await.ok()?;
+        }
+        match in_list()? {
+            (Place::Page(video), started_at_ms) => Some((video, started_at_ms)),
+            (Place::Folder(_), _) => None,
+        }
     }
 }
 
