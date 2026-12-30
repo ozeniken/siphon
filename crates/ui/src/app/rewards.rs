@@ -28,12 +28,12 @@ use zgui::reactive::on_cleanup_local;
 use zgui::view::Timers;
 use zgui_ui::prelude::*;
 
-use super::ActiveRoom;
-use super::ICON_CHEVRON;
-use super::ICON_CLOSE;
 use super::ViewState;
-use super::find_channel;
-use super::format_balance;
+use super::channels::find_channel;
+use super::chat::ActiveRoom;
+use super::chat::format_balance;
+use super::icons::ICON_CHEVRON;
+use super::icons::ICON_CLOSE;
 use super::tray::Tray;
 use crate::format::format_duration_ms;
 use crate::pictures::Pictures;

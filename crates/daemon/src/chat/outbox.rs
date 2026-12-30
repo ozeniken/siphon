@@ -24,9 +24,9 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonValueTrait as _;
 
-use super::ChatMsg;
-use super::Room;
-use super::same_words;
+use super::message::ChatMsg;
+use super::room::Room;
+use super::send::same_words;
 use crate::app::App;
 use crate::chat::history::Event;
 use crate::chat::irc;

@@ -16,12 +16,12 @@ use zgui_ui_primitives::Align;
 use zgui_ui_primitives::Placement;
 use zgui_ui_primitives::Side;
 
-use super::CatchUpWish;
 use super::ViewState;
-use super::display_name_for;
+use super::catch_up::CatchUpWish;
+use super::channels::display_name_for;
 use super::preset_menu::PresetPageProps;
 use super::preset_menu::PresetRowProps;
-use super::recording_keys;
+use super::rail::recording_keys;
 use super::sound::SoundPageProps;
 use super::sound::SoundRowProps;
 use super::sync::SYNC_COLORS;

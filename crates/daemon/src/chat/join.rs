@@ -14,11 +14,11 @@ use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::json;
 
-use super::ChatMsg;
-use super::Moved;
-use super::Pin;
 use super::live;
+use super::message::ChatMsg;
+use super::pins::Pin;
 use super::poll;
+use super::room::Moved;
 use super::standing;
 use super::twitch_art;
 use super::twitch_art::TwitchArt;
@@ -147,8 +147,8 @@ async fn fetch(
             poll: poll::poll_from_value(&data["user"]["viewablePoll"]),
         }),
         channel: (!data["channel"].is_null()).then(|| ChannelPart {
-            pin: super::pin_from_gql(&data["channel"]),
-            prediction: super::prediction_from_channel(&data["channel"]),
+            pin: super::pins::pin_from_gql(&data["channel"]),
+            prediction: super::predictions::prediction_from_channel(&data["channel"]),
             train: live::train_from_execution(&data["channel"]["hypeTrain"]["execution"]),
         }),
         shared_with: live::shared_with(&data["sharedChatSession"], channel),
@@ -168,7 +168,7 @@ fn history(value: &sonic_rs::Value) -> Result<Vec<ChatMsg>, String> {
     };
     let mut history: Vec<ChatMsg> = messages
         .iter()
-        .filter_map(super::message_from_gql)
+        .filter_map(super::message::message_from_gql)
         // Without its time there is no place for it.
         .filter(|msg| msg.sent_at_ms > 0)
         .collect();

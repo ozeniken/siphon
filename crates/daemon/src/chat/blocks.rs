@@ -16,8 +16,8 @@ use sonic_rs::Value;
 use sonic_rs::json;
 
 use super::ChatState;
-use super::RingRow;
-use super::Room;
+use super::room::RingRow;
+use super::room::Room;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::query::Operation;

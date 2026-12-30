@@ -10,8 +10,8 @@ use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
 
-use super::Wall;
-use super::display_name_for;
+use super::channels::display_name_for;
+use super::wall::Wall;
 use crate::decode::CAPTURE_RATE;
 use crate::decode::align;
 

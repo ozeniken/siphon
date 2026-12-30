@@ -33,14 +33,14 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::RpcError;
 
-use super::ChatMsg;
-use super::Pin;
-use super::RingRow;
 use super::Sharer;
 use super::cosmetics::Cosmetic;
 use super::emote::EmoteMap;
 use super::emote::Provider;
 use super::image::ImageKey;
+use super::message::ChatMsg;
+use super::pins::Pin;
+use super::room::RingRow;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
 use crate::picture::CACHE;
@@ -387,7 +387,7 @@ impl App {
         for (&chatter, worn) in &self.chat.cosmetics.known {
             self.record(|| Event::Cosmetic(chatter, worn.clone()));
         }
-        for sharer in self.chat.sharers.values() {
+        for sharer in self.chat.sharers.known.values() {
             self.record(|| Event::Sharer(sharer.clone()));
         }
         let mut drawn: HashSet<ImageKey> = HashSet::new();

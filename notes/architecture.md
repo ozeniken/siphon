@@ -16,7 +16,11 @@ crate-wide). The driver owns the threads (IOCP on Windows, io_uring on Linux).
 
 ## The daemon loop
 
-`app.rs`. Everything that owns state runs in one loop: config, channels, the
+`app.rs` has the loop and `App`, which owns the state; the handlers are `impl App`
+blocks in one file per part: `app/conns.rs` (admin connections), `app/requests.rs`,
+`app/lanes.rs`, `app/channels.rs`, `app/jobs.rs`, `app/save.rs` and
+`app/telemetry.rs`. A part with state of its own keeps it in a struct that is one
+field of `App`. Everything that owns state runs in one loop: config, channels, the
 stream registry, the admin connections, Hermes, chat, points and timers. Only
 what has a life of its own is a task: a stream's scheduler, `Dvr`, disk recorder
 and lane producers, the downloader workers, HTTP requests. Tasks report back as a

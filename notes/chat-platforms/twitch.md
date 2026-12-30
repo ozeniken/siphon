@@ -124,7 +124,7 @@ auth limits are not explicitly metered.
 
 `chat/irc.rs` is a pure parser: `parse_line` handles `@tags :prefix COMMAND params :trailing`
 and IRCv3 unescaping (`\:`, `\;`, `\s`, `\\`, `\r`, `\n`); unknown tags/commands are ignored.
-`chat.rs::handle_irc_line` handles `PING`, `001`, `PRIVMSG`, `USERNOTICE`, `CLEARMSG`,
+`handle_irc_line` in `chat/lines.rs` handles `PING`, `001`, `PRIVMSG`, `USERNOTICE`, `CLEARMSG`,
 `CLEARCHAT`, `ROOMSTATE`, `USERSTATE`, `NOTICE`, `RECONNECT`, `JOIN` and `366`. Notably
 **absent**: `GLOBALUSERSTATE`, `CAP`, `WHISPER`, `PART` (from others), numerics `002/003/004/
 375/372/376`, and `353`.
@@ -192,13 +192,13 @@ not.
 
 ## Siphon implementation map
 
-- `crates/daemon/src/chat.rs` — socket lifecycle, rooms, send gate, message ingest, GQL/Hermes actions.
+- `crates/daemon/src/chat.rs`, `chat/` — socket lifecycle, rooms, send gate, message ingest, GQL/Hermes actions.
 - `crates/daemon/src/chat/irc.rs` — pure line/tag/badge/color/emote-range parser.
 - `crates/daemon/src/chat/emote.rs` — **Twitch** image URL helper + resolution of Twitch ranges into segments; the rest of the file is third-party providers (out of scope here). The uncommitted work adds `EmoteDef.modifier_flags`, `PersonalEmotes.bttv_personal` and FFZ effect application — all third-party.
 - `crates/daemon/src/hermes.rs` — `Topic` enum including the four public chat topics and `PredictionsUser`.
 - `crates/daemon/src/watchpoints.rs` — points, streaks, balance, claims.
 - `crates/shared/src/riffle/protocol.rs` — `Chat*View` types, `FFZ_EFFECT_*`, `Update::{ChatRow,ChatPin,ChatPrediction,ChatPoll,ChatRoomState,ChatNotice}`, `Request::{ChatSetRooms,ChatSend,ChatPin,…}`.
-- `crates/ui/src/app.rs` / `css.rs` / `riffle.rs` — Watch dock, composer, pin/prediction/poll cards, thread panel, message rows, badge chips, emote effects.
+- `crates/ui/src/app/` / `css.rs` / `riffle.rs` — Watch dock, composer, pin/prediction/poll cards, thread panel, message rows, badge chips, emote effects.
 
 ## Prioritized gap list
 

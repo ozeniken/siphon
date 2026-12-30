@@ -15,12 +15,12 @@ use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
 
-use super::AvatarOfProps;
-use super::ICON_PLAY;
 use super::ViewState;
-use super::channel_display_name;
-use super::find_channel;
-use super::recording_count;
+use super::channels::AvatarOfProps;
+use super::channels::channel_display_name;
+use super::channels::find_channel;
+use super::icons::ICON_PLAY;
+use super::rail::recording_count;
 use super::vods::What;
 use crate::format::format_ago;
 use crate::format::format_bytes;

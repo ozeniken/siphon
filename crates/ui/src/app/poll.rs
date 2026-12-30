@@ -10,10 +10,10 @@ use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 
-use super::ActiveRoom;
 use super::ViewState;
-use super::format_balance;
-use super::percent;
+use super::chat::ActiveRoom;
+use super::chat::format_balance;
+use super::chat_cards::percent;
 use crate::riffle::UiState;
 
 /// What the button under the choices does now.
