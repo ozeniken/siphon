@@ -1668,6 +1668,8 @@ impl Runner {
             config.video = new.video;
         }
         self.video_reopens = 0;
+        // What was wrong with the quality before says nothing about this one.
+        set_fault(&self.faults, Fault::Video, None);
         self.open_video();
     }
 

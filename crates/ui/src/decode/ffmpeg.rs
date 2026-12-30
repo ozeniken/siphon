@@ -199,6 +199,34 @@ fn open_codec(codec_id: sys::AVCodecID, extradata: &[u8]) -> eros::Result<CodecC
     Ok(ctx)
 }
 
+/// The parameter sets of an `hvcC` record, each behind a start code.
+fn parameter_sets(record: &[u8]) -> Option<Vec<u8>> {
+    /// What comes before the count of arrays.
+    const HEAD: usize = 22;
+
+    fn length(record: &mut &[u8]) -> Option<usize> {
+        let bytes = record.split_off(..2)?;
+        Some(usize::from(u16::from_be_bytes(bytes.try_into().ok()?)))
+    }
+
+    // Version 1. Start codes begin with a zero.
+    if record.first() != Some(&1) {
+        return None;
+    }
+    let mut rest = record.get(HEAD..)?;
+    let arrays = *rest.split_off_first()?;
+    let mut sets = Vec::with_capacity(record.len());
+    for _ in 0..arrays {
+        let _kind = rest.split_off_first()?;
+        for _ in 0..length(&mut rest)? {
+            let size = length(&mut rest)?;
+            sets.extend_from_slice(&[0, 0, 0, 1]);
+            sets.extend_from_slice(rest.split_off(..size)?);
+        }
+    }
+    (!sets.is_empty()).then_some(sets)
+}
+
 /// An opened codec context and the frame every receive fills.
 pub struct Decoder {
     ctx: CodecCtx,
@@ -218,10 +246,15 @@ impl Decoder {
         config: &siphon_shared::riffle::VideoConfig,
         attach: impl FnOnce(*mut sys::AVCodecContext) -> eros::Result<()>,
     ) -> eros::Result<Self> {
+        // The access units have start codes. FFmpeg notices that by itself for
+        // H.264, but takes the record's word for H.265.
+        let start_codes = (config.codec == siphon_shared::riffle::VideoCodec::H265)
+            .then(|| parameter_sets(&config.extradata))
+            .flatten();
         Self::open(
             "video",
             codec_id(config.codec),
-            &config.extradata,
+            start_codes.as_deref().unwrap_or(&config.extradata),
             config.timescale,
             attach,
         )
@@ -559,11 +592,33 @@ impl Drop for Resampler {
 mod tests {
     use super::AVERROR_EOF;
     use super::av_error;
+    use super::parameter_sets;
 
     /// The hand-spelled `AVERROR_EOF` must be the value `FFmpeg` returns:
     /// `av_strerror` is the authority, and it names this one in words.
     #[test]
     fn the_eof_code_is_ffmpegs() {
         assert_eq!(av_error(AVERROR_EOF), "End of file");
+    }
+
+    #[test]
+    fn an_hvcc_record_becomes_start_codes() {
+        let mut record = vec![1; 22];
+        record.push(2);
+        record.extend([0xA0, 0, 1, 0, 2, 0x40, 0x01]);
+        record.extend([0xA1, 0, 2, 0, 1, 0x42, 0, 2, 0x42, 0x01]);
+        assert_eq!(
+            parameter_sets(&record).unwrap(),
+            [
+                0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0, 0, 0, 1, 0x42, 0x01
+            ]
+        );
+        record.pop();
+        assert_eq!(parameter_sets(&record), None, "cut off");
+        assert_eq!(
+            parameter_sets(&[0, 0, 0, 1, 0x40]),
+            None,
+            "has them already"
+        );
     }
 }
