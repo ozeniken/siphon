@@ -168,7 +168,7 @@ impl Viewer<'_> {
         reward: RewardId,
     ) -> (Option<String>, Option<u64>) {
         let seen = match reward {
-            RewardId::Custom(id) => room.redeemed.get(&id),
+            RewardId::Custom(id) => room.known_reward(id),
             RewardId::Automatic(_) => None,
         };
         seen.map_or_else(

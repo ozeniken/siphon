@@ -89,7 +89,11 @@ A pipeline (`StreamRuntime`) serves one `(channel id, quality)` of one broadcast
   consumer-registration channel, stop flags.
 
 `Dvr` is per variant, not per channel: it stores the chosen `live_variant` and
-resolves that variant's archive media playlist.
+resolves that variant's archive media playlist. That playlist lists the whole
+broadcast, so it is fetched every five minutes, and every ten seconds only while
+something holds a `Following`: a recording, a lane that plays from the archive, a
+seek to before the live window. The first `Following` fetches it at once, and a
+seek past its end waits for that.
 
 ## Capacity
 

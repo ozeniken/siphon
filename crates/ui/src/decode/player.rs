@@ -414,6 +414,14 @@ mod tests {
     }
 
     #[test]
+    fn frames_an_output_makes_due_together_are_not_late() {
+        // 10 ms at a time, as most do, and 200 ms at a time.
+        assert_eq!(late_after_ms(96_000, 960, 1.0), 50);
+        assert_eq!(late_after_ms(96_000, 19_200, 1.5), 340);
+        assert_eq!(late_after_ms(96_000, 0, 1.5), LATE_MS);
+    }
+
+    #[test]
     fn a_new_speed_does_not_move_the_wall_clock() {
         let ring = Ring::with_capacity(16, 1);
         let clock = Clock::new();
@@ -441,26 +449,17 @@ mod tests {
         assert!(clock.now_ms(&ring) > paused);
     }
 
-    fn packet() -> FeedMsg {
-        FeedMsg::Packet(Packet {
-            lane: 1,
-            class: Class::Audio,
-            pts: 0,
-            dts: 0,
-            keyframe: true,
-            bytes: Vec::new(),
-        })
-    }
-
     /// A player whose picture is closed, playing lane 1 in milliseconds.
     fn dark_runner() -> Runner {
-        let (_, inbox) = kanal::bounded(1);
+        let (_, feed) = crate::media::feed(1);
+        let (_, commands) = kanal::bounded(1);
         let spec = AudioSpec {
             channels: 1,
             sample_rate: 1_000,
         };
         let mut runner = Runner {
-            inbox,
+            feed,
+            commands,
             stop: Arc::default(),
             key: StreamKey {
                 channel: 1,
@@ -576,30 +575,6 @@ mod tests {
         runner.keep(picture(1, 2_000));
         assert_eq!(runner.clock.offset_ms(), Some(60_000));
     }
-
-    #[test]
-    fn the_forwarder_ends_with_either_side() {
-        // `Player::close` closes the feed while the forwarder waits on it.
-        let (tx, feed) = kanal::bounded(4);
-        let (inbox, messages) = kanal::bounded(4);
-        let forwarder = std::thread::spawn({
-            let feed = feed.clone();
-            move || forward_feed(&feed, &inbox)
-        });
-        tx.send(packet()).expect("the feed is open");
-        assert!(matches!(messages.recv(), Ok(InMsg::Feed(_))));
-        feed.close().expect("the feed is open");
-        assert!(matches!(messages.recv(), Ok(InMsg::FeedClosed)));
-        forwarder.join().expect("the forwarder ends");
-
-        // A decode thread that is gone closes the feed for its sender.
-        let (tx, feed) = kanal::bounded(4);
-        let (inbox, messages) = kanal::bounded(4);
-        drop(messages);
-        tx.send(packet()).expect("the feed is open");
-        forward_feed(&feed, &inbox);
-        assert!(tx.send(packet()).is_err());
-    }
 }
 
 // ------------------------------------------------------- decode thread
@@ -627,6 +602,8 @@ use super::slot::SlotFrame;
 use super::slot::VideoSlot;
 use super::tap::AudioTap;
 use super::tempo::TempoStretcher;
+use crate::media::Bell;
+use crate::media::Feed;
 use crate::media::FeedMsg;
 use crate::media::Packet;
 
@@ -731,12 +708,8 @@ type Faults = Mutex<[Option<String>; 3]>;
 /// drives it with [`Player::seek`]/[`Player::close`] and reads
 /// [`Player::position`] for its `StreamPlayback` heartbeat.
 pub struct Player {
-    cmd: Option<kanal::Sender<PlayerCmd>>,
+    commands: Commands,
     thread: Option<JoinHandle<()>>,
-    /// Closed to end `feed_thread`, which waits on it without a timeout.
-    feed: kanal::Receiver<FeedMsg>,
-    /// The feed-forwarder thread (see `start`), joined in `close`.
-    feed_thread: Option<JoinHandle<()>>,
     /// Tells the decode thread to end.
     stop: Arc<AtomicBool>,
     slot: Arc<VideoSlot>,
@@ -763,7 +736,7 @@ impl Player {
     /// A thread could not spawn. (A codec the GPU cannot decode is not an
     /// error here: see [`Player::error`].)
     pub fn start(
-        feed: kanal::Receiver<FeedMsg>,
+        feed: Feed,
         key: StreamKey,
         device: Arc<HwDevice>,
         audible: bool,
@@ -790,26 +763,15 @@ impl Player {
 
         // Unbounded, so that no seek or speed change is lost while the decode
         // thread is busy.
-        let (cmd_tx, cmd_rx) = kanal::unbounded();
-        // One blocking inbox for both sources (see `InMsg`): the feed and
-        // command channels are forwarded onto it by parked threads, so
-        // the runner never busy-waits.
-        let (inbox_tx, inbox_rx) = kanal::bounded(256);
-        let stop = Arc::new(AtomicBool::new(false));
-        let feed_thread = {
-            let feed = feed.clone();
-            let inbox = inbox_tx.clone();
-            spawn("siphon-feed-fwd", move || forward_feed(&feed, &inbox))?
+        let (sender, commands) = kanal::unbounded();
+        let sender = Commands {
+            sender,
+            bell: Arc::clone(&feed.bell),
         };
-        spawn("siphon-cmd-fwd", move || {
-            while let Ok(cmd) = cmd_rx.recv() {
-                if inbox_tx.send(InMsg::Cmd(cmd)).is_err() {
-                    break;
-                }
-            }
-        })?;
+        let stop = Arc::new(AtomicBool::new(false));
         let runner = Runner {
-            inbox: inbox_rx,
+            feed,
+            commands,
             stop: Arc::clone(&stop),
             key,
             lanes: Lanes::default(),
@@ -845,14 +807,12 @@ impl Player {
             speed: 1.0,
         };
         let thread = {
-            let sound = Output::new(output.clone(), cmd_tx.clone());
+            let sound = Output::new(output.clone(), sender.clone());
             spawn("siphon-decode", move || runner.run(sound))?
         };
         Ok(Self {
-            cmd: Some(cmd_tx),
+            commands: sender,
             thread: Some(thread),
-            feed,
-            feed_thread: Some(feed_thread),
             stop,
             slot,
             clock,
@@ -909,10 +869,7 @@ impl Player {
     }
 
     fn send(&self, cmd: PlayerCmd) {
-        if let Some(tx) = &self.cmd {
-            // Fails only once the decode thread has ended.
-            let _ = tx.send(cmd);
-        }
+        self.commands.send(cmd);
     }
 
     /// Sets whether this wall player's audio is routed to the output. The
@@ -972,18 +929,17 @@ impl Player {
         self.send(PlayerCmd::SetPicture(device));
     }
 
-    /// Stops the decode thread, and drops the audio stream with it.
+    /// Silences it and tells the decode thread to end, without waiting: that one
+    /// may be in the middle of a frame, and this is the window's thread. The
+    /// audio stream and the decoders go with it. [`join_closed`] waits.
     pub fn close(&mut self) {
+        self.set_audible(false);
         self.stop.store(true, Ordering::Relaxed);
-        // The end of the feed wakes a decode thread that waits on its inbox.
-        self.cmd = None;
-        // Fails only when it is closed already.
-        let _ = self.feed.close();
-        for thread in [self.thread.take(), self.feed_thread.take()]
-            .into_iter()
-            .flatten()
-        {
-            let _ = thread.join();
+        self.commands.bell.ring();
+        if let Some(thread) = self.thread.take() {
+            let mut closing = lock_closing();
+            closing.retain(|thread| !thread.is_finished());
+            closing.push(thread);
         }
     }
 
@@ -1072,19 +1028,38 @@ fn set_fault(faults: &Faults, fault: Fault, message: Option<String>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)[fault as usize] = message;
 }
 
-/// Moves the feed onto the decode thread's inbox until either end closes.
-fn forward_feed(feed: &kanal::Receiver<FeedMsg>, inbox: &kanal::Sender<InMsg>) {
-    // `recv` parks the thread. A timed wait would not: kanal's yields in a loop
-    // until the deadline, which is a whole core per stream.
-    while let Ok(message) = feed.recv() {
-        if inbox.send(InMsg::Feed(message)).is_err() {
-            // `Player` still holds a receiver, so nothing else tells the sender
-            // that the decode thread is gone.
-            let _ = feed.close();
-            return;
-        }
+/// The decode threads of closed players that may still run.
+static CLOSING: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn lock_closing() -> std::sync::MutexGuard<'static, Vec<JoinHandle<()>>> {
+    CLOSING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Waits for the threads of all closed players. Called before the program ends:
+/// the graphics driver must not be taken down under a thread that decodes.
+pub fn join_closed() {
+    let closing = std::mem::take(&mut *lock_closing());
+    for thread in closing {
+        let _ = thread.join();
     }
-    let _ = inbox.send(InMsg::FeedClosed);
+}
+
+/// Where a player's commands go.
+#[derive(Clone)]
+struct Commands {
+    sender: kanal::Sender<PlayerCmd>,
+    /// The decode thread's, which its feed rings too.
+    bell: Arc<Bell>,
+}
+
+impl Commands {
+    fn send(&self, command: PlayerCmd) {
+        // Fails only once the decode thread has ended.
+        let _ = self.sender.send(command);
+        self.bell.ring();
+    }
 }
 
 fn spawn(name: &str, body: impl FnOnce() + Send + 'static) -> eros::Result<JoinHandle<()>> {
@@ -1226,9 +1201,7 @@ fn build_stream(
 const HELD_MAX: usize = 8192;
 const HELD_FOR: Duration = Duration::from_secs(10);
 
-/// What the decode thread wakes for: a feed message or a command,
-/// merged onto one blocking inbox (see `Player::start` — a timed wait
-/// on either channel alone busy-yields a core in kanal's backoff).
+/// What the decode thread has to do next.
 enum InMsg {
     Feed(FeedMsg),
     /// The feed's sender is gone: the stream was closed.
@@ -1258,11 +1231,11 @@ struct Output {
     /// Up to when the ring was emptied without a stream.
     drained_at: Instant,
     /// Where a stream reports that it is lost.
-    lost: kanal::Sender<PlayerCmd>,
+    lost: Commands,
 }
 
 impl Output {
-    fn new(wanted: Option<SoundOutput>, lost: kanal::Sender<PlayerCmd>) -> Self {
+    fn new(wanted: Option<SoundOutput>, lost: Commands) -> Self {
         Self {
             wanted,
             stream: None,
@@ -1293,7 +1266,8 @@ enum Flow {
     reason = "each says something about another part of the pipeline"
 )]
 struct Runner {
-    inbox: kanal::Receiver<InMsg>,
+    feed: Feed,
+    commands: kanal::Receiver<PlayerCmd>,
     stop: Arc<AtomicBool>,
     /// The stream being played (packets name only its lane number).
     key: StreamKey,
@@ -1383,6 +1357,19 @@ fn ring_ahead(per_second: u64, asked: u64) -> u64 {
 /// `flush_pending` puts some.
 pub const DEFER_BOUND: usize = 24;
 
+/// How far behind the clock a frame may be, in milliseconds, before it makes way
+/// for a newer one (see [`late_after_ms`]).
+const LATE_MS: i64 = 40;
+
+/// [`LATE_MS`], and what one of the largest buffers the output `asked` for plays
+/// at `speed`. The clock goes ahead by that much at once, which makes the frames
+/// of that time due together. They are not late: the display draws them one after
+/// the other.
+fn late_after_ms(per_second: u64, asked: u64, speed: f32) -> i64 {
+    let step_ms = asked as f64 * 1000.0 / per_second.max(1) as f64 * f64::from(speed);
+    LATE_MS.saturating_add(step_ms as i64)
+}
+
 /// How long one AAC packet sounds: 1024 samples, at 48 kHz.
 const AUDIO_PACKET_MS: i64 = 21;
 
@@ -1399,8 +1386,8 @@ impl Runner {
         while !self.stop.load(Ordering::Relaxed) {
             self.tend_output(&mut output);
             self.fill_ring();
-            // Deferred video goes ahead of the inbox: behind a never-empty
-            // inbox it would starve, and age past the late window. That is one
+            // Deferred video goes ahead of what arrives: behind a feed that never
+            // runs dry it would starve, and age past the late window. That is one
             // decode ahead of the next audio packet, and only below the bound.
             if self.pending.len() < DEFER_BOUND
                 && !self.is_dark()
@@ -1420,31 +1407,48 @@ impl Runner {
                 self.on_packet(&packet, &mut output);
                 continue;
             }
-            let message = match self.inbox.try_recv() {
-                Ok(Some(message)) => message,
-                // Frames wait on the clock and audio on the ring, which no
-                // message announces.
-                Ok(None)
-                    if self.flow == Flow::Playing
-                        && (!self.pending.is_empty()
-                            || !self.deferred_audio.is_empty()
-                            || self.has_audio_to_come()) =>
+            let Some(message) = self.next_message() else {
+                // Frames wait on the clock and audio on the ring, which nothing
+                // announces.
+                if self.flow == Flow::Playing
+                    && (!self.pending.is_empty()
+                        || !self.deferred_audio.is_empty()
+                        || self.has_audio_to_come())
                 {
                     std::thread::sleep(Duration::from_millis(4));
                     self.flush_pending();
-                    continue;
+                } else {
+                    self.feed.bell.wait();
                 }
-                Ok(None) => match self.inbox.recv() {
-                    Ok(message) => message,
-                    Err(_) => break,
-                },
-                Err(_) => break,
+                continue;
             };
             if !self.handle(message, &mut output) {
                 break;
             }
         }
         tracing::debug!(target: "media", channel = self.key.channel, "decode thread stopped");
+    }
+
+    /// How far behind the clock a frame of this stream may be.
+    fn late_after_ms(&self) -> i64 {
+        let spec = self.audio_spec;
+        let per_second = u64::from(spec.sample_rate) * u64::from(spec.channels);
+        // Without sound the clock is the wall's, which has no steps.
+        let asked = if self.audio.is_some() {
+            self.counters.asked.load(Ordering::Relaxed)
+        } else {
+            0
+        };
+        late_after_ms(per_second, asked, self.speed)
+    }
+
+    /// Commands go first: a seek need not wait for what it throws away.
+    fn next_message(&self) -> Option<InMsg> {
+        if let Ok(Some(command)) = self.commands.try_recv() {
+            return Some(InMsg::Cmd(command));
+        }
+        let message = self.feed.messages.try_recv();
+        message.map_or(Some(InMsg::FeedClosed), |message| message.map(InMsg::Feed))
     }
 
     fn has_audio_to_come(&self) -> bool {
@@ -1510,7 +1514,7 @@ impl Runner {
             let lost = {
                 let (cmd, serial) = (output.lost.clone(), output.serial);
                 move || {
-                    let _ = cmd.send(PlayerCmd::OutputLost(serial));
+                    cmd.send(PlayerCmd::OutputLost(serial));
                 }
             };
             let (ring, counters) = (&self.ring, &self.counters);
@@ -1599,17 +1603,13 @@ impl Runner {
         }
     }
 
-    /// One inbox message; `false` when the feed has closed.
+    /// One message; `false` when the feed has closed.
     fn handle(&mut self, msg: InMsg, output: &mut Output) -> bool {
         match msg {
             InMsg::FeedClosed => return false,
             InMsg::Cmd(PlayerCmd::SetSpeed(speed)) => {
                 self.speed = speed;
                 self.set_clock_speed();
-                if let Some(now) = self.clock.now_ms(&self.ring) {
-                    let keep = if speed > 1.001 { 40 } else { 20 };
-                    self.slot.trim_before(now.saturating_sub(keep));
-                }
                 tracing::debug!(target: "media", channel = self.key.channel, speed, "playback speed");
             }
             InMsg::Cmd(PlayerCmd::SetOutput(wanted)) => {
@@ -2254,17 +2254,11 @@ impl Runner {
                 .pending
                 .pop_front()
                 .expect("the front was just borrowed");
-            // While speeding up, frames can become due faster than the
-            // display draws; keep only frames close to the clock so
-            // the slot does not hold a backlog the display would have to
-            // play through at 1x after catch-up ends. The same goes for a
-            // picture that is decoded up to the clock.
-            if self.speed > 1.001 || self.rejoining {
-                let oldest_ms = now_ms.saturating_sub(40);
-                if frame.pts_ms < oldest_ms {
+            // A picture that is decoded up to the clock starts with what is due.
+            if self.rejoining {
+                if frame.pts_ms < now_ms.saturating_sub(self.late_after_ms()) {
                     continue;
                 }
-                self.slot.trim_before(oldest_ms);
                 self.rejoining = false;
             }
             // Report in broadcast ms, which frames already carry once a seek
@@ -2276,6 +2270,14 @@ impl Runner {
                 .heard_origin_ms
                 .store(i64::MIN, Ordering::Relaxed);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
+            // The window may have been held up, or draw slower than frames
+            // become due.
+            let late = self
+                .slot
+                .trim_before(now_ms.saturating_sub(self.late_after_ms()));
+            self.counters
+                .video_dropped_late
+                .fetch_add(late as u64, Ordering::Relaxed);
             if self.flow == Flow::Previewing {
                 self.flow = Flow::Paused;
                 if self.device.is_none() {

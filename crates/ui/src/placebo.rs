@@ -9,6 +9,7 @@ use std::ffi::c_char;
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
+use std::time::Instant;
 
 use ash::vk;
 use ash::vk::Handle as _;
@@ -389,17 +390,26 @@ impl Placebo {
         unsafe { pl::pl_gpu_finish(self.gpu) };
     }
 
-    /// Blocks until no pending GPU work still uses `tex` (the
-    /// documented `pl_tex_poll` loop). Unlike `finish` (a full
-    /// device drain), this waits only for this texture's last use,
-    /// so VAAPI decode submissions queued meanwhile are not stalled
-    /// behind every present.
-    pub fn poll_texture(&self, tex: pl::pl_tex) {
+    /// Waits until no pending GPU work uses `tex`, or until `deadline`. Returns
+    /// whether it is free. Unlike `finish` (a full device drain), this waits only
+    /// for this texture's last use, so VAAPI decode submissions queued meanwhile
+    /// are not stalled behind every present.
+    pub fn wait_texture(&self, tex: pl::pl_tex, deadline: Instant) -> bool {
         if tex.is_null() {
-            return;
+            return true;
         }
-        // SAFETY: `tex` is a live texture on this GPU.
-        while unsafe { pl::pl_tex_poll(self.gpu, tex, u64::MAX) } {}
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let nanos = u64::try_from(left.as_nanos()).unwrap_or(u64::MAX);
+            // It may return early with the texture still in use.
+            // SAFETY: `tex` is a live texture on this GPU.
+            if !unsafe { pl::pl_tex_poll(self.gpu, tex, nanos) } {
+                return true;
+            }
+            if left.is_zero() {
+                return false;
+            }
+        }
     }
 }
 

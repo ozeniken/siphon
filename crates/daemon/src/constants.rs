@@ -23,9 +23,9 @@ pub const CHAT_URL: &str = "wss://irc-ws.chat.twitch.tv:443";
 
 /// How long a chat socket may take to say `001` after connecting.
 pub const CHAT_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long one chat socket's connect may take, from the lookup to the last
-/// greeting line. A healthy one takes well under a second.
-pub const CHAT_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a quiet chat server keeps its connection: it is asked for an answer
+/// after a minute, and has half a minute for it.
+pub const CHAT_PATIENCE: Duration = Duration::from_secs(90);
 /// How long a room's first `JOIN` may go unanswered before it is sent again.
 /// Every further one waits twice as long, up to [`CHAT_JOIN_TIMEOUT_MAX`].
 pub const CHAT_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -284,9 +284,12 @@ pub const HERMES_WELCOME_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HERMES_KEEPALIVE_MISSES: u32 = 2;
 /// Longest reconnect backoff.
 pub const HERMES_MAX_RECONNECT_DELAY: Duration = Duration::from_secs(15);
+/// How long a websocket's connect may take, from the lookup to the upgrade. A
+/// healthy one takes well under a second.
+pub const SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a connection must stay up before a later failure resets the
 /// backoff. Shorter than this and it is treated as a flapping connection.
-pub const HERMES_STABLE_UP: Duration = Duration::from_secs(30);
+pub const SOCKET_STABLE_UP: Duration = Duration::from_secs(30);
 
 /// How often a failed GQL baseline is retried while Hermes is not healthy.
 pub const HERMES_BASELINE_RETRY: Duration = Duration::from_secs(60);

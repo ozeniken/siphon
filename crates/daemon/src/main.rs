@@ -24,6 +24,7 @@ mod identity;
 // Two accessors only its tests read.
 #[allow(dead_code)]
 mod lane;
+mod link;
 mod login;
 mod media;
 mod menu;

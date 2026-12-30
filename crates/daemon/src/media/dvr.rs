@@ -36,6 +36,7 @@ use crate::constants::MAX_VOD_MANIFEST;
 use crate::gql;
 use crate::http::Client;
 use crate::http::StatusCode;
+use crate::http::timeout;
 use crate::media::SegmentMeta;
 use crate::playlist::Event;
 use crate::playlist::InitMap;
@@ -81,9 +82,16 @@ pub const VOD_DOMAINS: [&str; 12] = [
     "https://d3stzm2eumvgb4.cloudfront.net",
 ];
 
-/// How often the DVR playlist is re-fetched once its URL is known. New segments
-/// are published about every ten seconds, so refreshing faster only adds load.
+/// How often the DVR playlist is re-fetched while something reads the archive.
+/// New segments are published about every ten seconds, so refreshing faster only
+/// adds load.
 const REFRESH: Duration = Duration::from_secs(10);
+/// How often it is re-fetched while nobody does. The playlist lists the whole
+/// broadcast, so it is large, and all a viewer at the live edge needs from it is
+/// where the archive begins. A rewind fetches it at once.
+const IDLE_REFRESH: Duration = Duration::from_mins(5);
+/// How long a rewind waits for the newest playlist.
+const PATIENCE: Duration = Duration::from_secs(3);
 /// When to look for the DVR playlist, from the moment the DVR is spawned. The
 /// object is not ephemeral - it stays up after the broadcast, and the archive
 /// master points at it - so there is nothing to poll: a broadcast that was
@@ -234,6 +242,21 @@ pub struct Dvr {
     /// Set when the daemon drops the stream: the refresh task exits instead of
     /// polling a playlist nobody consumes.
     stop: Cell<bool>,
+    /// How many [`Following`] there are.
+    followers: Cell<usize>,
+    /// When the playlist was last asked for, whatever came of it.
+    refreshed: Cell<Option<Instant>>,
+    /// What the refresh task sleeps on: a first follower, or the stop.
+    refresh: Rc<ConsumerWake>,
+}
+
+/// Something that reads the archive. The playlist is kept fresh while one lives.
+pub struct Following(Rc<Dvr>);
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.0.followers.update(|followers| followers - 1);
+    }
 }
 
 impl Dvr {
@@ -261,17 +284,56 @@ impl Dvr {
             fixed_url,
             source: Watch::new(source),
             stop: Cell::new(false),
+            followers: Cell::new(0),
+            refreshed: Cell::new(None),
+            refresh: ConsumerWake::new(),
         })
     }
 
-    /// Ask the discovery/refresh task to exit. It checks the flag between
-    /// polls, so it may live for up to [`REFRESH`] longer.
+    /// Ask the discovery/refresh task to exit.
     pub fn stop(&self) {
         self.stop.set(true);
+        self.refresh.wake();
     }
 
-    /// Subscribe to source and timeline changes. Only the disk output needs
-    /// this; the media lane's seek path reads the current snapshot on demand.
+    /// Keeps the playlist fresh for as long as the caller holds the result.
+    #[must_use]
+    pub fn follow(self: &Rc<Self>) -> Following {
+        self.followers.update(|followers| followers + 1);
+        self.refresh.wake();
+        Following(Rc::clone(self))
+    }
+
+    /// When the refresh task asks again.
+    fn refresh_at(&self) -> Option<Instant> {
+        let every = if self.followers.get() > 0 {
+            REFRESH
+        } else {
+            IDLE_REFRESH
+        };
+        self.refreshed.get().map(|at| at + every)
+    }
+
+    fn is_fresh(&self) -> bool {
+        self.refreshed
+            .get()
+            .is_some_and(|at| at.elapsed() < REFRESH)
+    }
+
+    /// Whether the timeline is as good as it gets for `target_ms`: it goes past
+    /// it, or was only just fetched.
+    #[must_use]
+    pub fn covers(&self, target_ms: u64) -> bool {
+        match &*self.source.borrow() {
+            DvrSource::Ready(timeline) => {
+                timeline.ended || target_ms < timeline.end_ms || self.is_fresh()
+            }
+            DvrSource::Undiscovered | DvrSource::Absent | DvrSource::Found => true,
+        }
+    }
+
+    /// Subscribe to source and timeline changes, and to every refresh that
+    /// brought none.
     pub fn subscribe(&self, wake: &Rc<ConsumerWake>) {
         self.source.subscribe(wake);
     }
@@ -315,7 +377,9 @@ impl Dvr {
     /// Replace the timeline. A refresh that brought nothing new is not a change:
     /// the disk output counts changes as progress.
     pub(crate) fn set_timeline(&self, timeline: DvrTimeline) {
+        self.refreshed.set(Some(Instant::now()));
         if self.snapshot().is_some_and(|current| *current == timeline) {
+            self.source.wake();
             return;
         }
         debug!(segments = timeline.segments.len(), "dvr: playlist updated");
@@ -330,6 +394,20 @@ impl Dvr {
         let index = segments.partition_point(|segment| segment.meta.end_ms().get() <= position_ms);
         segments.get(index).cloned()
     }
+
+    /// [`Self::chunk_at`], after a refresh where the timeline stops short of the
+    /// position. Only a [`Following`] makes that refresh come soon.
+    pub async fn newest_chunk_at(&self, position_ms: u64) -> Option<DvrChunk> {
+        let wake = ConsumerWake::new();
+        self.subscribe(&wake);
+        let covered = async {
+            while !self.covers(position_ms) {
+                wake.wait().await;
+            }
+        };
+        let _ = timeout(PATIENCE, covered).await;
+        self.chunk_at(position_ms)
+    }
 }
 
 /// Whose broadcast to look for.
@@ -339,8 +417,8 @@ pub struct Owner {
     pub login: String,
 }
 
-/// Discover the DVR playlist and keep it fresh, independently of the live
-/// scheduler. A failed discovery is retried; a failed refresh keeps the last
+/// Discover the DVR playlist and keep it fresh while something reads it,
+/// independently of the live scheduler. A failed discovery is retried; a failed refresh keeps the last
 /// good timeline.
 pub fn spawn(client: Rc<Client>, owner: Option<Owner>, dvr: Rc<Dvr>) {
     compio::runtime::spawn(async move {
@@ -361,8 +439,16 @@ pub fn spawn(client: Rc<Client>, owner: Option<Owner>, dvr: Rc<Dvr>) {
                 dvr.set_timeline(DvrTimeline::parse(&url, &text));
             } else {
                 debug!("dvr: playlist refresh failed");
+                dvr.refreshed.set(Some(Instant::now()));
+                dvr.source.wake();
             }
-            compio::time::sleep(REFRESH).await;
+            while !dvr.stop.get()
+                && let Some(wait) = dvr
+                    .refresh_at()
+                    .and_then(|at| at.checked_duration_since(Instant::now()))
+            {
+                let _ = timeout(wait, dvr.refresh.wait()).await;
+            }
         }
         debug!("dvr: stopped");
     })
@@ -376,8 +462,10 @@ async fn probe(client: &Client, owner: &Owner, dvr: &Dvr) -> Option<String> {
     for probe in DISCOVERY_PROBES {
         // Waiting for a probe is not a retry: the outcome cannot change before
         // the DVR's first chunk exists.
-        if let Some(wait) = (spawned + probe).checked_duration_since(Instant::now()) {
-            compio::time::sleep(wait).await;
+        while !dvr.stop.get()
+            && let Some(wait) = (spawned + probe).checked_duration_since(Instant::now())
+        {
+            let _ = timeout(wait, dvr.refresh.wait()).await;
         }
         if dvr.stop.get() {
             return None;
@@ -811,6 +899,52 @@ https://cdn/1080p-portrait/index-dvr.m3u8
             crate::media::BroadcastMs::new(10_000)
         );
         assert_eq!(timeline.segments[1].url, "http://127.0.0.2:8000/dvr/1.ts");
+    }
+
+    #[test]
+    fn the_playlist_is_asked_for_slowly_until_something_reads_the_archive() {
+        let dvr = Dvr::new(
+            &crate::variant::debug_variant("mock"),
+            Some("mock".to_owned()),
+        );
+        assert!(dvr.refresh_at().is_none(), "the first one is due at once");
+        dvr.set_timeline(DvrTimeline::parse("http://host/index-dvr.m3u8", DVR));
+        let at = dvr.refreshed.get().expect("just set");
+        assert_eq!(dvr.refresh_at(), Some(at + IDLE_REFRESH));
+        let (one, two) = (dvr.follow(), dvr.follow());
+        assert!(dvr.refresh.take_signal(), "the refresh task looks again");
+        drop(one);
+        assert_eq!(dvr.refresh_at(), Some(at + REFRESH));
+        drop(two);
+        assert_eq!(dvr.refresh_at(), Some(at + IDLE_REFRESH));
+    }
+
+    /// A viewer at the live edge leaves the playlist minutes old, and a rewind to
+    /// a part it does not list yet must not fail for that.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_rewind_past_an_old_playlist_waits_for_the_new_one() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let dvr = Dvr::new(
+                &crate::variant::debug_variant("mock"),
+                Some("mock".to_owned()),
+            );
+            let url = "http://host/index-dvr.m3u8";
+            dvr.set_timeline(DvrTimeline::parse(url, DVR));
+            let old = Instant::now().checked_sub(IDLE_REFRESH / 2);
+            dvr.refreshed.set(old);
+            assert!(dvr.covers(29_000));
+            assert!(!dvr.covers(35_000));
+
+            let longer = format!("{DVR}#EXTINF:10.000,\ndvr/3.ts\n");
+            let (chunk, ()) = futures_util::join!(dvr.newest_chunk_at(35_000), async {
+                compio::time::sleep(Duration::from_millis(10)).await;
+                dvr.set_timeline(DvrTimeline::parse(url, &longer));
+            });
+            assert_eq!(chunk.expect("listed").url, "http://host/dvr/3.ts");
+            // Nothing newer to wait for.
+            assert!(dvr.newest_chunk_at(45_000).await.is_none());
+        });
     }
 
     #[test]
