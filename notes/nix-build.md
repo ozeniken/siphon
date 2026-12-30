@@ -238,8 +238,7 @@ the `check` pass the lint checked every dependency again on every run. It is one
 layer rather than one each because GitHub's cache budget is per repository, and
 a third entry would push the other two out.
 
-`linux-clippy-no-video` is the same lint without the `video` feature, which is
-what a plain `cargo build` compiles. `linux-tests` runs `cargo test --workspace`
+`linux-tests` runs `cargo test --workspace`
 on the Linux layer. Cargo ignores `panic = "abort"` for a test harness, so the
 harness needs its dependencies compiled a third time, and the Linux layer holds
 those too (`tests = true`). Loopback sockets work in the sandbox; tests that need
@@ -248,7 +247,7 @@ has the captures. CI builds all of these; locally the same command works:
 
 ```sh
 nix build .#windows-clippy
-nix build .#linux-clippy .#linux-clippy-no-video
+nix build .#linux-clippy
 nix build -L .#linux-tests
 ```
 

@@ -104,7 +104,6 @@ pub trait Sink {
 /// One access unit, owned: the copy [`FeedSink`] makes before handing a unit
 /// to the decoder, because the unit only borrows the reassembler's buffer
 /// for the length of the call.
-#[cfg_attr(not(video_backend), allow(dead_code))]
 #[derive(Debug)]
 pub struct Packet {
     pub lane: u16,
@@ -119,7 +118,6 @@ pub struct Packet {
 /// packets, in the order the lane produced them. A second `Config` for a
 /// lane (a discontinuity, a new init segment) means flush and reopen;
 /// the packets that follow it belong to the new configuration.
-#[cfg_attr(not(video_backend), allow(dead_code))]
 #[derive(Debug)]
 pub enum FeedMsg {
     /// A lane's configuration. `key` rides along because packets carry

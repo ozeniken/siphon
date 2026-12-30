@@ -75,8 +75,7 @@ the renderer", not as a broken frame.
 
 ## libav: yes, dynamically linked, LGPL accepted
 
-The UI decodes through FFmpeg, behind `libplacebo-sys`'s `libav` feature, so a
-UI-only build links no FFmpeg at all.
+The UI decodes through FFmpeg; `libplacebo-sys` builds libplacebo's glue for it.
 
 Two separate decisions were in play, and only one of them changes:
 
@@ -96,8 +95,7 @@ Two separate decisions were in play, and only one of them changes:
 What tipped it was effort, not law. Driving VA-API and D3D12 Video by hand still
 means owning an H.264 parser, DPB and reference-list management — weeks of work
 that buys nothing, since the licensing answer is the same either way. libavcodec
-is the orchestration every player uses, and the `libav` feature keeps it out of
-the binaries that do not play video.
+is the orchestration every player uses.
 
 ## Windows: D3D12 Video
 
@@ -153,14 +151,12 @@ Not measured: present-to-photon, and audio device latency.
 
 ### Building it
 
-Off by default, as on Linux: `cargo build --workspace --features
-siphon-ui/video`, with `FFMPEG_DIR` naming a shared FFmpeg whose `bin` is on
+`cargo build --workspace`, with `FFMPEG_DIR` naming a shared FFmpeg whose `bin` is on
 `PATH` at run time.
 
-The Nix payload and installer build with the feature on and ship FFmpeg:
-`nix/sources.nix` pins BtbN's `win64-lgpl-shared` 9.1 build, `nix/msvc.nix`
-exports it as `FFMPEG_DIR` (so `nix develop .#windows` has it too; the feature
-flag stays on the command line), and `siphon.exe` gets `avcodec-63.dll`,
+The Nix payload and installer ship FFmpeg: `nix/sources.nix` pins BtbN's
+`win64-lgpl-shared` 9.1 build, `nix/msvc.nix` exports it as `FFMPEG_DIR` (so
+`nix develop .#windows` has it too), and `siphon.exe` gets `avcodec-63.dll`,
 `avutil-61.dll` and `swresample-7.dll` beside it. That build is configured
 `--enable-version3`, so it is LGPL-**3.0**-or-later, and it links a long list of
 third-party codec libraries into `avcodec` that Siphon never calls (`avcodec` is
