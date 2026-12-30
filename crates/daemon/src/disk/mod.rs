@@ -227,10 +227,6 @@ pub struct DiskOptions {
     pub client: Rc<Client>,
     /// Read by `GetDisk`.
     pub metrics: Rc<DiskMetrics>,
-    /// Whether a live consumer feeds this recording. `false` is the DVR-only
-    /// mode: nothing to record live, so the DVR cursor starts at the broadcast
-    /// start and the live side is finished from the outset.
-    pub live: bool,
 }
 
 /// Handle to the recording task.
@@ -254,31 +250,22 @@ pub fn spawn_disk_output(
     options: DiskOptions,
     wakes: &Rc<WakeSet>,
     downloaders: &AsyncSender<FetchRequest>,
-    add_output: Option<&Sender<ConsumerRegistration>>,
+    add_output: &Sender<ConsumerRegistration>,
 ) -> DiskOutput {
     let (live_tx, live_rx) = kanal::bounded(LIVE_QUEUE);
     let lagged = Rc::new(Cell::new(false));
     let (stop_tx, stop_rx) = kanal::bounded(1);
     let (done_tx, done_rx) = kanal::bounded(1);
 
-    if options.live {
-        if let Some(add_output) = add_output {
-            let registration = ConsumerRegistration {
-                tx: live_tx,
-                // The last ~36 s are the only part of the pre-join broadcast the
-                // live source can still see, so record them before the DVR is
-                // known.
-                backlog: true,
-                overflow: Overflow::Disconnect(Rc::clone(&lagged)),
-            };
-            if let Err(error) = add_output.send(registration) {
-                error!(%error, "failed to register disk output");
-            }
-        }
-    } else {
-        // No live consumer: closing the channel is what tells the disk there is
-        // no live side to wait for.
-        drop(live_tx);
+    let registration = ConsumerRegistration {
+        tx: live_tx,
+        // The last ~36 s are the only part of the pre-join broadcast the live
+        // source can still see, so record them before the DVR is known.
+        backlog: true,
+        overflow: Overflow::Disconnect(Rc::clone(&lagged)),
+    };
+    if let Err(error) = add_output.send(registration) {
+        error!(%error, "failed to register disk output");
     }
 
     let live_wake = ConsumerWake::new();
@@ -821,11 +808,9 @@ impl Disk {
             snapshot => snapshot?,
         };
         self.next_run = scan_run_number(&self.dir);
-        if self.options.live {
-            self.closed_runs = recover_runs(&self.dir, broadcast_id, snapshot.as_ref())
-                .await
-                .into();
-        }
+        self.closed_runs = recover_runs(&self.dir, broadcast_id, snapshot.as_ref())
+            .await
+            .into();
         self.note_resumed(snapshot.as_ref());
         if let Some(snapshot) = snapshot {
             self.next_run = self.next_run.max(snapshot.next_run);
@@ -869,14 +854,10 @@ impl Disk {
         metrics.bytes.set(metrics.bytes.get() + bytes);
     }
 
-    /// Take the DVR file as the canonical from now on. Without a live source the
-    /// live side is finished from the outset.
+    /// Take the DVR file as the canonical from now on.
     fn enter_dvr(&mut self, canonical: Pair) {
         self.canonical = Some(canonical);
         self.phase = Phase::following();
-        if !self.options.live {
-            self.phase.set_live(Live::Done);
-        }
     }
 
     /// Act on what discovery has found out so far.
@@ -895,9 +876,7 @@ impl Disk {
                 info!("disk: the canonical is the DVR file");
             }
             Phase::Discovering if dvr.is_absent() => {
-                if self.options.live {
-                    self.notify("disk: no DVR playlist found; recording the live stream alone");
-                }
+                self.notify("disk: no DVR playlist found; recording the live stream alone");
                 self.promote().await?;
             }
             Phase::Dvr(_) if dvr.is_absent() => {
@@ -1198,7 +1177,7 @@ impl Disk {
         self.close_current_run().await?;
         // The broadcast ended before discovery did. In the DVR phase the recording
         // goes on until the playlist ends and every chunk has been written.
-        if self.options.live && matches!(self.phase, Phase::Discovering) {
+        if matches!(self.phase, Phase::Discovering) {
             self.promote().await?;
         }
         Ok(())

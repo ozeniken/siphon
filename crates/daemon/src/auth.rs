@@ -1,26 +1,20 @@
-//! The Twitch tokens on disk: `auth.json` in the state directory. One file
-//! holds every credential the daemon can hold:
+//! The Twitch tokens on disk: `auth.json` in the state directory.
 //!
-//! - `token`: the Twitch website's session bearer, sent as `OAuth <token>`.
-//!   Long-lived, no refresh path. Only the ad-hoc `record` command uses it, for
-//!   its playback token; the daemon merely carries it along.
 //! - `tvAccess`: the TV device-flow access token, which is what the daemon signs
 //!   in with everywhere (`notes/points-and-drops.md`). Long-lived (`expires_in`
 //!   0 at validate), so startup validates and reuses it.
-//! - `tvRefresh`: the TV device-flow refresh token, added in schema v2 and
-//!   absent in every v1 file. It is spent only when Twitch rejects the access
-//!   token.
+//! - `tvRefresh`: the TV device-flow refresh token. It is spent only when Twitch
+//!   rejects the access token.
 //!
-//! The login and user id that go with the web token are cached in
+//! The login and user id that go with them are cached in
 //! `config.json` (`account`) because they are not secret and a few queries
 //! need the id.
 //!
 //! On Windows each value is wrapped with DPAPI individually (under the one
 //! file-wide `protection` flag), so a copy of the file taken to another
 //! machine is inert, and one unreadable blob degrades only its own
-//! credential to "absent". The v1 to v2 migration is additive: v1 files
-//! parse as v2 with `tvRefresh` absent, and the next save of either
-//! credential rewrites the file at v2.
+//! credential to "absent". Older files also carry `token`, the website's
+//! session token; it is ignored, and the next save drops it.
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -38,9 +32,7 @@ use crate::utils::query_string;
 /// The file under the state directory.
 pub const FILE: &str = "auth.json";
 
-/// Current on-disk schema. v1 held only `token`; v2 adds `tvRefresh`.
-/// The migration is additive (the new field defaults absent on read), so a
-/// v1 file loads as v2 and is rewritten at v2 on the next save.
+/// Current on-disk schema.
 const VERSION: u64 = 2;
 
 /// How the credentials are wrapped in the file.
@@ -58,13 +50,11 @@ enum Protection {
 struct Stored {
     version: u64,
     protection: Protection,
-    /// The web session token. Empty in a TV-only file this build wrote.
-    token: String,
-    /// The TV device-flow refresh token (v2). Wrapped independently of
-    /// `token` under the same file-wide `protection`.
+    /// The TV device-flow refresh token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tv_refresh: Option<String>,
-    /// The TV device-flow access token. Wrapped like `tv_refresh`.
+    /// The TV device-flow access token, wrapped on its own under the same
+    /// file-wide `protection`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tv_access: Option<String>,
 }
@@ -72,7 +62,6 @@ struct Stored {
 /// Every credential in the file, each `None` when there is no usable one.
 #[derive(Debug, Default)]
 struct Tokens {
-    web: Option<String>,
     tv_refresh: Option<String>,
     tv_access: Option<String>,
 }
@@ -106,7 +95,6 @@ fn unseal(read: Result<Option<Stored>, siphon_shared::store::StoreError>) -> Tok
     // microseconds on a few hundred bytes, unlike the file IO around it.
     let open = |value| unwrap(stored.protection, value);
     Tokens {
-        web: open(stored.token),
         tv_refresh: stored.tv_refresh.and_then(open),
         tv_access: stored.tv_access.and_then(open),
     }
@@ -140,7 +128,7 @@ pub fn load_tv() -> (Option<String>, Option<String>) {
     (tokens.tv_access, tokens.tv_refresh)
 }
 
-/// The file's form of `tokens`. An absent web token is stored as an empty field.
+/// The file's form of `tokens`.
 ///
 /// The whole file has one `protection`, so either every value is wrapped or none
 /// is: one that could not be is reason enough to wrap nothing.
@@ -155,7 +143,6 @@ fn seal(tokens: &Tokens) -> Stored {
         std::io::Result::Ok(Stored {
             version: VERSION,
             protection: Protection::Dpapi,
-            token: wrap(&tokens.web)?.unwrap_or_default(),
             tv_refresh: wrap(&tokens.tv_refresh)?,
             tv_access: wrap(&tokens.tv_access)?,
         })
@@ -165,7 +152,6 @@ fn seal(tokens: &Tokens) -> Stored {
         Stored {
             version: VERSION,
             protection: Protection::None,
-            token: tokens.web.clone().unwrap_or_default(),
             tv_refresh: tokens.tv_refresh.clone(),
             tv_access: tokens.tv_access.clone(),
         }
@@ -214,18 +200,16 @@ fn usable(token: &str) -> Option<String> {
     (!token.trim().is_empty()).then(|| token.to_owned())
 }
 
-/// Writes both halves of a TV enrollment at once, preserving the web
-/// session token. An empty refresh token stores no refresh credential.
+/// Writes both halves of a TV enrollment at once. An empty refresh token stores no refresh credential.
 pub async fn save_tv(access: &str, refresh: &str) -> Result<(), StoreError> {
     save(&Tokens {
-        web: load().await.web,
         tv_refresh: usable(refresh),
         tv_access: usable(access),
     })
     .await
 }
 
-/// Writes the TV access token, preserving the others.
+/// Writes the TV access token, preserving the refresh token.
 pub async fn save_tv_access(access: &str) -> Result<(), StoreError> {
     save(&Tokens {
         tv_access: usable(access),
@@ -234,41 +218,12 @@ pub async fn save_tv_access(access: &str) -> Result<(), StoreError> {
     .await
 }
 
-/// Clears both TV credentials, preserving the web session token. Only for
-/// a credential Twitch itself definitively rejected — clearing on a
-/// transient or client-configuration failure would destroy a login a
-/// relaunch could still have reused.
-pub async fn clear_tv() -> Result<(), StoreError> {
-    save(&Tokens {
-        web: load().await.web,
-        ..Tokens::default()
-    })
-    .await
-}
-
-/// Clears every stored credential: logout. The file stays, holding none.
+/// Clears the stored credentials: a logout, or a credential Twitch itself
+/// definitively rejected. Never for a transient or client-configuration
+/// failure, which would destroy a login a relaunch could still have reused. The
+/// file stays, holding none.
 pub async fn clear() -> Result<(), StoreError> {
     save(&Tokens::default()).await
-}
-
-/// The token an ad-hoc `record` run should use: the flag wins and is written to
-/// the store, so a later run does not need it; otherwise the file is the source.
-///
-/// Only that subcommand has the flag. `daemon` never takes a token on the
-/// command line, because a startup entry would carry it.
-pub async fn resolve(flag: Option<String>) -> Option<String> {
-    let stored = load().await;
-    let Some(token) = flag.as_deref().map(str::trim).and_then(usable) else {
-        return stored.web;
-    };
-    let tokens = Tokens {
-        web: Some(token.clone()),
-        ..stored
-    };
-    if let Err(error) = save(&tokens).await {
-        tracing::info!(target: "auth", "could not persist the token: {error}");
-    }
-    Some(token)
 }
 
 /// Why Twitch's OAuth endpoints did not vouch for, or renew, a token. The
@@ -752,33 +707,28 @@ mod tests {
         let stored = Stored {
             version: VERSION,
             protection: Protection::None,
-            token: "abc123".to_owned(),
             tv_refresh: Some("tv456".to_owned()),
             tv_access: Some("tv789".to_owned()),
         };
         let json = siphon_shared::store::to_json(&stored).expect("serialize");
         let read_back: Stored = sonic_rs::from_slice(json.as_bytes()).expect("parse");
-        assert_eq!(read_back.token, "abc123");
         assert_eq!(read_back.tv_refresh.as_deref(), Some("tv456"));
         assert_eq!(read_back.tv_access.as_deref(), Some("tv789"));
         assert_eq!(read_back.protection, Protection::None);
         assert_eq!(
-            unwrap(read_back.protection, read_back.token),
+            unwrap(read_back.protection, "abc123".to_owned()),
             Some("abc123".to_owned())
         );
     }
 
-    /// The v1→v2 migration is additive: a v1 file (no `tvRefresh` field)
-    /// parses under the v2 shape with the web token intact.
+    /// A file from when the website's token was kept too: the login survives,
+    /// that token does not.
     #[test]
-    fn a_v1_file_loads_as_v2_without_a_tv_credential() {
-        let v1 = br#"{"version":1,"protection":"none","token":"abc123"}"#;
-        let stored: Stored = sonic_rs::from_slice(v1).expect("parse v1");
-        assert_eq!(stored.tv_refresh, None);
-        assert_eq!(stored.tv_access, None);
-        assert_eq!(
-            unwrap(stored.protection, stored.token),
-            Some("abc123".to_owned())
-        );
+    fn an_older_files_website_token_is_dropped() {
+        let older = br#"{"version":2,"protection":"none","token":"web","tvAccess":"tv"}"#;
+        let tokens = unseal(sonic_rs::from_slice(older).map_err(Into::into));
+        assert_eq!(tokens.tv_access.as_deref(), Some("tv"));
+        let saved = siphon_shared::store::to_json(&seal(&tokens)).expect("serialize");
+        assert!(!saved.contains("web"), "{saved}");
     }
 }

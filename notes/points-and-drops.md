@@ -79,14 +79,9 @@ traditional web session token is **not needed at all** — not for this
 subsystem, and not as a fallback. Every login goes through the TV
 device-flow path, initiated from the UI. One
 credential to store and refresh, no Kasada anywhere, and every operation
-below has now been exercised under the TV credential live. The web token
-field remains in `auth.json` v2 only as legacy carry-over for installs that
-already have one (see the migrated-schema paragraph); nothing new should
-mint, prompt for, or depend on it.
+below has now been exercised under the TV credential live. Siphon neither
+keeps nor reads a web token.
 
-- **Legacy web session token** (`auth.rs`'s `token` field, no refresh path): not
-  required by anything in this note. It is loaded only for installs that already
-  stored one, and the UI never prompts for one.
 - **TV device-flow credential** (`login.rs`; stored in `auth.json`, schema v2, see
   below): the primary credential
   for Hermes `authenticate`, all points/streak GQL (`BatchGetWatchStreaks`,
@@ -129,16 +124,12 @@ mint, prompt for, or depend on it.
   id per fetch; that is fine for anonymous playback but farm sessions must
   keep one per session, and the heartbeat must use the configured one.)
 
-**One file, migrated schema.** The TV refresh token lives in `auth.json` —
-there is no second credential file, and no web token is ever written there
-again. `auth.rs` schema v1 (`{version, protection, token}`) became v2 by
-adding `tvRefresh` and `tvAccess` (additive: v1 files parse as v2 with them
-absent, next save rewrites at v2; the legacy `token` field is retained in the format
-only so v1 files load, and new saves write it empty). Each value keeps its
+**One file.** Both tokens live in `auth.json` (`{version, protection, tvAccess,
+tvRefresh}`); there is no second credential file. Older files also have a
+`token`, the website's: it is ignored, and the next save drops it. Each value keeps its
 own DPAPI wrapping (0600 fallback) under the file-wide `protection` flag,
 so one unreadable blob loses only its own credential (if DPAPI refuses to wrap
-one value, the save wraps none, because the flag covers them all), and saving the TV
-token preserves whatever legacy web token an old file carried.
+one value, the save wraps none, because the flag covers them all).
 
 No TV credential, no account (`config.account` unset): every feature in this
 note stays off and the daemon behaves exactly as today. That degradation

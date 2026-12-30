@@ -228,8 +228,8 @@ escape hatch); CRLs (a CDN outage kills the stream, and the fetch is itself
 attacker-influenced); our own runtime blocklist (a security-critical distribution
 channel). SCT validation is not available in rustls.
 
-Concretely: with `--auth-token`, a forged chain over `id.twitch.tv` or
-`gql.twitch.tv` means token theft; without it, only content authenticity. The
+Concretely: signed in, a forged chain over `id.twitch.tv` or
+`gql.twitch.tv` means token theft; signed out, only content authenticity. The
 pool's idle timeout is 30 s, but default TLS 1.3 session resumption skips chain
 verification, so a trust-store change takes effect on the next *full* handshake,
 not literally every reconnection.

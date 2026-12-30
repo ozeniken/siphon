@@ -544,11 +544,10 @@ impl Session {
                 dvr,
                 client: Rc::new(Client::new()),
                 metrics: Rc::clone(&metrics),
-                live: true,
             },
             &wakes,
             &requests.to_async(),
-            Some(&register),
+            &register,
         );
         let consumer = registered.recv().expect("registration");
         let live = u64::try_from(self.live.len()).unwrap();
