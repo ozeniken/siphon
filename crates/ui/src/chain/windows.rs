@@ -18,6 +18,7 @@ use super::Acquired;
 use super::composition::Composition;
 use super::corners::Corners;
 use super::display::Watch;
+use super::drags::Drags;
 use super::wsi;
 use crate::placebo::Placebo;
 
@@ -45,6 +46,7 @@ pub struct Chain {
     size: (u32, u32),
     /// The window's own, so they outlive a change of backend.
     _corners: Option<Corners>,
+    _drags: Option<Drags>,
     _watch: Option<Watch>,
 }
 
@@ -71,6 +73,7 @@ impl Chain {
             display: Rc::clone(display),
             size: (width, height),
             _corners: window.map(Corners::round),
+            _drags: window.map(Drags::watch),
             // Before a backend, which picks its format by it.
             _watch: window.map(|window| Watch::new(window, Arc::clone(surface))),
         };

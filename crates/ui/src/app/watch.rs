@@ -957,7 +957,7 @@ fn WallTile(
             if drag.get().is_some() {
                 return false;
             }
-            (menu_open.get() && !mini_on.get() || paused.get()) && !offline.get()
+            (menu_open.get() || paused.get()) && !offline.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
         }
     });
@@ -1089,7 +1089,8 @@ fn WallTile(
             on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
                 mini.with_value(|mini| mini.drag(ev, &drag_window));
             },
-            on:pointer_up = move |_| mini.with_value(MiniPlayer::release)
+            on:pointer_up = move |_| mini.with_value(MiniPlayer::release),
+            on:pointer_cancel = move |_| mini.with_value(MiniPlayer::release)
         ) {
             box(
                 class = "wall-body",
@@ -1193,8 +1194,10 @@ fn WallTile(
                 for channel in move || channel.get().filter(|_| !recorded.get()), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
                     StreamInfo(state = facts_state.get_value(), now = now, channel = channel)
                 }
-                if move || !recorded.get() && !compact.get() && !mini_on.get() {
-                    StreamActions(id = id, state = facts_state.get_value(), view = facts_view.get_value())
+                if move || !recorded.get() && (!compact.get() || mini_on.get() && !tiny.get()) {
+                    row(class = "tile-actions", on:pointer_down = hold) {
+                        StreamActions(id = id, state = facts_state.get_value(), view = facts_view.get_value())
+                    }
                 }
                 if move || !alone.get() && !recorded.get() {
                     control(
@@ -1224,19 +1227,19 @@ fn WallTile(
                     ) {
                         vector(class = "icon", prop:svg = ICON_MINI_LEAVE)
                     }
-                } else {
-                    control(
-                        class = "icon-btn",
-                        tabindex = Focus::Sequential,
-                        a11y:label = move || if recorded.get() {
-                            "Close recording".to_owned()
-                        } else {
-                            format!("Stop watching {}", display_name.get())
-                        },
-                        on:click = move |_| remove_stream.run(id)
-                    ) {
-                        vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
-                    }
+                }
+                control(
+                    class = "icon-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || if recorded.get() {
+                        "Close recording".to_owned()
+                    } else {
+                        format!("Stop watching {}", display_name.get())
+                    },
+                    on:pointer_down = hold,
+                    on:click = move |_| remove_stream.run(id)
+                ) {
+                    vector(class = "icon icon-close", prop:svg = ICON_CLOSE)
                 }
             }
             column(class = "tile-bottom", on:pointer_down = hold) {
@@ -1342,7 +1345,7 @@ fn WallTile(
                             }
                         }
                     }
-                    if move || !offline.get() && !mini_on.get() {
+                    if move || !offline.get() {
                         PlayerMenu(id = id, state = menu_state.clone(), view = menu_view.clone(), alone = alone, main = main, open = menu_open)
                     }
                     if move || !mini_on.get() {
@@ -1376,7 +1379,7 @@ fn WallTile(
     }
 }
 
-/// What the mini player shows once its stream is over: the window stays small,
+/// What the mini player shows once its stream is over or closed: the window stays small,
 /// so that it does not cover what somebody is doing.
 fn mini_ended(mini: MiniPlayer) -> impl IntoView {
     let window = use_window();
@@ -1385,7 +1388,7 @@ fn mini_ended(mini: MiniPlayer) -> impl IntoView {
 
     view! {
         column(class = "mini-ended", on:pointer_down = move_drag) {
-            text {"The stream has ended"}
+            text {"Nothing is playing"}
             control(
                 class = "btn",
                 tabindex = Focus::Sequential,

@@ -241,6 +241,8 @@ pub const SHEET: &str = css!(
 .right-tab-btn,
 .settings-nav__item,
 .chat-pill {
+    flex: none;
+    white-space: nowrap;
     position: relative;
     transition-property: color;
     transition-duration: 180ms;
@@ -1921,6 +1923,12 @@ pub const SHEET: &str = css!(
     padding: 28px 10px 6px;
     background-image: linear-gradient(to top, oklch(0 0 0 / 0.8), oklch(0 0 0 / 0));
 }
+.tile-actions {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+}
 .tile-controls {
     display: flex;
     align-items: center;
@@ -2011,6 +2019,9 @@ pub const SHEET: &str = css!(
 .wall-tile.mite .stream-title {
     display: none;
 }
+.tile-primary {
+    gap: 6px;
+}
 .wall-tile.compact .tile-primary,
 .wall-tile.compact .tile-skip,
 .wall-tile.compact .tile-catch-up {
@@ -2049,6 +2060,15 @@ pub const SHEET: &str = css!(
 .wall-tile.mite .icon-btn .icon {
     width: 14px;
     height: 14px;
+}
+.tile-top .avatar {
+    width: 36px;
+    height: 36px;
+}
+.wall-tile.tiny .tile-top .avatar {
+    width: 24px;
+    height: 24px;
+    font-size: 10px;
 }
 .wall-tile.mite .tile-top .avatar {
     width: 20px;
@@ -2506,12 +2526,34 @@ pub const SHEET: &str = css!(
 .app.mini .error,
 .app.mini .banner,
 .app.mini .chat-dock,
-.app.mini .tile-solo,
-.app.mini .tile-catch-up {
+.app.mini .tile-solo {
     display: none;
 }
 .app.mini .wall-tile .tile-volume.tile-volume {
     display: flex;
+    width: 56px;
+}
+.app.mini .tile-controls {
+    gap: 2px;
+}
+.app.mini .text-btn {
+    padding: 0 6px;
+}
+/* The settings menu has the volume too. */
+@media (max-width: 400px) {
+    .app.mini .wall-tile .tile-volume.tile-volume {
+        display: none;
+    }
+}
+/* The settings menu stays inside a window this low, and scrolls. */
+@media (max-height: 400px) {
+    .player-menu.player-menu {
+        max-height: calc(100vh - 52px);
+        overflow-y: auto;
+    }
+    .menu-choices {
+        max-height: calc(100vh - 110px);
+    }
 }
 .app.mini .tile-bottom {
     padding: 28px 6px 2px;
@@ -2550,8 +2592,8 @@ pub const SHEET: &str = css!(
     padding: 4px 4px 4px 12px;
     border-bottom: 1px solid var(--line-2);
     display: flex;
-    align-items: center;
-    gap: 6px;
+    align-items: flex-start;
+    gap: 0;
 }
 .chat-head .strip-add,
 .chat-head .icon-btn {
@@ -2559,6 +2601,7 @@ pub const SHEET: &str = css!(
 }
 .chat-title {
     flex: 1;
+    line-height: 32px;
     font-size: 13px;
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
@@ -2596,6 +2639,8 @@ pub const SHEET: &str = css!(
 }
 /* Over the pill that marks the open chat. */
 .chat-tab {
+    flex: none;
+    max-width: 100%;
     position: relative;
     display: flex;
     align-items: center;
