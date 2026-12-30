@@ -37,6 +37,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::adapt::Adapt;
+use crate::app::InOrder;
 use crate::lane::Lanes;
 use crate::media::lane::ConfigSink;
 use crate::media::lane::LANE_ID_SPAN;
@@ -58,8 +59,11 @@ pub struct TrustState {
     pub trust: Option<Trust>,
     /// The snapshot the QUIC verifier consults, refreshed from `trust`.
     pub shared: SharedTrust,
-    /// When the trust snapshot is next due to be re-read.
-    pub refresh_at: Instant,
+    /// When the trust snapshot is next due to be re-read. `None` while that
+    /// runs.
+    pub refresh_at: Option<Instant>,
+    /// The jobs that read and write the trust files.
+    pub files: InOrder,
 }
 
 /// The local admin transport: a socket on Unix, a named pipe on Windows.
@@ -263,6 +267,8 @@ pub struct Conn {
     /// Handshake state. A connection is not served until it is ready, and a
     /// provisional one is a handshake with a pairing attempt attached.
     pub phase: Phase,
+    /// Whether the pairing code this client sent is being looked at.
+    pub confirming: bool,
     /// The lanes this connection opened. Per connection, because a lane is a
     /// reader position on one UI: it is not daemon state, and one UI cannot see
     /// or close another's.
@@ -326,6 +332,7 @@ impl Conn {
             phase: Phase::Handshake {
                 provisional: stream.provisional,
             },
+            confirming: false,
             lanes: Lanes::default(),
             lane_work: HashMap::new(),
             past: HashMap::new(),

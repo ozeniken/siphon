@@ -151,12 +151,12 @@ impl Stage {
             .cloned()
     }
 
-    async fn irc(&mut self, line: &str) {
-        self.app.handle_chat_text(line).await;
+    fn irc(&mut self, line: &str) {
+        self.app.handle_chat_text(line);
     }
 
     /// A chat line with some of everything a message can have.
-    async fn message(&mut self) {
+    fn message(&mut self) {
         const TEXTS: [&str; 6] = [
             "hello there",
             "Kappa one two",
@@ -215,7 +215,7 @@ impl Stage {
             ),
             _ => format!("@{tags} :{from} PRIVMSG #nas :{text}"),
         };
-        self.irc(&line).await;
+        self.irc(&line);
         self.said.push(id);
     }
 
@@ -503,7 +503,7 @@ impl Stage {
     }
 
     /// Sends a message that Twitch then has something to say about.
-    async fn send(&mut self) {
+    fn send(&mut self) {
         let nonce: u128 = self.random.random();
         let now = Instant::now();
         let room = &self.app.chat.rooms[&ROOM];
@@ -524,10 +524,10 @@ impl Stage {
                 )
             }
         };
-        self.irc(&line).await;
+        self.irc(&line);
     }
 
-    async fn step(&mut self) {
+    fn step(&mut self) {
         match self.below(44) {
             0 => self.change_emotes(),
             1 => self.change_art(),
@@ -537,13 +537,13 @@ impl Stage {
             5 => self.pin(),
             6 => self.share(),
             7 if self.past => self.past(),
-            8 => self.send().await,
+            8 => self.send(),
             9 => {
                 if let Some(said) = self.some_said() {
                     let line = format!(
                         "@room-id=1;target-msg-id={said} :tmi.twitch.tv CLEARMSG #nas :gone"
                     );
-                    self.irc(&line).await;
+                    self.irc(&line);
                 }
             }
             10 => {
@@ -552,17 +552,17 @@ impl Stage {
                 let line = format!(
                     "@{how}room-id=1;target-user-id={who};tmi-sent-ts=1000 :tmi.twitch.tv CLEARCHAT #nas :chatter{who}"
                 );
-                self.irc(&line).await;
+                self.irc(&line);
             }
             11 if self.below(4) == 0 => {
-                self.irc("@room-id=1 :tmi.twitch.tv CLEARCHAT #nas").await;
+                self.irc("@room-id=1 :tmi.twitch.tv CLEARCHAT #nas");
             }
             12 => {
                 let (slow, followers) = (self.below(3), self.below(3));
                 let line = format!(
                     "@room-id=1;slow={slow};followers-only=-{followers};emote-only=1 :tmi.twitch.tv ROOMSTATE #nas"
                 );
-                self.irc(&line).await;
+                self.irc(&line);
             }
             13 if self.below(20) == 0 => {
                 self.app.record(|| Event::Closed(ROOM));
@@ -574,15 +574,15 @@ impl Stage {
                     self.app.chat.account_login.clone(),
                     self.app.chat.account_id,
                 );
-                self.app.chat_on_logout().await;
+                self.app.chat_on_logout();
                 (self.app.chat.account_login, self.app.chat.account_id) = account;
                 self.said.clear();
             }
-            15 => self.app.chat_disconnect("test").await,
+            15 => self.app.chat_disconnect("test"),
             16 | 17 => self.predict(),
             18 => self.poll(),
             19 => self.raid_or_train(),
-            _ => self.message().await,
+            _ => self.message(),
         }
         self.land();
     }
@@ -722,7 +722,7 @@ fn play(seed: u64) {
         stage.change_art();
         stage.land();
         for _ in 0..770 {
-            stage.step().await;
+            stage.step();
             stage.look();
         }
         let before = crate::time::now_ms();
@@ -757,14 +757,14 @@ fn saving_can_start_and_stop_at_any_time() {
             // is not deleted. Nothing in the room says so any more.
             stage.past = false;
             for _ in 0..350 {
-                stage.step().await;
+                stage.step();
             }
             stage.past = true;
             stage.app.chat_history = Some(History::open_with(folder.db(), FAKE, Thread::default()));
             stage.app.record_everything();
             for _ in 0..150 {
                 stage.look();
-                stage.step().await;
+                stage.step();
             }
             stage.look();
             stage.app.chat_history = None;

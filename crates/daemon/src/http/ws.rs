@@ -87,7 +87,10 @@ pub async fn test_loopback() -> (WsStream, compio::net::TcpStream) {
     (client.expect("connect"), server)
 }
 
-/// A connected WebSocket, read and written sequentially by one task.
+/// A connected WebSocket, read and written by one task.
+///
+/// Sending never waits: it queues a frame, and whoever polls [`Self::next_text`]
+/// writes it out. A socket that cannot send fails its next read.
 pub struct WsStream {
     /// Boxed to keep the socket states that hold a `WsStream` small.
     conn: Box<Conn>,
@@ -99,6 +102,8 @@ pub struct WsStream {
     fragments: Option<Vec<u8>>,
     /// When the peer last sent anything, control frames included.
     last_received: Instant,
+    /// Why a frame could not be queued, for the next read to return.
+    failed: Option<Box<Error>>,
     closed: bool,
 }
 
@@ -151,12 +156,14 @@ impl WsStream {
             buffered: head.leftover,
             fragments: None,
             last_received: Instant::now(),
+            failed: None,
             closed: false,
         })
     }
 
-    /// Reads the next text message. Control frames are handled here: pings are
-    /// answered, a close frame ends the stream with `None`.
+    /// Writes out what is queued, then reads the next text message. Control
+    /// frames are handled here: pings are answered, a close frame ends the
+    /// stream with `None`.
     ///
     /// The event loop drops this future whenever another branch wins. Nothing is
     /// lost: the connection keeps its read and its writes in flight, a frame is
@@ -164,7 +171,9 @@ impl WsStream {
     /// await after that.
     pub async fn next_text(&mut self) -> Result<Option<String>, Error> {
         loop {
-            // A reply an earlier, dropped call did not finish sending.
+            if let Some(error) = self.failed.take() {
+                return Err(*error);
+            }
             let flushed = self.conn.flush().await;
             if self.closed {
                 return Ok(None);
@@ -190,27 +199,38 @@ impl WsStream {
     }
 
     /// Asks the peer for a pong, so a live but quiet one breaks its silence.
-    pub async fn ping(&mut self) -> Result<(), Error> {
-        self.send(OP_PING, &[]).await
+    pub fn ping(&mut self) {
+        self.send(OP_PING, &[]);
     }
 
     /// Sends one text message.
-    pub async fn send_text(&mut self, text: &str) -> Result<(), Error> {
-        self.send(OP_TEXT, text.as_bytes()).await
+    pub fn send_text(&mut self, text: &str) {
+        self.send(OP_TEXT, text.as_bytes());
     }
 
-    /// Sends a close frame. Best effort: the caller is already tearing down.
-    pub async fn close(&mut self, code: u16, reason: &str) -> Result<(), Error> {
-        let mut payload = code.to_be_bytes().to_vec();
-        payload.extend_from_slice(reason.as_bytes());
-        let result = self.send(OP_CLOSE, &payload).await;
-        self.closed = true;
-        result
+    /// Says goodbye and drops the socket, in a task of its own. Best effort: the
+    /// peer may already be gone.
+    pub fn close(mut self) {
+        if self.queue(OP_CLOSE, &1000u16.to_be_bytes()).is_err() {
+            return;
+        }
+        compio::runtime::spawn(async move {
+            let _ = self.conn.flush().await;
+        })
+        .detach();
     }
 
-    async fn send(&mut self, opcode: u8, payload: &[u8]) -> Result<(), Error> {
-        self.queue(opcode, payload)?;
-        self.conn.flush().await
+    fn send(&mut self, opcode: u8, payload: &[u8]) {
+        if let Err(error) = self.queue(opcode, payload) {
+            self.failed.get_or_insert_with(|| Box::new(error));
+        }
+    }
+
+    /// Waits until everything queued is written, for tests that look at the
+    /// peer's end.
+    #[cfg(test)]
+    pub async fn flush(&mut self) {
+        self.conn.flush().await.expect("flush");
     }
 
     fn queue(&mut self, opcode: u8, payload: &[u8]) -> Result<(), Error> {
@@ -570,7 +590,7 @@ mod tests {
 
             write(&mut server, frame[2..].to_vec()).await;
             compio::time::sleep(Duration::from_millis(30)).await;
-            ws.send_text("mine").await.unwrap();
+            ws.send_text("mine");
 
             let text = timeout(Duration::from_secs(5), ws.next_text())
                 .await
@@ -581,6 +601,28 @@ mod tests {
                 read_client_frame(&mut server).await,
                 (OP_TEXT, b"mine".to_vec())
             );
+        });
+    }
+
+    /// Nothing waits on a send, not even when the peer reads nothing. The read
+    /// that follows writes the frames, and closing writes them too.
+    #[test]
+    fn sends_queue_and_a_close_still_delivers_them() {
+        with_loopback(async |mut ws, mut server| {
+            ws.send_text("one");
+            let next = timeout(Duration::from_millis(30), ws.next_text()).await;
+            assert!(next.is_err(), "the peer said nothing");
+            assert_eq!(
+                read_client_frame(&mut server).await,
+                (OP_TEXT, b"one".to_vec())
+            );
+            ws.send_text("two");
+            ws.close();
+            assert_eq!(
+                read_client_frame(&mut server).await,
+                (OP_TEXT, b"two".to_vec())
+            );
+            assert_eq!(read_client_frame(&mut server).await.0, OP_CLOSE);
         });
     }
 
@@ -654,9 +696,7 @@ mod tests {
                     },
                     "timestamp": "1970-01-01T00:00:00Z",
                 });
-                ws.send_text(&sonic_rs::to_string(&subscribe).expect("json"))
-                    .await
-                    .expect("subscribe");
+                ws.send_text(&sonic_rs::to_string(&subscribe).expect("json"));
             }
             let deadline = Instant::now() + Duration::from_secs(40);
             let mut keepalives = 0;

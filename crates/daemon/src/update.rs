@@ -262,7 +262,16 @@ impl App {
         }
     }
 
-    pub(crate) fn launch_installer(&mut self, path: &Path) {
+    /// Launches the installer that waited for the last save, if one did.
+    pub(crate) fn launch_ready_installer(&mut self) {
+        if !self.saving()
+            && let Some(installer) = self.updates.ready.take()
+        {
+            self.launch_installer(&installer);
+        }
+    }
+
+    fn launch_installer(&mut self, path: &Path) {
         match install_and_relaunch(path) {
             Ok(()) => {
                 tracing::info!(target: "update", "installer launched, stopping for upgrade");
