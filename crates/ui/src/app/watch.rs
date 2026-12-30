@@ -576,14 +576,6 @@ fn WallTile(
     // the tick publishes each tile's bounds for the renderer's
     // per-tile video passes.
     let surface_ref = wall.surface_for(id);
-    let background = Signal::derive_local(move || {
-        // The decoded frame is under this box, which paints nothing then.
-        if playing.get() {
-            "none".to_owned()
-        } else {
-            tile_gradient(hue.get())
-        }
-    });
     // The channel may be opened from a list that shows no previews, so the tile
     // asks for its own.
     let previews = state.previews.clone();
@@ -604,6 +596,15 @@ fn WallTile(
             None
         } else {
             previews.source(id)
+        }
+    });
+    let background = Signal::derive_local(move || {
+        // The decoded frame is under this box, which paints nothing then. The
+        // blur is see-through at the tile's edges, where the color would show.
+        if playing.get() || preview.get().is_some() {
+            "none".to_owned()
+        } else {
+            tile_gradient(hue.get())
         }
     });
     let groups = wall.groups;

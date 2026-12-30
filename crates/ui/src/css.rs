@@ -1715,15 +1715,15 @@ pub const SHEET: &str = css!(
     background-color: transparent;
 }
 /* Twitch's preview, until the stream has a picture of its own. It reaches past
-   the tile, so that the blur has no soft edge inside it. */
+   the tile, to keep most of the blur's soft edge outside. */
 .wall-preview {
     position: absolute;
     left: -48px;
     top: -48px;
-    right: -48px;
-    bottom: -48px;
+    width: calc(100% + 96px);
+    height: calc(100% + 96px);
     object-fit: cover;
-    filter: blur(16px);
+    filter: blur(32px);
 }
 /* Which of several streams the keys, the bar and the chat follow. */
 .wall-tile.focused .wall-video {
