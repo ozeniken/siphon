@@ -259,11 +259,11 @@ above:
   sleep: past `DEFER_BOUND` (16) held frames the loop defers compressed
   video packets (no surfaces pinned) and decodes audio first — FIFO on
   one thread starved the ring whenever a burst arrived video-first —
-  draining deferred packets FIFO before the inbox below the bound
+  draining deferred packets FIFO before what arrives, below the bound
   (once any packet is held, all later video queues behind it: decoding
   a later packet first loses its references, measured as h264 POC
   errors). Flush puts every clock-due frame, with a 4 ms timed flush
-  when the inbox is empty: packet-arrival pacing alone caps puts at
+  when nothing arrives: packet-arrival pacing alone caps puts at
   the audio packet rate (~47/s), and the backlog then ages into late
   drops (measured: late storm past 1000 after the open freeze).
   Sleeping the decode thread to pace puts was tried and rejected: it
@@ -282,10 +282,29 @@ above:
   succeeds: passing the inner wgpu renderer's `Skipped` outcome through
   asks zgui for an immediate retry frame, doubling draws (~123/s on a
   16 ms tick) and GPU composite work on the shared iGPU.
+  Two rules keep it at that pace: a tick is timed from when the last one was
+  due, not from its end, and what all streams need of the wall (`Look`: the live
+  members, the main stream, the live edges) is looked up once per tick, never
+  once per stream.
 - The slot is a bounded queue (40) the renderer pops one frame per
   draw, not one-deep latest-wins: bursts absorbed there instead of
   overwriting unseen frames between draws (presented ≈ puts at 60/s
-  sustained once queued; see the measured paragraph above).
+  sustained once queued; see the measured paragraph above). Frames more than
+  40 ms behind the clock (`LATE_MS`, plus the output's buffer, since the clock
+  moves by a whole one at a time) make way for newer ones at every speed, except
+  the newest, which shows however late it is. Without that, frames that
+  piled up while the window was held up, or on a display a little slower than
+  the stream (59.94 Hz), kept the picture up to 0.9 s behind the sound.
+- One stream is one thread (`siphon-decode`), besides the sound output's own.
+  Its feed and its commands are two channels it looks into itself, and a `Bell`
+  that both ring wakes it when there is nothing to do. While frames wait on the
+  clock it sleeps 4 ms at a time instead: only `thread::sleep` is that exact on
+  Windows, a timed wait there takes up to 16 ms.
+- Closing a player does not wait for its thread, which can be in the middle of a
+  frame. `join_closed` waits for them all when the program ends.
+- A replaced frame is unmapped once the GPU is done with it, which the window
+  waits up to 2 s for (`GPU_WAIT`). A card that takes longer hangs: the videos
+  then stand still, the window says so and goes on, and every draw looks again.
 - Raw decode capacity of this iGPU (ffmpeg VA-API, looping 1080p60 file):
   aggregate throughput saturates at ~350 fps — 1 stream 171 fps, 2×~127,
   3×~96, 4×~80, 6×~57 (borderline), 9×~38. Four 1080p60 streams are

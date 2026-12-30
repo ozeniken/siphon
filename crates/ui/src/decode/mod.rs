@@ -49,6 +49,8 @@ pub use output::list as sound_outputs;
 #[cfg(video_backend)]
 pub use player::Player;
 #[cfg(video_backend)]
+pub use player::join_closed;
+#[cfg(video_backend)]
 use siphon_shared::settings::SoundOutput;
 #[cfg(video_backend)]
 pub use slot::VideoSlot;
@@ -58,6 +60,8 @@ pub use stub::HwDevice;
 pub use stub::Player;
 #[cfg(not(video_backend))]
 pub use stub::VideoSlot;
+#[cfg(not(video_backend))]
+pub use stub::join_closed;
 #[cfg(not(video_backend))]
 pub use stub::sound_outputs;
 pub use tap::AudioTap;
@@ -162,6 +166,8 @@ mod stub {
         }
     }
 
+    pub const fn join_closed() {}
+
     /// The stub's player: starting one is an error.
     pub struct Player {
         slot: std::sync::Arc<VideoSlot>,
@@ -175,7 +181,7 @@ mod stub {
     )]
     impl Player {
         pub fn start(
-            _feed: kanal::Receiver<crate::media::FeedMsg>,
+            _feed: crate::media::Feed,
             _key: siphon_shared::riffle::StreamKey,
             _device: std::sync::Arc<HwDevice>,
             _audible: bool,

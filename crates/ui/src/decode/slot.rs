@@ -80,16 +80,23 @@ impl VideoSlot {
         self.lock().clear();
     }
 
-    /// Drops queued frames older than `pts_ms`. During a catch-up the
-    /// decoder makes frames due faster than a 60 Hz display can draw
-    /// them; without this the slot would accumulate a backlog that
-    /// remains when the tempo returns to 1x.
-    pub fn trim_before(&self, pts_ms: i64) {
+    /// Drops the queued frames older than `pts_ms`, but never the newest one:
+    /// a decoder that cannot keep up would otherwise show nothing at all.
+    /// Returns how many went.
+    ///
+    /// The renderer takes one frame per draw, so frames that piled up while it
+    /// was held up would keep the picture that far behind the sound for as long
+    /// as the display draws no faster than frames come.
+    pub fn trim_before(&self, pts_ms: i64) -> usize {
         let mut queue = self.lock();
-        while queue.front().is_some_and(|frame| frame.pts_ms < pts_ms) {
-            queue.pop_front();
-        }
-        drop(queue);
+        let newest = queue.len().saturating_sub(1);
+        let late = queue
+            .iter()
+            .take(newest)
+            .take_while(|frame| frame.pts_ms < pts_ms)
+            .count();
+        queue.drain(..late);
+        late
     }
 
     /// Whether a frame is queued.
@@ -107,5 +114,41 @@ impl VideoSlot {
 impl Default for VideoSlot {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn slot_with(times: impl IntoIterator<Item = i64>) -> VideoSlot {
+        let slot = VideoSlot::new();
+        for pts_ms in times {
+            let frame = Frame::alloc().expect("a frame");
+            slot.put(SlotFrame { frame, pts_ms });
+        }
+        slot
+    }
+
+    fn drain(slot: &VideoSlot) -> Vec<i64> {
+        std::iter::from_fn(|| slot.pop())
+            .map(|frame| frame.pts_ms)
+            .collect()
+    }
+
+    #[test]
+    fn late_frames_make_way_for_the_ones_that_are_due() {
+        let slot = slot_with([0, 17, 33, 50, 67]);
+        assert_eq!(slot.trim_before(33), 2);
+        assert_eq!(drain(&slot), [33, 50, 67]);
+    }
+
+    #[test]
+    fn the_newest_frame_is_shown_however_late_it_is() {
+        let slot = slot_with([0, 17, 33]);
+        assert_eq!(slot.trim_before(5_000), 2);
+        assert_eq!(slot.trim_before(5_000), 0);
+        assert_eq!(drain(&slot), [33]);
+        assert_eq!(slot.trim_before(5_000), 0);
     }
 }

@@ -10,6 +10,8 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 #[cfg(video_backend)]
 use std::time::Instant;
@@ -126,6 +128,20 @@ pub struct UiRenderer {
     /// for good while the decoder kept putting frames.
     #[cfg(video_backend)]
     last_import_warn: Option<Instant>,
+}
+
+/// How long the window waits for the graphics card to be done with a replaced
+/// frame. That takes milliseconds, unless the card hangs; Windows resets one
+/// that does after two seconds.
+#[cfg(video_backend)]
+const GPU_WAIT: Duration = Duration::from_secs(2);
+
+/// Whether the card has gone past [`GPU_WAIT`] and has not answered since.
+static GPU_STUCK: AtomicBool = AtomicBool::new(false);
+
+/// Whether the graphics card stopped answering. The videos then stand still.
+pub fn gpu_is_stuck() -> bool {
+    GPU_STUCK.load(Ordering::Relaxed)
 }
 
 /// One stream's renderer, and whether it last drew the main stream.
@@ -490,6 +506,11 @@ impl UiRenderer {
     /// is rate-limited instead of latching the picture off).
     #[cfg(video_backend)]
     fn update_mapped_all(&mut self) {
+        // Frames are only left here by a card that hangs. No others are mapped
+        // until it is done with them.
+        if !self.unmap_retired(Duration::ZERO) {
+            return;
+        }
         // Snapshot the slot map and visible channels first: the guards
         // borrow `self` immutably, and the per-key work below needs
         // `&mut self`. Tiles without a rect are not on screen: their frames
@@ -568,19 +589,41 @@ impl UiRenderer {
                 }
             }
         }
-        // Wait only for each retired frame's own last GPU use (its
-        // mapped textures alias surfaces the GPU may still be reading
-        // from the last present), then unmap them all. A full
-        // `pl_gpu_finish` here stalled VAAPI decode submissions
-        // queued behind the renders (measured: decode threads
-        // blocking in bursts at every present).
-        for mut mapped in self.retired.drain(..) {
-            for plane in &mapped.pl_frame.planes[..mapped.pl_frame.num_planes.max(0) as usize] {
-                self.placebo.poll_texture(plane.texture);
-            }
-            self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
-        }
+        self.unmap_retired(GPU_WAIT);
         self.mapper.trim(&self.placebo);
+    }
+
+    /// Unmaps the retired frames that the GPU is done with, waiting for up to
+    /// `wait` in all. The others stay for the next draw, because their memory is
+    /// still being read. Returns whether none are left.
+    ///
+    /// It waits only for each frame's own last use (its mapped textures alias
+    /// surfaces the GPU may still be reading from the last present). A full
+    /// `pl_gpu_finish` here stalled VAAPI decode submissions queued behind the
+    /// renders (measured: decode threads blocking in bursts at every present).
+    #[cfg(video_backend)]
+    fn unmap_retired(&mut self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        for mut mapped in std::mem::take(&mut self.retired) {
+            let planes = &mapped.pl_frame.planes[..mapped.pl_frame.num_planes.max(0) as usize];
+            let is_done = planes
+                .iter()
+                .all(|plane| self.placebo.wait_texture(plane.texture, deadline));
+            if is_done {
+                self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
+            } else {
+                self.retired.push(mapped);
+            }
+        }
+        let stuck = !self.retired.is_empty();
+        if GPU_STUCK.swap(stuck, Ordering::Relaxed) != stuck {
+            if stuck {
+                tracing::error!(target: "ui", "the graphics card did not finish a frame in {wait:?}");
+            } else {
+                tracing::info!(target: "ui", "the graphics card answers again");
+            }
+        }
+        !stuck
     }
 
     /// Retires the key's mapped frame for the batched unmap at the end
@@ -865,6 +908,7 @@ impl Drop for UiRenderer {
             for mut mapped in self.retired.drain(..) {
                 self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
             }
+            GPU_STUCK.store(false, Ordering::Relaxed);
             self.mapper.destroy(&self.placebo);
         }
         self.placebo.destroy_texture(&mut self.ui);
