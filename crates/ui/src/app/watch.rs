@@ -1076,6 +1076,8 @@ fn WallTile(
     let toggle_primary = move |_: &mut EventCx<'_, events::Click>| {
         stored_wall.with_value(|wall| wall.toggle_primary(&channels.get_untracked(), id));
     };
+    // The pointer can still move over a tile in the frame that takes it away, so its
+    // handlers may find these gone.
     // A press on the picture, until it becomes a drag or a click.
     let pressed = StoredValue::new_local(None::<(f32, f32)>);
     let was_dragged = StoredValue::new_local(false);
@@ -1128,13 +1130,17 @@ fn WallTile(
                 }
             },
             on:pointer_down = move |ev: &mut EventCx<'_, events::PointerDown>| {
-                mini.with_value(|mini| mini.press(ev));
+                mini.try_with_value(|mini| mini.press(ev));
             },
             on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
-                mini.with_value(|mini| mini.drag(ev, &drag_window));
+                mini.try_with_value(|mini| mini.drag(ev, &drag_window));
             },
-            on:pointer_up = move |_| mini.with_value(MiniPlayer::release),
-            on:pointer_cancel = move |_| mini.with_value(MiniPlayer::release)
+            on:pointer_up = move |_| {
+                mini.try_with_value(MiniPlayer::release);
+            },
+            on:pointer_cancel = move |_| {
+                mini.try_with_value(MiniPlayer::release);
+            }
         ) {
             box(
                 class = "wall-body",
@@ -1150,7 +1156,7 @@ fn WallTile(
                 },
                 on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
                     let at = (ev.position.x.0, ev.position.y.0);
-                    let Some(from) = pressed.get_value() else {
+                    let Some(from) = pressed.try_get_value().flatten() else {
                         return;
                     };
                     if !was_dragged.get_value() {
@@ -1169,9 +1175,10 @@ fn WallTile(
                     }
                 },
                 on:pointer_up = move |ev: &mut EventCx<'_, events::PointerUp>| {
-                    if pressed.get_value().is_some() {
-                        ev.release_pointer();
+                    if pressed.try_get_value().flatten().is_none() {
+                        return;
                     }
+                    ev.release_pointer();
                     pressed.set_value(None);
                     if was_dragged.get_value() {
                         let over = drag_sig.get_untracked().and_then(|drag| drag.over);
@@ -1184,9 +1191,10 @@ fn WallTile(
                     }
                 },
                 on:pointer_cancel = move |ev: &mut EventCx<'_, events::PointerCancel>| {
-                    if pressed.get_value().is_some() {
-                        ev.release_pointer();
+                    if pressed.try_get_value().flatten().is_none() {
+                        return;
                     }
+                    ev.release_pointer();
                     pressed.set_value(None);
                     if was_dragged.get_value() {
                         drag_sig.set(None);
@@ -1512,7 +1520,7 @@ fn SeekBar(
             },
             on:pointer_up = move |ev: &mut EventCx<'_, events::PointerUp>| {
                 ev.release_pointer();
-                if !dragging.get_untracked() {
+                if dragging.try_get_untracked() != Some(true) {
                     return;
                 }
                 dragging.set(false);
@@ -1526,7 +1534,7 @@ fn SeekBar(
                 dragging.set(false);
                 pointed.set(None);
             },
-            on:pointer_leave = move |_| if !dragging.get_untracked() {
+            on:pointer_leave = move |_| if dragging.try_get_untracked() == Some(false) {
                 pointed.set(None);
             }
         ) {
