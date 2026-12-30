@@ -2284,12 +2284,34 @@ pub const SHEET: &str = css!(
 .app.mini .banner,
 .app.mini .stream-bar,
 .app.mini .chat-dock,
-.app.mini .tile-solo,
-.app.mini .tile-catch-up {
+.app.mini .tile-solo {
     display: none;
 }
 .app.mini .wall-tile .tile-volume.tile-volume {
     display: flex;
+    width: 56px;
+}
+.app.mini .tile-controls {
+    gap: 2px;
+}
+.app.mini .text-btn {
+    padding: 0 6px;
+}
+/* The settings menu has the volume too. */
+@media (max-width: 470px) {
+    .app.mini .wall-tile .tile-volume.tile-volume {
+        display: none;
+    }
+}
+/* The settings menu stays inside a window this low, and scrolls. */
+@media (max-height: 400px) {
+    .player-menu.player-menu {
+        max-height: calc(100vh - 52px);
+        overflow-y: auto;
+    }
+    .menu-choices {
+        max-height: calc(100vh - 110px);
+    }
 }
 .app.mini .tile-bottom {
     padding: 28px 6px 2px;

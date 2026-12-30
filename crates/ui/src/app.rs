@@ -2068,6 +2068,16 @@ fn App(
     });
     let _snap_effect = StoredValue::new_local(snap_effect);
 
+    let shape_effect = RenderEffect::new({
+        let window = window.clone();
+        let mini = wall.mini.clone();
+        move |_previous: Option<()>| {
+            let size = window.size().get();
+            mini.resized(&window, (size.width.0, size.height.0));
+        }
+    });
+    let _shape_effect = StoredValue::new_local(shape_effect);
+
     let app_ref = NodeRef::new();
     let shortcut = RenderEffect::new(move |previous: Option<Option<WindowShortcut>>| {
         drop(previous);

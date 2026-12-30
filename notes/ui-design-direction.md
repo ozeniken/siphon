@@ -243,21 +243,30 @@ in `app.rs`.
 ### Mini player
 
 `crates/ui/src/app/mini.rs`. The button beside full screen, or I, turns the window
-itself into a small one above all others: the focused stream, its seek bar, mute,
-volume and time behind live. It is not a second window, so there is one renderer
-and one swap chain, and the stream plays on without a break.
+itself into a small one above all others: the focused stream with every control it
+has in the full window, the settings menu included. Only the chat is left out. It is
+not a second window, so there is one renderer and one swap chain, and the stream
+plays on without a break.
 
 - The others on the wall play on without sound and are there again afterwards. The
   same happens to them as to the whole wall while Home is open.
 - Dragging the picture moves it, its edges resize it, and a double click, Escape, I
   or the button at the top right gives the full window back, with the size, the
   place and the maximized state it had. F goes on to full screen.
+- It stays 16:9 while it is resized. On Windows `chain/drags.rs` changes the resize
+  as it goes on (`WM_SIZING`); elsewhere the window gets the shape once the resize
+  has rested for 200 ms.
+- Below 470 px the volume slider is only in the settings menu, which stays inside
+  the window and scrolls.
 - `ui.json` remembers its size and place. The place is in physical pixels, because a
   CSS position means something else on a screen with another scale. A place on a
   screen that is gone is not used. The first time it opens at the bottom right.
 - The desktop may maximize a window dragged to the top edge. The mini player undoes
   that.
-- When the last stream ends it stays small and says so, instead of opening the
+- winit starts no drag or resize until the last one has reported its end, and Windows
+  reports none for one it never began, for example because the button was already up.
+  `chain/drags.rs` makes up for that, or the window could not be moved any more.
+- When the last stream ends or is closed it stays small and says so, instead of opening the
   picker over what somebody is doing.
 - Wayland lets no window choose its level or its place, so there it only gets small.
 

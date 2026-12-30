@@ -39,6 +39,8 @@ mod corners;
 #[cfg(windows)]
 mod display;
 #[cfg(windows)]
+mod drags;
+#[cfg(windows)]
 mod windows;
 mod wsi;
 #[cfg(not(windows))]
@@ -60,6 +62,12 @@ fn wants_hdr(display: &crate::settings::Display) -> bool {
         HdrMode::On => cfg!(windows),
     }
 }
+
+#[cfg(windows)]
+pub use drags::keep_shape;
+/// Only Windows lets a program change a resize while it goes on.
+#[cfg(not(windows))]
+pub const fn keep_shape(_keep: bool) {}
 
 #[cfg(windows)]
 pub use display::sdr_white;
