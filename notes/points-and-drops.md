@@ -116,7 +116,9 @@ keeps nor reads a web token.
   (persisted mutation `46aaeebe…`, payload
   `{claim {id pointsEarnedTotal} currentPoints error}` — there is no
   `status` field) succeeded on caedrel and notdianalim, +50 each, no
-  integrity token. A real Drop claim under the TV token is still the
+  integrity token. Since then Twitch has made `channelID` required beside
+  `claimID` (seen 2026-12-30: a claim without it is refused as an invalid
+  `$input`). A real Drop claim under the TV token is still the
   outstanding acceptance test (see Testing).
 - **Device id:** one stable `X-Device-Id` per install, stored in daemon
   config (persistence below) and sent on every authed GQL request and every playback-token

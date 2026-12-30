@@ -471,15 +471,21 @@ async fn fetch_points_context(
     }))
 }
 
+/// Twitch refuses a claim that does not name the channel as well.
+fn claim_body(channel: u64, claim_id: &str) -> Value {
+    CLAIM.body(&json!({ "input": { "channelID": channel.to_string(), "claimID": claim_id } }))
+}
+
 /// Claims one bonus chest by id. The response shape is
 /// `{claim {id pointsEarnedTotal} currentPoints error}` — there is no
 /// `status` field (a selection asking for one fails validation).
 async fn claim_community_points(
     client: &Client,
     auth: &Auth,
+    channel: u64,
     claim_id: &str,
 ) -> Result<ClaimOutcome, String> {
-    let body = CLAIM.body(&json!({ "input": { "claimID": claim_id } }));
+    let body = claim_body(channel, claim_id);
     let data = auth
         .change(client, &body)
         .await
@@ -1069,7 +1075,7 @@ impl App {
         let client = Rc::clone(&self.client);
         let epoch = self.watchpoints.epoch;
         self.spawn_job(async move {
-            let result = claim_community_points(&client, &auth, &claim_id).await;
+            let result = claim_community_points(&client, &auth, channel_id, &claim_id).await;
             JobDone::ClaimFinished(epoch, channel_id, claim_id, result)
         });
     }
@@ -1112,6 +1118,7 @@ impl App {
                 );
             }
             Err(error) => {
+                tracing::info!(target: "watchpoints", "claim on {login} failed: {error}");
                 self.bus.log(
                     LogLevel::Error,
                     LogSource::Watchpoints,
@@ -1422,6 +1429,13 @@ mod tests {
         assert!(resting(&att, NonZeroU64::new(99), 999));
         assert!(!resting(&att, NonZeroU64::new(99), 1_000));
         assert!(!resting(&att, NonZeroU64::new(100), 999));
+    }
+
+    #[test]
+    fn a_claim_names_the_channel_and_the_chest() {
+        let input = &claim_body(7, "c")["variables"]["input"];
+        assert_eq!(input["channelID"].as_str(), Some("7"));
+        assert_eq!(input["claimID"].as_str(), Some("c"));
     }
 
     #[test]

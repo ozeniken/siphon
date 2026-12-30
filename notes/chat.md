@@ -566,8 +566,8 @@ hash of its URL, whether or not it is downloaded yet. Inside the daemon a
 picture is an `ImageKey` (`chat/image.rs`): a Twitch emote by its id, a Twitch
 badge by the UUID in its URL (badges have no numeric id), anything else by its
 URL. The daemon asks for each provider's animated rendition; one over the cap
-falls back to the first-frame rendition (`emote::still_url`), under the id of
-the animation. ZGUI plays the frames (see `emote-rendering.md`).
+falls back to a smaller animation and then to the first frame
+(`emote::smaller_urls`), under the id of the one asked for. ZGUI plays the frames (see `emote-rendering.md`).
 
 Join: a new room makes one GQL query (`chat/join.rs`) for its badges,
 cheermotes, points icon, poll, pin, predictions and history. Signed out, or
