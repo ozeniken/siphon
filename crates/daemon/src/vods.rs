@@ -429,12 +429,11 @@ impl Vods {
         let opened = self.read_master(channel, login, auth, stream_id).await?;
         let best = opened.variants.first().ok_or(VodError::Gone)?;
         let timeline = self.timeline(&opened, best).await.ok_or(VodError::Gone)?;
-        let started_at_ms = match timeline.origin_ms(0) {
-            Some(origin) => origin,
-            None => {
-                let listed = self.find(channel, login, auth, stream_id).await?;
-                listed.view.started_at_ms
-            }
+        let started_at_ms = if let Some(origin) = timeline.origin_ms(0) {
+            origin
+        } else {
+            let listed = self.find(channel, login, auth, stream_id).await?;
+            listed.view.started_at_ms
         };
         Ok(VodDetail {
             qualities: variant::qualities(&opened.variants),
@@ -743,7 +742,7 @@ type Fetch = Shared<LocalBoxFuture<'static, Result<Rc<Vec<u8>>, Rc<str>>>>;
 /// can take longer to come than the client has buffered.
 pub struct Chunks {
     client: Rc<Client>,
-    chunks: Vec<DvrChunk>,
+    media: Vec<DvrChunk>,
     maps: Vec<Rc<InitMap>>,
     held: RefCell<Vec<(usize, Fetch)>>,
 }
@@ -752,7 +751,7 @@ impl Chunks {
     fn new(client: Rc<Client>, timeline: &DvrTimeline) -> Self {
         Self {
             client,
-            chunks: timeline.segments.clone(),
+            media: timeline.segments.clone(),
             maps: timeline.maps.clone(),
             held: RefCell::default(),
         }
@@ -764,7 +763,7 @@ impl Chunks {
         if let Some((_, fetch)) = held.iter().find(|(held, _)| *held == at) {
             return Some(fetch.clone());
         }
-        let url = chunk_url(&self.chunks.get(at)?.url);
+        let url = chunk_url(&self.media.get(at)?.url);
         let client = Rc::clone(&self.client);
         let fetch: Fetch = async move { fetch_chunk(&client, &url).await }
             .boxed_local()

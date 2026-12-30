@@ -2178,7 +2178,7 @@ impl App {
                     let point = point.map_err(|error| format!("Couldn't play this: {error}"))?;
                     Ok((Rc::new(past), point))
                 };
-                LaneFound::Past(playback, opened.await)
+                LaneFound::Past(playback, Box::pin(opened).await)
             });
             return Ok(None);
         }

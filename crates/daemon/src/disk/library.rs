@@ -281,7 +281,7 @@ pub async fn open(folders: Vec<PathBuf>, key: StreamKey) -> io::Result<Past> {
         files.push(File::open(path).await?);
     }
     let files = Files {
-        files,
+        handles: files,
         inits: layout.inits,
         media: layout.media,
     };
@@ -290,7 +290,7 @@ pub async fn open(folders: Vec<PathBuf>, key: StreamKey) -> io::Result<Past> {
 
 /// The files of a recording that is being played.
 pub struct Files {
-    files: Vec<File>,
+    handles: Vec<File>,
     inits: Vec<Extent>,
     /// Where the bytes of each piece are.
     media: Vec<Extent>,
@@ -299,7 +299,7 @@ pub struct Files {
 impl Files {
     async fn read(&self, extent: Extent) -> io::Result<Vec<u8>> {
         let len = usize::try_from(extent.len).unwrap_or(usize::MAX);
-        read_exact_at(&self.files[extent.file], extent.offset, len).await
+        read_exact_at(&self.handles[extent.file], extent.offset, len).await
     }
 
     pub async fn media(&self, piece: usize) -> io::Result<Vec<u8>> {
@@ -313,14 +313,14 @@ impl Files {
 
 #[cfg(test)]
 pub mod tests {
+    use siphon_shared::riffle::Origin;
+
     use super::super::index::SOURCE_DVR;
     use super::super::index::SOURCE_LIVE;
     use super::super::index::encode_header;
     use super::super::tests::TempDir;
     use super::super::tests::segment;
     use super::*;
-    use siphon_shared::riffle::Origin;
-
     use crate::testing::run;
     use crate::testing::ts;
 
