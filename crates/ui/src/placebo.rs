@@ -8,7 +8,6 @@ use std::ffi::CString;
 use std::ffi::c_char;
 use std::path::Path;
 use std::ptr;
-#[cfg(video_backend)]
 use std::rc::Rc;
 
 use ash::vk;
@@ -18,7 +17,6 @@ use libplacebo_sys as pl;
 use zgui::surface::wgpu;
 use zgui_render_wgpu::Gpu;
 
-#[cfg(video_backend)]
 use crate::presets::Preset;
 
 pub struct Placebo {
@@ -166,7 +164,7 @@ impl Placebo {
         })
     }
 
-    #[cfg(all(video_backend, any(test, target_os = "linux")))]
+    #[cfg(any(test, target_os = "linux"))]
     pub const fn gpu(&self) -> pl::pl_gpu {
         self.gpu
     }
@@ -378,7 +376,6 @@ impl Placebo {
 
     /// Makes the whole target black, for pictures that then only draw their own
     /// part of it.
-    #[cfg(video_backend)]
     pub fn clear(&self, target: &pl::pl_frame) {
         let black = [0.0f32, 0.0, 0.0, 1.0];
         // SAFETY: the target describes live textures on this GPU, and the
@@ -397,7 +394,6 @@ impl Placebo {
     /// device drain), this waits only for this texture's last use,
     /// so VAAPI decode submissions queued meanwhile are not stalled
     /// behind every present.
-    #[cfg(video_backend)]
     pub fn poll_texture(&self, tex: pl::pl_tex) {
         if tex.is_null() {
             return;
@@ -412,7 +408,6 @@ impl Placebo {
 /// The window is put together again for every change in the interface, and most
 /// of those bring no new frame. The finished picture is therefore kept, and
 /// copied until something it was made from changes.
-#[cfg(video_backend)]
 pub struct PictureRenderer {
     raw: pl::pl_renderer,
     /// The finished picture, as large as its place in the window. Null until
@@ -427,14 +422,12 @@ pub struct PictureRenderer {
 }
 
 /// One decoded frame to draw. No two frames of a stream have the same `serial`.
-#[cfg(video_backend)]
 pub struct Picture<'a> {
     pub frame: &'a pl::pl_frame,
     pub serial: u64,
 }
 
 /// How a picture got into the window.
-#[cfg(video_backend)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Drawn {
     /// Scaled and tone mapped now.
@@ -445,7 +438,6 @@ pub enum Drawn {
 }
 
 /// Everything a finished picture depends on.
-#[cfg(video_backend)]
 struct Ingredients {
     serial: u64,
     preset: Rc<Preset>,
@@ -454,7 +446,6 @@ struct Ingredients {
     white: Option<f32>,
 }
 
-#[cfg(video_backend)]
 impl Ingredients {
     fn same(&self, other: &Self) -> bool {
         self.serial == other.serial
@@ -469,7 +460,6 @@ impl Ingredients {
 /// The pixels a picture covers, and its exact edges measured from the first of
 /// them. libplacebo rounds the edges and moves the source by what it rounded
 /// off, so a picture drawn at the origin with these edges is the same one.
-#[cfg(video_backend)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Place {
     width: i32,
@@ -477,7 +467,6 @@ struct Place {
     edges: [f32; 4],
 }
 
-#[cfg(video_backend)]
 impl Place {
     /// The place of `crop` in a target of this size, and its first pixel.
     /// `None` when it covers no pixel.
@@ -501,7 +490,6 @@ impl Place {
     }
 }
 
-#[cfg(video_backend)]
 impl PictureRenderer {
     pub fn new(placebo: &Rc<Placebo>) -> eros::Result<Self> {
         // SAFETY: the log and GPU are live.
@@ -689,7 +677,6 @@ impl PictureRenderer {
     }
 }
 
-#[cfg(video_backend)]
 impl Drop for PictureRenderer {
     fn drop(&mut self) {
         self.forget_picture();
@@ -699,7 +686,6 @@ impl Drop for PictureRenderer {
 }
 
 /// A preset ready to draw with: its user shaders are loaded on this GPU.
-#[cfg(video_backend)]
 pub struct LoadedPreset {
     pub preset: Rc<Preset>,
     hooks: Vec<*const pl::pl_hook>,
@@ -709,7 +695,6 @@ pub struct LoadedPreset {
     _placebo: Rc<Placebo>,
 }
 
-#[cfg(video_backend)]
 impl LoadedPreset {
     /// Also returns what is wrong with the shaders. One that does not load is
     /// left out.
@@ -751,7 +736,6 @@ impl LoadedPreset {
     }
 }
 
-#[cfg(video_backend)]
 impl Drop for LoadedPreset {
     fn drop(&mut self) {
         for hook in &mut self.hooks {
@@ -764,7 +748,6 @@ impl Drop for LoadedPreset {
 
 /// Whether a transfer function is an HDR one, which carries absolute
 /// brightness or a peak of its own.
-#[cfg(video_backend)]
 const fn is_hdr(transfer: pl::pl_color_transfer) -> bool {
     matches!(
         transfer,
@@ -773,7 +756,6 @@ const fn is_hdr(transfer: pl::pl_color_transfer) -> bool {
 }
 
 /// Sets one of a user shader's parameters (`glsl-shader-opts`).
-#[cfg(video_backend)]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
@@ -869,7 +851,6 @@ impl Options {
     }
 
     /// The parameters to render with. They point into these options.
-    #[cfg(video_backend)]
     pub fn params(&self) -> pl::pl_render_params {
         // SAFETY: the options are live.
         unsafe { (*self.0).params }
@@ -995,7 +976,7 @@ impl Drop for Placebo {
     }
 }
 
-#[cfg(all(test, video_backend))]
+#[cfg(test)]
 mod tests {
     use siphon_shared::settings::PresetRef;
 

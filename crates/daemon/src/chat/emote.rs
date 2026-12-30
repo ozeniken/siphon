@@ -352,16 +352,19 @@ impl PersonalEmotes {
 
     /// The signed-in account's own sets from one provider.
     pub fn own_from(&self, provider: Provider) -> Vec<&EmoteMap> {
-        let Some(own) = self.own.map(NonZeroU64::get) else {
-            return Vec::new();
-        };
+        self.own
+            .map_or_else(Vec::new, |own| self.from(own.get(), provider))
+    }
+
+    /// One chatter's sets from one provider.
+    pub fn from(&self, owner: u64, provider: Provider) -> Vec<&EmoteMap> {
         match provider {
             Provider::SevenTv => {
-                let ids = self.by_owner.get(&own).into_iter().flatten();
+                let ids = self.by_owner.get(&owner).into_iter().flatten();
                 ids.filter_map(|id| self.sets.get(id)).collect()
             }
-            Provider::Bttv => self.bttv_personal.get(&own).into_iter().collect(),
-            Provider::Ffz => self.ffz_personal.get(&own).into_iter().collect(),
+            Provider::Bttv => self.bttv_personal.get(&owner).into_iter().collect(),
+            Provider::Ffz => self.ffz_personal.get(&owner).into_iter().collect(),
         }
     }
 

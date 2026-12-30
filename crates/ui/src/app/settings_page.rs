@@ -1288,6 +1288,15 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
+    let save_chat = Binding::controlled(
+        Signal::derive_local(move || config.with(|config| config.save_chat)),
+        {
+            let intents = Rc::clone(&view.intents);
+            move |on: bool| {
+                intents.send(Request::SetSaveChat(on));
+            }
+        },
+    );
     let chat_timestamps = settings_switch(
         settings,
         |settings| settings.chat.show_timestamps,
@@ -1329,6 +1338,13 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
             name = "Third-party emotes",
             sub = "7TV, BTTV and FFZ.",
             checked = third_party_emotes,
+            last = true
+        )
+        Subhead(name = "History", place = Place::Daemon)
+        SettingSwitch(
+            name = "Save chat",
+            sub = "Everything said in the chats you have open, with its emotes and badges.",
+            checked = save_chat,
             last = true
         )
         Subhead(name = "Look", place = Place::ThisPc)

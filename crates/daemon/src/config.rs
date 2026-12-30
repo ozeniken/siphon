@@ -1,66 +1,39 @@
 //! Persisted configuration: Siphon's JSON schema, migrated to the current
 //! version on load and written asynchronously on the work thread.
 //!
-//! The type itself lives in `siphon-shared` because the UI receives it in the
-//! snapshot; this module owns the file.
+//! [`Config`] itself lives in `siphon-shared` because the UI receives it in the
+//! snapshot, and [`Private`] is what the UI does not receive. This module owns
+//! the file, and `file` its form.
+
+mod file;
 
 use std::path::Path;
 use std::path::PathBuf;
 
-use serde::Deserialize;
 pub use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::APP_NAME;
-use siphon_shared::riffle::Account;
-use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::Config;
-use siphon_shared::riffle::DEBUG_ID;
-use siphon_shared::riffle::Network;
-use siphon_shared::riffle::Priorities;
-use siphon_shared::riffle::RecordingRules;
-use siphon_shared::riffle::WatchpointsState;
 use siphon_shared::store;
 use siphon_shared::store::StoreError;
 
-/// The `recordDir` field as a file states it, in the three forms it can
-/// take: never written (a file that predates the default), an explicit
-/// disable (`"recordDir": null`, which must not silently re-enable the
-/// default on the next load), or a path.
-#[derive(Debug, Default)]
-enum RecordDirField {
-    #[default]
-    Absent,
-    Disabled,
-    Path(String),
+use self::file::File;
+use crate::watchpoints::WatchpointsState;
+
+/// Everything `config.json` holds.
+#[derive(Debug, Clone, Default)]
+pub struct Stored {
+    pub config: Config,
+    pub private: Private,
 }
 
-impl<'de> Deserialize<'de> for RecordDirField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Option::<String>::deserialize(deserializer)
-            .map(|value| value.map_or(Self::Disabled, Self::Path))
-    }
-}
-
-/// Mirror used only while migrating: every field is optional so a missing
-/// field can be told apart from an empty list (a cleared filter list is data).
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct RawConfig {
-    version: Option<u64>,
-    channels: Option<Vec<Channel>>,
-    record_dir: RecordDirField,
-    record_dual_format: Option<bool>,
-    recording: Option<RecordingRules>,
-    priorities: Option<Priorities>,
-    chat_third_party_emotes: Option<bool>,
-    account: Option<Account>,
-    network: Option<Network>,
-    device_id: Option<String>,
-    watchpoints: Option<WatchpointsState>,
-    watchpoints_active: Option<bool>,
-    claim_drops: Option<bool>,
+/// What only the daemon needs. No window is sent it.
+#[derive(Debug, Clone, Default)]
+pub struct Private {
+    /// One stable device id per install, sent as `X-Device-Id` on authed
+    /// points/playback requests. Generated when absent.
+    pub device_id: Option<u128>,
+    /// Watch-streak attempts and redeemed claim ids.
+    pub watchpoints: WatchpointsState,
 }
 
 /// The config path under the platform config directory.
@@ -75,10 +48,10 @@ pub fn default_path(app_id: &str) -> PathBuf {
 /// next save would destroy it: it is moved aside first, and the message says
 /// where it went.
 #[must_use]
-pub fn load(path: &Path) -> (Config, Option<String>) {
+pub fn load(path: &Path) -> (Stored, Option<String>) {
     // The parser's message goes on for several lines with an excerpt.
     let error = match read(path) {
-        Ok(Some(config)) => return (config, None),
+        Ok(Some(stored)) => return (stored, None),
         Ok(None) => return (fresh_config(), None),
         Err(error) => error.lines().next().unwrap_or_default().to_owned(),
     };
@@ -100,10 +73,13 @@ pub fn load(path: &Path) -> (Config, Option<String>) {
 /// opening Settings. The resolved path is stored explicitly on the next
 /// save, so the file always says where recordings go.
 #[must_use]
-fn fresh_config() -> Config {
-    Config {
-        record_dir: default_record_dir(),
-        ..Config::default()
+fn fresh_config() -> Stored {
+    Stored {
+        config: Config {
+            record_dir: default_record_dir(),
+            ..Config::default()
+        },
+        private: Private::default(),
     }
 }
 
@@ -142,59 +118,16 @@ fn record_dir_named(name: &str) -> Option<String> {
 }
 
 /// Reads the config without touching the file: `None` when there is none.
-pub fn read(path: &Path) -> Result<Option<Config>, String> {
-    let Some(raw) =
-        store::read::<RawConfig>(path).map_err(|error: StoreError| error.to_string())?
+pub fn read(path: &Path) -> Result<Option<Stored>, String> {
+    let Some(file) = store::read::<File>(path).map_err(|error: StoreError| error.to_string())?
     else {
         return Ok(None);
     };
-    let from = raw.version.unwrap_or(0);
+    let from = file.version();
     if from > Config::VERSION {
         return Err(format!("version {from} is from a newer Siphon"));
     }
-    // A missing field takes its default, and one that is gone is ignored.
-    // The recording directory: a stored path wins, an explicit null (or an
-    // empty string from a hand-edited file) stays disabled, and a file
-    // that never had the field gets the resolved default.
-    let record_dir = match raw.record_dir {
-        // Builds with the debug id used to record into Siphon's own folder.
-        // Two daemons in one folder write to the same recordings, and each
-        // deletes what is past its own keep time.
-        RecordDirField::Path(dir)
-            if DEBUG_ID && record_dir_named("Siphon").as_ref() == Some(&dir) =>
-        {
-            default_record_dir()
-        }
-        RecordDirField::Path(dir) if !dir.trim().is_empty() => Some(dir),
-        RecordDirField::Path(_) | RecordDirField::Disabled => None,
-        RecordDirField::Absent => default_record_dir(),
-    };
-    let config = Config {
-        version: Config::VERSION,
-        channels: raw.channels.unwrap_or_default(),
-        record_dir,
-        record_dual_format: raw.record_dual_format.unwrap_or(false),
-        recording: raw.recording.unwrap_or_default(),
-        priorities: raw.priorities.unwrap_or_default(),
-        chat_third_party_emotes: raw.chat_third_party_emotes.unwrap_or(true),
-        account: raw.account,
-        network: raw.network.unwrap_or_default(),
-        // The persisted form is the legacy hex string (see RawConfig);
-        // anything unparseable mints a fresh id rather than failing the
-        // whole config over one field.
-        device_id: Some(
-            raw.device_id
-                .as_deref()
-                .and_then(|id| {
-                    let trimmed = id.trim();
-                    u128::from_str_radix(trimmed.strip_prefix("0x").unwrap_or(trimmed), 16).ok()
-                })
-                .unwrap_or_else(generate_device_id),
-        ),
-        watchpoints: raw.watchpoints.unwrap_or_default(),
-        watchpoints_active: raw.watchpoints_active.unwrap_or(true),
-        claim_drops: raw.claim_drops.unwrap_or(true),
-    };
+    let stored = file.into_stored();
     if from < Config::VERSION {
         tracing::info!(
             target: "config",
@@ -202,7 +135,12 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
             Config::VERSION
         );
     }
-    Ok(Some(config))
+    Ok(Some(stored))
+}
+
+/// Writes the config, replacing the file.
+pub async fn save(path: &Path, stored: Stored) -> Result<(), StoreError> {
+    store::write_async(path, &File::from(stored)).await
 }
 
 /// A fresh stable device id for `X-Device-Id`: time-and-pid mixed into
@@ -218,14 +156,18 @@ pub fn generate_device_id() -> u128 {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use siphon_shared::riffle::Account;
+    use siphon_shared::riffle::Channel;
     use siphon_shared::riffle::ChannelRules;
     use siphon_shared::riffle::Keep;
+    use siphon_shared::riffle::Priorities;
+    use siphon_shared::riffle::RecordingRules;
     use siphon_shared::settings::PreferredQuality;
 
     use super::*;
 
     fn load(path: &Path) -> Config {
-        super::load(path).0
+        super::load(path).0.config
     }
 
     fn scratch_path(name: &str) -> PathBuf {
@@ -267,8 +209,8 @@ mod tests {
         for (name, body) in [("newer", newer.as_str()), ("torn", r#"{"channels":[{"lo"#)] {
             let path = scratch_path(name);
             std::fs::write(&path, body).unwrap();
-            let (config, problem) = super::load(&path);
-            assert!(config.channels.is_empty(), "{name}");
+            let (stored, problem) = super::load(&path);
+            assert!(stored.config.channels.is_empty(), "{name}");
             assert!(problem.is_some(), "{name}");
             assert!(!path.exists(), "{name}");
             let kept = path.with_extension("json.bad");
@@ -389,15 +331,15 @@ mod tests {
     fn a_device_id_is_generated_once_and_then_stable() {
         let path = scratch_path("device-id");
         std::fs::write(&path, r#"{"version":6,"channels":[]}"#).unwrap();
-        let first = load(&path);
-        let generated = first.device_id.expect("device id generated");
+        let first = super::load(&path).0;
+        let generated = first.private.device_id.expect("device id generated");
         assert_ne!(generated, 0);
         // Saving stores it explicitly; the next load keeps the same id
         // instead of minting a new one per start.
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            store::write_async(&path, &first).await.unwrap();
+            save(&path, first).await.unwrap();
         });
-        assert_eq!(load(&path).device_id, Some(generated));
+        assert_eq!(super::load(&path).0.private.device_id, Some(generated));
         std::fs::remove_file(&path).ok();
     }
 
@@ -439,7 +381,8 @@ mod tests {
             ..Config::default()
         };
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            store::write_async(&path, &config).await.unwrap();
+            let private = Private::default();
+            save(&path, Stored { config, private }).await.unwrap();
         });
         let loaded = load(&path);
         assert_eq!(loaded.channels.len(), 1);

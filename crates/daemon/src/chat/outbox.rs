@@ -28,6 +28,7 @@ use super::ChatMsg;
 use super::Room;
 use super::same_words;
 use crate::app::App;
+use crate::chat::history::Event;
 use crate::chat::irc;
 use crate::constants::CHAT_ANSWER_TIMEOUT;
 use crate::utils::Generation;
@@ -470,7 +471,12 @@ impl App {
         echo.sent_at_ms = own.sent_at_ms;
         let id = echo.id.clone();
         room.rename(&own.id, &id);
-        room.messages.insert(id.clone(), echo);
+        room.messages.insert(id.clone(), echo.clone());
+        self.record(|| Event::Became {
+            room: channel,
+            was: own.id,
+            msg: Box::new(echo),
+        });
         if let Some(room) = self.chat.rooms.get(&channel)
             && let Some(msg) = room.messages.get(&id)
         {
@@ -517,6 +523,7 @@ impl App {
         let room = self.chat.rooms.get_mut(&channel);
         if let Some(msg) = room.and_then(|room| room.messages.get_mut(&id)) {
             msg.delivery = delivery;
+            self.record(|| Event::Delivered(channel, id.clone(), delivery));
             self.publish_chat_message(channel, &id);
         }
     }
