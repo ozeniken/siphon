@@ -442,6 +442,49 @@ pub struct MiniFrame {
     pub height: u16,
 }
 
+/// How fast a stream plays, in hundredths of normal speed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "u16", into = "u16")]
+pub struct Speed(u16);
+
+impl Speed {
+    pub const FASTEST: Self = Self(800);
+    pub const NORMAL: Self = Self(100);
+    pub const SLOWEST: Self = Self(50);
+
+    /// The nearest speed there is to `factor` times normal.
+    #[must_use]
+    // The cast saturates, and what is out of range is brought into it.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    pub fn of(factor: f64) -> Self {
+        Self::from((factor * 100.0).round() as u16)
+    }
+
+    /// Media seconds per second.
+    #[must_use]
+    pub fn factor(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+impl From<u16> for Speed {
+    fn from(hundredths: u16) -> Self {
+        Self(hundredths.clamp(Self::SLOWEST.0, Self::FASTEST.0))
+    }
+}
+
+impl From<Speed> for u16 {
+    fn from(speed: Speed) -> Self {
+        speed.0
+    }
+}
+
+impl std::fmt::Display for Speed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}×", self.factor())
+    }
+}
+
 /// A device that plays sound.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SoundOutput {
@@ -475,6 +518,8 @@ pub struct ClientSettings {
     pub volume: u16,
     /// Where streams are heard. `None` is wherever the system plays sound.
     pub sound_output: Option<SoundOutput>,
+    /// The fastest a stream far behind live plays by itself to catch up.
+    pub catch_up_speed: Speed,
     /// How a stream is drawn that is not an auxiliary one.
     pub video_preset: PresetRef,
     /// How the streams beside a primary one are drawn. A cheap one by default:
@@ -644,6 +689,7 @@ impl Default for ClientSettings {
             watch_quality: PreferredQuality::default(),
             volume: 100,
             sound_output: None,
+            catch_up_speed: Speed(150),
             video_preset: PresetRef::Default,
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
@@ -762,6 +808,16 @@ mod tests {
     }
 
     #[test]
+    fn a_speed_stays_within_what_players_can_do() {
+        assert_eq!(Speed::of(3.2).to_string(), "3.2×");
+        assert_eq!(Speed::of(1.0), Speed::NORMAL);
+        assert_eq!(Speed::of(100.0), Speed::FASTEST);
+        assert_eq!(Speed::of(f64::NAN), Speed::SLOWEST);
+        let read: Speed = sonic_rs::from_str("9000").expect("parse");
+        assert_eq!(read, Speed::FASTEST);
+    }
+
+    #[test]
     fn a_round_trip_keeps_every_field() {
         let mut written = ClientSettings {
             tearing: true,
@@ -773,6 +829,7 @@ mod tests {
                 id: "wasapi:{0.0.0.00000000}.{5a3c}".to_owned(),
                 name: "Headphones (USB)".to_owned(),
             }),
+            catch_up_speed: Speed::of(3.2),
             ..ClientSettings::default()
         };
         written.chat.bar_collapsed = true;

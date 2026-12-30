@@ -75,6 +75,7 @@ use siphon_shared::riffle::protocol::FFZ_EFFECT_SHAKE;
 use siphon_shared::riffle::protocol::FFZ_EFFECT_SLIDE;
 use siphon_shared::settings::ChatClientPrefs;
 use siphon_shared::settings::ClientSettings;
+use siphon_shared::settings::Speed;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::Memo;
@@ -278,6 +279,8 @@ struct Tile {
     /// What the daemon was last told of it.
     wish: Wish,
     last_sent_ms: Option<i64>,
+    /// How fast it played by the last heartbeat.
+    last_rate: f32,
     /// Set while it is paused.
     pause: Option<Pause>,
     /// Where a recording was when it last moved, and when.
@@ -307,6 +310,7 @@ impl Tile {
             last_heartbeat: now,
             wish,
             last_sent_ms: None,
+            last_rate: 1.0,
             pause: None,
             moved: None,
             finished: false,
@@ -453,10 +457,10 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The playback a lane is opened with, or a report of where it is.
-const fn playback_at(position: PlaybackPosition, wish: Wish) -> StreamPlayback {
+const fn playback_at(position: PlaybackPosition, wish: Wish, rate: f32) -> StreamPlayback {
     StreamPlayback {
         position,
-        rate: 1.0,
+        rate,
         // Zero is no limit. With any other, the daemon sends no further ahead of
         // the position than that.
         buffer_ms: if wish.parked { 1 } else { 0 },
@@ -519,14 +523,27 @@ const CATCH_UP_FLOOR_MAX: f64 = 1.5;
 /// another.
 const CATCH_UP_FLOOR_DECAY: Duration = Duration::from_secs(20);
 const CATCH_UP_MIN_SPEED: f64 = 0.9;
-/// What the speed nears, and never reaches, far behind live.
-const CATCH_UP_MAX_SPEED: f64 = 1.5;
+/// What the speed nears a few seconds behind live, however fast it may get.
+const CATCH_UP_NEAR_SPEED: f64 = 1.5;
 /// How far behind the target, in seconds, half of that extra speed is used.
-/// With the maximum, it makes ten seconds take about thirty to catch up.
+/// Together they make ten seconds take about thirty to catch up.
 const CATCH_UP_HALF_SPEED_AT: f64 = 2.0;
-/// The most the speed may climb in a second, so that it does not jump when
-/// catch-up starts. It may fall at once: the media could be running out.
+/// Further behind the target than this, in seconds, the speed goes on to the
+/// fastest that Settings allows.
+const CATCH_UP_FAR: f64 = 10.0;
+/// How much further that takes: at once this much, two thirds of the rest is used,
+/// and at twice this much nearly all of it.
+const CATCH_UP_FAR_SPREAD: f64 = 60.0;
+/// The most the speed may climb in a second, as a part of what it is, so that it
+/// does not jump when catch-up starts. It may fall at once: the media could be
+/// running out.
 const CATCH_UP_RISE_PER_SECOND: f64 = 0.25;
+/// A speed the user picked slows down to normal over the last seconds before live:
+/// it is never more than normal plus the seconds left divided by this.
+const PICKED_SLOWS_OVER: f64 = 4.0;
+/// With this much media left, in seconds, it takes no look at how it comes in to
+/// know that there is enough.
+const CATCH_UP_PLENTY: f64 = 10.0;
 const CATCH_UP_DEADZONE_OUTER: f64 = 0.08;
 const CATCH_UP_DEADZONE_INNER: f64 = 0.02;
 /// How much of the way the media goes up and down is added to the outer one: no
@@ -549,17 +566,59 @@ const CATCH_UP_SPELL: Duration = Duration::from_secs(1);
 /// does count as there. Closer than that it is a segment on its way.
 const CATCH_UP_ON_ITS_WAY: f64 = 3.0;
 
-/// The tempo for playing `error` seconds further behind live than wanted. It
-/// eases off towards the target and levels out far from it.
-fn catch_up_speed(error: f64) -> f64 {
-    let most = CATCH_UP_MAX_SPEED - 1.0;
-    if error > 0.0 {
-        most.mul_add(error / (error + CATCH_UP_HALF_SPEED_AT), 1.0)
-    } else {
-        // As steep below the target as just above it.
-        (most / CATCH_UP_HALF_SPEED_AT)
-            .mul_add(error, 1.0)
-            .max(CATCH_UP_MIN_SPEED)
+/// This many seconds behind live counts as there, to say when that will be.
+const CAUGHT_UP: f64 = 1.0;
+
+/// How fast a stream behind live is played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pace {
+    /// The further behind, the faster, up to this.
+    UpTo(Speed),
+    /// This fast until shortly before live.
+    Picked(Speed),
+}
+
+impl Pace {
+    /// The tempo for playing `error` seconds further behind live than wanted. It
+    /// eases off towards the target.
+    fn speed(self, error: f64) -> f64 {
+        if error <= 0.0 {
+            // As steep below the target as just above it.
+            return ((CATCH_UP_NEAR_SPEED - 1.0) / CATCH_UP_HALF_SPEED_AT)
+                .mul_add(error, 1.0)
+                .max(CATCH_UP_MIN_SPEED);
+        }
+        match self {
+            Self::UpTo(top) => {
+                let top = top.factor();
+                let near = top.min(CATCH_UP_NEAR_SPEED) - 1.0;
+                let far = (top - CATCH_UP_NEAR_SPEED).max(0.0);
+                let beyond = (error - CATCH_UP_FAR).max(0.0) / CATCH_UP_FAR_SPREAD;
+                let far = far * (1.0 - (-beyond * beyond).exp());
+                near.mul_add(error / (error + CATCH_UP_HALF_SPEED_AT), 1.0 + far)
+            }
+            Self::Picked(speed) => speed.factor().min(1.0 + error / PICKED_SLOWS_OVER),
+        }
+    }
+
+    /// The seconds until a stream `behind` seconds behind live is [`CAUGHT_UP`].
+    /// Live moves on meanwhile, so only what the speed has over normal gains on it,
+    /// and that is less and less towards the end.
+    fn time_to_live(self, behind: f64) -> f64 {
+        const STEPS: u32 = 100;
+        if behind <= CAUGHT_UP {
+            return 0.0;
+        }
+        // Every step is the same part of what is left before it.
+        let ratio = (behind / CAUGHT_UP).powf(1.0 / f64::from(STEPS));
+        let mut left = CAUGHT_UP;
+        let mut seconds = 0.0;
+        for _ in 0..STEPS {
+            let step = left * (ratio - 1.0);
+            seconds += step / (self.speed(left + step / 2.0) - 1.0);
+            left += step;
+        }
+        seconds
     }
 }
 
@@ -595,18 +654,30 @@ enum CatchUpWish {
     Held,
     /// The user turned it off.
     Off,
+    /// The user picked a speed. A faster one than normal lasts until the stream is
+    /// at the live edge, and a past broadcast plays at any to its end.
+    At(Speed),
 }
 
 impl CatchUpWish {
-    const fn runs(self, grouped: bool) -> bool {
+    fn runs(self, grouped: bool) -> bool {
         match self {
             Self::Auto => !grouped,
             Self::On => true,
             Self::Held | Self::Off => false,
+            Self::At(speed) => speed > Speed::NORMAL,
         }
     }
 
-    const fn toggled(self, grouped: bool) -> Self {
+    /// The speed the user picked, or normal.
+    const fn picked(self) -> Speed {
+        match self {
+            Self::At(speed) => speed,
+            _ => Speed::NORMAL,
+        }
+    }
+
+    fn toggled(self, grouped: bool) -> Self {
         if self.runs(grouped) {
             Self::Off
         } else {
@@ -619,6 +690,7 @@ impl CatchUpWish {
         match (self, target) {
             (Self::Off, _) => Self::Off,
             (_, PendingSeek::LiveEdge) => Self::Auto,
+            (Self::At(speed), PendingSeek::Precise(_)) => Self::At(speed),
             (_, PendingSeek::Precise(_)) => Self::Held,
         }
     }
@@ -673,20 +745,28 @@ impl CatchUp {
         self.enabled && !self.correction_active && !self.samples.is_empty()
     }
 
-    /// Disables the servo; returns `true` when the caller must send 1.0x.
-    fn disable(&mut self) -> bool {
-        let reset = self.enabled || (self.current_speed - 1.0).abs() > 1e-3;
+    /// Disables the servo and plays at one speed, which is returned when it is a
+    /// new one.
+    fn hold(&mut self, speed: Speed) -> Option<f32> {
+        let factor = speed.factor() as f32;
+        let changes = self.enabled || (self.current_speed - factor).abs() > 1e-3;
         self.enabled = false;
         self.correction_active = false;
-        self.current_speed = 1.0;
-        self.ramp = 1.0;
+        self.current_speed = factor;
+        self.ramp = speed.factor();
         self.samples.clear();
-        reset
+        changes.then_some(factor)
     }
 
     /// One observation of the seconds of media there are to play. Returns the
     /// new speed when it changed by more than a 0.01 step.
-    fn update(&mut self, now: std::time::Instant, remaining: f64, underruns: u64) -> Option<f32> {
+    fn update(
+        &mut self,
+        now: std::time::Instant,
+        remaining: f64,
+        underruns: u64,
+        pace: Pace,
+    ) -> Option<f32> {
         if !self.enabled {
             return None;
         }
@@ -713,7 +793,7 @@ impl CatchUp {
             .samples
             .front()
             .map_or(Duration::ZERO, |(at, _)| now.saturating_duration_since(*at));
-        if looked_for < CATCH_UP_FIRST_LOOK {
+        if looked_for < CATCH_UP_FIRST_LOOK && remaining < CATCH_UP_PLENTY {
             return None;
         }
         let (least, most) = self.samples.iter().fold(
@@ -735,12 +815,19 @@ impl CatchUp {
         self.correction_active |=
             abs_error >= CATCH_UP_DEADZONE_SWING.mul_add(swing, CATCH_UP_DEADZONE_OUTER);
         let wanted = if self.correction_active {
-            catch_up_speed(error)
+            pace.speed(error)
         } else {
             1.0
         };
-        let highest =
-            CATCH_UP_RISE_PER_SECOND.mul_add(since_last.as_secs_f64(), self.ramp.max(1.0));
+        let highest = match pace {
+            Pace::UpTo(_) => {
+                self.ramp.max(1.0)
+                    * since_last
+                        .as_secs_f64()
+                        .mul_add(CATCH_UP_RISE_PER_SECOND, 1.0)
+            }
+            Pace::Picked(_) => f64::INFINITY,
+        };
         self.ramp = wanted.min(highest);
         let speed = self.ramp as f32;
         if (self.current_speed - speed).abs() <= 0.01 {
@@ -761,6 +848,9 @@ struct WantedSeek {
 /// How long a seek waits for the next key press. Each one sent makes the daemon
 /// download a piece of the archive.
 const SEEK_SETTLE: Duration = Duration::from_millis(250);
+
+/// How long after a heartbeat a new speed may cause the next one.
+const RATE_REST: Duration = Duration::from_millis(250);
 
 /// A seek this close to the live edge goes to it.
 const LIVE_SNAP_MS: u64 = 4_000;
@@ -832,7 +922,7 @@ impl WatchContext {
         };
         self.intents.send(Request::StreamOpen {
             key: key.clone(),
-            playback: playback_at(position, wish),
+            playback: playback_at(position, wish, 1.0),
         });
         Ok(tile)
     }
@@ -872,7 +962,7 @@ impl WatchContext {
     /// and Solo toggles.
     fn start(&self, id: u64) {
         if self.wall.past.with_untracked(Option::is_some) {
-            self.wall.past.set(None);
+            self.wall.set_past(None);
             self.wall.set_paused(id, false);
         }
         self.wall.browse.set(None);
@@ -927,7 +1017,7 @@ impl WatchContext {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
             self.wall.past_at.set(past.start_ms);
             self.wall.past_chat.set(true);
-            self.wall.past.set(Some(past));
+            self.wall.set_past(Some(past));
         }
         self.wall.browse.set(None);
         self.wall.set_paused(key.channel, false);
@@ -968,7 +1058,7 @@ impl WatchContext {
             {
                 self.wall.browse.set(Some(Browse::Vods(id)));
             }
-            self.wall.past.set(None);
+            self.wall.set_past(None);
         } else {
             self.wall.remove(&channels, id);
         }
@@ -1022,8 +1112,8 @@ impl WatchContext {
         match tile.pause {
             None if paused => {
                 // The controller starts over when it plays on.
-                if tile.catch_up.disable() {
-                    tile.player.set_speed(1.0);
+                if let Some(speed) = tile.catch_up.hold(Speed::NORMAL) {
+                    tile.player.set_speed(speed);
                 }
                 tile.player.set_paused(true);
                 tile.pause = Some(Pause {
@@ -1531,17 +1621,13 @@ impl WatchContext {
         if tile.pause.is_some() {
             return;
         }
-        let wish = if key.is_past() {
-            CatchUpWish::Off
-        } else {
-            self.wall.catch_up_wish(key.channel)
-        };
+        let wish = self.wall.catch_up_wish(key.channel);
         let grouped = self
             .wall
             .groups
             .with_untracked(|groups| in_sync_group(groups, key.channel));
         let player = &tile.player;
-        let speed = if wish.runs(grouped) {
+        let speed = if !key.is_past() && wish.runs(grouped) {
             // The pipeline's reported edge as it is: extrapolating it at 1x
             // between playlist updates overstates the available media and runs
             // the ring dry.
@@ -1567,13 +1653,15 @@ impl WatchContext {
                 self.wall.set_catch_up(key.channel, CatchUpWish::Held);
             }
             let speed = if far {
-                tile.catch_up.disable().then_some(1.0)
+                tile.catch_up.hold(Speed::NORMAL)
             } else {
+                let pace = self.wall.pace(wish);
                 tile.catch_up.enable();
                 tile.catch_up
-                    .update(now, remaining, player.stats().underruns)
+                    .update(now, remaining, player.stats().underruns, pace)
             };
-            if wish == CatchUpWish::On && !grouped && tile.catch_up.is_there() {
+            let until_live = matches!(wish, CatchUpWish::On | CatchUpWish::At(_));
+            if until_live && !grouped && !seeking && tile.catch_up.is_there() {
                 self.wall.set_catch_up(key.channel, CatchUpWish::Auto);
             }
             if let Some(speed) = speed {
@@ -1587,7 +1675,7 @@ impl WatchContext {
             }
             speed
         } else {
-            tile.catch_up.disable().then_some(1.0)
+            tile.catch_up.hold(wish.picked())
         };
         if let Some(speed) = speed {
             player.set_speed(speed);
@@ -1615,8 +1703,13 @@ impl WatchContext {
         } else {
             tile.catch_up.current_speed
         };
+        // The daemon keeps ahead of a stream by how fast it plays.
+        let paced = tile.pause.is_some()
+            || (tile.last_rate - speed).abs() <= tile.last_rate / 10.0
+            || elapsed < RATE_REST;
         if elapsed < Duration::from_secs(5)
             && wish == tile.wish
+            && paced
             && !jumped(tile.last_sent_ms, position, elapsed, speed)
         {
             return;
@@ -1626,7 +1719,7 @@ impl WatchContext {
         });
         self.intents.send(Request::StreamUpdate {
             key: key.clone(),
-            playback: playback_at(reported, wish),
+            playback: playback_at(reported, wish, tile.catch_up.current_speed),
         });
         // The player's counters at the heartbeat cadence, beside the daemon's
         // own stream-update lines: puts vs presented (slot overwrites),
@@ -1646,6 +1739,7 @@ impl WatchContext {
             "player stats"
         );
         tile.last_heartbeat = now;
+        tile.last_rate = tile.catch_up.current_speed;
         tile.wish = wish;
         tile.last_sent_ms = position;
     }
@@ -1713,7 +1807,16 @@ impl WatchContext {
             }
             readouts.insert(
                 id,
-                Readout::new(lag_ms, tile.catch_up.current_speed, position, edge),
+                Readout::new(
+                    lag_ms,
+                    tile.catch_up.current_speed,
+                    position,
+                    edge,
+                    lag_ms.map(|lag_ms| {
+                        let pace = self.wall.pace(self.wall.catch_up_wish(id));
+                        pace.time_to_live(lag_ms as f64 / 1000.0)
+                    }),
+                ),
             );
             let start_ms = recording.map(|recording| recording.start_ms);
             playback.insert(
@@ -2504,6 +2607,42 @@ impl Wall {
                 None => picked.remove(&id),
             };
         });
+    }
+
+    /// Puts a past broadcast in the place of the streams, or takes it away. A speed
+    /// picked for what played before does not go for it.
+    fn set_past(&self, past: Option<PastBroadcast>) {
+        let old = self
+            .past
+            .with_untracked(|past| past.as_ref().map(PastBroadcast::channel));
+        for id in [old, past.as_ref().map(PastBroadcast::channel)]
+            .into_iter()
+            .flatten()
+        {
+            self.set_catch_up(id, CatchUpWish::Auto);
+        }
+        self.past.set(past);
+    }
+
+    /// How a stream with this wish catches up, or would if it was asked to.
+    fn pace(&self, wish: CatchUpWish) -> Pace {
+        match wish {
+            CatchUpWish::At(speed) if speed > Speed::NORMAL => Pace::Picked(speed),
+            _ => Pace::UpTo(
+                self.settings
+                    .with_untracked(|settings| settings.catch_up_speed),
+            ),
+        }
+    }
+
+    /// Plays a stream at a speed the user picked. Normal is what it is without.
+    fn pick_speed(&self, id: u64, speed: Speed) {
+        let wish = if speed == Speed::NORMAL {
+            CatchUpWish::Held
+        } else {
+            CatchUpWish::At(speed)
+        };
+        self.set_catch_up(id, wish);
     }
 
     fn toggle_catch_up(&self, id: u64) {
@@ -7302,6 +7441,14 @@ mod tests {
         assert_eq!(On.sought(back), Held);
         assert_eq!(Auto.toggled(false), Off);
         assert_eq!(Off.sought(PendingSeek::LiveEdge), Off, "off stays off");
+        let (fast, slow) = (
+            CatchUpWish::At(Speed::of(2.0)),
+            CatchUpWish::At(Speed::of(0.5)),
+        );
+        assert!(fast.runs(false) && !slow.runs(false));
+        assert_eq!(fast.sought(back), fast);
+        assert_eq!(fast.sought(PendingSeek::LiveEdge), Auto);
+        assert_eq!(slow.toggled(false), On);
     }
 
     #[test]
@@ -7328,7 +7475,7 @@ mod tests {
 
     /// Plays from `behind` seconds behind the newest media, which comes `piece`
     /// seconds at a time. Returns the media there is and the speed at each tick.
-    fn play_catch_up(behind: f64, piece: f64, seconds: u64) -> Vec<(f64, f64)> {
+    fn play_catch_up(behind: f64, piece: f64, seconds: u64, pace: Pace) -> Vec<(f64, f64)> {
         const TICK: Duration = Duration::from_millis(16);
         let start = std::time::Instant::now();
         let mut catch_up = CatchUp::default();
@@ -7340,7 +7487,7 @@ mod tests {
             let newest = (elapsed.as_secs_f64() / piece).floor() * piece;
             let speed = f64::from(catch_up.current_speed);
             position = speed.mul_add(TICK.as_secs_f64(), position);
-            catch_up.update(start + elapsed, newest - position, 0);
+            catch_up.update(start + elapsed, newest - position, 0, pace);
             elapsed += TICK;
             ticks.push((newest - position, f64::from(catch_up.current_speed)));
         }
@@ -7350,11 +7497,78 @@ mod tests {
     /// Small pieces as they download, and whole segments.
     const PIECES: [f64; 2] = [0.1, 2.0];
 
+    fn up_to(top: f64) -> Pace {
+        Pace::UpTo(Speed::of(top))
+    }
+
+    #[test]
+    fn far_behind_it_plays_at_the_top_speed_and_slows_down_evenly() {
+        for piece in PIECES {
+            for pace in [
+                up_to(3.2),
+                up_to(8.0),
+                Pace::Picked(Speed::of(3.2)),
+                Pace::Picked(Speed::FASTEST),
+            ] {
+                let (Pace::UpTo(top) | Pace::Picked(top)) = pace;
+                let ticks = play_catch_up(400.0, piece, 400, pace);
+                assert!(ticks.iter().all(|(left, _)| *left > 0.0), "it runs dry");
+                let fastest = ticks.iter().map(|(_, speed)| *speed).fold(0.0, f64::max);
+                assert!((fastest - top.factor()).abs() < 0.02, "{fastest} of {top}");
+                let start = ticks
+                    .iter()
+                    .position(|(_, speed)| *speed >= fastest - 0.02)
+                    .expect("the top");
+                for pair in ticks[start..].windows(2) {
+                    let change = pair[1].1 - pair[0].1;
+                    assert!(
+                        (-0.06..0.03).contains(&change),
+                        "a step of {change} to {pace:?}"
+                    );
+                }
+                let (_, last) = ticks.last().expect("ticks");
+                assert!((last - 1.0).abs() < 0.02, "{last}x in the end");
+            }
+        }
+    }
+
+    #[test]
+    fn the_time_to_live_is_what_catching_up_takes() {
+        for pace in [up_to(1.5), up_to(3.2), Pace::Picked(Speed::of(2.0))] {
+            for behind in [60.0, 600.0] {
+                let told = pace.time_to_live(behind);
+                let ticks = play_catch_up(behind, 0.1, told as u64 + 60, pace);
+                let there = ticks
+                    .iter()
+                    .position(|(left, _)| *left < CAUGHT_UP)
+                    .expect("caught up");
+                let took = there as f64 * 0.016;
+                assert!(
+                    (took - told).abs() < 12.0,
+                    "{took} and not {told} s at {pace:?}"
+                );
+            }
+        }
+        // Twice the speed gains one second a second, and not two.
+        let hour = Pace::Picked(Speed::of(2.0)).time_to_live(3_600.0);
+        assert!((3_600.0..3_620.0).contains(&hour), "{hour}");
+    }
+
+    #[test]
+    fn a_higher_top_speed_changes_nothing_close_to_live() {
+        for behind in [1.0, 5.0, 10.0] {
+            let speeds = [1.5, 3.2, 8.0].map(|top| up_to(top).speed(behind));
+            assert!(speeds.iter().all(|speed| (speed - speeds[0]).abs() < 1e-9));
+        }
+        assert!(up_to(1.2).speed(3_600.0) <= 1.2);
+        assert!(up_to(3.2).speed(3_600.0) > 3.19);
+    }
+
     #[test]
     fn catch_up_takes_about_half_a_minute_from_ten_seconds_behind() {
         for piece in PIECES {
             for (behind, fastest) in [(5.0, 1.4), (10.0, 1.45)] {
-                let ticks = play_catch_up(behind, piece, 60);
+                let ticks = play_catch_up(behind, piece, 60, up_to(1.5));
                 let segment = &ticks[33 * 1000 / 16..36 * 1000 / 16];
                 let least = segment
                     .iter()
@@ -7364,15 +7578,15 @@ mod tests {
                 let top = ticks.iter().map(|(_, speed)| *speed).fold(1.0, f64::max);
                 assert!(top < fastest, "{top}x from {behind} s behind");
             }
-            let far = play_catch_up(600.0, piece, 60);
-            assert!(far.iter().all(|(_, speed)| *speed < CATCH_UP_MAX_SPEED));
+            let far = play_catch_up(600.0, piece, 60, up_to(1.5));
+            assert!(far.iter().all(|(_, speed)| *speed < 1.5));
         }
     }
 
     #[test]
     fn catch_up_changes_speed_without_a_jump_and_settles() {
         for piece in PIECES {
-            let ticks = play_catch_up(10.0, piece, 90);
+            let ticks = play_catch_up(10.0, piece, 90, up_to(1.5));
             assert!(ticks.iter().all(|(left, _)| *left > 0.0), "it runs dry");
             for pair in ticks.windows(2) {
                 let change = (pair[1].1 - pair[0].1).abs();
