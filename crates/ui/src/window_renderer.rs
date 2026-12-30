@@ -1,6 +1,6 @@
 //! The window's renderer, which can let go of the graphics device.
 //!
-//! A window in the tray with no stream open has nothing to draw, but its device,
+//! A window in the tray has nothing to draw, but its device,
 //! swapchain, textures and shaders would still hold video memory. [`Sleeper`]
 //! drops all of it and builds it again when the window comes back. ZGUI keeps
 //! its renderer for as long as the window lives, so what it is given is
@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -188,6 +189,11 @@ impl Shared {
             });
         };
         if std::mem::take(&mut self.fresh) {
+            // Frames came in while the device opened.
+            let slots = self.sources.video.lock();
+            for slot in slots.unwrap_or_else(PoisonError::into_inner).values() {
+                slot.keep_newest();
+            }
             return FrameOutcome::Recovered;
         }
         renderer.draw(scene, damage)
@@ -205,6 +211,13 @@ impl Sleeper {
         if let Some(shared) = &*self.0.borrow() {
             act(&mut shared.borrow_mut());
         }
+    }
+
+    pub fn is_asleep(&self) -> bool {
+        let shared = self.0.borrow();
+        shared
+            .as_ref()
+            .is_some_and(|shared| shared.borrow().awake().is_none())
     }
 
     /// Gives the device and everything on it back. Nothing is drawn until

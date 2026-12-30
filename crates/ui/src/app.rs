@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::Mutex;
 #[cfg(windows)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU32;
 #[cfg(windows)]
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -1158,18 +1158,7 @@ impl WatchContext {
         self.reconcile(&mut current, &shown);
         let mut waiting = false;
         for (key, tile) in &mut current.tiles {
-            self.finish(key, tile);
-            self.steer_pause(key, tile);
-            self.send_seek(key, tile);
-            self.apply_seek(key, tile);
-            self.steer_catch_up(key, tile);
-            // A gap in its audio moves it against the rest of its sync group.
-            let gaps = tile.audio_gaps();
-            if gaps != tile.known_gaps {
-                tile.known_gaps = gaps;
-                self.wall.invalidate_member(key.channel);
-            }
-            self.heartbeat(key, tile);
+            self.tend(key, tile);
             waiting |= tile.player.slot().is_waiting();
         }
         self.wall
@@ -1186,6 +1175,22 @@ impl WatchContext {
             self.wall.frame_pulse.update(|pulse| *pulse = !*pulse);
         }
         *self.watch.borrow_mut() = Some(current);
+    }
+
+    /// What one open stream needs at every tick.
+    fn tend(&self, key: &StreamKey, tile: &mut Tile) {
+        self.finish(key, tile);
+        self.steer_pause(key, tile);
+        self.send_seek(key, tile);
+        self.apply_seek(key, tile);
+        self.steer_catch_up(key, tile);
+        // A gap in its audio moves it against the rest of its sync group.
+        let gaps = tile.audio_gaps();
+        if gaps != tile.known_gaps {
+            tile.known_gaps = gaps;
+            self.wall.invalidate_member(key.channel);
+        }
+        self.heartbeat(key, tile);
     }
 
     /// Every wall tile's rect, for the renderer's per-tile video passes.
@@ -1333,15 +1338,65 @@ impl WatchContext {
         }
     }
 
-    /// Whether no stream is open, after closing the ones that have ended. For a
-    /// window in the tray, where no tick runs to do it.
-    #[cfg(windows)]
-    fn is_idle(&self) -> bool {
+    /// Closes the picture of every stream, which leaves its sound. For a window
+    /// in the tray.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a tray"))]
+    fn close_pictures(&self) {
+        if let Some(current) = &*self.watch.borrow() {
+            for tile in current.tiles.values() {
+                tile.player.set_picture(None);
+            }
+        }
+        // An open device holds video memory of its own.
+        *self.device.borrow_mut() = None;
+    }
+
+    /// Opens every stream's picture again.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a tray"))]
+    fn open_pictures(&self) {
+        let now = std::time::Instant::now();
+        let mut guard = self.watch.borrow_mut();
+        let Some(current) = guard.as_mut().filter(|current| !current.tiles.is_empty()) else {
+            return;
+        };
+        let device = match self.device() {
+            Ok(device) => device,
+            Err(failure) => {
+                // Opened from the start they say what is wrong.
+                tracing::warn!(target: "media", "the video device did not open: {failure}");
+                drop(guard);
+                self.stop();
+                return;
+            }
+        };
+        for tile in current.tiles.values_mut() {
+            tile.player.set_picture(Some(Arc::clone(&device)));
+            // A paused one has nothing left to decode. A seek to where it is
+            // brings its picture.
+            if tile.pause.is_some()
+                && !tile.player.has_started()
+                && tile.wanted_seek.is_none()
+                && let Some(position_ms) = tile.position_ms()
+            {
+                tile.wanted_seek = Some(WantedSeek {
+                    target: PendingSeek::Precise(position_ms),
+                    due: now,
+                });
+            }
+        }
+        tracing::info!(target: "media", took = ?now.elapsed(), "video device opened again");
+    }
+
+    /// The tick of a window in the tray, where no frame runs the other one. The
+    /// streams that are open play on as they would on screen, and those that have
+    /// ended are closed. None is opened. Returns whether any is left.
+    #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a tray"))]
+    fn tick_in_tray(&self) -> bool {
         let now = std::time::Instant::now();
         let lanes = self.state.lanes.get_untracked();
         // Taken out, as the tick does.
         let Some(mut current) = self.watch.borrow_mut().take() else {
-            return true;
+            return false;
         };
         let ended: Vec<StreamKey> = current
             .tiles
@@ -1358,12 +1413,13 @@ impl WatchContext {
                 self.close_tile(key, tile);
             }
         }
-        let idle = current.tiles.is_empty();
-        if idle {
-            *self.device.borrow_mut() = None;
+        for (key, tile) in &mut current.tiles {
+            self.tend(key, tile);
         }
+        self.report(&mut current, false);
+        let playing = !current.tiles.is_empty();
         *self.watch.borrow_mut() = Some(current);
-        idle
+        playing
     }
 
     /// Applies a seek's answer to the player (the discard target is the user's,
@@ -2663,15 +2719,19 @@ thread_local! {
     /// Whether the window is put away in the tray. Read and written on the UI
     /// thread alone.
     static IN_TRAY: Cell<bool> = const { Cell::new(false) };
+    /// How often it was put there, to tell one [`TRAY_STAY`] from the next.
+    static TRAY_STAYS: Cell<u32> = const { Cell::new(0) };
 }
 
-/// Whether a window in the tray still has its graphics device. Written on the
-/// UI thread alone.
+/// Which stay in the tray is being looked after, or zero when there is nothing
+/// to look after: no graphics device and no stream. Written on the UI thread
+/// alone.
 #[cfg(windows)]
-static AWAKE_IN_TRAY: AtomicBool = AtomicBool::new(false);
+static TRAY_STAY: AtomicU32 = AtomicU32::new(0);
 
-/// How often a window in the tray looks whether its last stream has ended. The
-/// first look also leaves Windows the time to fade the window out.
+/// How often a window in the tray looks after its streams. The first look closes
+/// the graphics device and the pictures, late enough for Windows to have faded
+/// the window out.
 #[cfg(windows)]
 const TRAY_LOOK: Duration = Duration::from_secs(2);
 
@@ -2688,8 +2748,11 @@ fn hide_to_tray(window: &WindowHandle) {
     IN_TRAY.set(true);
     window.set_visible(false);
     release_hidden_memory();
-    if !AWAKE_IN_TRAY.swap(true, Ordering::Relaxed) {
-        crate::tray::look_while(TRAY_LOOK, || AWAKE_IN_TRAY.load(Ordering::Relaxed));
+    if TRAY_STAY.load(Ordering::Relaxed) == 0 {
+        let stay = TRAY_STAYS.get().wrapping_add(1).max(1);
+        TRAY_STAYS.set(stay);
+        TRAY_STAY.store(stay, Ordering::Relaxed);
+        crate::tray::look_while(TRAY_LOOK, move || TRAY_STAY.load(Ordering::Relaxed) == stay);
     }
 }
 
@@ -2735,17 +2798,29 @@ fn App(
             move |action| match action {
                 TrayAction::Show => {
                     IN_TRAY.set(false);
-                    AWAKE_IN_TRAY.store(false, Ordering::Relaxed);
+                    TRAY_STAY.store(0, Ordering::Relaxed);
                     // Before the window shows, so that it has a frame sooner.
+                    // The pictures first: they decode while the device opens.
+                    if let Some(watch) = tray_watch.get() {
+                        watch.open_pictures();
+                    }
                     sleeper.wake();
                     window.set_visible(true);
                     window.focus();
                 }
                 TrayAction::Look => {
-                    if AWAKE_IN_TRAY.load(Ordering::Relaxed)
-                        && tray_watch.get().is_some_and(|watch| watch.is_idle())
-                    {
-                        AWAKE_IN_TRAY.store(false, Ordering::Relaxed);
+                    // One that was sent just before the window came back.
+                    if TRAY_STAY.load(Ordering::Relaxed) == 0 {
+                        return;
+                    }
+                    let Some(watch) = tray_watch.get() else {
+                        return;
+                    };
+                    if !watch.tick_in_tray() {
+                        TRAY_STAY.store(0, Ordering::Relaxed);
+                    }
+                    if !sleeper.is_asleep() {
+                        watch.close_pictures();
                         sleeper.sleep();
                         release_hidden_memory();
                     }

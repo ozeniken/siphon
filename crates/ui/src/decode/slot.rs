@@ -104,6 +104,15 @@ impl VideoSlot {
         self.lock().trim_before(pts_ms);
     }
 
+    /// Drops every queued frame but the newest. For a renderer that starts late:
+    /// it takes a frame per draw, so it would stay behind the sound by as much as
+    /// has piled up.
+    pub fn keep_newest(&self) {
+        let mut queue = self.lock();
+        let stale = queue.frames.len().saturating_sub(1);
+        queue.frames.drain(..stale);
+    }
+
     /// Whether a frame is queued.
     #[must_use]
     pub fn is_waiting(&self) -> bool {
