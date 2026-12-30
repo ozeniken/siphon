@@ -9,9 +9,11 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 pub use siphon_shared::riffle::APP_ID;
+use siphon_shared::riffle::APP_NAME;
 use siphon_shared::riffle::Account;
 use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::Config;
+use siphon_shared::riffle::DEBUG_ID;
 use siphon_shared::riffle::Network;
 use siphon_shared::riffle::Priorities;
 use siphon_shared::riffle::RecordingRules;
@@ -105,14 +107,19 @@ fn fresh_config() -> Config {
     }
 }
 
-/// `<OS Videos>/Siphon`, resolved through the platform's own mechanism
+/// `<OS Videos>/Siphon`, or `Siphon Dev` for a build with the debug id,
+/// resolved through the platform's own mechanism
 /// (`dirs::video_dir`: XDG user dirs on Linux, Known Folders on Windows).
 /// Falls back to `~/Videos/Siphon`, logged, and to `None` — recording
 /// disabled until the user sets a directory — when there is no home.
 #[must_use]
 pub fn default_record_dir() -> Option<String> {
+    record_dir_named(APP_NAME)
+}
+
+fn record_dir_named(name: &str) -> Option<String> {
     if let Some(videos) = dirs::video_dir() {
-        return Some(videos.join("Siphon").to_string_lossy().into_owned());
+        return Some(videos.join(name).to_string_lossy().into_owned());
     }
     dirs::home_dir().map_or_else(
         || {
@@ -123,7 +130,7 @@ pub fn default_record_dir() -> Option<String> {
             None
         },
         |home| {
-            let fallback = home.join("Videos").join("Siphon");
+            let fallback = home.join("Videos").join(name);
             tracing::info!(
                 target: "config",
                 "no OS Videos directory; recording default falls back to {}",
@@ -150,6 +157,14 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
     // empty string from a hand-edited file) stays disabled, and a file
     // that never had the field gets the resolved default.
     let record_dir = match raw.record_dir {
+        // Builds with the debug id used to record into Siphon's own folder.
+        // Two daemons in one folder write to the same recordings, and each
+        // deletes what is past its own keep time.
+        RecordDirField::Path(dir)
+            if DEBUG_ID && record_dir_named("Siphon").as_ref() == Some(&dir) =>
+        {
+            default_record_dir()
+        }
         RecordDirField::Path(dir) if !dir.trim().is_empty() => Some(dir),
         RecordDirField::Path(_) | RecordDirField::Disabled => None,
         RecordDirField::Absent => default_record_dir(),
@@ -306,8 +321,8 @@ mod tests {
         assert!(
             Path::new(&dir)
                 .file_name()
-                .is_some_and(|name| name == "Siphon"),
-            "default is the Siphon folder: {dir}"
+                .is_some_and(|name| name == APP_NAME),
+            "default is this app's folder: {dir}"
         );
         std::fs::remove_file(&absent).ok();
 
@@ -340,8 +355,18 @@ mod tests {
         assert!(
             load(&missing)
                 .record_dir
-                .is_some_and(|dir| dir.ends_with("Siphon"))
+                .is_some_and(|dir| dir.ends_with(APP_NAME))
         );
+    }
+
+    #[test]
+    fn a_build_with_the_debug_id_leaves_siphons_own_folder() {
+        let path = scratch_path("record-shared");
+        let siphons = record_dir_named("Siphon").expect("resolved");
+        let stored = sonic_rs::json!({"version": 6, "channels": [], "recordDir": siphons});
+        std::fs::write(&path, stored.to_string()).unwrap();
+        assert_eq!(load(&path).record_dir, default_record_dir());
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

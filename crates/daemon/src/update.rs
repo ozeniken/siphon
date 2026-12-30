@@ -156,10 +156,14 @@ pub async fn fetch_latest(client: &Client) -> Result<Release, UpdateError> {
 }
 
 /// Whether the installer put this copy here: it lives under the `InstallDir`
-/// the installer recorded. A portable exe or a dev build does not.
+/// the installer recorded. A portable exe or a dev build does not, and Siphon Dev
+/// must not run the installer of a release: that one replaces Siphon.
 #[cfg(windows)]
 #[must_use]
 pub fn is_installed() -> bool {
+    if siphon_shared::riffle::DEBUG_ID {
+        return false;
+    }
     let install_dir = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
         .open_subkey(INSTALL_KEY)
         .and_then(|key| key.get_value::<String, _>("InstallDir"));

@@ -9,8 +9,10 @@
 # two builds of one version are distinguishable and the tag keeps the plain
 # name the updater looks for.
 #
-# With `test`, the payload is a build with the debug app id: the names end in
-# `-test` and there is no setup, only the two zips.
+# With `test`, the payload is a build with the debug app id, packaged as Siphon
+# Dev: every name starts with `siphon-dev` and the setup installs it beside
+# Siphon. The executables are renamed too, because the setup of every release
+# closes `siphon.exe` and `siphon-daemon.exe` by name.
 #
 # The setup is what the updater downloads: the release asset must keep the
 # `-setup.exe` suffix, and its name carries the version. The portable zip keeps
@@ -33,9 +35,13 @@
 }:
 
 let
+  # What the two executables are called: `siphon`, or `siphon-dev`.
+  # `daemon_path` in crates/ui/src/service.rs and installer/siphon.nsi know both.
+  app = if test then "siphon-dev" else "siphon";
+
   # The name every artifact, and the portable zip's inner directory, is built
   # from: `siphon-0.5.1`, or `siphon-0.5.1-18b8dd2` off a branch.
-  base = "siphon-${version}${label}${lib.optionalString test "-test"}";
+  base = "${app}-${version}${label}";
 in
 stdenvNoCC.mkDerivation {
   # The label is part of the derivation name, so a tag build and a branch build
@@ -77,7 +83,8 @@ stdenvNoCC.mkDerivation {
         exit 1
       fi
     done
-    cp ${windows}/bin/siphon.exe ${windows}/bin/siphon-daemon.exe "$stage/"
+    cp ${windows}/bin/siphon.exe "$stage/${app}.exe"
+    cp ${windows}/bin/siphon-daemon.exe "$stage/${app}-daemon.exe"
     # FFmpeg, unmodified and dynamically linked, with its license: LGPL-3.0 is a
     # set of permissions on top of GPL-3.0, so both texts travel. The source
     # pointer is in THIRD-PARTY-NOTICES.txt.
@@ -112,8 +119,6 @@ stdenvNoCC.mkDerivation {
     # zips differ in their entry headers.
     epoch="$SOURCE_DATE_EPOCH"
     find "$stage" -exec touch -h -d "@$epoch" {} +
-  ''
-  + lib.optionalString (!test) ''
 
     # The manifest is what upgrades and the uninstaller delete by: one name per
     # line, and the payload is flat, so no name has a directory in it.
@@ -122,13 +127,11 @@ stdenvNoCC.mkDerivation {
 
     # `File` inside the script resolves against the script's own directory, so
     # every path handed to `makensis` has to be absolute.
-    makensis -V2 -DVERSION=${version} -DPAYLOAD="$stage" \
+    makensis -V2 ${lib.optionalString test "-DDEV "}-DVERSION=${version} -DPAYLOAD="$stage" \
       -DMANIFEST="$TMPDIR/siphon-files.txt" \
       -DVCRT_MINOR=${lib.versions.minor sources.crtVersion} \
       -DVCREDIST="$PWD/installer/vcredist.ps1" \
       -DOUTFILE="$dist/${base}-x64-setup.exe" "$PWD/installer/siphon.nsi"
-  ''
-  + ''
 
     # The portable copy is the same payload zipped under its directory: there is
     # no single exe to ship any more. The name deliberately does not end in

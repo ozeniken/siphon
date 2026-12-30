@@ -31,6 +31,7 @@ pub use codec::FrameDecoder;
 pub use codec::FrameReader;
 pub use codec::RiffleFrame;
 pub use endpoint::APP_ID;
+pub use endpoint::APP_NAME;
 pub use endpoint::DEBUG_ID;
 pub use endpoint::admin_endpoint;
 pub use endpoint::data_dir;

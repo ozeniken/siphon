@@ -11,6 +11,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 pub use siphon_shared::riffle::APP_ID;
+use siphon_shared::riffle::DEBUG_ID;
 use siphon_shared::riffle::quic;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -215,7 +216,9 @@ fn is_daemon(pid: u32) -> bool {
         read != 0
             && String::from_utf16_lossy(&buffer[..length as usize])
                 .to_ascii_lowercase()
-                .ends_with("siphon-daemon.exe")
+                .rsplit('\\')
+                .next()
+                .is_some_and(is_daemon_name)
     })
 }
 
@@ -231,7 +234,15 @@ fn is_daemon(pid: u32) -> bool {
 #[cfg(not(windows))]
 fn is_daemon_exe(exe: &std::path::Path) -> bool {
     exe.file_name()
-        .is_some_and(|name| name == "siphon-daemon" || name == "siphon-daemon (deleted)")
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| is_daemon_name(name.strip_suffix(" (deleted)").unwrap_or(name)))
+}
+
+/// Whether a file name is one the daemon goes by. Cargo builds `siphon-daemon`,
+/// and `nix/windows-installer.nix` packages a test build as `siphon-dev-daemon`.
+fn is_daemon_name(name: &str) -> bool {
+    let name = name.strip_suffix(std::env::consts::EXE_SUFFIX);
+    matches!(name, Some("siphon-daemon" | "siphon-dev-daemon"))
 }
 
 /// Asks the daemon to exit. Windows has no such request for a process without a
@@ -294,15 +305,16 @@ fn daemon_path() -> PathBuf {
     if let Some(path) = std::env::var_os("SIPHON_DAEMON") {
         return PathBuf::from(path);
     }
-    let name = if cfg!(windows) {
-        "siphon-daemon.exe"
-    } else {
-        "siphon-daemon"
+    let name = |name: &str| format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let Ok(exe) = std::env::current_exe() else {
+        return PathBuf::from(name("siphon-daemon"));
     };
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+    let packaged = exe.with_file_name(name("siphon-dev-daemon"));
+    if DEBUG_ID && packaged.exists() {
+        packaged
+    } else {
+        exe.with_file_name(name("siphon-daemon"))
+    }
 }
 
 #[cfg(all(test, not(windows)))]
@@ -317,7 +329,9 @@ mod tests {
         assert!(is_daemon_exe(Path::new(
             "/opt/siphon/siphon-daemon (deleted)"
         )));
+        assert!(is_daemon_exe(Path::new("/opt/siphon/siphon-dev-daemon")));
         assert!(!is_daemon_exe(Path::new("/opt/siphon/siphon")));
+        assert!(!is_daemon_exe(Path::new("/opt/siphon/siphon-dev")));
         assert!(!is_daemon(std::process::id()));
     }
 }
