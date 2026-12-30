@@ -320,7 +320,7 @@ plays on without a break.
 - It stays 16:9 while it is resized. On Windows `chain/drags.rs` changes the resize
   as it goes on (`WM_SIZING`); elsewhere the window gets the shape once the resize
   has rested for 200 ms.
-- Below 470 px the volume slider is only in the settings menu, which stays inside
+- Below 400 px the volume slider is only in the settings menu, which stays inside
   the window and scrolls.
 - `ui.json` remembers its size and place. The place is in physical pixels, because a
   CSS position means something else on a screen with another scale. A place on a
