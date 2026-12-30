@@ -200,7 +200,7 @@ impl From<&ChannelDetail> for Sharer {
         Self {
             id: channel.id,
             name: channel.display_name.clone(),
-            picture: Some(channel.profile_image_url.as_str().into()),
+            picture: Some(channel.avatar.clone()),
         }
     }
 }
@@ -389,7 +389,7 @@ impl App {
             .filter_map(|source| self.chat.sharers.get(source)?.picture.clone())
             .collect();
         for picture in &pictures {
-            self.kick_emote_image(picture);
+            self.draw_picture(picture);
         }
         for (&channel, room) in &self.chat.rooms {
             let ids: Vec<&MessageId> = room
@@ -582,12 +582,6 @@ mod tests {
                     .map(|row| row.message().expect("a message").source.clone())
                     .collect()
             };
-            let from = |picture| {
-                Some(SharedSource {
-                    display_name: "There".to_owned(),
-                    picture,
-                })
-            };
             assert_eq!(sources(&app), [None, None], "nobody knows channel 8 yet");
 
             let picture = ImageKey::from("https://p/8.png");
@@ -596,11 +590,11 @@ mod tests {
                 name: "There".to_owned(),
                 picture: Some(picture.clone()),
             }]);
-            assert_eq!(sources(&app), [None, from(None)]);
-
-            let image = super::super::emote::CachedImage { id: 5, size: None };
-            app.on_emote_image_cached(&picture, Some(image));
-            assert_eq!(sources(&app), [None, from(Some(5))]);
+            let there = Some(SharedSource {
+                display_name: "There".to_owned(),
+                picture: Some(picture.id()),
+            });
+            assert_eq!(sources(&app), [None, there.clone()]);
 
             let push = |kind: &str, status: &str| {
                 json(&format!(
@@ -612,7 +606,7 @@ mod tests {
             assert_eq!(names(&app), ["There"], "nobody had to be asked");
             app.on_shared_chat(7, &push("session-ended", "ENDED"));
             assert_eq!(names(&app), [""; 0]);
-            assert_eq!(sources(&app), [None, from(Some(5))], "it still came from there");
+            assert_eq!(sources(&app), [None, there], "it still came from there");
         });
     }
 

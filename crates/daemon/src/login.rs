@@ -164,9 +164,9 @@ async fn resolve_account_avatar(client: &crate::http::Client, account: &mut Acco
             .users
             .into_iter()
             .find(|user| user.id == account.user_id)
-        && !user.profile_image_url.is_empty()
+        && crate::picture::ensure(client, &user.avatar).await
     {
-        account.avatar = crate::avatar::ensure(client, &user.profile_image_url).await;
+        account.avatar = Some(user.avatar.id());
     }
 }
 
@@ -471,9 +471,7 @@ impl App {
     /// enrollment-time fetch failed) have no avatar id for the UI to ask
     /// for, and accounts whose cached picture file has gone have an id
     /// the UI can only fail on: resolve (or re-resolve) one in the
-    /// background, once at startup. `resolve_account_avatar` re-downloads
-    /// when the marker's picture is missing, landing on the same
-    /// content id.
+    /// background, once at startup.
     pub(crate) fn request_account_avatar_backfill(&self) {
         let Some(account) = &self.config.account else {
             return;
@@ -481,7 +479,7 @@ impl App {
         if account
             .avatar
             .as_ref()
-            .is_some_and(|id| crate::avatar::CACHE.cached(*id))
+            .is_some_and(|id| crate::picture::CACHE.find(*id).is_some())
         {
             return;
         }
@@ -513,8 +511,11 @@ impl App {
         // Still no picture: drop a stored id whose file is gone so the account
         // stops advertising a picture that cannot be served. The next startup
         // retries the resolution.
-        let avatar =
-            avatar.or_else(|| account.avatar.filter(|id| crate::avatar::CACHE.cached(*id)));
+        let avatar = avatar.or_else(|| {
+            account
+                .avatar
+                .filter(|id| crate::picture::CACHE.find(*id).is_some())
+        });
         if account.avatar == avatar {
             return;
         }

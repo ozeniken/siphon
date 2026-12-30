@@ -1,7 +1,7 @@
 //! The Twitch emotes the account can use.
 //!
-//! An account can have thousands, so the list names them without pictures, and
-//! a window asks for the pictures it is about to draw.
+//! An account can have thousands, and a window asks for the pictures it is
+//! about to draw.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -39,11 +39,9 @@ const AVAILABLE: Operation = Operation::new(
 const PAGE: u32 = 350;
 /// No account has this many pages; an answer that never ends stops here.
 const MAX_PAGES: usize = 20;
-/// The most text one list may hold, so that it fits a control frame. That is
-/// over 15,000 emotes.
-const MAX_TEXT: usize = 900 * 1024;
-/// Pictures sent to the windows at once.
-const PICTURES_PER_UPDATE: usize = 32;
+/// The most bytes one list may take, so that it fits a control frame. That is
+/// over 10,000 emotes.
+const MAX_BYTES: usize = 900 * 1024;
 /// How long a list waits to be read again after points were spent, so that
 /// Twitch has added the emote they bought.
 const REREAD_DELAY: Duration = Duration::from_secs(2);
@@ -54,10 +52,6 @@ const GRANT_SETTLES: Duration = Duration::from_secs(60);
 #[derive(Default)]
 pub struct OwnEmotes {
     reading: Vec<u64>,
-    /// The pictures a window waits for, with the emote's id as Twitch spells
-    /// it.
-    wanted: HashMap<ImageKey, String>,
-    landed: Vec<(String, u128)>,
     /// What each emote's name stands for, by the channel it was asked for:
     /// Twitch does not send our own messages back with their emotes marked.
     names: HashMap<u64, HashMap<Box<str>, TwitchEmoteId>>,
@@ -90,6 +84,14 @@ impl OwnEmotes {
         self.stale
             .make_contiguous()
             .sort_unstable_by_key(|channel| *channel != first);
+    }
+}
+
+fn emote(id: &str, name: String) -> OwnEmoteView {
+    OwnEmoteView {
+        id: id.to_owned(),
+        name,
+        image: ImageKey::TwitchEmote(id.into()).id(),
     }
 }
 
@@ -169,24 +171,18 @@ fn parse_page(data: &Value, sets: &mut Vec<EmoteSetView>) -> Result<Option<Strin
         last = str_field(edge, &["cursor"]).or(last);
         let node = &edge["node"];
         let mut emotes = Vec::new();
-        for emote in array(&node["emotes"]) {
-            let (Some(id), Some(token)) = (str_field(emote, &["id"]), str_field(emote, &["token"]))
+        for raw in array(&node["emotes"]) {
+            let (Some(id), Some(token)) = (str_field(raw, &["id"]), str_field(raw, &["token"]))
             else {
                 continue;
             };
             let name = typed(token);
-            emotes.push(OwnEmoteView {
-                id: id.to_owned(),
-                name: name.to_owned(),
-            });
+            emotes.push(emote(id, name.to_owned()));
             // Twitch's page also makes the modified emotes' ids and names from
             // the emote they change.
-            for modifier in array(&emote["modifiers"]) {
+            for modifier in array(&raw["modifiers"]) {
                 if let Some(code) = str_field(modifier, &["code"]) {
-                    emotes.push(OwnEmoteView {
-                        id: format!("{id}_{code}"),
-                        name: format!("{name}_{code}"),
-                    });
+                    emotes.push(emote(&format!("{id}_{code}"), format!("{name}_{code}")));
                 }
             }
         }
@@ -222,11 +218,9 @@ fn parse_grant(pubsub: &Value) -> Vec<EmoteSetView> {
         .map(|set| EmoteSetView {
             owner: parse_owner(&set["owner"]),
             emotes: array(&set["emotes"])
-                .filter_map(|emote| {
-                    Some(OwnEmoteView {
-                        id: str_field(emote, &["id"])?.to_owned(),
-                        name: typed(str_field(emote, &["token"])?).to_owned(),
-                    })
+                .filter_map(|raw| {
+                    let name = typed(str_field(raw, &["token"])?);
+                    Some(emote(str_field(raw, &["id"])?, name.to_owned()))
                 })
                 .collect(),
         })
@@ -261,14 +255,19 @@ fn add_granted(sets: &mut Vec<EmoteSetView>, granted: &[EmoteSetView]) -> bool {
     changed
 }
 
+/// The most bytes an emote takes in a frame: its texts, a picture's id, which
+/// is 19 at most, and eight for the lengths and an owner's share.
+const fn size(emote: &OwnEmoteView) -> usize {
+    emote.id.len() + emote.name.len() + 19 + 8
+}
+
 /// Leaves out the emotes that would make the list too long to send.
 fn trim(mut sets: Vec<EmoteSetView>) -> Vec<EmoteSetView> {
-    let mut left = MAX_TEXT;
+    let mut left = MAX_BYTES;
     let mut dropped = 0;
     for set in &mut sets {
         set.emotes.retain(|emote| {
-            // Eight bytes cover the lengths, and an owner's share.
-            let fits = left.checked_sub(emote.id.len() + emote.name.len() + 8);
+            let fits = left.checked_sub(size(emote));
             left = fits.unwrap_or(0);
             dropped += usize::from(fits.is_none());
             fits.is_some()
@@ -386,42 +385,6 @@ impl App {
         }
         self.reread_next();
     }
-
-    /// Downloads the pictures of these emotes. The ones already here are
-    /// answered right away.
-    pub(crate) fn want_emote_pictures(&mut self, ids: Vec<String>) {
-        for id in ids {
-            let key = ImageKey::TwitchEmote(TwitchEmoteId::from(id.as_str()));
-            if let Some(image) = self.chat.images.get(&key) {
-                self.own_emotes.landed.push((id, image.id));
-            } else {
-                self.kick_emote_image(&key);
-                self.own_emotes.wanted.insert(key, id);
-            }
-        }
-        self.publish_emote_pictures();
-    }
-
-    /// A picture landed, or will not.
-    pub(crate) fn on_own_emote_picture(&mut self, key: &ImageKey) {
-        let Some(id) = self.own_emotes.wanted.remove(key) else {
-            return;
-        };
-        if let Some(image) = self.chat.images.get(key) {
-            self.own_emotes.landed.push((id, image.id));
-        }
-        if self.own_emotes.wanted.is_empty() || self.own_emotes.landed.len() >= PICTURES_PER_UPDATE
-        {
-            self.publish_emote_pictures();
-        }
-    }
-
-    fn publish_emote_pictures(&mut self) {
-        let landed = std::mem::take(&mut self.own_emotes.landed);
-        if !landed.is_empty() {
-            self.bus.publish(Update::EmotePictures(landed));
-        }
-    }
 }
 
 #[cfg(test)]
@@ -521,10 +484,7 @@ mod tests {
             }),
             emotes: emotes
                 .iter()
-                .map(|(id, name)| OwnEmoteView {
-                    id: (*id).to_owned(),
-                    name: (*name).to_owned(),
-                })
+                .map(|(id, name)| emote(id, (*name).to_owned()))
                 .collect(),
         }
     }
@@ -613,24 +573,15 @@ mod tests {
 
     #[test]
     fn a_list_too_long_for_a_frame_is_cut() {
-        let emotes = vec![
-            OwnEmoteView {
-                id: "x".repeat(41),
-                name: "y".repeat(20),
-            };
-            20_000
-        ];
+        let emotes = vec![emote(&"x".repeat(41), "y".repeat(20)); 20_000];
         let sets = trim(vec![EmoteSetView {
             owner: None,
             emotes,
         }]);
-        let text: usize = sets[0]
-            .emotes
-            .iter()
-            .map(|emote| emote.id.len() + emote.name.len() + 8)
-            .sum();
         assert!(sets[0].emotes.len() > 10_000);
-        assert!(text <= MAX_TEXT);
-        const { assert!(MAX_TEXT < siphon_shared::riffle::MAX_FRAME) };
+        let mut frame = Vec::new();
+        siphon_shared::riffle::codec::encode(&sets, &mut frame).expect("encoded");
+        assert!(frame.len() <= MAX_BYTES);
+        const { assert!(MAX_BYTES < siphon_shared::riffle::MAX_FRAME) };
     }
 }

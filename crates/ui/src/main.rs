@@ -24,7 +24,6 @@
 
 mod app;
 mod atlas_copy;
-mod avatar;
 mod chain;
 mod chat_rooms;
 mod css;
@@ -37,6 +36,7 @@ mod highlights;
 mod interop;
 mod media;
 mod notify;
+mod pictures;
 mod placebo;
 mod presets;
 mod renderer;

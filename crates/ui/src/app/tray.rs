@@ -2,13 +2,11 @@
 //! reward that takes a message. The strip above the box says what it is, what
 //! it costs and what is wrong with it.
 
-use std::collections::HashMap;
-use std::rc::Rc;
-
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::CheersView;
 use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::MessageEffect;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardView;
 use siphon_shared::riffle::SendAs;
@@ -39,6 +37,8 @@ pub(super) enum Tray {
     /// A reward that takes nothing but a message.
     Reward(RewardId),
     GiantEmote {
+        /// Its picture, for the strip above the box.
+        image: PictureId,
         id: String,
         name: String,
     },
@@ -85,7 +85,7 @@ impl Tray {
         }
         let cost = reward.cost;
         Ok(match self {
-            Self::GiantEmote { id, name } => SendAs::GiantEmote {
+            Self::GiantEmote { id, name, .. } => SendAs::GiantEmote {
                 id: id.clone(),
                 name: name.clone(),
                 cost,
@@ -229,8 +229,7 @@ pub(super) fn TrayStrip(
     ui: TrayUi,
     signals: TraySignals,
 ) -> impl IntoView {
-    let images = state.emotes.paths;
-    let pictures = state.emote_pictures;
+    let images = state.pictures;
     let offer = signals.offer;
     let active = room.active;
     let reward = Signal::derive_local(move || offer.with(|offer| offer.reward.clone()));
@@ -258,11 +257,10 @@ pub(super) fn TrayStrip(
             .filter(|prompt| !prompt.is_empty())
     });
     let giant = Signal::derive_local(move || {
-        let Some(Tray::GiantEmote { id, .. }) = ui.tray.get() else {
+        let Some(Tray::GiantEmote { image, .. }) = ui.tray.get() else {
             return None;
         };
-        let image = pictures.with(|all: &Rc<HashMap<String, u128>>| all.get(&id).copied())?;
-        images.with(|map| map.get(&image).cloned())
+        images.path(image)
     });
     view! {
         row(class = "tray", a11y:label = move || title.get()) {
@@ -329,7 +327,7 @@ mod tests {
                 cheermote_minimum: 1,
                 cheermotes: vec![CheermoteView {
                     prefix: "Cheer".to_owned(),
-                    tiers: vec![(1, None)],
+                    tiers: vec![(1, 1)],
                 }],
             }),
             purse: Purse {
@@ -368,6 +366,7 @@ mod tests {
             })
         );
         let giant = Tray::GiantEmote {
+            image: 1,
             id: "25".to_owned(),
             name: "Kappa".to_owned(),
         };

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::parse_uuid;
 
 const EMOTE_V2: &str = "emotesv2_";
@@ -64,6 +65,16 @@ impl ImageKey {
             .and_then(|rest| rest.strip_suffix(BADGE_SIZE))
             .and_then(parse_uuid)
             .map_or_else(|| Self::from(url), Self::TwitchBadge)
+    }
+
+    /// What names the picture everywhere else: a hash of its URL. Windows on
+    /// other machines and the files on disk know it by this.
+    pub fn id(&self) -> PictureId {
+        let hash = |url: &str| xxhash_rust::xxh3::xxh3_128(url.as_bytes());
+        match self {
+            Self::Url(url) => hash(url),
+            Self::TwitchEmote(_) | Self::TwitchBadge(_) => hash(&self.to_string()),
+        }
     }
 
     /// The largest picture of a Twitch emote.
@@ -149,5 +160,7 @@ mod tests {
         for other in ["https://example.com/a.png", &url.replace("/2", "/3")] {
             assert_eq!(ImageKey::badge(other), ImageKey::from(other));
         }
+        // However it is spelled here, one URL is one picture.
+        assert_eq!(ImageKey::badge(url).id(), ImageKey::from(url).id());
     }
 }

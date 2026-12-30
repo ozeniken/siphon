@@ -59,12 +59,6 @@ impl Cosmetics {
     pub(super) fn get(&self, user: u64) -> Option<&Cosmetic> {
         self.known.get(&user)?.as_ref()
     }
-
-    /// Whether a chatter's badge or paint is `image`.
-    pub fn wears(&self, user: u64, image: &ImageKey) -> bool {
-        self.get(user)
-            .is_some_and(|cosmetic| cosmetic.pictures().any(|own| own == image))
-    }
 }
 
 fn number(value: &Value) -> f64 {
@@ -250,7 +244,7 @@ impl App {
             .cloned()
             .collect();
         for picture in &pictures {
-            self.kick_emote_image(picture);
+            self.draw_picture(picture);
         }
         let of = |user: NonZeroU64| dressed.contains(&user.get());
         self.republish_redemptions(of);

@@ -587,14 +587,30 @@ its producer reads segments from disk or from Twitch into the same demuxer, pack
 - A lane that reached the end stays open. The client knows the end from the list, and
   a seek plays on.
 
-## Avatars
+## Pictures
 
-`ChannelView` carries `avatar` where the id is a content hash, not a path.
-`GetAvatar { id }` on the control plane returns the bytes; the UI caches them by
-hash in its own directory and hands ZGUI a local file, because ZGUI's image
-element reads files and not URLs. There is no size hint yet: the daemon has no
-image encoder, so it serves the picture as Twitch did and the client scales it
-where it draws.
+Profile pictures, emotes, badges, rewards and drops are all one thing to the
+protocol. A row names a picture by a `PictureId`, the xxh3-128 hash of the URL it
+is downloaded from, so the name is known before the picture is and a row is not
+sent again when its picture arrives. `GetPicture { id }` returns the bytes, once
+the download is done; everybody who asks meanwhile waits for the same one.
+
+- Only the daemon fetches from Twitch and the emote providers (`picture.rs`). An
+  id says nothing about its URL, so the daemon keeps what each id it sent stands
+  for (`App::know_picture`). An id it does not know is still answered from the
+  folder.
+- The pictures lie in one folder, `pictures` in the app's data directory
+  (`shared/src/picture.rs`), which daemon and window share. A window on the
+  daemon's machine finds them there and asks for nothing. A window elsewhere puts
+  what it was sent into its own machine's folder. Files are written under a
+  temporary name and renamed, so whatever is there is whole.
+- Drawing a picture asks for it (`ui/src/pictures.rs`): each has its own signal,
+  so its arrival touches only what shows it. A failed one is asked for again by
+  the next element that draws it, or on a new connection.
+
+ZGUI's image element reads files and not URLs, which is why a picture has to be
+on the window's machine. The daemon has no image encoder: it serves the picture
+as Twitch did and the client scales it where it draws.
 
 `GetPreview { channel }` returns what a live channel shows right now, the picture
 Twitch lists streams with. It sits at one address per username and Twitch replaces
@@ -842,7 +858,7 @@ enum Update {
 
 `ChannelView` carries what the UI renders: id, login, display name, the resolved
 switch color (`chatColor`, or a generated `oklch(...)` fallback), the avatar's
-content id, live, title, game, viewers, stream start as
+picture id, live, title, game, viewers, stream start as
 milliseconds, when it was last live
 (`last_live_ms`), Twitch's `BROADCAST-ID`, the last per-channel failure
 (`error`), and the per-channel `record` switch — the notification switches are
@@ -860,11 +876,7 @@ newest live first for the live tier, most recently live first for the offline
 tier — which is what puts a channel that has been dark for weeks at the bottom.
 `error` is the channel's own resolve failure, cleared by the next successful
 refresh; pipeline and disk failures stay on their own entities and the UI
-merges them by login. ZGUI's image element reads files, not URLs, so
-`avatar::ensure` downloads each picture once into the daemon's data directory
-under the hash of its bytes and the row carries that id; the client fetches the
-bytes with `GetAvatar` and caches them in its own directory, so a UI on another
-machine is served too. The workspace version (`0.5.0`) is shared by `daemon`,
+merges them by login. The workspace version (`0.5.0`) is shared by `daemon`,
 `siphon-shared` and `siphon-ui` because the Hello/Welcome carries it;
 `libplacebo-sys` and the
 `video` prototype keep their own `0.1.0`. `PipelineView` carries key, title, variant,
@@ -942,7 +954,7 @@ Requests:
   `LeaveChannel(id)`. The
   notification switches and the word filter are not here: they are client
   settings, written to the client's own `ui.json`;
-- queries: `GetSnapshot`, `GetAvatar { id }`, `GetEmoteImage { id }`.
+- queries: `GetSnapshot`, `GetPicture { id }`.
 
 `VisitChannel` opens a channel without following it, by id or by login, and is
 answered with its row (`Response::Channel`). The row has `followed` off. It gets
@@ -983,7 +995,7 @@ backend remains authoritative.
   buffered ahead until the media lane pushes, and `Paused` is never reported until then.
   `Starved` is decided against the DVR archive's front, else the live playlist's
   oldest segment.
-- Background jobs (GQL refresh, saves, update checks, avatars) finish on their
+- Background jobs (GQL refresh, saves, update checks, pictures) finish on their
   own task and post through one kanal queue the loop drains. The loop's biased
   select puts the Hermes socket read first, so a completed websocket read is
   never dropped for a queued event.

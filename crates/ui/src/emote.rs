@@ -28,7 +28,7 @@ pub enum Piece {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Added {
     pub code: String,
-    /// Absent for BTTV's modifiers, which have none, and until it is here.
+    /// Absent for BTTV's modifiers, which have none.
     pub image: Option<u128>,
     pub source: EmoteSource,
 }
@@ -215,7 +215,6 @@ mod tests {
         EmotePicture {
             image,
             code: format!("e{image}"),
-            size: None,
             source: EmoteSource::ThirdParty(EmoteProvider::SevenTv),
         }
     }

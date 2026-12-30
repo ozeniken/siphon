@@ -5,7 +5,6 @@ mod adapt;
 mod app;
 mod arena;
 mod auth;
-mod avatar;
 mod bus;
 mod chat;
 mod cheers;
@@ -269,6 +268,8 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
             }
         }
     }
+    compio::runtime::spawn_blocking(|| siphon_shared::picture::remove_old_folders(config::APP_ID))
+        .detach();
     let mut app = App::new(AppInit {
         config,
         broadcasts_path: Some(config_path.with_file_name("broadcasts.json")),

@@ -31,7 +31,7 @@ const AMOUNTS: [u32; 5] = [1, 100, 1_000, 5_000, 10_000];
 /// The picture of a cheermote that stands for this many Bits.
 fn picture(cheermote: &CheermoteView, bits: u32) -> Option<u128> {
     let reached = cheermote.tiers.iter().rev().find(|(from, _)| *from <= bits);
-    reached.or_else(|| cheermote.tiers.first())?.1
+    Some(reached.or_else(|| cheermote.tiers.first())?.1)
 }
 
 /// The message with one more cheermote at its end.
@@ -81,7 +81,7 @@ fn CheerPages(
     let bits = state.bits;
     let channels = state.channels;
     let settings = state.settings;
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let tray = view.wall.tray;
     let draft = view.wall.chat_draft;
     let themes_open = RwSignal::new_local(false);
@@ -121,7 +121,7 @@ fn CheerPages(
             .or_else(|| cheermotes.first())
             .cloned()
     });
-    let path = move |image: Option<u128>| images.with(|map| map.get(&image?).cloned());
+    let path = move |image: Option<u128>| images.path(image?);
     let name = Signal::derive_local(move || {
         active
             .get()
@@ -260,11 +260,11 @@ mod tests {
     fn an_amount_shows_the_highest_tier_it_reaches() {
         let cheermote = CheermoteView {
             prefix: "Cheer".to_owned(),
-            tiers: vec![(1, Some(1)), (100, Some(2)), (1_000, None)],
+            tiers: vec![(1, 1), (100, 2)],
         };
         assert_eq!(picture(&cheermote, 99), Some(1));
         assert_eq!(picture(&cheermote, 100), Some(2));
-        assert_eq!(picture(&cheermote, 5_000), None);
+        assert_eq!(picture(&cheermote, 5_000), Some(2));
     }
 
     #[test]

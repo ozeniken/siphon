@@ -4,7 +4,6 @@
 //! take its place there. Every query and mutation is Twitch's own, named by
 //! its hash; see `notes/points-and-drops.md`.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use siphon_shared::riffle::BadgeChoices;
@@ -67,33 +66,28 @@ pub struct Identities {
     changing: Option<u64>,
 }
 
-/// How the account looks in one channel. The view's pictures stay empty here;
-/// they are filled in as it is published.
+/// How the account looks in one channel, and the pictures in it.
 #[derive(Debug)]
 pub struct Identity {
     view: IdentityView,
-    pictures: HashMap<BadgeId, ImageKey>,
+    pictures: Vec<ImageKey>,
 }
 
-/// Collects the badges of an answer and where their pictures are.
+/// Collects the pictures of the badges it reads.
 #[derive(Default)]
-struct Badges(HashMap<BadgeId, ImageKey>);
+struct Badges(Vec<ImageKey>);
 
 impl Badges {
     fn one(&mut self, raw: &Value) -> Option<ChatBadge> {
-        let id = BadgeId {
-            set: str_field(raw, &["setID"])?.to_owned(),
-            version: str_field(raw, &["version"]).unwrap_or_default().to_owned(),
-        };
+        let set = str_field(raw, &["setID"])?.to_owned();
+        let picture = str_field(raw, &["image2x", "image1x"]).map(ImageKey::badge);
         let badge = ChatBadge {
-            set: id.set.clone(),
-            version: id.version.clone(),
+            set,
+            version: str_field(raw, &["version"]).unwrap_or_default().to_owned(),
             title: str_field(raw, &["title"]).map(str::to_owned),
-            image: None,
+            image: picture.as_ref().map(ImageKey::id),
         };
-        if let Some(url) = str_field(raw, &["image2x", "image1x"]) {
-            self.0.insert(id, ImageKey::badge(url));
-        }
+        self.0.extend(picture);
         Some(badge)
     }
 
@@ -183,23 +177,14 @@ impl Menu for Identity {
         &mut app.identities.channels
     }
 
-    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
-        self.pictures.values()
+    fn pictures(&self) -> &[ImageKey] {
+        &self.pictures
     }
 
-    fn view(&self, channel: u64, picture: impl Fn(&ImageKey) -> Option<u128>) -> Update {
-        let mut view = self.view.clone();
-        let badges = view
-            .worn
-            .iter_mut()
-            .chain(&mut view.global.offered)
-            .chain(&mut view.channel.offered);
-        for badge in badges {
-            badge.image = self.pictures.get(&id_of(badge)).and_then(&picture);
-        }
+    fn view(&self, channel: u64) -> Update {
         Update::Identity {
             channel,
-            identity: Ok(Box::new(view)),
+            identity: Ok(Box::new(self.view.clone())),
         }
     }
 }
@@ -369,10 +354,9 @@ mod tests {
         assert_eq!(view.global.offered, view.worn);
         assert_eq!(view.channel.chosen, None);
         assert_eq!(view.channel.offered[0].version, "6");
-        assert_eq!(
-            identity.pictures,
-            HashMap::from([(badge("turbo", "1"), ImageKey::from("u/t"))])
-        );
+        let picture = ImageKey::from("u/t");
+        assert_eq!(view.worn[0].image, Some(picture.id()));
+        assert!(identity.pictures.contains(&picture));
         // Twitch answers without a user when the sign-in has run out.
         assert!(parse(&badges, &value(r#"{"currentUser": null}"#)).is_none());
     }

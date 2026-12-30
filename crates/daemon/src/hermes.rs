@@ -653,18 +653,6 @@ impl App {
             .cloned()
     }
 
-    /// Starts one avatar download, if this channel does not have one.
-    fn ensure_avatar(&mut self, id: u64, url: &str) {
-        if url.is_empty() || !self.channels_state.avatars_pending.add(id) {
-            return;
-        }
-        let client = std::rc::Rc::clone(&self.client);
-        let url = url.to_owned();
-        self.spawn_job(async move {
-            JobDone::AvatarCached(id, crate::avatar::ensure(&client, &url).await)
-        });
-    }
-
     /// Tracks a fresh resolve, logging stream identity when it moved.
     pub fn track_channel(&mut self, mut user: ChannelDetail) {
         let id = user.id;
@@ -680,11 +668,6 @@ impl App {
         // name this broadcast adopts it silently instead of announcing twice.
         let announce =
             live_announcement(was_announced, old_announced_id, last_seen, user.stream_id);
-        // A refresh replaces the whole detail; the cached picture is still the
-        // same person, so do not make the row fall back to initials for it.
-        if user.avatar.is_none() {
-            user.avatar = old.and_then(|old| old.avatar);
-        }
         // Points standing is not part of the GQL answer.
         if let Some(old) = old {
             user.points_streak = old.points_streak;
@@ -734,17 +717,13 @@ impl App {
         self.vods.save();
         self.follow_rename(&user);
         let config = self.channel_config(id);
-        let avatar_url = user.profile_image_url.clone();
-        let needs_avatar = user.avatar.is_none();
+        self.know_picture(&user.avatar);
         let view = user.view(config.as_ref());
         self.bus
             .publish(Update::ChannelUpsert(Box::new(view.clone())));
         self.channels_state.by_id.insert(id, user);
         if announce {
             self.publish_event(StreamEventKind::Live, None, view);
-        }
-        if needs_avatar {
-            self.ensure_avatar(id, &avatar_url);
         }
     }
 

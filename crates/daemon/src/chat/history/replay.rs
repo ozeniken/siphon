@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU32;
 use std::num::NonZeroU64;
 
@@ -76,7 +77,6 @@ use crate::chat::RingRow;
 use crate::chat::Room;
 use crate::chat::Sharer;
 use crate::chat::cosmetics::Cosmetic;
-use crate::chat::emote::CachedImage;
 use crate::chat::emote::EmoteDef;
 use crate::chat::emote::EmoteMap;
 use crate::chat::emote::Provider;
@@ -126,8 +126,8 @@ pub fn room_at(
         room,
         mentions: HashMap::new(),
     };
-    let mut state = reader.state(opened)?;
-    reader.land(pictures, &mut state)?;
+    let state = reader.state(opened)?;
+    reader.restore(pictures, &state)?;
     reader.view(&state, third_party).map(Some)
 }
 
@@ -147,7 +147,7 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// The chat at that moment, with no pictures yet.
+    /// The chat at that moment.
     fn state(&mut self, opened: i64) -> QueryResult<ChatState> {
         let mut state = ChatState::new(None, None);
         let mut room = self.modes(opened)?;
@@ -798,12 +798,9 @@ impl Reader<'_> {
         Ok((title, cost.map(id)))
     }
 
-    /// Gives the chat the pictures it draws, back from the database when the
-    /// cache has dropped them.
-    fn land(&mut self, pictures: Pictures, state: &mut ChatState) -> QueryResult<()> {
-        type Kept = (i64, Vec<u8>, Option<i64>, Option<i64>);
-
-        let mut drawn: Vec<ImageKey> = Vec::new();
+    /// Puts back the pictures the chat draws that the cache has dropped.
+    fn restore(&mut self, pictures: Pictures, state: &ChatState) -> QueryResult<()> {
+        let mut drawn: HashSet<ImageKey> = HashSet::new();
         let viewer = Viewer {
             chat: state,
             third_party: true,
@@ -812,40 +809,24 @@ impl Reader<'_> {
         for room in state.rooms.values() {
             let pinned = room.pinned.as_ref().map(|pin| &pin.message);
             for msg in room.ring_messages().chain(pinned) {
-                viewer.draws(room, msg, |image| {
-                    drawn.push(image.clone());
-                    false
-                });
+                drawn.extend(viewer.draws(room, msg));
             }
             drawn.extend(room.emotes.twitch.points_icon.clone());
         }
         let worn = state.cosmetics.known.values().flatten();
         drawn.extend(worn.flat_map(Cosmetic::pictures).cloned());
-        for key in drawn {
-            if state.images.contains_key(&key) {
-                continue;
-            }
-            let (source, stored) = code::image(&key);
-            let kept: Option<Kept> = image::table
+        for key in drawn.iter().filter(|key| !(pictures.has)(key.id())) {
+            let (source, stored) = code::image(key);
+            let bytes: Option<Vec<u8>> = image::table
                 .inner_join(picture::table)
                 .filter(image::source.eq(source))
                 .filter(image::key.eq(stored))
-                .select((picture::id, picture::hash, picture::width, picture::height))
+                .select(picture::bytes)
                 .first(self.db)
                 .optional()?;
-            let Some((row, hash, width, height)) = kept else {
-                continue;
-            };
-            let id = code::read_u128(&hash)?;
-            if !(pictures.has)(id) {
-                let bytes: Vec<u8> = picture::table
-                    .find(row)
-                    .select(picture::bytes)
-                    .first(self.db)?;
-                (pictures.write)(id, &bytes);
+            if let Some(bytes) = bytes {
+                (pictures.write)(key.id(), &bytes);
             }
-            let size = super::size(width, height);
-            state.images.insert(key, CachedImage { id, size });
         }
         Ok(())
     }
@@ -889,7 +870,7 @@ impl Reader<'_> {
             own_ban: None,
             shared_with: viewer.sharer_names(room),
             followed: Vec::new(),
-            points_icon: viewer.points_icon(room),
+            points_icon: room.emotes.twitch.points_icon.as_ref().map(ImageKey::id),
             pinned,
             prediction: cards::prediction_at(self.db, self.room, self.at)?,
             poll: cards::poll_at(self.db, self.room, self.at)?,

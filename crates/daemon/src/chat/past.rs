@@ -372,16 +372,13 @@ impl App {
             let room = self.chat.rooms.get(&channel).unwrap_or(&closed);
             let viewer = self.viewer();
             for msg in &comments {
-                viewer.draws(room, msg, |image| {
-                    images.insert(image.clone());
-                    false
-                });
+                images.extend(viewer.draws(room, msg));
                 let message = viewer.view_of(channel, room, msg);
                 past.recent.push(ChatRow::Message(message));
             }
         }
         for image in &images {
-            self.kick_emote_image(image);
+            self.know_picture(image);
         }
         past.recent.sort_by_key(row_at_ms);
         let old = past.recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);

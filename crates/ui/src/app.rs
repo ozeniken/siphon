@@ -43,6 +43,7 @@ use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::ModerationAction;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::PlaybackPosition;
@@ -105,6 +106,8 @@ use crate::format::format_uptime;
 use crate::highlights::Card;
 use crate::highlights::current;
 use crate::highlights::neighbour;
+use crate::pictures::Pictures;
+use crate::pictures::Size;
 use crate::riffle::IntentSender;
 use crate::riffle::Opening;
 use crate::riffle::UiEvent;
@@ -3452,7 +3455,7 @@ impl AccountSignals {
     fn new(state: &UiState) -> Self {
         let auth = state.auth;
         let config = state.config;
-        let avatars = state.avatars.paths;
+        let avatars = state.pictures;
         // The auth view is authoritative (it follows the credential); the
         // cached config account is the fallback name when a snapshot has not
         // overtaken it yet, e.g. the identity behind "log in again".
@@ -3490,7 +3493,7 @@ impl AccountSignals {
                             config.account.as_ref().and_then(|account| account.avatar)
                         })
                     })?;
-                avatars.with(|paths| paths.get(&id).cloned())
+                avatars.path(id)
             }),
             initial: Signal::derive_local(move || {
                 login
@@ -3708,10 +3711,10 @@ fn ChannelAvatar(
     channel: RwSignal<ChannelView, LocalStorage>,
     #[prop(default = "avatar avatar-small")] class: &'static str,
 ) -> impl IntoView {
-    let paths = state.avatars.paths;
+    let paths = state.pictures;
     let path = Signal::derive_local(move || {
         let id = channel.with(|c| c.avatar)?;
-        paths.with(|paths| paths.get(&id).cloned())
+        paths.path(id)
     });
     let background = Signal::derive_local(move || {
         let hue = channel.with(|c| chat_hue(c.chat_color));
@@ -4891,13 +4894,10 @@ impl ActiveRoom {
     }
 
     /// The file of the channel's own points icon.
-    fn points_icon(
-        self,
-        images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-    ) -> Signal<Option<String>, LocalStorage> {
+    fn points_icon(self, images: Pictures) -> Signal<Option<String>, LocalStorage> {
         Signal::derive_local(move || {
             let id = self.with(|room| room.points_icon)??;
-            images.with(|map| map.get(&id).cloned())
+            images.path(id)
         })
     }
 
@@ -4940,7 +4940,7 @@ fn ChatDockBody(
         let settings = state.settings;
         move || settings.with(|settings| settings.chat.show_timestamps)
     });
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let points_icon = room.points_icon(images);
     // The window's own clock ticks every 30 s, too seldom to count down by.
     let now = RwSignal::new_local(crate::format::now_ms());
@@ -5056,7 +5056,7 @@ fn ChatDockBody(
 fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
     let channels = state.channels;
     let config = state.config;
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let points = Signal::derive_local(move || {
         let id = room.active.get()?;
         find_channel(channels, id).and_then(|row| row.with(|channel| channel.points))
@@ -5262,7 +5262,7 @@ fn ChatPinCardBody(
                 .map_or_else(Vec::new, |pinned| pinned.message.segments)
         }
     });
-    let images = state.emotes.paths;
+    let images = state.pictures;
     view! {
         column(class = "chat-pin-card") {
             row(class = "pin-body") {
@@ -5770,7 +5770,7 @@ fn ChatThreadPanel(
                 .unwrap_or_default()
         })
     });
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let thread = move || {
         let Some(first) = open_thread.get() else {
             return Vec::new();
@@ -5858,11 +5858,7 @@ fn RedeemedLabel(
 /// A chatter's name, in their color and 7TV paint, behind their 7TV badge.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn ChatSender(
-    state: UiState,
-    sender: ChatUserView,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-) -> impl IntoView {
+fn ChatSender(state: UiState, sender: ChatUserView, images: Pictures) -> impl IntoView {
     let settings = state.settings;
     let color = Some(sender_css_color(sender.color, &sender.login));
     let name = sender.display_name;
@@ -5885,7 +5881,7 @@ fn ChatSender(
     let picture = move || {
         settings
             .with(|s| s.chat.seven_tv_paints)
-            .then(|| picture_id.and_then(|id| images.with(|map| map.get(&id).cloned())))
+            .then(|| picture_id.and_then(|id| images.path(id)))
             .flatten()
     };
     let painted = {
@@ -5975,7 +5971,7 @@ fn ChatItemView(
     state: UiState,
     view: ViewState,
     item: ChatItem,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    images: Pictures,
     show_ts: Signal<bool, LocalStorage>,
     /// The picture of the channel's points, if they have their own.
     points_icon: Signal<Option<String>, LocalStorage>,
@@ -6062,7 +6058,7 @@ fn ChatMessageRow(
     view: ViewState,
     item: ChatItem,
     msg: ChatMessageView,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    images: Pictures,
     show_ts: Signal<bool, LocalStorage>,
     /// The picture of the channel's points, if they have their own.
     points_icon: Signal<Option<String>, LocalStorage>,
@@ -6223,7 +6219,7 @@ fn ChatMessageRow(
                         image(
                             style:left = move || Some(format!("{}%", emote.left)),
                             style:animation-delay = move || Some(format!("{}ms", emote.delay_ms)),
-                            src = move || images.with(|map| map.get(&emote.image).cloned())
+                            src = move || images.path(emote.image)
                         )
                     }
                 }
@@ -6388,13 +6384,13 @@ fn ChatBadgeView(
     name: String,
     /// For a channel's profile picture; Twitch's own badges are square.
     round: bool,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    images: Pictures,
 ) -> impl IntoView {
     let named = Named::badge(picture, name);
     let (enter, leave) = Hover::over(named.clone());
     let (chip_enter, chip_leave) = Hover::over(named);
-    let source = move || picture.and_then(|id| images.with(|map| map.get(&id).cloned()));
-    let loaded = move || picture.is_some_and(|id| images.with(|map| map.contains_key(&id)));
+    let source = move || picture.and_then(|id| images.path(id));
+    let loaded = move || picture.is_some_and(|id| images.has(id));
     let unlabelled = label.is_empty();
     view! {
         image(
@@ -6419,7 +6415,7 @@ fn ChatBadgeView(
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 fn ChatSegments(
     segments: Signal<Vec<ChatSegment>, LocalStorage>,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    images: Pictures,
 ) -> impl IntoView {
     view! {
         box(class = "chat-segments") {
@@ -6475,52 +6471,46 @@ fn emote_effects_filter(effects: u32) -> Option<String> {
 /// flip, a motion and a filter from replacing one another (see css.rs).
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatEmoteView(
-    picture: EmotePicture,
-    effects: u32,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-) -> impl IntoView {
-    let EmotePicture {
-        image, code, size, ..
-    } = picture;
+fn ChatEmoteView(picture: EmotePicture, effects: u32, images: Pictures) -> impl IntoView {
+    let EmotePicture { image, code, .. } = picture;
     let wide = effects & FFZ_EFFECT_GROW_X != 0;
     let slide = effects & FFZ_EFFECT_SLIDE != 0;
-    let size = emote_size(size, effects);
+    let size = Signal::derive_local(move || emote_size(images.size(image), effects));
     // All `Copy`, so that every binding below can take them.
-    let px = |length: Option<f32>| length.map(|length| format!("{length}px"));
-    let width = size.map(|size| size.0);
-    let height = size.map(|size| size.1);
+    let px = |length: f32| format!("{length}px");
+    let width = move || size.get().map(|size| size.0);
+    let height = move || size.get().map(|size| size.1);
     // A picture's own proportions beat an explicit width and height in ZGUI's
     // layout, so a stretched one has to state its ratio.
-    let ratio = move || size.map(|size| format!("{} / {}", size.0, size.1));
+    let ratio = move || size.get().map(|size| format!("{} / {}", size.0, size.1));
     // FFZ slides a 32px-wide emote once in half a second.
-    let slide_time = width.map(|width| 0.5 * width / 32.0);
+    let slide_time = move || width().map(|width| format!("{}s", 0.5 * width / 32.0));
     let motion = motion_class(effects);
-    let source = move || images.with(|map| map.get(&image).cloned());
-    let missing = move || !images.with(|map| map.contains_key(&image));
+    let source = move || images.path(image);
+    let missing = move || !images.has(image);
     view! {
         box(
             class = "fx-outer",
             class:fx-rainbow = move || effects & FFZ_EFFECT_RAINBOW != 0,
             class:fx-party = move || effects & BTTV_EFFECT_PARTY != 0,
             class:hidden = missing,
-            style:width = move || px(width),
+            style:width = move || width().map(px),
             style:transform = move || emote_effects_transform(effects)
         ) {
             box(class = format!("fx-body {motion}"), style:filter = move || emote_effects_filter(effects)) {
                 if move || slide {
-                    box(class = "fx-slide", style:width = move || px(width)) {
-                        box(class = "fx-track", style:animation-duration = move || slide_time.map(|seconds| format!("{seconds}s"))) {
-                            image(class = "chat-emote fx-wide", style:width = move || px(width), style:aspect-ratio = ratio, src = source)
-                            image(class = "chat-emote fx-wide", style:width = move || px(width), style:aspect-ratio = ratio, src = source)
+                    box(class = "fx-slide", style:width = move || width().map(px)) {
+                        box(class = "fx-track", style:animation-duration = slide_time) {
+                            image(class = "chat-emote fx-wide", style:width = move || width().map(px), style:aspect-ratio = ratio, src = source)
+                            image(class = "chat-emote fx-wide", style:width = move || width().map(px), style:aspect-ratio = ratio, src = source)
                         }
                     }
                 } else {
                     image(
                         class = "chat-emote",
                         class:fx-wide = move || wide,
-                        style:width = move || px(width),
-                        style:height = move || px(height),
+                        style:width = move || width().map(px),
+                        style:height = move || height().map(px),
                         style:aspect-ratio = ratio,
                         src = source
                     )
@@ -6535,18 +6525,14 @@ fn ChatEmoteView(
 /// in FFZ.
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatOverlayView(
-    picture: EmotePicture,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-) -> impl IntoView {
+fn ChatOverlayView(picture: EmotePicture, images: Pictures) -> impl IntoView {
     let image = picture.image;
-    let width = emote_size(picture.size, 0).map(|(width, _)| format!("{width}px"));
     view! {
         image(
             class = "chat-emote zw",
-            class:hidden = move || !images.with(|map| map.contains_key(&image)),
-            style:width = move || width.clone(),
-            src = move || images.with(|map| map.get(&image).cloned())
+            class:hidden = move || !images.has(image),
+            style:width = move || emote_size(images.size(image), 0).map(|(width, _)| format!("{width}px")),
+            src = move || images.path(image)
         )
     }
 }
@@ -6584,8 +6570,9 @@ const CHAT_EMOTE_MAX_WIDTH: f32 = 128.0;
 const CHAT_EMOTE_ROTATE_WIDTH: f32 = 30.0;
 
 /// The layout size of an emote at chat height: doubled in width for `ffzW`,
-/// shrunk when it rotates. `None` when the daemon could not measure it.
-fn emote_size(size: Option<(NonZeroU16, NonZeroU16)>, effects: u32) -> Option<(f32, f32)> {
+/// shrunk when it rotates. `None` when the picture is not here or could not be
+/// measured.
+fn emote_size(size: Option<Size>, effects: u32) -> Option<(f32, f32)> {
     let (width, height) = size?;
     let mut size = (
         CHAT_EMOTE_HEIGHT * f32::from(width.get()) / f32::from(height.get()),
@@ -6604,18 +6591,19 @@ fn emote_size(size: Option<(NonZeroU16, NonZeroU16)>, effects: u32) -> Option<(f
 
 /// The room an emote takes with what is stacked on it: the widest of them, as
 /// all share one middle.
-fn stack_width(base: &EmotePicture, effects: u32, overlays: &[EmotePicture]) -> Option<f32> {
-    let base = emote_size(base.size, effects)?.0;
-    let over = overlays.iter().filter_map(|over| emote_size(over.size, 0));
+fn stack_width(
+    base: Option<Size>,
+    effects: u32,
+    overlays: impl Iterator<Item = Option<Size>>,
+) -> Option<f32> {
+    let base = emote_size(base, effects)?.0;
+    let over = overlays.filter_map(|over| emote_size(over, 0));
     Some(over.fold(base, |widest, (width, _)| widest.max(width)))
 }
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatPieceView(
-    piece: Piece,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-) -> impl IntoView {
+fn ChatPieceView(piece: Piece, images: Pictures) -> impl IntoView {
     view! {
         { match piece {
             Piece::Plain(ChatSegment::Link { address }) => {
@@ -6631,10 +6619,14 @@ fn ChatPieceView(
             }
             Piece::Plain(ChatSegment::GiantEmote(picture)) => {
                 let image = picture.image;
-                let source = move || images.with(|map| map.get(&image).cloned());
+                let code = picture.code;
                 view! {
-                    box(class = "giant-emote", a11y:label = picture.code) {
-                        image(src = source)
+                    box(class = "giant-emote", a11y:label = code.clone()) {
+                        if move || images.has(image) {
+                            image(src = move || images.path(image))
+                        } else {
+                            text(class = "chat-emote-fallback") {{code.clone()}}
+                        }
                     }
                 }
             }
@@ -6647,17 +6639,21 @@ fn ChatPieceView(
                 let (enter, leave) = Hover::over(Named {
                     image: Some(base.image),
                     name: base.code.clone(),
-                    size: base.size,
                     source: Some(base.source),
                     added,
                 });
-                let stack_width = stack_width(&base, effects, &overlays)
-                    .map(|width| format!("{width}px"));
+                let image = base.image;
+                let over: Vec<PictureId> = overlays.iter().map(|over| over.image).collect();
+                let width = move || {
+                    let over = over.iter().map(|over| images.size(*over));
+                    stack_width(images.size(image), effects, over)
+                        .map(|width| format!("{width}px"))
+                };
                 view! {
                     box(
                         class = "emote-stack",
                         class:zero-space = move || effects & BTTV_EFFECT_ZERO_SPACE != 0,
-                        style:width = move || stack_width.clone(),
+                        style:width = width,
                         on:pointer_enter = enter,
                         on:pointer_leave = leave
                     ) {
@@ -7597,21 +7593,17 @@ mod tests {
 
     #[test]
     fn a_stack_is_as_wide_as_its_widest_emote() {
-        let emote = |width| EmotePicture {
-            image: 1,
-            code: String::new(),
-            size: NonZeroU16::new(width).zip(NonZeroU16::new(32)),
-            source: siphon_shared::riffle::EmoteSource::Twitch,
-        };
-        let wide_alert = [emote(96)];
-        assert_eq!(stack_width(&emote(32), 0, &[]), Some(26.0));
-        assert_eq!(stack_width(&emote(32), 0, &wide_alert), Some(78.0));
+        let emote = |width| NonZeroU16::new(width).zip(NonZeroU16::new(32));
+        let alone = std::iter::empty;
+        let wide_alert = || std::iter::once(emote(96));
+        assert_eq!(stack_width(emote(32), 0, alone()), Some(26.0));
+        assert_eq!(stack_width(emote(32), 0, wide_alert()), Some(78.0));
         assert_eq!(
-            stack_width(&emote(32), FFZ_EFFECT_GROW_X, &wide_alert),
+            stack_width(emote(32), FFZ_EFFECT_GROW_X, wide_alert()),
             Some(78.0)
         );
         assert_eq!(
-            stack_width(&emote(64), FFZ_EFFECT_GROW_X, &wide_alert),
+            stack_width(emote(64), FFZ_EFFECT_GROW_X, wide_alert()),
             Some(104.0)
         );
     }

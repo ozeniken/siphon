@@ -210,9 +210,7 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                         else {
                             continue;
                         };
-                        let image = event.view.avatar.and_then(|id| {
-                            crate::avatar::cached(crate::avatar::PictureKind::Avatar, id)
-                        });
+                        let image = event.view.avatar.and_then(crate::pictures::file);
                         show(
                             &summary,
                             &body,
