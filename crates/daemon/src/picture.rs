@@ -20,7 +20,7 @@ use siphon_shared::riffle::RpcError;
 use crate::app::App;
 use crate::app::Asker;
 use crate::app::JobDone;
-use crate::chat::emote::still_url;
+use crate::chat::emote::smaller_urls;
 use crate::chat::image::ImageKey;
 use crate::http::Client;
 use crate::http::StatusCode;
@@ -107,7 +107,8 @@ async fn download(client: &Client, url: &str) -> Option<Vec<u8>> {
 }
 
 /// Has the picture in the cache, downloading it if need be. Returns whether it
-/// is there. An animation that cannot be had is replaced by its still picture.
+/// is there. An animation that cannot be had is replaced by a smaller one, or by
+/// its still picture.
 pub async fn ensure(client: &Client, key: &ImageKey) -> bool {
     let id = key.id();
     if CACHE.has(id).await {
@@ -115,10 +116,11 @@ pub async fn ensure(client: &Client, key: &ImageKey) -> bool {
     }
     let url = key.to_string();
     let mut bytes = download(client, &url).await;
-    if bytes.is_none()
-        && let Some(still) = still_url(&url)
-    {
-        bytes = download(client, &still).await;
+    for smaller in smaller_urls(&url) {
+        if bytes.is_some() {
+            break;
+        }
+        bytes = download(client, &smaller).await;
     }
     let Some(bytes) = bytes else {
         return false;

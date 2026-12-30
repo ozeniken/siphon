@@ -54,8 +54,9 @@ not in the folder yet can wrap its line anew when it arrives.
 
 ## Assets (daemon)
 
-- The animated rendition where one exists; `still_url` names each provider's
-  first-frame fallback for one over the cap.
+- The animated rendition where one exists; `smaller_urls` names what each
+  provider has instead of one over the cap: the 1x animation, then the first
+  frame.
 - Every emote somebody could use in a watched room is fetched ahead
   (`chat/preload.rs`), so the picker and new messages draw from disk.
 - `MAX_EMOTE_IMAGE` is 960 KiB (under `MAX_FRAME`). Across 598 animated 7TV

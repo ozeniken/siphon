@@ -1360,6 +1360,16 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
       return { data: { unfollowUser: { follow } } };
     }
     case "ClaimCommunityPoints": {
+      if (!variables?.input?.channelID) {
+        return {
+          errors: [
+            {
+              message:
+                'Variable "$input" got invalid value; Field "channelID" of required type "ID!" was not provided.',
+            },
+          ],
+        };
+      }
       if (mockClaimed) {
         return {
           data: {

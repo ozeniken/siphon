@@ -405,22 +405,25 @@ impl PersonalEmotes {
     }
 }
 
-/// The first-frame rendition of an animated picture's URL, for one that is
-/// over the size cap. `None` when the URL names no other rendition.
-#[must_use]
-pub fn still_url(url: &str) -> Option<String> {
-    let (from, to) = if url.starts_with("https://static-cdn.jtvnw.net/") {
-        ("/default/", "/static/")
+/// What to show instead of a picture that is over the size cap, best first: the
+/// animation at half the size, then its first frame. Empty when the URL names no
+/// other rendition.
+pub fn smaller_urls(url: &str) -> impl Iterator<Item = String> {
+    let renditions = if url.starts_with("https://static-cdn.jtvnw.net/") {
+        vec![("/2.0", "/1.0"), ("/default/", "/static/")]
     } else if url.starts_with("https://cdn.7tv.app/") {
-        ("/2x.webp", "/2x_static.webp")
+        vec![("/2x.webp", "/1x.webp"), ("/2x.webp", "/2x_static.webp")]
     } else if url.starts_with("https://cdn.betterttv.net/") {
-        ("/2x.webp", "/static/2x.webp")
+        vec![("/2x.webp", "/1x.webp"), ("/2x.webp", "/static/2x.webp")]
     } else if url.starts_with("https://cdn.frankerfacez.com/") {
-        ("/animated/", "/")
+        vec![("/animated/2", "/animated/1"), ("/animated/", "/")]
     } else {
-        return None;
+        Vec::new()
     };
-    url.contains(from).then(|| url.replacen(from, to, 1))
+    renditions
+        .into_iter()
+        .filter(|(from, _)| url.contains(from))
+        .map(|(from, to)| url.replacen(from, to, 1))
 }
 
 /// An emote's picture, as the window draws it.
@@ -1133,28 +1136,35 @@ mod tests {
     }
 
     #[test]
-    fn an_animation_over_the_cap_falls_back_to_each_providers_still() {
-        for (animated, still) in [
+    fn an_animation_over_the_cap_falls_back_to_a_smaller_one_then_a_still() {
+        for (animated, smaller, still) in [
             (
                 ImageKey::TwitchEmote(TwitchEmoteId::Number(25)).to_string(),
+                "https://static-cdn.jtvnw.net/emoticons/v2/25/default/light/1.0",
                 "https://static-cdn.jtvnw.net/emoticons/v2/25/static/light/2.0",
             ),
             (
                 "https://cdn.7tv.app/emote/A/2x.webp".to_owned(),
+                "https://cdn.7tv.app/emote/A/1x.webp",
                 "https://cdn.7tv.app/emote/A/2x_static.webp",
             ),
             (
                 "https://cdn.betterttv.net/emote/a/2x.webp".to_owned(),
+                "https://cdn.betterttv.net/emote/a/1x.webp",
                 "https://cdn.betterttv.net/emote/a/static/2x.webp",
             ),
             (
                 "https://cdn.frankerfacez.com/emote/9/animated/2".to_owned(),
+                "https://cdn.frankerfacez.com/emote/9/animated/1",
                 "https://cdn.frankerfacez.com/emote/9/2",
             ),
         ] {
-            assert_eq!(still_url(&animated).as_deref(), Some(still));
+            assert!(smaller_urls(&animated).eq([smaller, still]));
         }
-        assert_eq!(still_url("https://cdn.frankerfacez.com/emote/9/2"), None);
+        assert_eq!(
+            smaller_urls("https://cdn.frankerfacez.com/emote/9/2").count(),
+            0
+        );
     }
 
     #[test]
