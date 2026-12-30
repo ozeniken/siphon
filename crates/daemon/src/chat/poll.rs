@@ -18,19 +18,14 @@ use super::num_any;
 use super::ts_any;
 use crate::app::App;
 use crate::app::JobDone;
-use crate::http::Replay;
-use crate::persisted::Operation;
+use crate::query::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
 
 const VOTE: Operation = Operation::new(
     "ChannelPollContext_VoteInPoll",
     "1280e27b0f3c7ae60b5714bd569771ea50635778473182e6e959e2dcfcc16e3c",
 );
-
-/// What the join query asks of a poll.
-pub(super) const POLL_FIELDS: &str = "id title status startedAt endedAt durationSeconds choices { id title votes { total } } votes { total } settings { multichoice { isEnabled } communityPointsVotes { isEnabled cost } } self { voter { choices { pollChoice { id } votes { total } } } }";
 
 /// Why Twitch did not take a vote.
 #[derive(Debug, PartialEq, Eq)]
@@ -291,12 +286,10 @@ impl App {
         let epoch = self.watchpoints.epoch();
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let result = match auth.post(&client, &body, Replay::Never).await {
-                Ok((status, value)) => answer_data("The vote", status, &value)
-                    .map_err(VoteRefused::from)
-                    .and_then(parse_vote),
-                Err(error) => Err(error.into()),
-            };
+            let result = auth.change(&client, &body).await;
+            let result = result
+                .map_err(|error| VoteRefused::from(error.about("The vote")))
+                .and_then(|data| parse_vote(&data));
             JobDone::PollVoted(epoch, channel, poll_id, id, result)
         });
         self.publish_poll(channel);

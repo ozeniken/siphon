@@ -29,9 +29,9 @@ use crate::app::JobDone;
 use crate::gql;
 use crate::gql::Baseline;
 use crate::gql::ChannelDetail;
-use crate::gql::GqlError;
 use crate::gql::StreamGame;
 use crate::http::ws::WsStream;
+use crate::query::GqlError;
 use crate::time::now_iso;
 use crate::utils::Generation;
 use crate::utils::NanoId;
@@ -317,6 +317,10 @@ pub enum Topic {
     SharedChat(u64),
     /// Moderation of the signed-in account, in any channel (`chatrooms-user-v1`).
     ChatUser(u64),
+    /// Channels the signed-in account follows or stops following (`follows`).
+    Follows(u64),
+    /// The signed-in account's subscriptions (`user-subscribe-events-v1`).
+    Subscriptions(u64),
     /// The account's own messages that `AutoMod` holds in a channel, and what a
     /// moderator makes of them (`user-moderation-notifications`).
     HeldMessages {
@@ -345,6 +349,8 @@ impl Topic {
                 | Self::UserEmotes(_)
                 | Self::PredictionsUser(_)
                 | Self::ChatUser(_)
+                | Self::Follows(_)
+                | Self::Subscriptions(_)
                 | Self::HeldMessages { .. }
         )
     }
@@ -369,6 +375,8 @@ impl core::fmt::Display for Topic {
             Self::HypeTrain(id) => write!(f, "hype-train-events-v2.{id}"),
             Self::SharedChat(id) => write!(f, "shared-chat-channel-v1.{id}"),
             Self::ChatUser(id) => write!(f, "chatrooms-user-v1.{id}"),
+            Self::Follows(id) => write!(f, "follows.{id}"),
+            Self::Subscriptions(id) => write!(f, "user-subscribe-events-v1.{id}"),
             Self::HeldMessages { account, channel } => {
                 write!(f, "user-moderation-notifications.{account}.{channel}")
             }
@@ -1748,6 +1756,12 @@ impl App {
             }
             Topic::ChatUser(_) => {
                 self.on_own_moderation(&pubsub);
+            }
+            Topic::Follows(_) => {
+                self.on_follow_push(&pubsub);
+            }
+            Topic::Subscriptions(_) => {
+                self.on_subscription_push(&pubsub);
             }
             Topic::HeldMessages { channel, .. } => {
                 self.on_held_message(channel, &pubsub);
