@@ -1940,6 +1940,7 @@ impl App {
             channel,
             prediction,
         });
+        self.record_prediction(channel);
     }
 
     /// One Hermes prediction-channel payload: whole-object upsert, keeping

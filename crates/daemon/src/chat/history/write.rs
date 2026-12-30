@@ -22,6 +22,8 @@ use super::Arrival;
 use super::Event;
 use super::RoomLook;
 use super::Scope;
+use super::cards;
+use super::cards::Ballot;
 use super::code;
 use super::code::Moment;
 use super::schema::badge;
@@ -137,8 +139,8 @@ impl Writer {
             .filter(shared_chat::room.eq(room))
             .filter(shared_chat::until.is_null())
             .set(shared_chat::until.eq(at.0))
-            .execute(&mut self.db)
-            .map(drop)
+            .execute(&mut self.db)?;
+        self.close_cards(at, room)
     }
 
     /// Writes one event down, or nothing of it when that fails.
@@ -182,6 +184,15 @@ impl Writer {
                 cost,
             } => self.label(at, room, reward, title, cost).map(drop),
             Event::Pinned { room, pin, mention } => self.pinned(at, room, pin.as_deref(), mention),
+            Event::Prediction(room, prediction) => {
+                let ballot = prediction.as_deref().map(Ballot::from);
+                self.ballot(at, room, cards::PREDICTION, ballot)
+            }
+            Event::Poll(room, poll) => {
+                self.ballot(at, room, cards::POLL, poll.as_deref().map(Ballot::from))
+            }
+            Event::Raid(room, raid) => self.raid(at, room, raid.as_deref()),
+            Event::HypeTrain(room, train) => self.hype_train(at, room, train.as_ref()),
             Event::Emotes(of, provider, emotes) => self.emotes(at, of, provider, &emotes),
             Event::Art(of, art) => self.art(at, of, &art),
             Event::Cosmetic(chatter, worn) => self.cosmetic(at, chatter, worn.as_ref()),

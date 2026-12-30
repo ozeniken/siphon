@@ -7,11 +7,13 @@ on another machine, so it asks (`GetChatAt`).
 
 The code is `crates/daemon/src/chat/history.rs` and the folder beside it:
 
-- `schema.sql` is the database. `schema.rs` is the same for the query builder,
-  and a test compares them.
+- `schema.sql` and `cards.sql` are the database. `schema.rs` is the same for the
+  query builder, and a test compares them.
 - `code.rs` turns kinds, rewards, picture ids and so on into numbers and bytes.
   The numbers are part of the file: add to them, never change one.
 - `write.rs` writes one `Event` down. `replay.rs` reads a room back.
+- `cards.rs` does both for the cards over a chat: predictions, polls, raids and
+  hype trains.
 - `history.rs` has the events, the thread, and what the app calls (`record_*`).
 
 ## Design
@@ -35,6 +37,9 @@ message names its look by number. A new one is written only when something about
 it changed, and one that comes back is used again. That costs a message about
 three bytes for its badges, and what somebody wore then stays known.
 
+**Cards** are a row of what does not change (the title, the choices) and a row
+each time a number did. A prediction and a poll are the same tables.
+
 **Pictures** go by their provider's id, not by URL, and the bytes are kept once,
 by their hash. Only pictures that something drew are kept. When the picture cache
 has lost one, reading a moment that draws it puts it back.
@@ -56,7 +61,6 @@ closed, so that second can be lost. The next start ends the visits that were ope
 
 ## What is not the same
 
-- Predictions, polls, raids and hype trains are not saved.
 - What only concerned the account is left out: its bans and roles, and who it
   blocks.
 - A message sent from here is saved as Twitch sent it back, so the moment before
@@ -70,6 +74,7 @@ closed, so that second can be lost. The next start ends the visits that were ope
 
 ## Changing the schema
 
-`PRAGMA user_version` is the version. A change needs a step from each older
-version in `open`, and `VERSION` one higher. A database from a newer version is
+`PRAGMA user_version` is the version: how many of the files in `STEPS`
+(`history.rs`) the database has been through. A change is a new file at the end
+of that list, and never an edit of one that people already have. A database from a newer version is
 left alone, and chat is not saved.

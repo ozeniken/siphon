@@ -9,10 +9,18 @@ use std::sync::Mutex;
 use rand::RngExt as _;
 use rand::SeedableRng as _;
 use rand::rngs::StdRng;
+use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::OutcomeColor;
+use siphon_shared::riffle::PollChoiceView;
+use siphon_shared::riffle::PollVote;
+use siphon_shared::riffle::PredictionOutcomeView;
+use siphon_shared::riffle::PredictionStatus;
 use siphon_shared::riffle::SendAs;
+use siphon_shared::riffle::TopPredictor;
+use siphon_shared::riffle::YourBet;
 
 use super::*;
 use crate::chat::Room;
@@ -349,6 +357,133 @@ impl Stage {
         self.app.set_shared_with(ROOM, sharers);
     }
 
+    /// A new prediction, a change to the one there is, or none.
+    fn predict(&mut self) {
+        let ids: Vec<String> = (0..3).map(|_| self.uuid()).collect();
+        let (points, kind) = (self.below(500), self.below(6));
+        let room = self.app.chat.rooms.get_mut(&ROOM).expect("open");
+        if kind == 0 {
+            let outcome = |id: &String, color| PredictionOutcomeView {
+                id: id.clone(),
+                title: "Yes".to_owned(),
+                color,
+                points: 0,
+                users: 0,
+                top_predictors: Vec::new(),
+            };
+            room.prediction = Some(PredictionView {
+                id: ids[0].clone(),
+                title: "Will it work?".to_owned(),
+                status: PredictionStatus::Active,
+                outcomes: vec![
+                    outcome(&ids[1], OutcomeColor::Blue),
+                    outcome(&ids[2], OutcomeColor::Other),
+                ],
+                winning_outcome_id: None,
+                locks_at_ms: Some(1000),
+                your_bet: None,
+            });
+        } else if let Some(prediction) = &mut room.prediction {
+            let side = usize::try_from(points % 2).expect("few");
+            let outcome = &mut prediction.outcomes[side];
+            match kind {
+                1 => {
+                    outcome.points += points;
+                    outcome.users += 1;
+                    outcome.top_predictors = vec![TopPredictor {
+                        display_name: format!("Better{points}"),
+                        points,
+                        points_won: None,
+                    }];
+                }
+                2 => {
+                    prediction.your_bet = Some(YourBet {
+                        outcome_id: outcome.id.clone(),
+                        points: points + 1,
+                        points_won: None,
+                        result: None,
+                    });
+                }
+                3 => prediction.your_bet = None,
+                4 => {
+                    prediction.status = PredictionStatus::Resolved;
+                    prediction.winning_outcome_id = Some(outcome.id.clone());
+                    if let Some(bet) = &mut prediction.your_bet {
+                        bet.points_won = Some(0);
+                        bet.result = Some(BetResult::Lost);
+                    }
+                }
+                _ => room.prediction = None,
+            }
+        }
+        self.app.publish_prediction(ROOM);
+    }
+
+    fn poll(&mut self) {
+        let ids: Vec<String> = (0..3).map(|_| self.uuid()).collect();
+        let kind = self.below(5);
+        let room = self.app.chat.rooms.get_mut(&ROOM).expect("open");
+        if kind == 0 {
+            let choice = |id: &String| PollChoiceView {
+                id: id.clone(),
+                title: "This".to_owned(),
+                votes_total: 0,
+            };
+            room.poll = Some(PollView {
+                id: ids[0].clone(),
+                title: "Which?".to_owned(),
+                active: true,
+                choices: vec![choice(&ids[1]), choice(&ids[2])],
+                total_votes: 0,
+                ends_at_ms: Some(1000),
+                multi_choice: true,
+                extra_vote_cost: Some(10),
+                your_votes: Vec::new(),
+            });
+        } else if let Some(poll) = &mut room.poll {
+            match kind {
+                1 | 2 => {
+                    poll.choices[1].votes_total += kind;
+                    poll.total_votes += kind;
+                }
+                3 => {
+                    poll.your_votes = vec![PollVote {
+                        choice_id: poll.choices[0].id.clone(),
+                        votes: 1,
+                    }];
+                }
+                _ => poll.active = false,
+            }
+        }
+        self.app.publish_poll(ROOM);
+    }
+
+    fn raid_or_train(&mut self) {
+        let raid = self.uuid();
+        let (viewers, kind) = (self.below(3), self.below(6));
+        if viewers > 0 {
+            let train = (kind != 0).then_some(HypeTrainView {
+                level: kind,
+                progress: viewers,
+                goal: 100,
+                expires_at_ms: 5,
+                golden_kappa: viewers == 1,
+            });
+            self.app.set_hype_train(ROOM, train);
+            return;
+        }
+        let text = if kind == 0 {
+            r#"{"type":"raid_cancel_v2"}"#.to_owned()
+        } else {
+            format!(
+                r#"{{"type":"raid_update_v2","raid":{{"id":"{raid}","target_id":"137",
+                "target_login":"target","target_display_name":"Target{kind}",
+                "force_raid_now_seconds":90,"viewer_count":{kind},"raid_created_at":1798405967}}}}"#
+            )
+        };
+        self.app.on_raid(ROOM, &json(&text));
+    }
+
     /// What Twitch remembers: something new, and something known.
     fn past(&mut self) {
         let mut history = Vec::new();
@@ -391,7 +526,7 @@ impl Stage {
     }
 
     async fn step(&mut self) {
-        match self.below(40) {
+        match self.below(44) {
             0 => self.change_emotes(),
             1 => self.change_art(),
             2 => self.change_cosmetic(),
@@ -442,6 +577,9 @@ impl Stage {
                 self.said.clear();
             }
             15 => self.app.chat_disconnect("test").await,
+            16 | 17 => self.predict(),
+            18 => self.poll(),
+            19 => self.raid_or_train(),
             _ => self.message().await,
         }
         self.land();
@@ -526,6 +664,11 @@ fn assert_varied(seen: &BTreeMap<i64, ChatRoomView>) {
     let rows = || seen.values().flat_map(|room| &room.recent);
     let messages = || rows().filter_map(ChatRow::message);
     let some = |what: &str, there: bool| assert!(there, "no {what} on the stage");
+    let cards = |there: fn(&ChatRoomView) -> bool| seen.values().any(there);
+    some("prediction", cards(|room| room.prediction.is_some()));
+    some("poll", cards(|room| room.poll.is_some()));
+    some("raid", cards(|room| room.raid.is_some()));
+    some("hype train", cards(|room| room.train.is_some()));
     some(
         "full room",
         seen.values().any(|room| room.recent.len() == 100),
@@ -575,7 +718,7 @@ fn play(seed: u64) {
         let mut stage = Stage::new(Some(history), seed);
         stage.change_art();
         stage.land();
-        for _ in 0..700 {
+        for _ in 0..770 {
             stage.step().await;
             stage.look();
         }

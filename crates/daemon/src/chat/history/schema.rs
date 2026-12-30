@@ -1,4 +1,5 @@
-//! `schema.sql` as the query builder knows it. A test compares the two.
+//! `schema.sql` and `cards.sql` as the query builder knows them. A test compares
+//! them.
 
 use diesel::allow_tables_to_appear_in_same_query;
 use diesel::joinable;
@@ -315,6 +316,108 @@ table! {
     }
 }
 
+table! {
+    ballot (id) {
+        id -> BigInt,
+        room -> BigInt,
+        kind -> BigInt,
+        uuid -> Binary,
+        several -> BigInt,
+        vote_cost -> Nullable<BigInt>,
+        title -> Text,
+    }
+}
+
+table! {
+    choice (id) {
+        id -> BigInt,
+        ballot -> BigInt,
+        position -> BigInt,
+        uuid -> Binary,
+        color -> Nullable<BigInt>,
+        title -> Text,
+    }
+}
+
+table! {
+    ballot_state (ballot, since) {
+        ballot -> BigInt,
+        since -> BigInt,
+        status -> BigInt,
+        ends -> Nullable<BigInt>,
+        total -> BigInt,
+        winner -> Nullable<BigInt>,
+    }
+}
+
+table! {
+    choice_count (choice, since) {
+        choice -> BigInt,
+        since -> BigInt,
+        points -> BigInt,
+        votes -> BigInt,
+    }
+}
+
+table! {
+    choice_leader (choice, since, position) {
+        choice -> BigInt,
+        since -> BigInt,
+        position -> BigInt,
+        points -> BigInt,
+        won -> Nullable<BigInt>,
+        name -> Text,
+    }
+}
+
+table! {
+    choice_stake (choice, since) {
+        choice -> BigInt,
+        since -> BigInt,
+        amount -> Nullable<BigInt>,
+        won -> Nullable<BigInt>,
+        result -> Nullable<BigInt>,
+    }
+}
+
+table! {
+    ballot_shown (room, kind, since) {
+        room -> BigInt,
+        kind -> BigInt,
+        since -> BigInt,
+        until -> Nullable<BigInt>,
+        ballot -> BigInt,
+    }
+}
+
+table! {
+    raid (room, since) {
+        room -> BigInt,
+        since -> BigInt,
+        until -> Nullable<BigInt>,
+        target -> BigInt,
+        uuid -> Binary,
+        viewers -> BigInt,
+        goes -> BigInt,
+        gone -> BigInt,
+        name -> Text,
+        login -> Nullable<Text>,
+    }
+}
+
+table! {
+    hype_train (room, since) {
+        room -> BigInt,
+        since -> BigInt,
+        until -> Nullable<BigInt>,
+        level -> BigInt,
+        progress -> BigInt,
+        goal -> BigInt,
+        expires -> BigInt,
+        golden -> BigInt,
+    }
+}
+
 joinable!(image -> picture (picture));
 joinable!(emote -> image (image));
 joinable!(scope_emote -> emote (emote));
@@ -327,6 +430,7 @@ joinable!(look_badge -> badge (badge));
 joinable!(message_emote -> image (image));
 joinable!(message_reward -> reward (reward));
 joinable!(message_reply -> quote (quote));
+joinable!(ballot_shown -> ballot (ballot));
 
 allow_tables_to_appear_in_same_query!(
     picture,
@@ -362,4 +466,13 @@ allow_tables_to_appear_in_same_query!(
     reward_label,
     redemption,
     pin,
+    ballot,
+    choice,
+    ballot_state,
+    choice_count,
+    choice_leader,
+    choice_stake,
+    ballot_shown,
+    raid,
+    hype_train,
 );

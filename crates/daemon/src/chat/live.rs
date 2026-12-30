@@ -23,6 +23,7 @@ use super::irc;
 use super::iso_ms;
 use crate::app::App;
 use crate::app::JobDone;
+use crate::chat::history::Event;
 use crate::http::Replay;
 use crate::persisted::Operation;
 use crate::watchpoints::answer_data;
@@ -214,6 +215,7 @@ impl App {
         };
         if room.raid != raid {
             room.raid.clone_from(&raid);
+            self.record(|| Event::Raid(channel, raid.clone().map(Box::new)));
             self.bus.publish(Update::ChatRaid { channel, raid });
         }
     }
@@ -285,11 +287,12 @@ impl App {
         }
     }
 
-    fn set_hype_train(&mut self, channel: u64, train: Option<HypeTrainView>) {
+    pub(super) fn set_hype_train(&mut self, channel: u64, train: Option<HypeTrainView>) {
         if let Some(room) = self.chat.rooms.get_mut(&channel)
             && room.train != train
         {
             room.train.clone_from(&train);
+            self.record(|| Event::HypeTrain(channel, train.clone()));
             self.bus.publish(Update::ChatHypeTrain { channel, train });
         }
     }

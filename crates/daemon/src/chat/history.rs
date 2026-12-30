@@ -21,8 +21,12 @@ use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::Delivery;
+use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::ModerationView;
+use siphon_shared::riffle::PollView;
+use siphon_shared::riffle::PredictionView;
+use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::RedemptionView;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RewardId;
@@ -42,6 +46,7 @@ use super::image::ImageKey;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
 
+mod cards;
 mod code;
 mod replay;
 mod schema;
@@ -49,8 +54,12 @@ mod write;
 
 use write::Writer;
 
-/// `PRAGMA user_version` of the database that `schema.sql` makes.
-const VERSION: i32 = 1;
+/// What makes the database, one step for each version of it (`PRAGMA
+/// user_version`). One that people have is not changed any more.
+const STEPS: [&str; 2] = [
+    include_str!("history/schema.sql"),
+    include_str!("history/cards.sql"),
+];
 
 /// How long events gather before they are written to the disk together. What a
 /// crash can lose.
@@ -95,6 +104,10 @@ pub enum Event {
         /// Whether what is pinned is for the signed-in account.
         mention: bool,
     },
+    Prediction(u64, Option<Box<PredictionView>>),
+    Poll(u64, Option<Box<PollView>>),
+    Raid(u64, Option<Box<RaidView>>),
+    HypeTrain(u64, Option<HypeTrainView>),
     /// All the emotes one provider has there.
     Emotes(Scope, Provider, EmoteMap),
     /// All the badges and cheermotes Twitch has there.
@@ -237,13 +250,15 @@ fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )?;
     let made: Made = diesel::sql_query("PRAGMA user_version").get_result(&mut db)?;
-    match made.user_version {
-        0 => db.transaction(|db| {
-            db.batch_execute(include_str!("history/schema.sql"))?;
-            db.batch_execute(&format!("PRAGMA user_version = {VERSION}"))
-        })?,
-        VERSION => {}
-        newer => return Err(format!("version {newer} is from a newer Siphon").into()),
+    let made = usize::try_from(made.user_version)?;
+    let missing = STEPS
+        .get(made..)
+        .ok_or_else(|| format!("version {made} is from a newer Siphon"))?;
+    for (version, step) in (made + 1..).zip(missing) {
+        db.transaction(|db| {
+            db.batch_execute(step)?;
+            db.batch_execute(&format!("PRAGMA user_version = {version}"))
+        })?;
     }
     Ok(db)
 }
@@ -444,12 +459,29 @@ impl App {
         });
     }
 
-    /// The pin over a room, and the partners in its shared chat.
+    pub(super) fn record_prediction(&self, channel: u64) {
+        if let Some(room) = self.chat.rooms.get(&channel) {
+            let prediction = || self.shown_prediction(room).map(Box::new);
+            self.record(|| Event::Prediction(channel, prediction()));
+        }
+    }
+
+    pub(super) fn record_poll(&self, channel: u64) {
+        if let Some(room) = self.chat.rooms.get(&channel) {
+            self.record(|| Event::Poll(channel, room.shown_poll().map(Box::new)));
+        }
+    }
+
+    /// What is over a room, and the partners in its shared chat.
     pub(super) fn record_around(&self, channel: u64) {
         let Some(room) = self.chat.rooms.get(&channel) else {
             return;
         };
         self.record_pin(channel);
+        self.record_prediction(channel);
+        self.record_poll(channel);
+        self.record(|| Event::Raid(channel, room.raid.clone().map(Box::new)));
+        self.record(|| Event::HypeTrain(channel, room.train.clone()));
         let partners = self.chat.sharers.values();
         let partners = partners.filter(|sharer| room.shared_with.contains(&sharer.name));
         let partners = partners.map(|sharer| sharer.id);

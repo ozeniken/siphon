@@ -31,6 +31,7 @@ use siphon_shared::riffle::RoomModes;
 
 use super::Pictures;
 use super::Scope;
+use super::cards;
 use super::code;
 use super::code::Moment;
 use super::schema::badge;
@@ -87,7 +88,7 @@ use crate::constants::CHAT_RING_CAP;
 use crate::constants::CHAT_SNAPSHOT_RECENT;
 use crate::rewards::Rewards;
 
-const fn id(stored: i64) -> u64 {
+pub const fn id(stored: i64) -> u64 {
     stored.cast_unsigned()
 }
 
@@ -889,10 +890,10 @@ impl Reader<'_> {
             followed: Vec::new(),
             points_icon: viewer.points_icon(room),
             pinned,
-            prediction: None,
-            poll: None,
-            raid: None,
-            train: None,
+            prediction: cards::prediction_at(self.db, self.room, self.at)?,
+            poll: cards::poll_at(self.db, self.room, self.at)?,
+            raid: cards::raid_at(self.db, self.room, self.at)?,
+            train: cards::hype_train_at(self.db, self.room, self.at)?,
             recent,
         })
     }
