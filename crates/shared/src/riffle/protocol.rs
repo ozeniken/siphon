@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 58; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 59; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -2388,13 +2388,16 @@ pub enum Request {
         channel: u64,
         stream_id: NonZeroU64,
     },
-    /// The chat of a past broadcast as it was at one moment of it, for
-    /// [`Response::PastChat`]. A VOD's and a recording's are the same.
+    /// The chat of a broadcast as it was at one moment of it, for
+    /// [`Response::PastChat`]. A VOD's, a recording's and a live stream's are the
+    /// same.
     GetPastChat {
         channel: u64,
         stream_id: NonZeroU64,
-        /// The moment, in broadcast milliseconds and since the Unix epoch.
-        position_ms: u64,
+        /// The moment, in broadcast milliseconds. `None` for a live stream that is
+        /// behind, which only knows it by the clock.
+        position_ms: Option<u64>,
+        /// The moment, since the Unix epoch.
         at_ms: i64,
     },
     GetSnapshot,

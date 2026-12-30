@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::time::Duration;
+use std::time::Instant;
 
 use futures_util::future::join;
 use siphon_shared::riffle::ChatBadge;
@@ -57,9 +59,11 @@ const BEFORE_MS: u64 = 8_000;
 const SEEK_MS: u64 = 30_000;
 /// What is asked for at once: a page of a very busy chat is about 2 s.
 const PAGES: usize = 6;
+/// How late a message can still show up in the chat of a broadcast that goes on.
+const LATE_MS: u64 = 20_000;
 /// How long nothing is asked for after the last message there is. A broadcast
 /// that is still going on gets more.
-const REST_MS: u64 = 60_000;
+const REST: Duration = Duration::from_secs(3);
 /// The messages kept of a VOD's chat before the moment that is watched.
 const KEPT: usize = 1_000;
 
@@ -67,6 +71,8 @@ const KEPT: usize = 1_000;
 pub struct Comments {
     client: Rc<Client>,
     video: String,
+    /// When the VOD starts, since the Unix epoch.
+    started_at_ms: i64,
     window: RefCell<Window>,
     fetching: Cell<bool>,
 }
@@ -78,6 +84,8 @@ struct Window {
     epoch: u32,
     from_ms: u64,
     to_ms: u64,
+    /// When `to_ms` was found to be the end of what there is.
+    ended: Option<Instant>,
     /// By where in the VOD they are.
     messages: VecDeque<(u64, ChatMsg)>,
 }
@@ -95,29 +103,39 @@ impl Window {
             epoch: self.epoch.wrapping_add(1),
             from_ms,
             to_ms: from_ms,
+            ended: None,
             messages: VecDeque::new(),
         };
     }
 
     fn reaches(&self, position_ms: u64) -> bool {
-        (self.from_ms..=self.to_ms.saturating_add(SEEK_MS)).contains(&position_ms) && self.epoch > 0
+        // At the end it is asked for less often, and playing goes on.
+        let ahead_ms = if self.ended.is_some() {
+            2 * SEEK_MS
+        } else {
+            SEEK_MS
+        };
+        let to_ms = self.to_ms.saturating_add(ahead_ms);
+        self.epoch > 0 && (self.from_ms..=to_ms).contains(&position_ms)
     }
 
-    /// Adds the page around the end of the window.
-    fn add(&mut self, page: Page) {
+    /// Adds the page around the end of the window, for a stream at `position_ms`.
+    fn add(&mut self, page: Page, position_ms: u64) {
         let asked_ms = self.to_ms;
         for (at_ms, msg) in page.messages {
             if !self.messages.iter().any(|(_, known)| known.id == msg.id) {
-                self.messages.push_back((at_ms, msg));
+                let place = self.messages.partition_point(|(known, _)| *known <= at_ms);
+                self.messages.insert(place, (at_ms, msg));
             }
         }
         let last_ms = self.messages.back().map_or(0, |(at_ms, _)| *at_ms);
-        self.to_ms = if page.more {
-            // The rest of that second may be on the next page.
-            last_ms.max(asked_ms + 1_000)
-        } else {
-            last_ms.max(asked_ms) + REST_MS
-        };
+        // The rest of that second may be on the next page.
+        self.to_ms = last_ms.max(asked_ms + u64::from(page.more) * 1_000);
+        self.ended = (!page.more).then(Instant::now);
+        if !page.more {
+            // What is this old and not there will not come any more.
+            self.to_ms = self.to_ms.max(position_ms.saturating_sub(LATE_MS));
+        }
         if let Some((first_ms, _)) = self.messages.front() {
             self.from_ms = self.from_ms.min(*first_ms);
         }
@@ -143,13 +161,20 @@ impl Window {
 
 impl Comments {
     #[must_use]
-    pub fn new(client: Rc<Client>, video: String) -> Rc<Self> {
+    pub fn new(client: Rc<Client>, video: String, started_at_ms: i64) -> Rc<Self> {
         Rc::new(Self {
             client,
             video,
+            started_at_ms,
             window: RefCell::default(),
             fetching: Cell::new(false),
         })
+    }
+
+    /// The newest messages at this moment since the Unix epoch.
+    async fn at_time(self: &Rc<Self>, at_ms: i64) -> Vec<ChatMsg> {
+        let position_ms = u64::try_from(at_ms - self.started_at_ms).unwrap_or(0);
+        self.at(position_ms).await
     }
 
     /// The newest messages at this moment of the VOD.
@@ -162,12 +187,14 @@ impl Comments {
             window.to_ms
         };
         if to_ms < position_ms {
-            self.read_to(position_ms).await;
+            self.read_to(position_ms, position_ms).await;
         }
         if self.window.borrow().to_ms < position_ms.saturating_add(AHEAD_MS) {
             let comments = Rc::clone(self);
             compio::runtime::spawn(async move {
-                comments.read_to(position_ms.saturating_add(AHEAD_MS)).await;
+                comments
+                    .read_to(position_ms.saturating_add(AHEAD_MS), position_ms)
+                    .await;
             })
             .detach();
         }
@@ -175,14 +202,17 @@ impl Comments {
     }
 
     /// Reads on until the window holds `until_ms`, unless that already goes on.
-    async fn read_to(&self, until_ms: u64) {
+    async fn read_to(&self, until_ms: u64, position_ms: u64) {
         if self.fetching.replace(true) {
             return;
         }
         let epoch = self.window.borrow().epoch;
         for _ in 0..PAGES {
-            let next_ms = self.window.borrow().to_ms;
-            if next_ms >= until_ms {
+            let (next_ms, ended) = {
+                let window = self.window.borrow();
+                (window.to_ms, window.ended)
+            };
+            if next_ms >= until_ms || ended.is_some_and(|at| at.elapsed() < REST) {
                 break;
             }
             let page = self.page(next_ms.div_ceil(1_000)).await;
@@ -191,7 +221,7 @@ impl Comments {
                 break;
             }
             match page {
-                Ok(page) => window.add(page),
+                Ok(page) => window.add(page, position_ms),
                 Err(error) => {
                     debug!(%error, "chat: a page of a VOD's chat did not come");
                     break;
@@ -321,7 +351,7 @@ impl App {
         asker: Asker,
         channel: u64,
         stream_id: NonZeroU64,
-        position_ms: u64,
+        position_ms: Option<u64>,
         at_ms: i64,
     ) -> Result<(), RpcError> {
         let (login, auth) = self.vod_channel(channel)?;
@@ -343,10 +373,13 @@ impl App {
                 let comments = vods
                     .comments(channel, &login, auth.as_ref(), stream_id)
                     .await?;
-                Some(comments.at(position_ms).await)
+                Some(match position_ms {
+                    Some(position_ms) => comments.at(position_ms).await,
+                    None => comments.at_time(at_ms).await,
+                })
             };
             let (saved, comments) = join(saved, comments).await;
-            JobDone::PastChat(asker, channel, saved, comments)
+            JobDone::PastChat(asker, channel, at_ms, saved, comments)
         });
         Ok(())
     }
@@ -355,9 +388,11 @@ impl App {
     pub(crate) fn past_chat(
         &mut self,
         channel: u64,
+        at_ms: i64,
         saved: Option<Box<ChatRoomSnapshot>>,
         comments: Option<Vec<ChatMsg>>,
     ) -> Response {
+        let saved = saved.or_else(|| self.still_open(channel, at_ms).map(Box::new));
         if saved.is_none() && comments.is_none() {
             return Response::PastChat(None);
         }
@@ -384,6 +419,30 @@ impl App {
         let old = past.recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);
         past.recent.drain(..old);
         Response::PastChat(Some(past))
+    }
+}
+
+impl App {
+    /// The chat at a moment that the open room still reaches back to, for when chat
+    /// is not saved.
+    fn still_open(&self, channel: u64, at_ms: i64) -> Option<ChatRoomSnapshot> {
+        let room = self.chat.rooms.get(&channel)?;
+        let viewer = self.viewer();
+        let mut recent: Vec<ChatRow> = room
+            .ring
+            .iter()
+            .filter_map(|row| viewer.row_view(channel, room, row))
+            .take_while(|row| row_at_ms(row) <= at_ms)
+            .collect();
+        if recent.is_empty() {
+            return None;
+        }
+        let old = recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);
+        recent.drain(..old);
+        Some(ChatRoomSnapshot {
+            recent,
+            ..empty(channel)
+        })
     }
 }
 
@@ -476,8 +535,8 @@ mod tests {
         let mut window = Window::default();
         window.seek(100_000);
         assert_eq!((window.from_ms, window.to_ms), (92_000, 92_000));
-        window.add(page([(1, 90), (2, 95)], true));
-        window.add(page([(2, 95), (3, 96), (4, 101)], true));
+        window.add(page([(1, 90), (2, 95)], true), 100_000);
+        window.add(page([(2, 95), (3, 96), (4, 101)], true), 100_000);
         assert!(window.reaches(100_000));
         let shown = window.at(100_000);
         let expected = [1, 2, 3].map(MessageId::Twitch);
@@ -489,8 +548,8 @@ mod tests {
     fn a_page_with_nothing_new_is_passed() {
         let mut window = Window::default();
         window.seek(20_000);
-        window.add(page([(1, 12)], true));
-        window.add(page([(1, 12)], true));
+        window.add(page([(1, 12)], true), 20_000);
+        window.add(page([(1, 12)], true), 20_000);
         assert_eq!(window.to_ms, 14_000);
     }
 
@@ -498,10 +557,29 @@ mod tests {
     fn the_end_of_the_chat_is_not_asked_for_again_and_again() {
         let mut window = Window::default();
         window.seek(20_000);
-        window.add(page([(1, 15)], false));
-        assert_eq!(window.to_ms, 75_000);
+        window.add(page([(1, 15)], false), 20_000);
+        assert_eq!(window.to_ms, 15_000);
+        assert!(window.ended.is_some());
         assert!(!window.reaches(200_000), "a seek");
         assert!(!window.reaches(1_000), "a seek back");
+    }
+
+    #[test]
+    fn a_broadcast_that_goes_on_gets_more_and_a_quiet_one_keeps_what_it_has() {
+        let mut window = Window::default();
+        window.seek(100_000);
+        window.add(page([(1, 95), (3, 99)], false), 100_000);
+        window.add(page([(2, 97), (4, 101)], false), 104_000);
+        let expected = [1, 2, 3, 4].map(MessageId::Twitch);
+        assert_eq!(
+            ids(&window.at(104_000)),
+            expected,
+            "a late one goes between"
+        );
+        window.add(page([], false), 160_000);
+        assert_eq!(window.to_ms, 140_000);
+        assert!(window.reaches(190_000));
+        assert_eq!(ids(&window.at(190_000)), expected);
     }
 
     #[test]

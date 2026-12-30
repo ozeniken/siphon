@@ -360,11 +360,12 @@ pub enum JobDone {
     BlocksRead(Generation, Result<HashSet<NonZeroU64>, String>),
     /// The list of blocked people is due to be asked for again.
     BlocksDue(Generation),
-    /// The chat of a past broadcast was read: what Siphon saved of it, and what
-    /// Twitch has.
+    /// The chat of a channel at a moment was read: what Siphon saved of it, and
+    /// what Twitch has.
     PastChat(
         Asker,
         u64,
+        i64,
         Option<Box<ChatRoomSnapshot>>,
         Option<Vec<crate::chat::ChatMsg>>,
     ),
@@ -1480,8 +1481,8 @@ impl App {
             }
             JobDone::BlocksRead(read, result) => self.on_blocks_read(read, result),
             JobDone::BlocksDue(read) => self.on_blocks_due(read),
-            JobDone::PastChat(asker, channel, saved, comments) => {
-                let result = Ok(self.past_chat(channel, saved, comments));
+            JobDone::PastChat(asker, channel, at_ms, saved, comments) => {
+                let result = Ok(self.past_chat(channel, at_ms, saved, comments));
                 self.answer(conns, asker, result);
             }
             JobDone::Swept(deleted) => self.on_swept(deleted),

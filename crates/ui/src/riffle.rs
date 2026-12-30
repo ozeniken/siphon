@@ -1589,11 +1589,15 @@ impl Vods {
 /// How long the chat of a moment stays before it is asked for again, while that
 /// moment is still the one: what its chatters wear on 7TV comes later.
 const PAST_CHAT_AGAIN: Duration = Duration::from_secs(3);
-const PAST_CHAT_EVERY: Duration = Duration::from_secs(1);
+/// How much of the broadcast goes by between two questions, and the time there is
+/// between them at least: a stream that catches up plays faster.
+const PAST_CHAT_STEP_MS: u64 = 1_000;
+const PAST_CHAT_EVERY: Duration = Duration::from_millis(250);
 /// When an answer is given up on.
 const PAST_CHAT_LOST: Duration = Duration::from_secs(15);
 
-/// The chat at one moment of the past broadcast that plays.
+/// The chat at one moment of the past broadcast that plays, or of a live stream
+/// that is behind.
 #[derive(Clone)]
 pub struct PastChat {
     /// Its room alone, or none until it is here.
@@ -1607,18 +1611,19 @@ pub struct PastChat {
 #[derive(Clone, Copy)]
 struct AskedChat {
     stream_id: NonZeroU64,
-    position_ms: u64,
+    /// The moment it was for, since the Unix epoch.
+    at_ms: i64,
     at: Instant,
     answered: bool,
 }
 
 impl PastChat {
-    /// Keeps up with a broadcast that is at `position_ms`, which was on air at
-    /// `at_ms`. One question at a time.
+    /// Keeps up with a broadcast that is at what was on air at `at_ms`, which is
+    /// `position_ms` of it where that is known. One question at a time.
     pub fn follow(
         &self,
         (channel, stream_id): (u64, NonZeroU64),
-        position_ms: u64,
+        position_ms: Option<u64>,
         at_ms: i64,
         intents: &IntentSender,
     ) {
@@ -1627,7 +1632,7 @@ impl PastChat {
         if let Some(last) = last {
             let wait = if !last.answered {
                 PAST_CHAT_LOST
-            } else if last.position_ms == position_ms {
+            } else if last.at_ms.abs_diff(at_ms) < PAST_CHAT_STEP_MS {
                 PAST_CHAT_AGAIN
             } else {
                 PAST_CHAT_EVERY
@@ -1647,7 +1652,7 @@ impl PastChat {
         if sent {
             self.asked.set(Some(AskedChat {
                 stream_id,
-                position_ms,
+                at_ms,
                 at: now,
                 answered: false,
             }));
