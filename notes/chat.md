@@ -70,7 +70,7 @@ no EventSub socket in v1.
 |---|---|---|
 | Chat messages, replies, deletions, room state | Twitch IRC over WebSocket (`irc-ws.chat.twitch.tv:443`), reusing `http/ws.rs` | One socket joins up to 100 rooms; `PRIVMSG` tags already carry badges, emote ranges, reply/thread parents, shared-chat source and bits. EventSub would mean a REST subscription lifecycle per channel (welcome-window subscribes, revocations, cost accounting) for the same data, and needs the `user:read:chat` scope the TV client may not issue. The normalized message model below keeps an EventSub swap cheap later. |
 | Pinned-message and prediction/poll events | Hermes topics on the existing socket | `pinned-chat-updates-v1.<channel>`, `predictions-channel-v1.<channel>` and `polls.<channel>` are public Hermes topics carrying the full pin/prediction/poll objects — no broadcaster token needed to *watch* them. Hermes owns the socket and subscription registry; chat owns interpretation (the established split). |
-| Pin/prediction/poll actions and join snapshots | Twitch GQL (`gql.twitch.tv/gql`), the web client's own surface, on the existing `post_authed` shape | Everything viewer/moderator-side in the web client is GQL: `makePrediction`, the pin mutations, poll voting, and the `GetPinnedChat` / `activePredictionEvents` snapshot queries (all verified live 2026-12-15, below). Helix is not used anywhere in this design: its pin/prediction endpoints are broadcaster-token-shaped and the web client never calls them for these features. |
+| Pin/prediction/poll actions and the join query | Twitch GQL (`gql.twitch.tv/gql`), the web client's own surface, through `query.rs` | Everything viewer/moderator-side in the web client is GQL: `MakePrediction`, the pin mutations, poll voting. They go by Twitch's own hashes; the join query is ours, because it replaces a dozen of them. Helix is not used anywhere in this design: its pin/prediction endpoints are broadcaster-token-shaped and the web client never calls them for these features. |
 
 ### Sending: IRC `PRIVMSG` (the web client's own path)
 
@@ -173,7 +173,12 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
   OAuth-gated like the points topics and registers on login.
 - `Topic::Raid`, `Topic::HypeTrain` and `Topic::SharedChat` register the same
   way, and `Topic::ChatUser(account_id)` like `PredictionsUser`
-  (`chat/live.rs`).
+  (`chat/live.rs`). `Topic::Follows(account_id)` and
+  `Topic::Subscriptions(account_id)` say when the account follows or
+  subscribes anywhere.
+- Nothing in chat is polled. The join query says how a room is, and a topic
+  each says what changes. Only after events were lost is the join query sent
+  again.
 - `drop_channel` (Hermes) and logout both call into chat teardown: part the
   room, drop topics, or full teardown on logout (socket closes, rooms
   clear, statuses publish `SignedOut`).
@@ -341,34 +346,26 @@ Display comes from Hermes `pinned-chat-updates-v1.<channel>` (public):
   tags; v1 renders them as messages with a bits chip (the Hermes topic is
   for moderator pins). Whether the topic also carries cheer pins is a probe.
 
-Snapshot on join (solved — probed live 2026-12-15): the web client's
-persisted GQL query `GetPinnedChat`
-(`sha256 2d099d4c…08d5`, variables `{channelID, count}`) answered
-**unauthenticated** with a real moderator pin, so every joiner seeds the
-card from `data.channel.pinnedChatMessages.edges[].node { id, type,
-startsAt, updatedAt, endsAt, pinnedMessage { id, sentAt, content { text,
-fragments }, parentMessage, threadParentMessage, sender { id, displayName,
-chatColor, displayBadges } }, pinnedBy { id, displayName } }`. No
-moderator rights needed. Hermes then carries live changes.
+The join query reads the pin a room starts with from
+`channel.pinnedChatMessages`. Twitch answers that signed out too. Hermes then
+carries live changes.
 
-Actions are GQL mutations on the `post_authed` shape (job-run, result lands
-as `JobDone::ChatPinDone`); names/shapes recovered from the live schema by
-validation probing, 2026-12-15:
+Actions are Twitch's own mutations, sent through `query.rs` (job-run, result
+lands as `JobDone::ChatPinDone`). Each takes one `input` and answers
+`error { code }` when it refuses:
 
-- `pinChatMessage(input: {channelID!, messageID!, type: MOD,
-  durationSeconds?})` — pin (replaces any current pin; 30..1800 or omit
-  for until-stream-end server-side rules apply as on web).
-- `updatePinnedChatMessage(input: {id!, durationSeconds?})` — re-time the
-  pinned message (id is the pin's, from the snapshot/Hermes payload).
-- `unpinChatMessage(input: {id!, reason: UNPIN})`.
-- `sendPinnedChatMessage(input: {channelID!, messageText!, …})` — the
-  `/pin <text>` send-and-pin form. Unauthenticated it fails an integrity
-  check before anything else; under the TV identity that gate was not hit
-  (bogus channel still only earned a generic service error), but a real
-  success proof needs a moderator/broadcaster channel (see Open questions). Server-side role checks (broadcaster, or
-  moderator where the channel allows mod pins) are the web client's
-  enforcement too; the UI mirrors eligibility from `USERSTATE` and surfaces
-  typed errors when the server refuses.
+- `PinChatMessage` `{channelID, messageID, type: MOD, durationSeconds?}` — pin
+  (replaces any current pin; 30..1800, or left out for until the stream ends).
+- `UpdatePinnedChatMessage` `{id, durationSeconds?}` — re-time the pinned
+  message (id is the pin's, from the join query or the Hermes payload).
+- `unpinChatMessage` `{id, reason: UNPIN}`.
+- `SendPinnedChatMessage` `{channelID, messageText}` — the `/pin <text>`
+  send-and-pin form. Unauthenticated it fails an integrity check before
+  anything else; under the TV identity that gate was not hit, but a real
+  success needs a moderator or broadcaster channel (see Open questions).
+  Server-side role checks (broadcaster, or moderator where the channel allows
+  mod pins) are the web client's enforcement too; the UI mirrors eligibility
+  from `USERSTATE` and surfaces typed errors when the server refuses.
 
 Hide-for-yourself is client-local UI state (below), never a daemon request.
 
@@ -385,17 +382,10 @@ exactly like a channel row:
   total_points, total_users, top_predictors[]}`. One active prediction per
   channel; the room keeps the latest, resolved/cancelled included until the
   next begins or the room parts.
-- Snapshot on join (solved — probed live 2026-12-15): a raw GQL query on
-  the `post_authed` shape (no persisted hash needed; watchpoints already
-  sends raw queries on this identity):
-  `channel(id) { activePredictionEvents { … } lockedPredictionEvents { … } }`
-  with `id, title, status, predictionWindowSeconds, createdAt, lockedAt,
-  endedAt, winningOutcome{id}, outcomes{id,title,color,totalPoints,
-  totalUsers,topPredictors{points,pointsWon,predictedAt,user{id,
-  displayName},outcome{id}}}, self { prediction { id, points, pointsWon,
-  result, predictedAt, outcome{id}, isResultAcknowledged } }`. Verified
-  populated against a real locked prediction (ludwig), unauthenticated and
-  with the TV token. `self.prediction` *is* the own-bet snapshot.
+- The join query reads the one a room starts with, from
+  `channel.activePredictionEvents` and `lockedPredictionEvents`. Signed in,
+  `self.prediction` is our own bet. Verified 2026-12-15 against a real locked
+  prediction, unauthenticated and with the TV token.
 - Own bet live: `predictions-user-v1.<account>` (OAuth topic) emits
   `prediction-made/updated/result`. Captured 2026-12-15: `prediction-result`
   carries `data.prediction {id, event_id, outcome_id, channel_id, points,
@@ -405,12 +395,11 @@ exactly like a channel row:
   mark "your pick". Displaying a result should ack it via the
   `acknowledgePredictionResult` GQL mutation (web clients jitter 0–60 s;
   schema-documented, not yet probed).
-- Placing a bet: the web client's GQL `makePrediction` mutation (persisted
-  `sha256 b44682ec…881d8`, input `{eventID!, outcomeID!, points!,
-  transactionID!}`). The reference points-miner drives it with the TV
-  client id by default — the same `ue6666…` identity and header shape as
-  `post_authed`, no `Client-Integrity` header (matches our claim-mutation
-  experience). Live probe 2026-12-15 with our TV token: the mutation
+- Placing a bet: Twitch's `MakePrediction` mutation, input `{eventID!,
+  outcomeID!, points!, transactionID!}`. The bet is put on the card when Twitch
+  takes it, and the pushes follow; nothing is read again. Only when it fails or
+  the answer is lost does the join query say how it stands. Live probe
+  2026-12-15 with our TV token: the mutation
   executes and answers typed domain errors — specifically
   `MUST_ACCEPT_TOS` before any other validation. That is account-level
   prediction-terms state (accepted once on twitch.tv), not an
@@ -419,7 +408,7 @@ exactly like a channel row:
   `REGION_LOCKED`, `RATE_LIMITED`, `DUPLICATE_TRANSACTION`, …) is behind
   it in precedence. **Confirmed 2026-12-15**: after the account accepted
   the TOS on web, a 10-point bet on a live test prediction (`test 2` on
-  pooshy1k, outcome `yes`) returned `error: null`, and the snapshot query's
+  pooshy1k, outcome `yes`) returned `error: null`, and
   `self.prediction` showed the bet (10 points on the chosen outcome).
   Betting on the TV identity works; the error mapping above is the
   failure surface. Full lifecycle captured on Hermes the same day:
@@ -467,10 +456,10 @@ moderation payloads are known only from Twitch's own script.
 - Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
   end. The UI hides a train when its time is up, whether or not an end came.
 - Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels
-  by ID only, so each one makes the daemon ask GQL who they are. A message from
-  another channel starts with that channel's profile picture, round because
+  by ID only. The daemon knows those it follows, and asks `UsersByIds` once for
+  each of the others. A message from another channel starts with that channel's profile picture, round because
   badges are square; the name is on its hover card. The room's own messages
-  have no picture. One from a channel nobody has named yet asks once more.
+  have no picture.
 - Own timeouts and bans (`chatrooms-user-v1.<account>`): the composer is off
   and says how long is left. A `CLEARCHAT` naming the account says the same, in
   case Hermes is down. Only the topic tells of an unban.
@@ -512,12 +501,16 @@ Providers (concrete structs, no trait — the established chat design):
   the animation when the emote has one). Cheermotes are drawn from the pictures below.
 - **7TV**: all REST reads use the current v4 GraphQL API
   (`POST https://api.7tv.app/v4/gql`, no auth; the v3 REST API is
-  maintenance mode). `emoteSets.global` for the global set;
-  `users.userByConnection(platform:TWITCH, platformId:<twitch id>)
-  .style.activeEmoteSetId` for a channel; `emoteSets.emoteSet(id)` for a
-  set (all pages, normalized to `{id, emotes:[{name,url,animated,
-  zero_width}]}`, cached under `7tv5-*` keys). Images select the 2x
-  WebP (falling back to 2x static / 1x / any WebP); zero-width is the OR of
+  maintenance mode), through `query.rs`. One request reads a set with all its
+  emotes: `emoteSets.global`, `users.userByConnection(platform:TWITCH,
+  platformId:<twitch id>).style.activeEmoteSet` for a channel, or
+  `emoteSets.emoteSet(id)`; only a set of more than 1000 needs another page. It
+  is normalized to `{id, emotes:[{name,url,animated,zero_width}]}` and cached
+  under `7tv5-*` keys. The query does not ask for the pictures, which were nine
+  tenths of the answer (2.2 MB against 0.2 MB for 969 emotes): the 2x WebP is
+  always `cdn.7tv.app/emote/<emote id>/2x.webp` (3,632 of 3,633 emotes checked
+  on 2026-12-30; the odd one had `imagesPending`, and those are left out).
+  Zero-width is the OR of
   `EmoteSetEmote.flags.zeroWidth` and `Emote.flags.defaultZeroWidth`;
   the chat code is `alias` or `emote.defaultName`. Own personal set ids
   come from `userByConnection.emoteSets[] {id kind}` filtered to
@@ -578,7 +571,7 @@ ZGUI plays the frames (see `emote-rendering.md`).
 Join: a new room makes one GQL query (`chat/join.rs`) for its badges,
 cheermotes, points icon, poll, pin, predictions and history. Signed out, or
 when the token is refused, it leaves history out and asks anonymously. The
-points balance stays on its own persisted query (`watchpoints.rs`), and the
+points balance stays on its own query (`watchpoints.rs`), and the
 global badges and cheermotes are loaded once and cached on disk.
 
 History: IRC replays nothing, so on creating a room the daemon asks GQL for
@@ -812,8 +805,9 @@ Rendering (Watch dock, `app.rs` + `css.rs` SHEET additions):
   subscribers-only are named only while they keep the account out
   (`OwnStanding`), and no mode is named to the streamer, moderators and VIPs.
   The join query says since when the account follows and whether it
-  subscribes; while a mode keeps it out, `chat/standing.rs` asks again every
-  minute. Followers-only with zero minutes is on, for any follower.
+  subscribes. A `follows` push changes that at once, and a
+  `user-subscribe-events-v1` push sends the join query again, since it does not
+  say what changed (`chat/standing.rs`). Followers-only with zero minutes is on, for any follower.
 - **Completion and picker** (`app/emotes.rs`): typing `:` and a word, or `@`,
   opens a list over the box. Tab or Enter takes the marked entry, the arrows
   move, Escape closes it. The smiley button in the box opens the picker: a

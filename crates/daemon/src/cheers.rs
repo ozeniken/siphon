@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use futures_util::future::try_join;
 use siphon_shared::riffle::CheermoteView;
 use siphon_shared::riffle::CheersView;
 use siphon_shared::riffle::Update;
@@ -21,12 +20,10 @@ use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::constants::MAX_MESSAGE_CHARS;
 use crate::http::Client;
-use crate::http::Replay;
-use crate::persisted::Auth;
-use crate::persisted::Operation;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
 use crate::watchpoints::as_u32;
 use crate::watchpoints::num_field;
 use crate::watchpoints::str_field;
@@ -124,13 +121,14 @@ fn parse(global: &Value, channel: &Value) -> CheerList {
 }
 
 async fn read(client: &Client, auth: &Auth, login: &str) -> Result<CheerList, String> {
-    let everywhere = json!({});
-    let here = json!({ "login": login });
-    let (global, channel) = Box::pin(try_join(
-        auth.read(client, "the cheermotes", &GLOBAL, &everywhere),
-        auth.read(client, "the channel's cheermotes", &CHANNEL, &here),
-    ))
-    .await?;
+    let queries = [
+        ("the cheermotes", GLOBAL.body(&json!({}))),
+        (
+            "the channel's cheermotes",
+            CHANNEL.body(&json!({ "login": login })),
+        ),
+    ];
+    let [global, channel] = auth.read_all(client, queries).await?;
     Ok(parse(&global, &channel))
 }
 
@@ -149,18 +147,18 @@ fn mutation(channel: u64, text: &str, bits: u32, transaction: u128) -> Value {
 
 async fn send(client: &Client, auth: &Auth, body: &Value) -> Result<Paid, Unsent> {
     // Never sent twice, and an answer that is lost may still have cost Bits.
-    let (status, value) = auth
-        .post(client, body, Replay::Never)
-        .await
-        .map_err(|error| {
-            tracing::info!(target: "cheers", "no answer to a cheer: {error}");
-            Unsent::Unknown(
-                "Twitch did not answer, so the Bits may be spent. Check your Bits before you \
-                 try again."
-                    .to_owned(),
-            )
-        })?;
-    parse_sent(answer_data("The cheer", status, &value).map_err(Unsent::Refused)?)
+    let data = auth.change(client, body).await.map_err(|error| {
+        if !error.unanswered() {
+            return Unsent::Refused(error.about("The cheer"));
+        }
+        tracing::info!(target: "cheers", "no answer to a cheer: {error}");
+        Unsent::Unknown(
+            "Twitch did not answer, so the Bits may be spent. Check your Bits before you \
+             try again."
+                .to_owned(),
+        )
+    })?;
+    parse_sent(&data)
 }
 
 fn parse_sent(data: &Value) -> Result<Paid, Unsent> {

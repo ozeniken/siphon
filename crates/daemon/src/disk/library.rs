@@ -15,6 +15,7 @@ use std::time::UNIX_EPOCH;
 
 use compio::fs::File;
 use siphon_shared::riffle::QualityRef;
+use siphon_shared::riffle::RecordedChannel;
 use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
@@ -36,6 +37,9 @@ use crate::media::wire::Container;
 use crate::media::wire::SegmentSource;
 use crate::registry::LanePlace;
 use crate::storage::About;
+use crate::storage::Broadcast;
+use crate::storage::broadcasts;
+use crate::storage::subfolders;
 
 /// The most recordings that are listed. A view is about a hundred bytes, so this
 /// many stay well within a frame.
@@ -211,7 +215,7 @@ impl Layout {
         &self,
         stream_id: NonZeroU64,
         variant: &str,
-        about: Option<&About>,
+        source: Option<RecordedChannel>,
     ) -> Option<RecordingView> {
         let (first, last) = (self.pieces.first()?, self.pieces.last()?);
         let recorded_at_ms = self.recorded_at_ms.or_else(|| {
@@ -221,7 +225,7 @@ impl Layout {
         Some(RecordingView {
             stream_id,
             variant: variant.into(),
-            source: about.map(About::channel),
+            source,
             recorded_at_ms: recorded_at_ms.unwrap_or_default(),
             start_ms: first.start_ms,
             end_ms: last.end_ms,
@@ -234,39 +238,29 @@ impl Layout {
     }
 }
 
-/// The variants `folder` has of its broadcasts, by broadcast.
-fn variants(folder: &Path) -> impl Iterator<Item = (NonZeroU64, PathBuf, Vec<(String, PathBuf)>)> {
-    let subfolders = |folder: &Path| {
-        fs::read_dir(folder)
-            .into_iter()
-            .flat_map(Iterator::flatten)
-            // Not through a link: `file_type` describes the entry itself.
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
-    };
-    subfolders(folder).filter_map(move |(name, path)| {
-        let broadcast = name.parse().ok()?;
-        let variants = subfolders(&path).collect();
-        Some((broadcast, path, variants))
-    })
-}
-
 /// Every recording in `folders` that can be played, but for the broadcasts in
 /// `writing`. The newest is first. Blocks on the disk.
 pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
     let mut views: Vec<RecordingView> = Vec::new();
     for folder in folders {
-        for (broadcast, path, variants) in variants(folder) {
-            if writing.contains(&broadcast.get()) {
+        for Broadcast { id, channel, path } in broadcasts(folder) {
+            if writing.contains(&id.get()) {
                 continue;
             }
-            let about = About::read(&path);
-            for (variant, dir) in variants {
+            // Its folder says whose it is, also when nothing else does.
+            let source = About::read(&path).map(|about| about.channel()).or_else(|| {
+                channel.map(|id| RecordedChannel {
+                    id,
+                    login: String::new(),
+                    title: String::new(),
+                })
+            });
+            for (variant, dir) in subfolders(&path) {
                 let listed = views
                     .iter()
-                    .any(|view| view.stream_id == broadcast && *view.variant == *variant);
+                    .any(|view| view.stream_id == id && *view.variant == *variant);
                 if !listed {
-                    views.extend(Layout::read(&dir).view(broadcast, &variant, about.as_ref()));
+                    views.extend(Layout::read(&dir).view(id, &variant, source.clone()));
                 }
             }
         }
@@ -284,12 +278,14 @@ fn find(folders: &[PathBuf], key: &StreamKey) -> Option<Layout> {
     let Some(QualityRef::Exact(wanted)) = &key.quality else {
         return None;
     };
-    folders.iter().find_map(|folder| {
-        let (_, _, variants) =
-            variants(folder).find(|(broadcast, ..)| Some(*broadcast) == key.stream_id)?;
-        let (_, dir) = variants.iter().find(|(name, _)| **name == **wanted)?;
-        Some(Layout::read(dir)).filter(|layout| !layout.pieces.is_empty())
-    })
+    folders
+        .iter()
+        .flat_map(|folder| broadcasts(folder))
+        .filter(|broadcast| Some(broadcast.id) == key.stream_id)
+        .flat_map(|broadcast| subfolders(&broadcast.path))
+        .filter(|(name, _)| **name == **wanted)
+        .map(|(_, dir)| Layout::read(&dir))
+        .find(|layout| !layout.pieces.is_empty())
 }
 
 /// A recording that is being played.
@@ -493,6 +489,39 @@ pub mod tests {
         assert_eq!((view.start_ms, view.end_ms, view.bytes), (4_000, 8_000, 20));
 
         assert!(list(&folders, &[42]).is_empty(), "it is still written");
+    }
+
+    #[test]
+    fn a_recording_in_a_channels_folder_is_that_channels() {
+        let temp = TempDir::new();
+        for place in ["41/source", "7/42/source", "7/42/source-portrait"] {
+            let paths = canonical_paths(&temp.path().join(place));
+            write(&paths, &encode(&[media(0, 0)]), &[0; 10]);
+        }
+        let folders = [temp.path().to_owned()];
+        let mut listed: Vec<_> = list(&folders, &[])
+            .iter()
+            .map(|view| {
+                (
+                    view.key().channel,
+                    view.stream_id.get(),
+                    view.variant.clone(),
+                )
+            })
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(
+            listed,
+            [
+                (0, 41, "source".into()),
+                (7, 42, "source".into()),
+                (7, 42, "source-portrait".into()),
+            ]
+        );
+        for (broadcast, variant) in [(41, "source"), (42, "source"), (42, "source-portrait")] {
+            assert!(find(&folders, &key(broadcast, variant)).is_some());
+        }
+        assert!(find(&folders, &key(7, "42")).is_none(), "a channel");
     }
 
     #[test]

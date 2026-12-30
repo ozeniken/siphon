@@ -10,7 +10,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use siphon_shared::riffle::ModerationAction;
-use siphon_shared::riffle::ModerationView;
 use siphon_shared::riffle::Update;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -21,7 +20,7 @@ use super::RingRow;
 use super::Room;
 use crate::app::App;
 use crate::app::JobDone;
-use crate::persisted::Operation;
+use crate::query::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
 use crate::watchpoints::num_field;
@@ -35,7 +34,7 @@ const RETRY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct Blocks {
-    users: HashSet<NonZeroU64>,
+    pub(super) users: HashSet<NonZeroU64>,
     /// The newest read. What an older one finds is out of date.
     read: Generation,
 }
@@ -69,29 +68,13 @@ fn involves(room: &Room, row: &RingRow, users: &HashSet<NonZeroU64>) -> bool {
 
 impl ChatState {
     /// Whether the account moderates this chat. Twitch hides nobody there.
-    fn moderates(&self, channel: u64) -> bool {
+    pub(super) fn moderates(&self, channel: u64) -> bool {
         self.account_id.is_some_and(|id| id.get() == channel)
             || self.rooms.get(&channel).is_some_and(|room| room.own_mod)
     }
 }
 
 impl App {
-    /// Whether to mark this chatter as blocked in a channel's chat.
-    pub(super) fn is_blocked(&self, channel: u64, user: Option<NonZeroU64>) -> bool {
-        user.is_some_and(|id| self.chat.blocks.users.contains(&id)) && !self.chat.moderates(channel)
-    }
-
-    /// One timeout or ban as the UI draws it.
-    pub(super) fn moderation_view(&self, moderation: &ModerationView) -> ModerationView {
-        let mut view = moderation.clone();
-        if let ModerationAction::Timeout { user, .. } | ModerationAction::Ban(user) =
-            &mut view.action
-        {
-            user.blocked = self.is_blocked(view.channel, Some(user.id));
-        }
-        view
-    }
-
     pub(crate) fn read_blocks(&mut self) {
         let Some(auth) = self.auth() else {
             return;
@@ -99,8 +82,8 @@ impl App {
         let read = self.chat.blocks.read.bump();
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let variables = json!({});
-            let data = Box::pin(auth.read(&client, "the blocked people", &BLOCKED, &variables));
+            let query = BLOCKED.body(&json!({}));
+            let data = Box::pin(auth.read(&client, "the blocked people", &query));
             JobDone::BlocksRead(read, data.await.and_then(|data| parse(&data)))
         });
     }
@@ -165,7 +148,7 @@ impl App {
             return;
         };
         for row in room.ring.iter().filter(|row| involves(room, row, users)) {
-            if let Some(view) = self.row_view(channel, room, row) {
+            if let Some(view) = self.viewer().row_view(channel, room, row) {
                 self.bus.publish(Update::ChatRow(Box::new(view)));
             }
         }

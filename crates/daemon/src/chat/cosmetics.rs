@@ -8,9 +8,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
 
-use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::MessageId;
-use siphon_shared::riffle::SevenTvStyle;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
@@ -30,14 +28,14 @@ const SELECTION: &str = "style { activePaint { data { layers { ty { __typename .
 /// What one chatter wears.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Cosmetic {
-    badge: Option<ImageKey>,
-    badge_title: Option<String>,
+    pub(super) badge: Option<ImageKey>,
+    pub(super) badge_title: Option<String>,
     /// A gradient name paint, as CSS.
-    paint: Option<String>,
+    pub(super) paint: Option<String>,
     /// An image name paint's picture, animated where the paint is.
-    picture: Option<ImageKey>,
+    pub(super) picture: Option<ImageKey>,
     /// The paint's drop shadows as a CSS `text-shadow`.
-    shadow: Option<String>,
+    pub(super) shadow: Option<String>,
 }
 
 impl Cosmetic {
@@ -49,7 +47,7 @@ impl Cosmetic {
 #[derive(Debug, Default)]
 pub struct Cosmetics {
     /// `None` for a chatter who wears nothing.
-    known: HashMap<u64, Option<Cosmetic>>,
+    pub(super) known: HashMap<u64, Option<Cosmetic>>,
     queue: BTreeSet<u64>,
     in_flight: bool,
     /// No request goes out before this, after one failed.
@@ -57,7 +55,7 @@ pub struct Cosmetics {
 }
 
 impl Cosmetics {
-    fn get(&self, user: u64) -> Option<&Cosmetic> {
+    pub(super) fn get(&self, user: u64) -> Option<&Cosmetic> {
         self.known.get(&user)?.as_ref()
     }
 
@@ -186,7 +184,7 @@ async fn fetch(
         );
     }
     query.push_str(" } }");
-    let data = super::emote::fetch_seven_tv_gql(client, &query, sonic_rs::json!({})).await?;
+    let data = super::emote::ask_seven_tv(client, &sonic_rs::json!({ "query": query })).await?;
     Some(
         users
             .iter()
@@ -264,26 +262,6 @@ impl App {
             self.publish_chat_message(channel, &id);
         }
         self.start_cosmetics();
-    }
-
-    /// Puts a chatter's paint and badge on an outgoing view.
-    pub(super) fn dress(&self, chatter: &mut ChatUserView) {
-        let Some(cosmetic) = chatter.id.and_then(|id| self.chat.cosmetics.get(id.get())) else {
-            return;
-        };
-        let landed = |picture: &Option<ImageKey>| {
-            picture
-                .as_ref()
-                .and_then(|picture| self.chat.images.get(picture))
-                .map(|image| image.id)
-        };
-        chatter.seven_tv = Some(Box::new(SevenTvStyle {
-            badge: landed(&cosmetic.badge),
-            badge_title: cosmetic.badge_title.clone(),
-            image: landed(&cosmetic.picture),
-            paint: cosmetic.paint.clone(),
-            shadow: cosmetic.shadow.clone(),
-        }));
     }
 }
 

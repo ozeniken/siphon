@@ -16,6 +16,10 @@ use crate::constants::MAX_JSON;
 use crate::constants::MAX_MANIFEST;
 use crate::constants::PLAYER_VERSION;
 use crate::http::Client;
+use crate::http::Replay;
+use crate::query;
+use crate::query::GqlError;
+use crate::query::Operation;
 use crate::utils::attribute;
 use crate::utils::attributes;
 use crate::utils::float_string_to_centis;
@@ -222,6 +226,9 @@ pub enum VariantPlaylistError {
     #[error("http: {0}")]
     Request(#[from] crate::http::Error),
 
+    #[error("the token: {0}")]
+    Token(#[from] GqlError),
+
     #[error("token value is null or missing in response")]
     TokenMissing,
 
@@ -270,6 +277,11 @@ impl VariantPlaylistError {
     }
 }
 
+pub const PLAYBACK_TOKEN: Operation = Operation::new(
+    "PlaybackAccessToken",
+    "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9",
+);
+
 /// The answer to Twitch's `PlaybackAccessToken` query.
 #[derive(Debug, PartialEq, Eq)]
 struct PlaybackToken {
@@ -315,23 +327,14 @@ async fn fetch_variant_playlist(
     auth_token: Option<&str>,
     device_id: Option<u128>,
 ) -> Result<(u64, String), VariantPlaylistError> {
-    let body = sonic_rs::to_vec(&sonic_rs::json!({
-        "extensions": {
-            "persistedQuery": {
-                "sha256Hash": "ed230aa1e33e07eebb8928504583da78a5173989fadfb1ac94be06a04f3cdbe9",
-                "version": 1
-            }
-        },
-        "operationName": "PlaybackAccessToken",
-        "variables": {
-            "isLive": true,
-            "isVod": false,
-            "login": login,
-            "playerType": "site",
-            "platform": "site",
-            "vodID": ""
-        }
-    }))?;
+    let body = PLAYBACK_TOKEN.body(&sonic_rs::json!({
+        "isLive": true,
+        "isVod": false,
+        "login": login,
+        "playerType": "site",
+        "platform": "site",
+        "vodID": ""
+    }));
 
     // A stable per-install device id when the caller has one (farm
     // sessions must keep one); none keeps the old per-fetch random id
@@ -343,15 +346,8 @@ async fn fetch_variant_playlist(
         headers.push(("Authorization", authorization));
     }
 
-    let mut response = client
-        .post(
-            crate::constants::gql_endpoint(),
-            "text/plain;charset=UTF-8",
-            &body,
-            &headers,
-        )
-        .await?;
-    let payload = response.body.read_to_end(MAX_JSON).await?;
+    let url = crate::constants::gql_endpoint();
+    let payload = query::post(client, url, &headers, &body, MAX_JSON, Replay::Safe).await?;
 
     let token = PlaybackToken::read(&payload)?;
     if channel.is_some_and(|channel| channel != token.channel_id) {

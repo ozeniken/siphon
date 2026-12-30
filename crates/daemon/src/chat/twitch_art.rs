@@ -13,8 +13,14 @@ use sonic_rs::Value;
 use crate::chat::emote::CachedImage;
 use crate::chat::image::ImageKey;
 use crate::http::Client;
+use crate::query;
+use crate::query::Operation;
 
-const GLOBAL_QUERY: &str = "query SiphonChatArt { badges { setID version title imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }";
+/// Both in one request, where Twitch's page makes two.
+const GLOBAL: Operation = Operation::written(
+    "SiphonChatArt",
+    "query SiphonChatArt { badges { setID version title imageURL(size: DOUBLE) } cheerConfig { groups { templateURL nodes { prefix tiers { bits } } } } }",
+);
 
 /// One cheer prefix's pictures, by the amount each is shown from.
 type Cheer = BTreeMap<u32, ImageKey>;
@@ -183,9 +189,8 @@ pub fn parse(data: &Value) -> TwitchArt {
 /// Loads the global pictures through the provider disk cache.
 pub async fn load_global(client: &Rc<Client>) -> Option<TwitchArt> {
     let fetch = async {
-        let body = sonic_rs::to_vec(&sonic_rs::json!({ "query": GLOBAL_QUERY })).ok()?;
-        let bytes = crate::gql::post_anonymous(client, &body).await.ok()?;
-        let value: Value = sonic_rs::from_slice(&bytes).ok()?;
+        let query = GLOBAL.body(&sonic_rs::json!({}));
+        let value = query::ask(client, None, &query).await.ok()?;
         let data = value["data"].clone();
         (!data.is_null()).then_some(data)
     };

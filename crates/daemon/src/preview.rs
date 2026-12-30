@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use siphon_shared::riffle::MAX_PREVIEW;
 
-use crate::gql::GqlError;
 use crate::http::Client;
 use crate::http::timeout;
+use crate::query::GqlError;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 

@@ -8,7 +8,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use futures_util::future::try_join;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::EmoteModifier;
@@ -36,11 +35,9 @@ use crate::chat::image::TwitchEmoteId;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::http::Client;
-use crate::http::Replay;
-use crate::persisted::Auth;
-use crate::persisted::Operation;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
 use crate::watchpoints::num_field;
 use crate::watchpoints::points_context_query;
 use crate::watchpoints::str_field;
@@ -95,6 +92,28 @@ pub struct Rewards {
     channels: HashMap<u64, Channel>,
     redeeming: HashSet<(u64, RewardId)>,
     pub bits: Option<u64>,
+}
+
+impl Rewards {
+    /// What a reward in this channel is called and its price in points, as far
+    /// as its list says.
+    pub(crate) fn label(&self, channel: u64, reward: RewardId) -> (Option<String>, Option<u64>) {
+        let listed = self.listed(channel, reward);
+        let title = match reward {
+            RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
+            RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
+            _ => listed.map(|reward| reward.view.title.as_str()),
+        };
+        let cost = listed
+            .filter(|reward| reward.view.currency == Currency::Points)
+            .map(|reward| reward.view.cost);
+        (title.map(str::to_owned), cost)
+    }
+
+    fn listed(&self, channel: u64, reward: RewardId) -> Option<&Reward> {
+        let mut rewards = self.channels.get(&channel)?.list.rewards.iter();
+        rewards.find(|known| known.view.id == reward)
+    }
 }
 
 /// One channel somebody asked about.
@@ -162,10 +181,8 @@ fn emote_picture(emote: &RewardEmoteView) -> ImageKey {
 }
 
 async fn read_bits(client: &Client, auth: &Auth) -> Result<Option<u64>, String> {
-    let (status, value) = auth
-        .post(client, &BITS_BALANCE.body(&json!({})), Replay::Safe)
-        .await?;
-    let data = answer_data("the Bits balance", status, &value)?;
+    let query = BITS_BALANCE.body(&json!({}));
+    let data = auth.read(client, "the Bits balance", &query).await?;
     Ok(num_field(&data["currentUser"], &["bitsBalance"]))
 }
 
@@ -175,15 +192,14 @@ async fn read_rewards(
     channel: u64,
     login: &str,
 ) -> Result<RewardsRead, String> {
-    let context_query = points_context_query(login);
-    let viewer_query = VIEWER.body(&json!({ "channelLogin": login }));
-    let (context, viewer) = Box::pin(try_join(
-        auth.post(client, &context_query, Replay::Safe),
-        auth.post(client, &viewer_query, Replay::Safe),
-    ))
-    .await?;
-    let context = answer_data("the rewards", context.0, &context.1)?;
-    let viewer = answer_data("the subscription", viewer.0, &viewer.1)?;
+    let queries = [
+        ("the rewards", points_context_query(login)),
+        (
+            "the subscription",
+            VIEWER.body(&json!({ "channelLogin": login })),
+        ),
+    ];
+    let [context, viewer] = auth.read_all(client, queries).await?;
     let community = &context["community"];
     if num_field(community, &["id"]) != Some(channel) {
         return Err(format!("Twitch does not know {login} as this channel"));
@@ -509,19 +525,18 @@ async fn redeem(
     field: &str,
 ) -> Result<Redeemed, Unsent> {
     // Never sent twice, and an answer that is lost may still have cost points.
-    let (status, value) = auth
-        .post(client, body, Replay::Never)
-        .await
-        .map_err(|error| {
-            tracing::info!(target: "rewards", "no answer to a redemption: {error}");
-            Unsent::Unknown(
-                "Twitch did not answer, so this may be paid already. Check your balance before \
-                 you try again."
-                    .to_owned(),
-            )
-        })?;
-    let data = answer_data("The redemption", status, &value).map_err(Unsent::Refused)?;
-    parse_redeemed(data, field)
+    let data = auth.change(client, body).await.map_err(|error| {
+        if !error.unanswered() {
+            return Unsent::Refused(error.about("The redemption"));
+        }
+        tracing::info!(target: "rewards", "no answer to a redemption: {error}");
+        Unsent::Unknown(
+            "Twitch did not answer, so this may be paid already. Check your balance before \
+             you try again."
+                .to_owned(),
+        )
+    })?;
+    parse_redeemed(&data, field)
 }
 
 fn parse_redeemed(data: &Value, field: &str) -> Result<Redeemed, Unsent> {
@@ -707,25 +722,6 @@ impl App {
         }
     }
 
-    /// What a reward in this channel is called and its price in points, as far
-    /// as its list says.
-    pub(crate) fn reward_label(
-        &self,
-        channel: u64,
-        reward: RewardId,
-    ) -> (Option<String>, Option<u64>) {
-        let listed = self.listed_reward(channel, reward);
-        let title = match reward {
-            RewardId::Automatic(AutomaticReward::HighlightMessage) => Some(HIGHLIGHT),
-            RewardId::Automatic(AutomaticReward::SubModeMessage) => Some(PAST_SUB_MODE),
-            _ => listed.map(|reward| reward.view.title.as_str()),
-        };
-        let cost = listed
-            .filter(|reward| reward.view.currency == Currency::Points)
-            .map(|reward| reward.view.cost);
-        (title.map(str::to_owned), cost)
-    }
-
     /// Reads what a channel's rewards cost, once, for the messages sent with
     /// them.
     pub(crate) fn want_reward_labels(&mut self, channel: u64) {
@@ -895,7 +891,8 @@ impl App {
             .auth()
             .ok_or("Sign in to Twitch to use channel points.")?;
         let listed = self
-            .listed_reward(channel, reward)
+            .rewards
+            .listed(channel, reward)
             .ok_or("This reward is no longer available.")?;
         if listed.view.cost != cost {
             return Err(refusal("REWARD_COST_MISMATCH").to_owned());
@@ -908,11 +905,6 @@ impl App {
         Ok(async move { redeem(&client, &auth, &body, field).await })
     }
 
-    fn listed_reward(&self, channel: u64, reward: RewardId) -> Option<&Reward> {
-        let mut rewards = self.rewards.channels.get(&channel)?.list.rewards.iter();
-        rewards.find(|known| known.view.id == reward)
-    }
-
     /// Notes in the event log what points or Bits went to: this reward, or a
     /// cheer.
     pub(crate) fn log_payment(&self, channel: u64, reward: Option<RewardId>) {
@@ -923,7 +915,8 @@ impl App {
             return;
         };
         let title = self
-            .listed_reward(channel, reward)
+            .rewards
+            .listed(channel, reward)
             .map_or("a reward", |known| known.view.title.as_str());
         let line = format!("redeemed {title} on {name}");
         self.bus.log(LogLevel::Info, LogSource::Rewards, line);
