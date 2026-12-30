@@ -115,6 +115,7 @@ mod emotes;
 mod follow;
 mod hover;
 mod identity;
+mod mini;
 mod player_menu;
 mod poll;
 mod preset_menu;
@@ -1842,6 +1843,8 @@ struct Wall {
     frame_pulse: RwSignal<bool, LocalStorage>,
     /// Whether leaving full screen should maximize the window again.
     restore_maximized: Rc<Cell<bool>>,
+    /// The window as a small player above all others.
+    mini: mini::MiniPlayer,
     /// Per-stream audio output taps, for sync-group listening and delays.
     taps: Rc<RefCell<HashMap<u64, Arc<AudioTap>>>>,
     /// The number of the last listening pass.
@@ -1894,6 +1897,7 @@ impl Wall {
             readouts: RwSignal::new_local(HashMap::new()),
             frame_pulse: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
+            mini: mini::MiniPlayer::new(settings),
             taps: Rc::new(RefCell::new(HashMap::new())),
             listen_seq: Rc::new(Cell::new(0)),
             settings,
@@ -2298,7 +2302,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
         .with_application_id("com.iken.siphon")
         .with_title("Siphon")
         .with_size(1280.0, 720.0)
-        .with_min_size(840.0, 560.0)
+        .with_min_size(mini::WINDOW_MIN.0, mini::WINDOW_MIN.1)
         .with_resizable(true)
         .with_decorations(Decorations::None)
         // The window is dark whatever the desktop is, so the border Windows
@@ -2652,6 +2656,18 @@ fn App(
     });
     let _reset_effect = StoredValue::new_local(reset_effect);
 
+    // Dragged to the top of the screen, the desktop would maximize it.
+    let mini_on = wall.mini.on();
+    let snap_effect = RenderEffect::new({
+        let window = window.clone();
+        move |_previous: Option<()>| {
+            if window.maximized().get() && mini_on.get_untracked() {
+                window.set_maximized(false);
+            }
+        }
+    });
+    let _snap_effect = StoredValue::new_local(snap_effect);
+
     let app_ref = NodeRef::new();
     let shortcut = RenderEffect::new(move |previous: Option<Option<WindowShortcut>>| {
         drop(previous);
@@ -2802,6 +2818,7 @@ fn App(
         column(
             class = "app",
             class:immersive = move || immersive.get(),
+            class:mini = move || mini_on.get(),
             class:chat-open = move || view_state.wall.chat_open.get(),
             class:chat-closed = move || view_state.wall.chat_closed.get(),
             class:controls-idle = move || view_state.wall.controls_idle.get(),
@@ -2816,6 +2833,9 @@ fn App(
                     } else {
                         watch::toggle_fullscreen(&key_window, &key_view.wall);
                     }
+                    ev.prevent_default();
+                } else if matches!(ev.key, Key::Named(NamedKey::Escape)) && mini_on.get_untracked() {
+                    key_view.wall.mini.leave(&key_window);
                     ev.prevent_default();
                 } else if key_view.mode.get_untracked() == Mode::Watch {
                     watch::player_key(ev, &key_window, &key_state, &key_view, toasts.as_ref());
@@ -6369,8 +6389,15 @@ fn unread_since(recent: &[ChatRow], seen: Option<&(ChatRowId, i64)>, hide_blocke
 }
 
 /// The wall members whose audio should be audible right now: unmuted, and
-/// either nobody is soloed or this member is soloed (DAW mixer routing).
+/// either nobody is soloed or this member is soloed (DAW mixer routing). The mini
+/// player sounds like what it shows, the focused one.
 fn audible_ids(wall: &Wall, members: &[u64]) -> Vec<u64> {
+    if wall.mini.on().get_untracked() {
+        return focused(members, wall.anchor.get_untracked())
+            .into_iter()
+            .filter(|id| !wall.is_muted(*id))
+            .collect();
+    }
     let muted = wall.muted.get_untracked();
     let solo = wall.solo.get_untracked();
     let any_solo = members

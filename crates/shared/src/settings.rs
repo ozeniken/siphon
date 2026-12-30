@@ -430,6 +430,18 @@ impl Default for ChatClientPrefs {
     }
 }
 
+/// Where the mini player was put, and how large it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MiniFrame {
+    /// In physical pixels of the desktop. `None` where the desktop places
+    /// windows itself.
+    pub position: Option<(i32, i32)>,
+    /// In CSS pixels, like `height`.
+    pub width: u16,
+    pub height: u16,
+}
+
 /// What a client persists for itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -462,6 +474,8 @@ pub struct ClientSettings {
     /// The cheermote the cheer menu offers, by its prefix. `None` is Twitch's
     /// own.
     pub cheermote: Option<String>,
+    /// `None` until the mini player was used.
+    pub mini: Option<MiniFrame>,
     /// Per-channel preferences, by channel id. Sparse: an entry exists only
     /// where this client deviates from [`ChannelPrefs::default`].
     pub channels: BTreeMap<u64, ChannelPrefs>,
@@ -623,6 +637,7 @@ impl Default for ClientSettings {
             notifications: Notifications::default(),
             chat: ChatClientPrefs::default(),
             cheermote: None,
+            mini: None,
             channels: BTreeMap::new(),
             active_connection: *local.id(),
             connections: vec![local],

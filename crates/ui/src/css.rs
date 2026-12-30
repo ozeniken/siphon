@@ -2356,7 +2356,44 @@ pub const SHEET: &str = css!(
 .app .watch-wrap.recorded .chat-dock {
     display: none;
 }
-.app.immersive.controls-idle .wall-wrap {
+/* The mini player is the focused stream alone. */
+.app.mini .topbar,
+.app.mini .error,
+.app.mini .banner,
+.app.mini .stream-bar,
+.app.mini .chat-dock,
+.app.mini .tile-solo,
+.app.mini .tile-catch-up {
+    display: none;
+}
+.app.mini .wall-tile .tile-volume.tile-volume {
+    display: flex;
+}
+.app.mini .tile-bottom {
+    padding: 28px 6px 2px;
+}
+/* Only the controls themselves are in the way of dragging the picture. */
+.app.mini .wall-tile.shown .tile-top,
+.app.mini .wall-tile.shown .tile-bottom {
+    pointer-events: none;
+}
+.app.mini .wall-tile.shown .tile-top .icon-btn,
+.app.mini .wall-tile.shown .seek,
+.app.mini .wall-tile.shown .tile-controls {
+    pointer-events: auto;
+}
+.mini-ended {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    font-size: 14px;
+    color: var(--ink);
+}
+.app.immersive.controls-idle .wall-wrap,
+.app.mini.controls-idle .wall-wrap {
     cursor: none;
 }
 
