@@ -843,6 +843,7 @@ Settings split by who acts on the preference: third-party emotes are the
 daemon's to resolve, so `chatThirdPartyEmotes: bool = true` lives in the
 daemon config (surfaced in the Settings panel like Record dir; off still
 resolves Twitch ranges, it only drops the third-party segments).
+`saveChat` is there too (`notes/chat-history.md`).
 Timestamps are purely presentational and stay client-local:
 `ClientSettings.chat.show_timestamps: bool = true` in `ui.json`, switched
 in the same panel.

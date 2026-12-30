@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 54; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 55; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -546,6 +546,8 @@ pub struct Config {
     /// config rather than a client preference. Off still renders Twitch
     /// emote ranges; it only drops the third-party segments.
     pub chat_third_party_emotes: bool,
+    /// Keep the chat of the open rooms, for [`Request::GetChatAt`].
+    pub save_chat: bool,
     /// Who this daemon is acting as, cached from the token.
     pub account: Option<Account>,
     /// How the admin surface may be reached beyond the local pipe/socket.
@@ -575,6 +577,7 @@ impl Default for Config {
             recording: RecordingRules::default(),
             priorities: Priorities::default(),
             chat_third_party_emotes: true,
+            save_chat: true,
             account: None,
             network: Network::default(),
             watchpoints_active: true,
@@ -2377,11 +2380,18 @@ pub enum Request {
     /// Resolve third-party emotes in chat (see
     /// [`Config::chat_third_party_emotes`]).
     SetThirdPartyEmotes(bool),
+    /// Keep the chat of the open rooms (see [`Config::save_chat`]).
+    SetSaveChat(bool),
     /// Send watch heartbeats and claim bonus chests (see
     /// [`Config::watchpoints_active`]).
     SetWatchpointsActive(bool),
     /// Claim finished drops without being asked (see [`Config::claim_drops`]).
     SetClaimDrops(bool),
+    /// A room as it was at a time, for [`Response::ChatAt`].
+    GetChatAt {
+        channel: u64,
+        at_ms: i64,
+    },
     /// The third-party emotes that can be typed in a room, for
     /// [`Response::ChatEmotes`].
     GetChatEmotes {
@@ -2422,6 +2432,10 @@ pub enum Response {
     /// [`MAX_EMOTE_IMAGE`].
     EmoteImage(Vec<u8>),
     ChatEmotes(Vec<EmoteGroup>),
+    /// The room, with its newest rows, or `None` when its chat was not open
+    /// then. What only concerned the account is left out, except for its bets
+    /// and votes.
+    ChatAt(Option<Box<ChatRoomView>>),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].

@@ -17,6 +17,12 @@ path = "src/main.rs"
 aws-lc-rs = { workspace = true }
 clap = { version = "4.6.6", features = ["derive"] }
 compio = { workspace = true, features = ["macros", "net", "fs", "time"] }
+# The query builder of the chat history. `libsqlite3-sys` is only named to compile
+# SQLite in.
+diesel = { version = "2.4.1", default-features = false, features = [
+    "returning_clauses_for_sqlite_3_35",
+    "sqlite",
+] }
 dirs = { workspace = true }
 eros = { workspace = true, features = ["alloc"] }
 flate2 = { workspace = true }
@@ -24,6 +30,7 @@ futures-util = { workspace = true, features = ["std"] }
 http = "1"
 httparse = "1"
 kanal = { workspace = true }
+libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 memchr = "2.8"
 mimalloc = "0.1.52"
 rand = "0.10.2"

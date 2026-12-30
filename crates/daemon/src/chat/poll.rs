@@ -187,10 +187,11 @@ impl Room {
 }
 
 impl App {
-    fn publish_poll(&self, channel: u64) {
+    pub(super) fn publish_poll(&self, channel: u64) {
         let room = self.chat.rooms.get(&channel);
         let poll = room.and_then(Room::shown_poll);
         self.bus.publish(Update::ChatPoll { channel, poll });
+        self.record_poll(channel);
     }
 
     /// One Hermes poll payload. It carries the whole poll but for our own

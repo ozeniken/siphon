@@ -109,6 +109,7 @@ pub struct File {
     recording: Option<RecordingRules>,
     priorities: Option<Priorities>,
     chat_third_party_emotes: Option<bool>,
+    save_chat: Option<bool>,
     account: Option<StoredAccount>,
     network: Option<Network>,
     device_id: Option<Id>,
@@ -145,6 +146,7 @@ impl File {
             recording: self.recording.unwrap_or_default(),
             priorities: self.priorities.unwrap_or_default(),
             chat_third_party_emotes: self.chat_third_party_emotes.unwrap_or(true),
+            save_chat: self.save_chat.unwrap_or(true),
             account: self.account.map(|account| Account {
                 login: account.login,
                 user_id: account.user_id,
@@ -175,6 +177,7 @@ impl From<Stored> for File {
             recording: Some(config.recording),
             priorities: Some(config.priorities),
             chat_third_party_emotes: Some(config.chat_third_party_emotes),
+            save_chat: Some(config.save_chat),
             account: config.account.map(|account| StoredAccount {
                 login: account.login,
                 user_id: account.user_id,
