@@ -2,66 +2,20 @@
 //! version on load and written asynchronously on the work thread.
 //!
 //! The type itself lives in `siphon-shared` because the UI receives it in the
-//! snapshot; this module owns the file.
+//! snapshot; this module owns the file, and `file` its form.
+
+mod file;
 
 use std::path::Path;
 use std::path::PathBuf;
 
-use serde::Deserialize;
 pub use siphon_shared::riffle::APP_ID;
 use siphon_shared::riffle::APP_NAME;
-use siphon_shared::riffle::Account;
-use siphon_shared::riffle::Channel;
 use siphon_shared::riffle::Config;
-use siphon_shared::riffle::DEBUG_ID;
-use siphon_shared::riffle::Network;
-use siphon_shared::riffle::Priorities;
-use siphon_shared::riffle::RecordingRules;
-use siphon_shared::riffle::WatchpointsState;
 use siphon_shared::store;
 use siphon_shared::store::StoreError;
 
-/// The `recordDir` field as a file states it, in the three forms it can
-/// take: never written (a file that predates the default), an explicit
-/// disable (`"recordDir": null`, which must not silently re-enable the
-/// default on the next load), or a path.
-#[derive(Debug, Default)]
-enum RecordDirField {
-    #[default]
-    Absent,
-    Disabled,
-    Path(String),
-}
-
-impl<'de> Deserialize<'de> for RecordDirField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        Option::<String>::deserialize(deserializer)
-            .map(|value| value.map_or(Self::Disabled, Self::Path))
-    }
-}
-
-/// Mirror used only while migrating: every field is optional so a missing
-/// field can be told apart from an empty list (a cleared filter list is data).
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct RawConfig {
-    version: Option<u64>,
-    channels: Option<Vec<Channel>>,
-    record_dir: RecordDirField,
-    record_dual_format: Option<bool>,
-    recording: Option<RecordingRules>,
-    priorities: Option<Priorities>,
-    chat_third_party_emotes: Option<bool>,
-    account: Option<Account>,
-    network: Option<Network>,
-    device_id: Option<String>,
-    watchpoints: Option<WatchpointsState>,
-    watchpoints_active: Option<bool>,
-    claim_drops: Option<bool>,
-}
+use self::file::File;
 
 /// The config path under the platform config directory.
 #[must_use]
@@ -143,58 +97,15 @@ fn record_dir_named(name: &str) -> Option<String> {
 
 /// Reads the config without touching the file: `None` when there is none.
 pub fn read(path: &Path) -> Result<Option<Config>, String> {
-    let Some(raw) =
-        store::read::<RawConfig>(path).map_err(|error: StoreError| error.to_string())?
+    let Some(file) = store::read::<File>(path).map_err(|error: StoreError| error.to_string())?
     else {
         return Ok(None);
     };
-    let from = raw.version.unwrap_or(0);
+    let from = file.version();
     if from > Config::VERSION {
         return Err(format!("version {from} is from a newer Siphon"));
     }
-    // A missing field takes its default, and one that is gone is ignored.
-    // The recording directory: a stored path wins, an explicit null (or an
-    // empty string from a hand-edited file) stays disabled, and a file
-    // that never had the field gets the resolved default.
-    let record_dir = match raw.record_dir {
-        // Builds with the debug id used to record into Siphon's own folder.
-        // Two daemons in one folder write to the same recordings, and each
-        // deletes what is past its own keep time.
-        RecordDirField::Path(dir)
-            if DEBUG_ID && record_dir_named("Siphon").as_ref() == Some(&dir) =>
-        {
-            default_record_dir()
-        }
-        RecordDirField::Path(dir) if !dir.trim().is_empty() => Some(dir),
-        RecordDirField::Path(_) | RecordDirField::Disabled => None,
-        RecordDirField::Absent => default_record_dir(),
-    };
-    let config = Config {
-        version: Config::VERSION,
-        channels: raw.channels.unwrap_or_default(),
-        record_dir,
-        record_dual_format: raw.record_dual_format.unwrap_or(false),
-        recording: raw.recording.unwrap_or_default(),
-        priorities: raw.priorities.unwrap_or_default(),
-        chat_third_party_emotes: raw.chat_third_party_emotes.unwrap_or(true),
-        account: raw.account,
-        network: raw.network.unwrap_or_default(),
-        // The persisted form is the legacy hex string (see RawConfig);
-        // anything unparseable mints a fresh id rather than failing the
-        // whole config over one field.
-        device_id: Some(
-            raw.device_id
-                .as_deref()
-                .and_then(|id| {
-                    let trimmed = id.trim();
-                    u128::from_str_radix(trimmed.strip_prefix("0x").unwrap_or(trimmed), 16).ok()
-                })
-                .unwrap_or_else(generate_device_id),
-        ),
-        watchpoints: raw.watchpoints.unwrap_or_default(),
-        watchpoints_active: raw.watchpoints_active.unwrap_or(true),
-        claim_drops: raw.claim_drops.unwrap_or(true),
-    };
+    let config = file.into_config();
     if from < Config::VERSION {
         tracing::info!(
             target: "config",
@@ -203,6 +114,11 @@ pub fn read(path: &Path) -> Result<Option<Config>, String> {
         );
     }
     Ok(Some(config))
+}
+
+/// Writes the config, replacing the file.
+pub async fn save(path: &Path, config: Config) -> Result<(), StoreError> {
+    store::write_async(path, &File::from(config)).await
 }
 
 /// A fresh stable device id for `X-Device-Id`: time-and-pid mixed into
@@ -218,8 +134,12 @@ pub fn generate_device_id() -> u128 {
 
 #[cfg(all(test, not(miri)))]
 mod tests {
+    use siphon_shared::riffle::Account;
+    use siphon_shared::riffle::Channel;
     use siphon_shared::riffle::ChannelRules;
     use siphon_shared::riffle::Keep;
+    use siphon_shared::riffle::Priorities;
+    use siphon_shared::riffle::RecordingRules;
     use siphon_shared::settings::PreferredQuality;
 
     use super::*;
@@ -395,7 +315,7 @@ mod tests {
         // Saving stores it explicitly; the next load keeps the same id
         // instead of minting a new one per start.
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            store::write_async(&path, &first).await.unwrap();
+            save(&path, first).await.unwrap();
         });
         assert_eq!(load(&path).device_id, Some(generated));
         std::fs::remove_file(&path).ok();
@@ -439,7 +359,7 @@ mod tests {
             ..Config::default()
         };
         compio::runtime::Runtime::new().unwrap().block_on(async {
-            store::write_async(&path, &config).await.unwrap();
+            save(&path, config).await.unwrap();
         });
         let loaded = load(&path);
         assert_eq!(loaded.channels.len(), 1);

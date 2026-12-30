@@ -51,7 +51,6 @@ use siphon_shared::riffle::quic::PairingWindow;
 use siphon_shared::riffle::quic::Peers;
 use siphon_shared::riffle::quic::SharedTrust;
 use siphon_shared::riffle::quic::Trust;
-use siphon_shared::store;
 use siphon_shared::store::StoreError;
 use tracing::info;
 use tracing::warn;
@@ -2735,7 +2734,7 @@ impl App {
         let config = self.config.clone();
         let path = self.config_path.clone();
         self.spawn_job(
-            async move { JobDone::SaveFinished(store::write_async(&path, &config).await) },
+            async move { JobDone::SaveFinished(crate::config::save(&path, config).await) },
         );
     }
 
