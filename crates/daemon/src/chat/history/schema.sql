@@ -15,8 +15,6 @@
 CREATE TABLE picture (
   id     INTEGER PRIMARY KEY,
   hash   BLOB    NOT NULL UNIQUE CHECK (length(hash) = 16), -- XXH3-128 of `bytes`
-  width  INTEGER,
-  height INTEGER,
   bytes  BLOB    NOT NULL
 ) STRICT;
 

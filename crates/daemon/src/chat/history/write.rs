@@ -14,6 +14,7 @@ use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::ModerationAction;
 use siphon_shared::riffle::ModerationView;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::RedemptionView;
 use siphon_shared::riffle::ReplyRef;
 use siphon_shared::riffle::RewardId;
@@ -63,7 +64,6 @@ use crate::chat::ChatMsg;
 use crate::chat::Pin;
 use crate::chat::Sharer;
 use crate::chat::cosmetics::Cosmetic;
-use crate::chat::emote::CachedImage;
 use crate::chat::emote::EmoteMap;
 use crate::chat::emote::Provider;
 use crate::chat::image::ImageKey;
@@ -90,15 +90,15 @@ pub struct Writer {
     pub db: SqliteConnection,
     /// The newest moment in the database.
     pub last: Moment,
-    /// Reads a downloaded picture by its content id.
-    pub read_picture: fn(u128) -> Option<Vec<u8>>,
+    /// Reads a downloaded picture.
+    pub read_picture: fn(PictureId) -> Option<Vec<u8>>,
 }
 
 impl Writer {
     /// Takes over a database that nobody writes to any more.
     pub fn new(
         mut db: SqliteConnection,
-        read_picture: fn(u128) -> Option<Vec<u8>>,
+        read_picture: fn(PictureId) -> Option<Vec<u8>>,
     ) -> QueryResult<Self> {
         let last = newest(&mut db)?;
         let mut writer = Self {
@@ -198,7 +198,7 @@ impl Writer {
             Event::Cosmetic(chatter, worn) => self.cosmetic(at, chatter, worn.as_ref()),
             Event::Sharer(sharer) => self.sharer(at, &sharer),
             Event::SharedWith(room, partners) => self.shared_with(at, room, &partners),
-            Event::Picture(key, cached) => self.picture(&key, cached),
+            Event::Picture(key) => self.picture(&key),
         }
     }
 
@@ -225,7 +225,7 @@ impl Writer {
     }
 
     /// Keeps the picture behind a key, unless it is there already.
-    fn picture(&mut self, key: &ImageKey, cached: CachedImage) -> QueryResult<()> {
+    fn picture(&mut self, key: &ImageKey) -> QueryResult<()> {
         let named = self.image(key)?;
         let kept: Option<i64> = image::table
             .find(named)
@@ -234,7 +234,10 @@ impl Writer {
         if kept.is_some() {
             return Ok(());
         }
-        let hash = cached.id.to_be_bytes();
+        let Some(bytes) = (self.read_picture)(key.id()) else {
+            return Ok(());
+        };
+        let hash = xxhash_rust::xxh3::xxh3_128(&bytes).to_be_bytes();
         let same = picture::table
             .filter(picture::hash.eq(&hash[..]))
             .select(picture::id)
@@ -243,19 +246,8 @@ impl Writer {
         let kept = if let Some(same) = same {
             same
         } else {
-            let Some(bytes) = (self.read_picture)(cached.id) else {
-                return Ok(());
-            };
-            let size = cached
-                .size
-                .map(|(width, height)| (i64::from(width.get()), i64::from(height.get())));
             diesel::insert_into(picture::table)
-                .values((
-                    picture::hash.eq(&hash[..]),
-                    picture::width.eq(size.map(|size| size.0)),
-                    picture::height.eq(size.map(|size| size.1)),
-                    picture::bytes.eq(bytes),
-                ))
+                .values((picture::hash.eq(&hash[..]), picture::bytes.eq(bytes)))
                 .returning(picture::id)
                 .get_result(&mut self.db)?
         };

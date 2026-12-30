@@ -2,7 +2,7 @@
 //!
 //! [`build`] is the commit the binaries were compiled from. [`riffle`] is
 //! the typed protocol they speak, [`settings`] the per-client settings a UI
-//! persists for itself, [`store`] the file layer both that and the daemon's own
+//! persists for itself, [`picture`] the picture folder they share, [`store`] the file layer both that and the daemon's own
 //! config are read and written through, [`logging`] where their logs go,
 //! [`time`] the clock and calendar, and [`wake`] the task wakes both use.
 //!
@@ -12,6 +12,7 @@
 
 pub mod build;
 pub mod logging;
+pub mod picture;
 pub mod riffle;
 pub mod settings;
 pub mod store;

@@ -2,7 +2,6 @@
 //! under it.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -37,6 +36,7 @@ use super::find_channel;
 use super::format_balance;
 use super::tray::Tray;
 use crate::format::format_duration_ms;
+use crate::pictures::Pictures;
 use crate::riffle::Redemption;
 use crate::riffle::UiState;
 
@@ -203,13 +203,13 @@ const fn modifier_name(modifier: EmoteModifier) -> &'static str {
 /// A reward's picture on its color.
 #[component]
 pub(super) fn RewardArt(
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    images: Pictures,
     color: Signal<u32, LocalStorage>,
     image: Signal<Option<u128>, LocalStorage>,
 ) -> impl IntoView {
     let path = Signal::derive_local(move || {
         let id = image.get()?;
-        images.with(|map| map.get(&id).cloned())
+        images.path(id)
     });
     view! {
         box(class = "reward-art", style:background-color = move || Some(format!("#{:06x}", color.get()))) {
@@ -366,7 +366,7 @@ fn RewardTile(
     blocked: Signal<Option<String>, LocalStorage>,
     look: UnsyncCallback<RewardView>,
 ) -> impl IntoView {
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let title =
         Signal::derive_local(move || reward.get().map_or_else(String::new, |reward| reward.title));
     let cost = Signal::derive_local(move || {
@@ -550,7 +550,7 @@ fn RewardDetail(
             }
         })
     };
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let emote_state = StoredValue::new_local(state);
     let emote_view = StoredValue::new_local(view);
     // These go on in the message box.
@@ -648,7 +648,7 @@ fn RewardEmote(
     id: String,
     ui: RewardsUi,
 ) -> impl IntoView {
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let id = StoredValue::new_local(id);
     let emote = Signal::derive_local(move || {
         emotes
@@ -659,8 +659,8 @@ fn RewardEmote(
     let name =
         Signal::derive_local(move || emote.get().map_or_else(String::new, |emote| emote.name));
     let path = Signal::derive_local(move || {
-        let image = emote.get()?.image?;
-        images.with(|map| map.get(&image).cloned())
+        let image = emote.get()?.image;
+        images.path(image)
     });
     view! {
         control(
@@ -693,8 +693,7 @@ fn GiantEmotes(
 ) -> impl IntoView {
     let active = room.active;
     let own = state.own_emotes;
-    let images = state.emotes.paths;
-    let pictures = state.emote_pictures;
+    let images = state.pictures;
     let ui = view.wall.rewards;
     let tray = view.wall.tray;
     let search = RwSignal::new_local(String::new());
@@ -719,19 +718,12 @@ fn GiantEmotes(
             Some(empty.to_owned())
         })
     });
-    let ask = RenderEffect::new({
-        move |_previous: Option<()>| {
-            if let Some(emotes) = shown.get() {
-                state.want_emote_pictures(emotes.into_iter().map(|emote| emote.id));
-            }
-        }
-    });
-    let _ask = StoredValue::new_local(ask);
     let choose = UnsyncCallback::new(move |emote: OwnEmoteView| {
         if blocked.get_untracked().is_some() {
             return;
         }
         let picked = Tray::GiantEmote {
+            image: emote.image,
             id: emote.id,
             name: emote.name,
         };
@@ -746,7 +738,7 @@ fn GiantEmotes(
         ScrollArea(class = "reward-emotes") {
             row(class = "reward-emote-grid") {
                 for emote in move || shown.get().unwrap_or_default(), key = |emote: &OwnEmoteView| emote.id.clone() {
-                    OwnEmote(emote = emote, images = images, pictures = pictures, choose = choose)
+                    OwnEmote(emote = emote, images = images, choose = choose)
                 }
             }
         }
@@ -757,16 +749,12 @@ fn GiantEmotes(
 #[allow(clippy::needless_pass_by_value)]
 fn OwnEmote(
     emote: OwnEmoteView,
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-    pictures: RwSignal<Rc<HashMap<String, u128>>, LocalStorage>,
+    images: Pictures,
     choose: UnsyncCallback<OwnEmoteView>,
 ) -> impl IntoView {
-    let id = emote.id.clone();
+    let image = emote.image;
     let name = emote.name.clone();
-    let path = Signal::derive_local(move || {
-        let image = pictures.with(|pictures| pictures.get(&id).copied())?;
-        images.with(|map| map.get(&image).cloned())
-    });
+    let path = Signal::derive_local(move || images.path(image));
     view! {
         control(
             class = "reward-emote",
@@ -882,7 +870,7 @@ mod tests {
         let emote = RewardEmoteView {
             id: "e1".to_owned(),
             name: "wave".to_owned(),
-            image: None,
+            image: 1,
             unlockable: true,
             modified: vec![(EmoteModifier::Flipped, "e1_HF".to_owned())],
         };
@@ -917,6 +905,7 @@ mod tests {
                 .map(|(id, name)| OwnEmoteView {
                     id: (*id).to_owned(),
                     name: (*name).to_owned(),
+                    image: 1,
                 })
                 .collect(),
         };

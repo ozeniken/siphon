@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 57; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 59; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -25,16 +25,19 @@ pub const MAGIC: u32 = 0x5349_5048; // "SIPH"
 /// Largest accepted frame. Rejected before allocating the payload.
 pub const MAX_FRAME: usize = 1024 * 1024;
 
-/// Largest avatar [`Request::GetAvatar`] will return.
+/// Largest picture [`Request::GetPicture`] will return. Large animated emotes
+/// come close to it.
 ///
-/// Well under [`MAX_FRAME`]: the payload is one `Vec<u8>`, and an oversized
+/// Under [`MAX_FRAME`]: the payload is one `Vec<u8>`, and an oversized
 /// picture has to fail as *that picture* rather than as a frame that takes the
-/// whole connection down. Twitch's profile pictures are tens of kilobytes.
-pub const MAX_AVATAR: usize = 512 * 1024;
+/// whole connection down.
+pub const MAX_PICTURE: usize = 960 * 1024;
 
-/// Largest emote image [`Request::GetEmoteImage`] will return. Large animated
-/// emotes come close to it; it has to stay under [`MAX_FRAME`].
-pub const MAX_EMOTE_IMAGE: usize = 960 * 1024;
+/// What names a picture: the xxh3-128 hash of its download address.
+///
+/// So a picture has its name before anybody has the picture, and
+/// [`Request::GetPicture`] gets it when somebody wants to draw it.
+pub type PictureId = u128;
 
 /// Largest stream preview [`Request::GetPreview`] will return. They are tens of
 /// kilobytes.
@@ -521,9 +524,9 @@ pub enum Presence {
 pub struct Account {
     pub login: String,
     pub user_id: u64,
-    /// The avatar cache content id, resolved at enrollment; `None` until
-    /// the account's picture has been fetched.
-    pub avatar: Option<u128>,
+    /// The profile picture, resolved at enrollment; `None` until Twitch said
+    /// where it is.
+    pub avatar: Option<PictureId>,
 }
 
 /// Where a TV device-flow login currently stands. This is state, not a
@@ -715,14 +718,9 @@ pub struct ChannelView {
     /// Twitch's chat color for the channel's switches, with a generated
     /// fallback when Twitch reports none.
     pub chat_color: ChatColor,
-    /// The avatar's content id: the 128-bit xxh3 hash of the image bytes,
-    /// never a path. `None` until the daemon has the picture.
-    ///
-    /// A path would only work for a client on the daemon's own machine: the
-    /// client fetches the bytes with [`Request::GetAvatar`] and caches them in
-    /// its own directory, which is also what makes two channels with the same
-    /// picture share one file.
-    pub avatar: Option<u128>,
+    /// The profile picture. A path would only work for a client on the daemon's
+    /// own machine.
+    pub avatar: Option<PictureId>,
     pub live: bool,
     pub title: Option<String>,
     pub game: Option<String>,
@@ -842,8 +840,7 @@ pub struct RewardView {
     pub currency: Currency,
     /// `0xRRGGBB`.
     pub color: u32,
-    /// Fetched like an emote's picture.
-    pub image: Option<u128>,
+    pub image: Option<PictureId>,
     /// Redeeming it takes a message and nothing else.
     pub needs_text: bool,
     pub state: RewardState,
@@ -864,8 +861,7 @@ pub enum EmoteModifier {
 pub struct RewardEmoteView {
     pub id: String,
     pub name: String,
-    /// Fetched like any emote's picture.
-    pub image: Option<u128>,
+    pub image: PictureId,
     /// [`AutomaticReward::ChooseEmote`] can unlock it as it is.
     pub unlockable: bool,
     /// The emote ids of its modified versions.
@@ -932,9 +928,8 @@ pub struct CheersView {
 pub struct CheermoteView {
     /// Written before the amount: `Cheer` in `Cheer100`.
     pub prefix: String,
-    /// The amount each picture is shown from, lowest first. A picture is
-    /// fetched like an emote's.
-    pub tiers: Vec<(u32, Option<u128>)>,
+    /// The amount each picture is shown from, lowest first.
+    pub tiers: Vec<(u32, PictureId)>,
 }
 
 /// The most Bits one cheermote can stand for.
@@ -998,12 +993,12 @@ pub struct EmoteOwner {
     pub display_name: String,
 }
 
-/// An emote the account can use. [`Request::GetEmotePictures`] asks for its
-/// picture.
+/// An emote the account can use.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnEmoteView {
     pub id: String,
     pub name: String,
+    pub image: PictureId,
 }
 
 /// Lifecycle of a pipeline's scheduler.
@@ -1173,18 +1168,18 @@ pub struct ChatBadge {
     pub version: String,
     /// What Twitch calls it, once known.
     pub title: Option<String>,
-    /// The badge's picture, once downloaded; fetched like an emote's.
-    pub image: Option<u128>,
+    /// `None` until the badge is known.
+    pub image: Option<PictureId>,
 }
 
 /// A chatter's 7TV cosmetics. The paint and shadow are CSS values.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SevenTvStyle {
-    pub badge: Option<u128>,
+    pub badge: Option<PictureId>,
     pub badge_title: Option<String>,
     pub paint: Option<String>,
     /// The picture of an image paint.
-    pub image: Option<u128>,
+    pub image: Option<PictureId>,
     pub shadow: Option<String>,
 }
 
@@ -1361,16 +1356,12 @@ pub const BTTV_EFFECT_ROTATE_RIGHT: u32 = 1 << 21;
 pub const BTTV_EFFECT_PARTY: u32 = 1 << 22;
 pub const BTTV_EFFECT_ZERO_SPACE: u32 = 1 << 23;
 
-/// One picture of an emote: what to fetch and how much room it takes.
+/// One picture of an emote.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EmotePicture {
-    /// The content id the UI fetches like an avatar.
-    pub image: u128,
+    pub image: PictureId,
     /// The code as typed (`Kappa`, a 7TV name), for fallback text and tips.
     pub code: String,
-    /// The picture's width and height in pixels, when the daemon could read
-    /// them.
-    pub size: Option<(NonZeroU16, NonZeroU16)>,
     pub source: EmoteSource,
 }
 
@@ -1381,7 +1372,7 @@ pub struct EmotePicture {
     reason = "segments are the message body; a boxed text run would allocate per run"
 )]
 pub enum ChatSegment {
-    /// Plain text (also the fallback while an emote image is in flight).
+    /// Plain text.
     Text(String),
     /// An emote, from any provider.
     Emote {
@@ -1395,7 +1386,7 @@ pub enum ChatSegment {
         code: String,
         /// Bitmask (see `FFZ_EFFECT_*`), `HIDDEN` included.
         effects: u32,
-        /// The modifier's own picture, once downloaded: drawn over the
+        /// The modifier's own picture, if it has one: drawn over the
         /// target unless hidden, or alone when there is no target.
         picture: Option<EmotePicture>,
         /// Typed before its target.
@@ -1441,8 +1432,7 @@ impl ReplyRef {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SharedSource {
     pub display_name: String,
-    /// Its profile picture, fetched like an emote; `None` until downloaded.
-    pub picture: Option<u128>,
+    pub picture: Option<PictureId>,
 }
 
 /// How a message leaves the message box. All of them are shown, held, refused
@@ -1951,8 +1941,7 @@ pub enum EmoteScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListedEmote {
     pub code: String,
-    /// Fetched like any emote's picture; `None` until the daemon has it.
-    pub image: Option<u128>,
+    pub image: PictureId,
 }
 
 /// Emotes that belong together, by code.
@@ -1972,8 +1961,8 @@ pub enum ChatRoomStatus {
     Failed(String),
 }
 
-/// One chat room as a snapshot carries it: status, modes, the pin/prediction/
-/// poll cards, and the recent ring (last 100) for a reconnecting UI.
+/// What there is to know about one chat room besides its messages: status,
+/// modes, and the pin, prediction and poll cards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatRoomView {
     pub channel: u64,
@@ -1991,8 +1980,8 @@ pub struct ChatRoomView {
     pub shared_with: Vec<String>,
     /// The first messages of the threads followed here.
     pub followed: Vec<MessageId>,
-    /// The channel's own points icon, fetched like an emote's picture.
-    pub points_icon: Option<u128>,
+    /// The channel's own points icon.
+    pub points_icon: Option<PictureId>,
     pub pinned: Option<PinnedChatView>,
     pub prediction: Option<PredictionView>,
     pub poll: Option<PollView>,
@@ -2000,6 +1989,13 @@ pub struct ChatRoomView {
     pub raid: Option<RaidView>,
     /// Can outlive its `expires_at_ms`.
     pub train: Option<HypeTrainView>,
+}
+
+/// One chat room as a snapshot carries it, with the last 100 rows for a
+/// reconnecting UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatRoomSnapshot {
+    pub view: ChatRoomView,
     pub recent: Vec<ChatRow>,
 }
 
@@ -2021,7 +2017,7 @@ pub struct Snapshot {
     pub auth: AuthView,
     /// The chat rooms the daemon has joined (or is joining), with each
     /// one's recent ring, so a reconnected UI resyncs without replays.
-    pub chat_rooms: Vec<ChatRoomView>,
+    pub chat_rooms: Vec<ChatRoomSnapshot>,
     /// The account's Bits, once read.
     pub bits: Option<u64>,
     /// The account's unclaimed drops, or `None` before they were first read.
@@ -2036,8 +2032,7 @@ pub struct DropView {
     pub name: String,
     pub campaign: String,
     pub game: Option<String>,
-    /// The picture's content id, fetched with [`Request::GetAvatar`].
-    pub picture: Option<u128>,
+    pub picture: Option<PictureId>,
     /// How much of `goal` is done.
     pub progress: u32,
     pub goal: DropGoal,
@@ -2174,9 +2169,9 @@ pub enum Update {
         own_ban: Option<OwnBan>,
         shared_with: Vec<String>,
         followed: Vec<MessageId>,
-        points_icon: Option<u128>,
+        points_icon: Option<PictureId>,
     },
-    /// A room's emotes changed, or more of their pictures arrived: what
+    /// A room's emotes changed: what
     /// [`Request::GetChatEmotes`] answered is out of date.
     ChatEmotesChanged {
         channel: u64,
@@ -2239,8 +2234,6 @@ pub enum Update {
         channel: u64,
         sets: Result<Vec<EmoteSetView>, String>,
     },
-    /// The pictures of these Twitch emotes landed: id and content id.
-    EmotePictures(Vec<(String, u128)>),
 }
 
 /// A UI request. Intents return an ack; the resulting state arrives as an
@@ -2343,11 +2336,6 @@ pub enum Request {
     GetOwnEmotes {
         channel: u64,
     },
-    /// Download the pictures of these Twitch emotes. They arrive as
-    /// [`Update::EmotePictures`].
-    GetEmotePictures {
-        ids: Vec<String>,
-    },
     ApplyUpdate,
     /// Stop serving; `force` also disconnects the viewers. The recording
     /// monitor (if any) stays desired.
@@ -2413,13 +2401,14 @@ pub enum Request {
         at_ms: i64,
     },
     GetSnapshot,
-    /// Fetch one avatar's bytes by content id (see
-    /// [`ChannelView::avatar`]).
+    /// Asks for [`Response::Picture`]. The answer waits for the download when
+    /// the daemon does not have the picture yet; [`RpcError::NotFound`] is one
+    /// it could not get.
     ///
     /// There is no size hint: the daemon has no image encoder, so it serves the
     /// picture exactly as Twitch did and the client scales it where it draws.
-    GetAvatar {
-        id: u128,
+    GetPicture {
+        id: PictureId,
     },
     /// Set this connection's desired chat rooms (its wall members). The
     /// daemon unions every connection's set and joins the union; idempotent
@@ -2497,11 +2486,6 @@ pub enum Request {
         root: MessageId,
         follow: bool,
     },
-    /// Fetch one emote's bytes by content id (see
-    /// [`ChatSegment::Emote`]); at most [`MAX_EMOTE_IMAGE`].
-    GetEmoteImage {
-        id: u128,
-    },
     /// Fetch the picture of what a live channel shows right now. Twitch takes a
     /// new one about every five minutes; [`RpcError::NotFound`] while it has none.
     GetPreview {
@@ -2521,20 +2505,17 @@ pub enum Response {
     Vod(VodDetail),
     /// The newest rows at that moment. `None` when neither Siphon nor Twitch has
     /// the chat of that broadcast.
-    PastChat(Option<Box<ChatRoomView>>),
+    PastChat(Option<Box<ChatRoomSnapshot>>),
     /// The position the daemon will start serving a [`Request::StreamSeek`], or
     /// a recording's [`Request::StreamOpen`], from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),
-    /// The image bytes for a [`Request::GetAvatar`], at most [`MAX_AVATAR`].
-    Avatar(Vec<u8>),
-    /// The image bytes for a [`Request::GetEmoteImage`], at most
-    /// [`MAX_EMOTE_IMAGE`].
-    EmoteImage(Vec<u8>),
+    /// The image bytes for a [`Request::GetPicture`], at most [`MAX_PICTURE`].
+    Picture(Vec<u8>),
     ChatEmotes(Vec<EmoteGroup>),
     /// The room, with its newest rows, or `None` when its chat was not open
     /// then. What only concerned the account is left out, except for its bets
     /// and votes.
-    ChatAt(Option<Box<ChatRoomView>>),
+    ChatAt(Option<Box<ChatRoomSnapshot>>),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].
@@ -2690,7 +2671,6 @@ mod tests {
                     picture: EmotePicture {
                         image: 9,
                         code: "Kappa".to_owned(),
-                        size: NonZeroU16::new(56).map(|side| (side, side)),
                         source: EmoteSource::Twitch,
                     },
                     zero_width: false,
@@ -2731,7 +2711,7 @@ mod tests {
         let back: ChatMessageView = postcard::from_bytes(&bytes).expect("decode");
         assert_eq!(back, message);
 
-        let room = ChatRoomView {
+        let view = ChatRoomView {
             channel: 7,
             status: ChatRoomStatus::Joined,
             room_state: RoomModes {
@@ -2811,6 +2791,9 @@ mod tests {
                 expires_at_ms: 6,
                 golden_kappa: false,
             }),
+        };
+        let room = ChatRoomSnapshot {
+            view,
             recent: vec![
                 ChatRow::Message(message),
                 ChatRow::Moderation(ModerationView {

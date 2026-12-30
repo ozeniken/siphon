@@ -24,8 +24,8 @@
 
 mod app;
 mod atlas_copy;
-mod avatar;
 mod chain;
+mod chat_rooms;
 mod css;
 mod decode;
 mod emote;
@@ -36,12 +36,14 @@ mod highlights;
 mod interop;
 mod media;
 mod notify;
+mod pictures;
 mod placebo;
 mod presets;
 mod renderer;
 mod riffle;
 mod service;
 mod settings;
+mod shared;
 
 #[cfg(windows)]
 mod tray;

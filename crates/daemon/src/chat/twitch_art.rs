@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::EmoteSource;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 use sonic_rs::Value;
 
-use crate::chat::emote::CachedImage;
+use crate::chat::emote::picture;
 use crate::chat::image::ImageKey;
 use crate::http::Client;
 use crate::query;
@@ -89,12 +90,10 @@ pub fn cheer_picture(template: &str, prefix: &str, tier: u32) -> ImageKey {
 }
 
 /// Turns the cheer tokens of a message that carried bits into cheer segments.
-/// A token whose picture has not landed stays text.
 pub fn apply_cheers(
     segments: Vec<ChatSegment>,
     room: &TwitchArt,
     global: &TwitchArt,
-    images: &HashMap<ImageKey, CachedImage>,
 ) -> Vec<ChatSegment> {
     let mut out = Vec::with_capacity(segments.len());
     for segment in segments {
@@ -107,16 +106,13 @@ pub fn apply_cheers(
             let Some((key, bits)) = cheer(room, global, token) else {
                 continue;
             };
-            let Some(image) = images.get(key) else {
-                continue;
-            };
             // `split_whitespace` yields subslices of `text`.
             let start = token.as_ptr() as usize - text.as_ptr() as usize;
             if start > plain {
                 out.push(ChatSegment::Text(text[plain..start].to_owned()));
             }
             out.push(ChatSegment::Cheer {
-                picture: image.picture(token, siphon_shared::riffle::EmoteSource::Twitch),
+                picture: picture(key, token, EmoteSource::Twitch),
                 bits,
             });
             plain = start + token.len();
@@ -237,12 +233,10 @@ mod tests {
 
     #[test]
     fn cheer_tokens_split_the_text_around_them() {
-        let images = HashMap::from([("c/cheer/1.gif".into(), CachedImage { id: 7, size: None })]);
         let segments = apply_cheers(
             vec![ChatSegment::Text("go cheer5 now".to_owned())],
             &TwitchArt::default(),
             &art(),
-            &images,
         );
         assert!(matches!(
             segments.as_slice(),

@@ -33,7 +33,6 @@ use super::HoverCardProps;
 use super::ICON_CHEVRON_LEFT;
 use super::ViewState;
 use super::chat_list::ChatListProps;
-use super::chat_row_items;
 use super::find_channel;
 use super::hover::Hover;
 use super::name_signal;
@@ -510,13 +509,9 @@ pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
     let prefs = Memo::new(move |_| settings.with(|settings| settings.chat));
     let show_ts =
         Signal::derive_local(move || settings.with(|settings| settings.chat.show_timestamps));
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let points_icon = room.points_icon(images);
-    let items = Memo::new(move |_| {
-        let id = account_id.get();
-        room.with(|room| chat_row_items(room, prefs.get(), id))
-            .unwrap_or_default()
-    });
+    let items = room.items(prefs, account_id);
     let of = Signal::derive_local(move || Some(broadcast.get()?.1.get()));
     let following = RwSignal::new_local(true);
     let away = RwSignal::new_local(false);
@@ -525,7 +520,7 @@ pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
     let dock = NodeRef::new();
     let waiting = Signal::derive_local(move || room.with(|_| ()).is_none() && !missing.get());
     let quiet = Signal::derive_local(move || {
-        room.with(|room| room.recent.is_empty()).unwrap_or_default() && !missing.get()
+        room.rows(<[_]>::is_empty).unwrap_or_default() && !missing.get()
     });
     let list_state = state.clone();
 
@@ -534,8 +529,8 @@ pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
             box(class = "chat-scroll") {
                 ChatList(
                     items = items,
-                    id = ChatItem::row_id,
-                    version = ChatItem::key,
+                    id = ChatItem::id,
+                    version = ChatItem::clone,
                     row = move |item: ChatItem| view! {
                         ChatItemView(
                             state = list_state.clone(),

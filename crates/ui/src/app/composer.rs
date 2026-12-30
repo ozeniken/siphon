@@ -6,7 +6,6 @@ use std::rc::Rc;
 
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
-use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::FollowersOnly;
 use siphon_shared::riffle::MessageId;
@@ -37,13 +36,13 @@ use super::emotes;
 use super::emotes::EmotePickerProps;
 use super::emotes::Query;
 use super::emotes::Suggestion;
-use super::emotes::picture;
 use super::emotes::query_at;
 use super::emotes::suggestions;
 use super::identity::IdentityMenuProps;
 use super::tray::TraySignals;
 use super::tray::TrayStripProps;
 use super::truncate;
+use crate::chat_rooms::ChatRows;
 use crate::highlights::countdown;
 use crate::riffle::UiState;
 
@@ -158,16 +157,15 @@ const fn exempt(room: &ChatRoomView, account: u64) -> bool {
 
 /// When slow mode lets the account send again. Moderators, VIPs and the
 /// streamer never wait.
-fn slow_until(room: &ChatRoomView, account: u64) -> Option<i64> {
+fn slow_until(room: &ChatRoomView, rows: &ChatRows, account: u64) -> Option<i64> {
     let seconds = room.room_state.slow_seconds?;
     if exempt(room, account) {
         return None;
     }
-    let last = room
-        .recent
+    let last = rows
         .iter()
         .rev()
-        .filter_map(ChatRow::message)
+        .filter_map(|row| row.message())
         .filter(|msg| !matches!(msg.delivery, Delivery::Refused))
         .find(|msg| msg.sender.id.is_some_and(|id| id.get() == account))?;
     Some(last.sent_at_ms + i64::from(seconds) * 1000)
@@ -207,7 +205,9 @@ pub(super) fn ChatComposer(
     let signed_out = Signal::derive_local(move || auth.with(|auth| auth.account.is_none()));
     let wait = Signal::derive_local(move || {
         let account = auth.with(|auth| auth.account.as_ref().map(|account| account.user_id))?;
-        let until = room.with(|room| slow_until(room, account)).flatten()?;
+        let until = room
+            .with(|view| room.rows(|rows| slow_until(view, rows, account))?)
+            .flatten()?;
         (until > now.get()).then_some(until)
     });
     let modes = Signal::derive_local(move || {
@@ -310,8 +310,8 @@ pub(super) fn ChatComposer(
                 notices.with(|notices| active.get().is_some_and(|id| notices.contains_key(&id)));
             let refused = |nonce: u128| {
                 let id = MessageId::Local(nonce);
-                room.with(|room| {
-                    let mut messages = room.recent.iter().rev().filter_map(ChatRow::message);
+                room.rows(|rows| {
+                    let mut messages = rows.iter().rev().filter_map(|row| row.message());
                     messages.any(|msg| msg.id == id && msg.delivery == Delivery::Refused)
                 })
                 .unwrap_or_default()
@@ -412,7 +412,7 @@ pub(super) fn ChatComposer(
             return Vec::new();
         };
         let hide_blocked = settings.with(|settings| settings.chat.hide_blocked);
-        room.with(|room| groups.with(|groups| suggestions(&query, groups, room, hide_blocked)))
+        room.rows(|rows| groups.with(|groups| suggestions(&query, groups, rows, hide_blocked)))
             .unwrap_or_default()
     });
     let complete = move |entry: &Suggestion| {
@@ -600,7 +600,7 @@ fn SuggestionRow(
     on: Signal<bool, LocalStorage>,
     choose: UnsyncCallback<()>,
 ) -> impl IntoView {
-    let source = entry.art.as_ref().map(|art| picture(&state, art));
+    let source = entry.image.map(|image| move || state.pictures.path(image));
     let pictured = source.is_some();
     let source = move || source.as_ref().and_then(|source| source());
     view! {
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn only_the_modes_that_stop_the_account_are_told() {
         let room = |followed, subscribed| {
-            let mut room = crate::riffle::empty_chat_room(1);
+            let mut room = crate::chat_rooms::empty_chat_room(1);
             room.room_state = RoomModes {
                 slow_seconds: Some(90),
                 emote_only: false,

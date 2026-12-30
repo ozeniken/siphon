@@ -291,7 +291,7 @@ mod tests {
     use crate::riffle::object::DATAGRAM_HEADER;
     use crate::riffle::object::Object;
     use crate::riffle::protocol::ClientMessage;
-    use crate::riffle::protocol::MAX_AVATAR;
+    use crate::riffle::protocol::MAX_PICTURE;
     use crate::riffle::protocol::Request;
 
     fn control_message() -> ClientMessage {
@@ -473,12 +473,12 @@ mod tests {
         ));
     }
 
-    /// A capped avatar has to fit one frame, or `GetAvatar` would take the
+    /// A capped picture has to fit one frame, or `GetPicture` would take the
     /// connection down instead of failing the picture.
     #[test]
-    fn the_largest_avatar_fits_in_one_frame() {
-        let response = crate::riffle::protocol::Response::Avatar(vec![0; MAX_AVATAR]);
+    fn the_largest_picture_fits_in_one_frame() {
+        let response = crate::riffle::protocol::Response::Picture(vec![0; MAX_PICTURE]);
         let mut frame = Vec::new();
-        encode(&response, &mut frame).expect("a capped avatar fits one frame");
+        encode(&response, &mut frame).expect("a capped picture fits one frame");
     }
 }

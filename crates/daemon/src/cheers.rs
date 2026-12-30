@@ -48,24 +48,14 @@ pub struct Cheers {
     lists: Menus<CheerList>,
 }
 
-/// What one channel offers. The view's pictures stay empty here; they are
-/// filled in as it is published.
+/// What one channel offers, and the pictures in it.
 #[derive(Debug, Default)]
 pub struct CheerList {
     view: CheersView,
-    /// The picture of each cheermote's tiers, in the view's order.
-    pictures: Vec<Vec<ImageKey>>,
+    pictures: Vec<ImageKey>,
 }
 
 impl CheerList {
-    #[cfg(test)]
-    pub(crate) fn with_pictures(pictures: Vec<ImageKey>) -> Self {
-        Self {
-            pictures: vec![pictures],
-            ..Self::default()
-        }
-    }
-
     /// Adds the cheermotes a chatter can choose, but for those already there. Twitch's page leaves out
     /// those without a tier to show, which are old ones and other sites'.
     fn add(&mut self, groups: &Value) {
@@ -90,15 +80,16 @@ impl CheerList {
                 }
                 tiers.sort_unstable();
                 tiers.dedup();
-                self.pictures.push(
-                    tiers
-                        .iter()
-                        .map(|&tier| crate::chat::twitch_art::cheer_picture(template, prefix, tier))
-                        .collect(),
-                );
+                let tiers = tiers.into_iter().map(|tier| {
+                    let picture = crate::chat::twitch_art::cheer_picture(template, prefix, tier);
+                    let id = picture.id();
+                    self.pictures.push(picture);
+                    (tier, id)
+                });
+                let tiers = tiers.collect();
                 self.view.cheermotes.push(CheermoteView {
                     prefix: prefix.to_owned(),
-                    tiers: tiers.into_iter().map(|tier| (tier, None)).collect(),
+                    tiers,
                 });
             }
         }
@@ -162,20 +153,14 @@ impl Menu for CheerList {
         &mut app.cheers.lists
     }
 
-    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
-        self.pictures.iter().flatten()
+    fn pictures(&self) -> &[ImageKey] {
+        &self.pictures
     }
 
-    fn view(&self, channel: u64, picture: impl Fn(&ImageKey) -> Option<u128>) -> Update {
-        let mut view = self.view.clone();
-        for (cheermote, pictures) in view.cheermotes.iter_mut().zip(&self.pictures) {
-            for ((_, image), key) in cheermote.tiers.iter_mut().zip(pictures) {
-                *image = picture(key);
-            }
-        }
+    fn view(&self, channel: u64) -> Update {
         Update::Cheers {
             channel,
-            cheers: Ok(view),
+            cheers: Ok(self.view.clone()),
         }
     }
 }
@@ -317,8 +302,15 @@ mod tests {
             .map(|cheermote| cheermote.prefix.as_str())
             .collect();
         assert_eq!(prefixes, ["Own", "Cheer"]);
-        assert_eq!(list.view.cheermotes[1].tiers, [(1, None), (100, None)]);
-        assert_eq!(list.pictures[1][1], "c/cheer/100.gif".into());
+        let picture = |url: &str| ImageKey::from(url).id();
+        assert_eq!(
+            list.view.cheermotes[1].tiers,
+            [
+                (1, picture("c/cheer/1.gif")),
+                (100, picture("c/cheer/100.gif")),
+            ]
+        );
+        assert!(list.pictures.contains(&"c/cheer/100.gif".into()));
     }
 
     #[test]

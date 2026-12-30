@@ -9,7 +9,6 @@
 //! watched or recorded (`notes/points-and-drops.md`). A finished drop is claimed
 //! at once while `Config::claim_drops` is on, and otherwise when the user asks.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
@@ -29,6 +28,7 @@ use sonic_rs::json;
 
 use crate::app::App;
 use crate::app::JobDone;
+use crate::chat::image::ImageKey;
 use crate::http::Client;
 use crate::query::Auth;
 use crate::query::Operation;
@@ -77,7 +77,7 @@ pub struct AccountDrop {
     name: String,
     campaign: String,
     game: Option<String>,
-    picture_url: Option<String>,
+    picture: Option<ImageKey>,
     ends_at_ms: Option<i64>,
     link_url: Option<String>,
 }
@@ -99,9 +99,6 @@ pub struct Drops {
     refused: Vec<Refusal>,
     /// When each drop of this run was claimed.
     claimed: Vec<(u128, Instant)>,
-    /// Each picture's content id by URL; `None` is one that could not be had.
-    pictures: HashMap<String, Option<u128>>,
-    picture_in_flight: bool,
     /// Which sign-in this belongs to; a job started for an earlier one reports
     /// about another account.
     epoch: Generation,
@@ -137,10 +134,7 @@ impl Drops {
             name: drop.name.clone(),
             campaign: drop.campaign.clone(),
             game: drop.game.clone(),
-            picture: drop
-                .picture_url
-                .as_ref()
-                .and_then(|url| self.pictures.get(url).copied().flatten()),
+            picture: drop.picture.as_ref().map(ImageKey::id),
             progress: drop.progress,
             goal: drop.goal,
             state,
@@ -194,16 +188,6 @@ impl Drops {
             })
             .map(|drop| drop.id)
             .collect()
-    }
-
-    /// The next picture that has not been asked for.
-    fn missing_picture(&self) -> Option<String> {
-        self.list
-            .iter()
-            .flatten()
-            .filter_map(|drop| drop.picture_url.as_ref())
-            .find(|url| !self.pictures.contains_key(*url))
-            .cloned()
     }
 }
 
@@ -415,8 +399,11 @@ impl TimedCampaign {
                     .into_iter()
                     .flatten()
                     .find_map(|edge| edge.benefit);
-                let (reward, picture_url) = benefit.map_or((None, None), |benefit| {
-                    (non_empty(benefit.name), non_empty(benefit.image))
+                let (reward, picture) = benefit.map_or((None, None), |benefit| {
+                    (
+                        non_empty(benefit.name),
+                        non_empty(benefit.image).map(ImageKey::from),
+                    )
                 });
                 Some(AccountDrop {
                     id: parse_uuid(&drop.id)?,
@@ -430,7 +417,7 @@ impl TimedCampaign {
                     name: reward.or(drop.name).unwrap_or_default(),
                     campaign: campaign.clone(),
                     game: game.clone(),
-                    picture_url,
+                    picture,
                     ends_at_ms: drop
                         .end_at
                         .as_deref()
@@ -468,11 +455,14 @@ impl RewardCampaign {
                     GroupStatus::InProgress if progress > 0 => false,
                     GroupStatus::InProgress | GroupStatus::Over => return None,
                 };
-                let (reward, picture_url) = group
+                let (reward, picture) = group
                     .rewards
                     .and_then(|rewards| rewards.into_iter().next())
                     .map_or((None, None), |reward| {
-                        (non_empty(reward.name), non_empty(reward.image))
+                        (
+                            non_empty(reward.name),
+                            non_empty(reward.image).map(ImageKey::from),
+                        )
                     });
                 Some(AccountDrop {
                     id: parse_uuid(&group.id)?,
@@ -484,7 +474,7 @@ impl RewardCampaign {
                     name: reward.or(group.name).unwrap_or_default(),
                     campaign: campaign.clone(),
                     game: None,
-                    picture_url,
+                    picture,
                     ends_at_ms,
                     link_url: None,
                 })
@@ -613,8 +603,6 @@ impl App {
         epoch.bump();
         self.drops = Drops {
             epoch,
-            pictures: std::mem::take(&mut self.drops.pictures),
-            picture_in_flight: self.drops.picture_in_flight,
             ..Drops::default()
         };
         self.publish_drops();
@@ -635,42 +623,19 @@ impl App {
         self.drops.reading = false;
         match result {
             Ok(list) => {
+                for picture in list.iter().filter_map(|drop| drop.picture.as_ref()) {
+                    self.know_picture(picture);
+                }
                 let changed = self.drops.update(list, Instant::now());
                 if self.claim_finished_drops() || changed {
                     self.publish_drops();
                 }
-                self.fetch_drop_picture();
             }
             Err(error) => {
                 tracing::info!(target: "drops", "reading the drops failed: {error}");
                 self.drops.read_after(RETRY_AFTER);
             }
         }
-    }
-
-    /// Downloads one missing picture at a time; its answer starts the next.
-    fn fetch_drop_picture(&mut self) {
-        if self.drops.picture_in_flight {
-            return;
-        }
-        let Some(url) = self.drops.missing_picture() else {
-            return;
-        };
-        self.drops.picture_in_flight = true;
-        let client = Rc::clone(&self.client);
-        self.spawn_job(async move {
-            let picture = crate::avatar::ensure(&client, &url).await;
-            JobDone::DropPictureCached(url, picture)
-        });
-    }
-
-    pub(crate) fn on_drop_picture_cached(&mut self, url: String, picture: Option<u128>) {
-        self.drops.picture_in_flight = false;
-        self.drops.pictures.insert(url, picture);
-        if picture.is_some() {
-            self.publish_drops();
-        }
-        self.fetch_drop_picture();
     }
 
     /// A `user-drop-events` push. The other kinds on this topic are about
@@ -886,7 +851,7 @@ mod tests {
         assert!(ready.ready);
         assert_eq!(ready.goal, DropGoal::Subs(2));
         assert_eq!(ready.instance, format!("7#{CAMPAIGN}#{SECOND}"));
-        assert_eq!(ready.picture_url, None);
+        assert_eq!(ready.picture, None);
     }
 
     #[test]

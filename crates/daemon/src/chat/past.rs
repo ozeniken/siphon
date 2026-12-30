@@ -14,6 +14,7 @@ use std::time::Instant;
 use futures_util::future::join;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
@@ -388,15 +389,15 @@ impl App {
         &mut self,
         channel: u64,
         at_ms: i64,
-        saved: Option<Box<ChatRoomView>>,
+        saved: Option<Box<ChatRoomSnapshot>>,
         comments: Option<Vec<ChatMsg>>,
     ) -> Response {
         let saved = saved.or_else(|| self.still_open(channel, at_ms).map(Box::new));
         if saved.is_none() && comments.is_none() {
             return Response::PastChat(None);
         }
-        let mut view = saved.unwrap_or_else(|| Box::new(empty(channel)));
-        let comments = unsaved(&view.recent, comments.unwrap_or_default());
+        let mut past = saved.unwrap_or_else(|| Box::new(empty(channel)));
+        let comments = unsaved(&past.recent, comments.unwrap_or_default());
         for sender in comments.iter().filter_map(|msg| msg.sender.id) {
             self.want_cosmetic(sender);
         }
@@ -406,28 +407,25 @@ impl App {
             let room = self.chat.rooms.get(&channel).unwrap_or(&closed);
             let viewer = self.viewer();
             for msg in &comments {
-                viewer.draws(room, msg, |image| {
-                    images.insert(image.clone());
-                    false
-                });
+                images.extend(viewer.draws(room, msg));
                 let message = viewer.view_of(channel, room, msg);
-                view.recent.push(ChatRow::Message(message));
+                past.recent.push(ChatRow::Message(message));
             }
         }
         for image in &images {
-            self.kick_emote_image(image);
+            self.know_picture(image);
         }
-        view.recent.sort_by_key(row_at_ms);
-        let old = view.recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);
-        view.recent.drain(..old);
-        Response::PastChat(Some(view))
+        past.recent.sort_by_key(row_at_ms);
+        let old = past.recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);
+        past.recent.drain(..old);
+        Response::PastChat(Some(past))
     }
 }
 
 impl App {
     /// The chat at a moment that the open room still reaches back to, for when chat
     /// is not saved.
-    fn still_open(&self, channel: u64, at_ms: i64) -> Option<ChatRoomView> {
+    fn still_open(&self, channel: u64, at_ms: i64) -> Option<ChatRoomSnapshot> {
         let room = self.chat.rooms.get(&channel)?;
         let viewer = self.viewer();
         let mut recent: Vec<ChatRow> = room
@@ -441,7 +439,7 @@ impl App {
         }
         let old = recent.len().saturating_sub(CHAT_SNAPSHOT_RECENT);
         recent.drain(..old);
-        Some(ChatRoomView {
+        Some(ChatRoomSnapshot {
             recent,
             ..empty(channel)
         })
@@ -449,8 +447,8 @@ impl App {
 }
 
 /// A room with nothing in it.
-fn empty(channel: u64) -> ChatRoomView {
-    ChatRoomView {
+fn empty(channel: u64) -> ChatRoomSnapshot {
+    let view = ChatRoomView {
         channel,
         status: ChatRoomStatus::Joined,
         room_state: RoomModes::default(),
@@ -466,6 +464,9 @@ fn empty(channel: u64) -> ChatRoomView {
         poll: None,
         raid: None,
         train: None,
+    };
+    ChatRoomSnapshot {
+        view,
         recent: Vec::new(),
     }
 }
