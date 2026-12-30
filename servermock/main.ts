@@ -1085,6 +1085,13 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
           },
         },
       };
+    case "JoinRaid":
+    case "LeaveRaid": {
+      const raidID = variables?.input?.raidID;
+      console.log(`raid: ${operation} ${raidID}`);
+      const field = operation === "JoinRaid" ? "joinRaid" : "leaveRaid";
+      return { data: { [field]: { raidID } } };
+    }
     case "ChannelPollContext_VoteInPoll": {
       const input = variables?.input;
       const channelID = String(input?.pollID).replace("mock-poll-", "");

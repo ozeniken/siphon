@@ -415,6 +415,11 @@ moderation payloads are known only from Twitch's own script.
   gathers, then `raid_go_v2` or `raid_cancel_v2`. It leaves by itself 90 s
   after it was made, or earlier if the streamer says so. A raid already under
   way when the room is joined shows with its next update.
+- Joining a raid is the page's own `JoinRaid`/`LeaveRaid` (`{raidID}`), which
+  only tells Twitch to count the account. Twitch's page joins every viewer by
+  itself; Siphon joins on the card's button. The window remembers what it joined
+  (`app/raid.rs`), and when `raid_go_v2` comes it opens the raided channel and
+  then takes the raiding one off the wall. Signed out it still moves along.
 - Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
   end. The UI hides a train when its time is up, whether or not an end came.
 - Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels

@@ -115,6 +115,7 @@ mod player_menu;
 mod poll;
 mod preset_menu;
 mod priorities;
+mod raid;
 mod recording;
 mod rewards;
 mod settings_page;
@@ -133,6 +134,8 @@ use self::hover::Hover;
 use self::hover::HoverCardProps;
 use self::hover::Named;
 use self::poll::ChatPollProps;
+use self::raid::ChatRaidProps;
+use self::raid::RaidsUi;
 use self::recording::Coverage;
 use self::recording::SavedPiece;
 use self::rewards::RewardsPanelProps;
@@ -1346,6 +1349,7 @@ struct Wall {
     bet_outcome: RwSignal<Option<(String, String)>, LocalStorage>,
     /// The choice a vote is about to go to: `(poll_id, choice_id)`.
     poll_pick: RwSignal<Option<(String, String)>, LocalStorage>,
+    raids: RaidsUi,
     /// The bet amount being typed.
     bet_amount: RwSignal<String, LocalStorage>,
     /// What the composer sends instead of a plain message.
@@ -1415,6 +1419,7 @@ impl Wall {
             seen_messages: Rc::new(RefCell::new(HashMap::new())),
             bet_outcome: RwSignal::new_local(None),
             poll_pick: RwSignal::new_local(None),
+            raids: RaidsUi::new(),
             bet_amount: RwSignal::new_local(String::new()),
             chat_closed: RwSignal::new_local(false),
             chat_scrolled: RwSignal::new_local(false),
@@ -2188,6 +2193,8 @@ fn App(
         seek_by,
         seek_to,
     };
+
+    let _raids = StoredValue::new_local(raid::follow_joined(&state, &view_state));
 
     let maximized = window.maximized();
     let fullscreen = window.fullscreen();
@@ -4760,6 +4767,8 @@ fn ChatCardBody(
     let pin_view = view.clone();
     let poll_state = state.clone();
     let poll_view = view.clone();
+    let raid_state = state.clone();
+    let raid_view = view.clone();
     let note = Signal::derive_local(move || {
         let card = open.get()?;
         room.with(|room| card.note(room)).flatten()
@@ -4775,6 +4784,9 @@ fn ChatCardBody(
             }
             if move || open.get() == Some(Card::Prediction) {
                 ChatPredictionCard(state = state.clone(), view = view.clone(), room = room)
+            }
+            if move || open.get() == Some(Card::Raid) {
+                ChatRaid(state = raid_state.clone(), view = raid_view.clone(), room = room)
             }
             if move || open.get() == Some(Card::Poll) {
                 ChatPoll(state = poll_state.clone(), view = poll_view.clone(), room = room)

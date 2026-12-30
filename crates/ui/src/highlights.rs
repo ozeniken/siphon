@@ -128,13 +128,17 @@ impl Card {
     /// The line under the title, for a card that is told in one.
     pub fn note(self, room: &ChatRoomView) -> Option<String> {
         match self {
-            Self::Raid => room.raid.as_ref().map(|raid| match raid.viewers {
-                1 => "With 1 viewer".to_owned(),
-                viewers => format!("With {} viewers", format_count(viewers)),
-            }),
             Self::SharedChat => Some(format!("With {}", name_list(&room.shared_with))),
-            Self::Prediction | Self::Poll | Self::HypeTrain | Self::Pin => None,
+            Self::Raid | Self::Prediction | Self::Poll | Self::HypeTrain | Self::Pin => None,
         }
+    }
+}
+
+/// How many go with a raid.
+pub fn raid_size(raid: &RaidView) -> String {
+    match raid.viewers {
+        1 => "With 1 viewer".to_owned(),
+        viewers => format!("With {} viewers", format_count(viewers)),
     }
 }
 
@@ -230,6 +234,7 @@ mod tests {
                 your_votes: Vec::new(),
             }),
             raid: Some(RaidView {
+                id: "raid".to_owned(),
                 target: 8,
                 target_login: "other".to_owned(),
                 target_display_name: "Other".to_owned(),
@@ -267,7 +272,6 @@ mod tests {
         assert_eq!(Card::Raid.status(&room, || 29_000), "01:01");
         assert_eq!(Card::HypeTrain.title(&room), "Hype Train, level 2");
         assert_eq!(Card::Poll.status(&room, || 0), "00:30");
-        assert_eq!(Card::Raid.note(&room).as_deref(), Some("With 3 viewers"));
         assert_eq!(Card::SharedChat.note(&room).as_deref(), Some("With There"));
         assert_eq!(Card::Pin.title(&room), "", "there is none");
     }
