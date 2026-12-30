@@ -13,13 +13,6 @@ publish = false
 name = "siphon"
 path = "src/main.rs"
 
-[features]
-# The video path: FFmpeg decode behind libplacebo's libav glue
-# (`notes/video-decode.md`). Off by default so a build without FFmpeg
-# headers compiles the platform stub instead of failing; the Linux Nix
-# derivation turns it on and provides the headers (`nix/linux.nix`).
-video = ["libplacebo-sys/libav", "dep:cpal"]
-
 [dependencies]
 ash = "0.38"
 compio = { workspace = true, features = ["time", "runtime", "fs"] }
@@ -45,13 +38,13 @@ zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf7
 zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 
-# Audio output for the `video` feature: WASAPI, or on Linux the sound server
+# Audio output: WASAPI, or on Linux the sound server
 # (PipeWire answers as one too), which names its devices for people, and else ALSA.
 [target.'cfg(target_os = "windows")'.dependencies]
-cpal = { version = "0.18", optional = true }
+cpal = "0.18"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-cpal = { version = "0.18", optional = true, features = ["pulseaudio"] }
+cpal = { version = "0.18", features = ["pulseaudio"] }
 
 # Local time and the locale's clock format.
 [target.'cfg(unix)'.dependencies]
@@ -101,8 +94,8 @@ windows-sys = { workspace = true, features = [
 zgui-platform-headless = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
 
 [build-dependencies]
-# Same bindgen the libplacebo bindings use, for the libav bindings the
-# `video` feature generates (see `libav()` in build.rs).
+# Same bindgen the libplacebo bindings use, for the libav bindings
+# (see `libav()` in build.rs).
 bindgen = "0.73.2"
 flate2 = "1"
 ureq = "3"

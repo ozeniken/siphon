@@ -79,7 +79,6 @@ CREATE TABLE raid (
   goes    INTEGER NOT NULL, -- when it leaves, in milliseconds
   gone    INTEGER NOT NULL,
   name    TEXT    NOT NULL,
-  login   TEXT, -- NULL when it is `name` in lower case
   PRIMARY KEY (room, since)
 ) STRICT, WITHOUT ROWID;
 

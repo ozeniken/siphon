@@ -370,8 +370,6 @@ impl Writer {
         let Some(now) = now else {
             return Ok(());
         };
-        let name = &now.target_display_name;
-        let login = (now.target_login != name.to_lowercase()).then_some(&now.target_login);
         diesel::insert_into(raid::table)
             .values((
                 raid::room.eq(int(room)),
@@ -381,8 +379,7 @@ impl Writer {
                 raid::viewers.eq(i64::from(now.viewers)),
                 raid::goes.eq(now.goes_at_ms),
                 raid::gone.eq(i64::from(now.gone)),
-                raid::name.eq(name),
-                raid::login.eq(login),
+                raid::name.eq(&now.target_display_name),
             ))
             .execute(&mut self.db)
             .map(drop)
@@ -637,7 +634,7 @@ pub fn poll_at(db: &mut SqliteConnection, room: u64, at: Moment) -> QueryResult<
 }
 
 pub fn raid_at(db: &mut SqliteConnection, room: u64, at: Moment) -> QueryResult<Option<RaidView>> {
-    type Row = (i64, Vec<u8>, i64, i64, i64, String, Option<String>);
+    type Row = (i64, Vec<u8>, i64, i64, i64, String);
 
     let shown: Option<Row> = raid::table
         .filter(raid::room.eq(int(room)))
@@ -650,22 +647,22 @@ pub fn raid_at(db: &mut SqliteConnection, room: u64, at: Moment) -> QueryResult<
             raid::goes,
             raid::gone,
             raid::name,
-            raid::login,
         ))
         .first(db)
         .optional()?;
     shown
-        .map(|(target, uuid, viewers, goes_at_ms, gone, name, login)| {
-            Ok(RaidView {
-                id: unpack(&uuid)?,
-                target: id(target),
-                target_login: login.unwrap_or_else(|| name.to_lowercase()),
-                target_display_name: name,
-                viewers: viewers.try_into().unwrap_or(u32::MAX),
-                goes_at_ms,
-                gone: gone != 0,
-            })
-        })
+        .map(
+            |(target, uuid, viewers, goes_at_ms, gone, target_display_name)| {
+                Ok(RaidView {
+                    id: unpack(&uuid)?,
+                    target: id(target),
+                    target_display_name,
+                    viewers: viewers.try_into().unwrap_or(u32::MAX),
+                    goes_at_ms,
+                    gone: gone != 0,
+                })
+            },
+        )
         .transpose()
 }
 

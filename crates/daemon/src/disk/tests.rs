@@ -463,13 +463,16 @@ fn spool(bytes: &[u8]) -> Reader {
     })
 }
 
+/// How long each of the segments of [`live`] is.
+const LIVE_BYTES: usize = 40;
+
 /// The 2 s live segments `range`, each with its own bytes.
 fn live(range: std::ops::RangeInclusive<u64>) -> Vec<SegmentMessage> {
     range
         .map(|sequence| {
             SegmentMessage::Segment(LiveSegment {
                 meta: meta(sequence, 2_000),
-                reader: spool(&[100 + u8::try_from(sequence).unwrap(); 40]),
+                reader: spool(&[100 + u8::try_from(sequence).unwrap(); LIVE_BYTES]),
                 discontinuity: false,
             })
         })
@@ -544,19 +547,18 @@ impl Session {
                 dvr,
                 client: Rc::new(Client::new()),
                 metrics: Rc::clone(&metrics),
-                live: true,
             },
             &wakes,
             &requests.to_async(),
-            Some(&register),
+            &register,
         );
         let consumer = registered.recv().expect("registration");
-        let live = u64::try_from(self.live.len()).unwrap();
+        let live_bytes = u64::try_from(self.live.len() * LIVE_BYTES).unwrap();
         for message in self.live {
             consumer.tx.send(message).expect("queued");
         }
         if self.stop {
-            while metrics.segments.get() < live {
+            while metrics.bytes.get() < live_bytes {
                 compio::time::sleep(Duration::from_millis(1)).await;
             }
             output.stop();

@@ -48,10 +48,6 @@ pub const MAX_BUFFER_MS: u32 = 120_000;
 /// queued ahead of a catch-up lane's (`notes/riffle.md`, "Multiple lanes").
 pub const EDGE_MARGIN_MS: u64 = 2_000;
 
-/// A dropped video object keeps the picture smeared for about a GOP, so a lane
-/// with a video drop inside this window is "recovering".
-pub const RECOVERY_MS: u64 = 4_000;
-
 /// The rate a lane may report. A modulator nudges 0.98–1.02; anything further
 /// is catch-up or a stall, and a zero or negative rate would freeze the
 /// estimate instead of advancing it.
@@ -148,8 +144,6 @@ struct Shared {
     sent_any: [Cell<bool>; 2],
     dropped_video: Cell<u32>,
     dropped_audio: Cell<u32>,
-    /// When the last object was dropped, for `recovering`.
-    last_drop: Cell<Option<Instant>>,
     /// How far sending has fallen behind playing: see [`LaneHandle::debt`].
     debt: Cell<Duration>,
     /// Since when the producer has waited for the carrier, while it does.
@@ -283,7 +277,7 @@ impl LaneHandle {
         })
     }
 
-    /// What was pushed past the playhead, for `LaneView::buffered_ahead_ms`.
+    /// What was pushed past the playhead.
     #[must_use]
     pub fn buffered_ahead_ms(&self, now: Instant) -> u64 {
         self.sent_ms().saturating_sub(self.playhead_ms(now))
@@ -330,7 +324,7 @@ impl LaneHandle {
 
     /// Counts one access unit skipped because the playhead had already passed
     /// it.
-    pub fn note_drop(&self, track: Track, now: Instant) {
+    pub fn note_drop(&self, track: Track) {
         match track {
             Track::Video => self
                 .0
@@ -341,7 +335,6 @@ impl LaneHandle {
                 .dropped_audio
                 .set(self.0.dropped_audio.get().saturating_add(1)),
         }
-        self.0.last_drop.set(Some(now));
     }
 
     #[must_use]
@@ -352,16 +345,6 @@ impl LaneHandle {
     #[must_use]
     pub fn dropped_audio(&self) -> u32 {
         self.0.dropped_audio.get()
-    }
-
-    /// Milliseconds since the last object of any class was dropped,
-    /// or `None` when nothing has been dropped yet.
-    #[must_use]
-    pub fn last_drop_age_ms(&self, now: Instant) -> Option<u32> {
-        self.0.last_drop.get().map(|at| {
-            let elapsed = now.saturating_duration_since(at).as_millis();
-            u32::try_from(elapsed).unwrap_or(u32::MAX)
-        })
     }
 
     fn write(&self, playback: Playback, live_edge_ms: Option<u64>) {
@@ -467,13 +450,6 @@ impl Lane {
         best_needed(&self.ladder, self.lines)
     }
 
-    /// Where the daemon thinks the client is: the reported position, advanced by
-    /// the reported rate over the elapsed time.
-    #[must_use]
-    pub fn playhead_ms(&self, now: Instant) -> u64 {
-        self.handle.playhead_ms(now)
-    }
-
     /// The client's position as it last reported it.
     #[must_use]
     pub fn position_ms(&self) -> u64 {
@@ -504,17 +480,7 @@ impl Lane {
             key: self.key.clone(),
             state: self.state(now, window_start_ms),
             position_ms: self.position_ms(),
-            playhead_ms: self.playhead_ms(now),
-            buffered_ahead_ms: self.handle.buffered_ahead_ms(now),
             dropped_video: self.handle.dropped_video(),
-            // A video drop inside one GOP's worth of time is what "recovering"
-            // means: the picture smears for about that long and then heals at an
-            // IDR (`notes/riffle.md`, "Video: unreliable ordered").
-            recovering: self.handle.dropped_video() > 0
-                && self
-                    .handle
-                    .last_drop_age_ms(now)
-                    .is_some_and(|age| age < u32::try_from(RECOVERY_MS).unwrap_or(0)),
             lowered: (self.served.rung > 0)
                 .then(|| self.ladder.get(self.served.rung))
                 .flatten()
@@ -816,10 +782,7 @@ mod tests {
         );
 
         let rate_two = start + Duration::from_secs(2);
-        assert_eq!(
-            lanes.view(&key(7), rate_two, None).unwrap().playhead_ms,
-            12_000
-        );
+        assert_eq!(lanes.handle(&key(7)).unwrap().playhead_ms(rate_two), 12_000);
 
         // A slower lane advances less over the same time.
         lanes.open(
@@ -829,10 +792,7 @@ mod tests {
             None,
             start,
         );
-        assert_eq!(
-            lanes.view(&key(7), rate_two, None).unwrap().playhead_ms,
-            11_000
-        );
+        assert_eq!(lanes.handle(&key(7)).unwrap().playhead_ms(rate_two), 11_000);
 
         // Re-reporting resets the clock, so the estimate never double-counts.
         lanes.open(
@@ -842,10 +802,7 @@ mod tests {
             None,
             rate_two,
         );
-        assert_eq!(
-            lanes.view(&key(7), rate_two, None).unwrap().playhead_ms,
-            20_000
-        );
+        assert_eq!(lanes.handle(&key(7)).unwrap().playhead_ms(rate_two), 20_000);
     }
 
     /// Re-opening an attached key updates it in place: one lane, one claim, and
@@ -1016,17 +973,14 @@ mod tests {
         );
         assert!(handle.superseded(8_000, start));
 
-        handle.note_drop(Track::Video, start);
-        handle.note_drop(Track::Video, start);
-        handle.note_drop(Track::Audio, start);
+        handle.note_drop(Track::Video);
+        handle.note_drop(Track::Video);
+        handle.note_drop(Track::Audio);
         assert_eq!(handle.dropped_video(), 2);
         assert_eq!(handle.dropped_audio(), 1);
 
         let view = lanes.view(&key(7), start, None).unwrap();
         assert_eq!(view.dropped_video, 2);
-        assert!(view.recovering, "a video drop now is a smear now");
-        let after = start + Duration::from_secs(RECOVERY_MS / 1_000 + 1);
-        assert!(!lanes.view(&key(7), after, None).unwrap().recovering);
     }
 
     /// A GOP-aligned start moves the estimate back and forgets what was sent:
@@ -1087,7 +1041,7 @@ mod tests {
             LaneState::Paused
         );
         assert_eq!(
-            lanes.view(&key(7), start, None).unwrap().buffered_ahead_ms,
+            lanes.handle(&key(7)).unwrap().buffered_ahead_ms(start),
             1_000
         );
         // Starvation outranks a full buffer: nothing can be sent at all.

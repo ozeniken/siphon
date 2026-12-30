@@ -77,7 +77,6 @@ use zgui::runtime::image::ImageBytes;
 use crate::avatar::PictureKind;
 use crate::media::FeedMsg;
 use crate::media::LaneConfig;
-use crate::media::MediaView;
 use crate::presets::Library;
 
 /// One snapshot, entity update, or fetched picture for the UI thread.
@@ -157,9 +156,6 @@ pub enum UiEvent {
     /// A pairing step failed, or the typed code was not the one the handshake
     /// derived. The provisional connection is already gone.
     PairFailed(String),
-    /// The receive side's counters and the last access unit it reassembled.
-    /// Counted on this side of the connection.
-    Media(MediaView),
     /// The per-stream feed senders registry, shared with the media task:
     /// the app registers a sender per player as it starts and removes it
     /// as the player stops, so fan-out is structural (no single receiver
@@ -717,14 +713,8 @@ impl Worker {
         // media source there is nothing to feed and the queued media holds.
         let (config_tx, config_rx) = kanal::bounded(CONFIG_CAP);
         if let Some(source) = source {
-            let events = events.clone();
-            compio::runtime::spawn(crate::media::run(
-                source,
-                events,
-                Arc::clone(feed_sinks),
-                config_rx,
-            ))
-            .detach();
+            compio::runtime::spawn(crate::media::run(source, Arc::clone(feed_sinks), config_rx))
+                .detach();
         }
         let stream = client.events().clone();
         let queue: Rc<RefCell<VecDeque<ClientEvent>>> = Rc::new(RefCell::new(VecDeque::new()));
@@ -1222,9 +1212,6 @@ pub struct UiState {
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
     /// The recordings that could not be opened, and why.
     pub unplayable: Rc<RefCell<HashMap<StreamKey, String>>>,
-    /// What the receive half has assembled so far: its counters and the last
-    /// unit's lane and `pts`. Counted on this side of the connection.
-    pub media: RwSignal<Option<MediaView>, LocalStorage>,
     /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
     /// shared with the media task. Not a signal: handles, not state the
     /// view renders.
@@ -1687,7 +1674,6 @@ impl UiState {
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
             unplayable: Rc::default(),
-            media: RwSignal::new_local(None),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
             logs: RwSignal::new_local(Rc::new(state.logs)),
@@ -1722,8 +1708,6 @@ impl UiState {
         // And another disk has other recordings.
         self.recordings.set(None);
         self.unplayable.borrow_mut().clear();
-        // The new receiver starts its counters from zero.
-        self.media.set(None);
         // Lane numbers start again too, so nothing may reach a player that was
         // opened on the old connection. The window opens its players again when
         // it sees that their lanes are gone.
@@ -2700,11 +2684,6 @@ impl UiState {
             UiEvent::Unplayable { key, reason } => {
                 self.unplayable.borrow_mut().insert(key, reason);
             }
-            UiEvent::Media(view) => {
-                if self.media.get_untracked() != Some(view) {
-                    self.media.set(Some(view));
-                }
-            }
             UiEvent::FeedSinks(sinks) => {
                 *self.feed_sinks.borrow_mut() = Some(sinks);
             }
@@ -2803,15 +2782,12 @@ mod tests {
         )
     }
 
-    fn lane(channel: u64, playhead_ms: u64) -> LaneView {
+    fn lane(channel: u64, position_ms: u64) -> LaneView {
         LaneView {
             key: StreamKey::new(channel, None),
             state: LaneState::Attached,
-            position_ms: playhead_ms,
-            playhead_ms,
-            buffered_ahead_ms: 0,
+            position_ms,
             dropped_video: 0,
-            recovering: false,
             lowered: None,
             slow: false,
         }
@@ -3019,7 +2995,7 @@ mod tests {
             assert_eq!(state.lanes.get_untracked().len(), 2);
 
             state.apply(Update::Lane(lane(1, 3_000)));
-            assert_eq!(row.get_untracked().playhead_ms, 3_000);
+            assert_eq!(row.get_untracked().position_ms, 3_000);
 
             state.apply(Update::LaneRemove(StreamKey::new(1, None)));
             let rows = state.lanes.get_untracked();
@@ -3288,7 +3264,6 @@ mod tests {
         mounted(|| {
             let state = state();
             let pinned = siphon_shared::riffle::PinnedChatView {
-                pin_id: "pin1".to_owned(),
                 message: chat_msg("m1", "pinned", 7),
                 pinned_by_display_name: "Mod".to_owned(),
                 ends_at_ms: None,
@@ -3297,7 +3272,7 @@ mod tests {
                 channel: 7,
                 pinned: Some(pinned),
             });
-            assert_eq!(room_row(&state, 7).pinned.expect("pin").pin_id, "pin1");
+            assert!(room_row(&state, 7).pinned.is_some());
             state.apply(Update::ChatPin {
                 channel: 7,
                 pinned: None,

@@ -15,13 +15,11 @@ use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
 
-use super::ChannelAvatarProps;
+use super::AvatarOfProps;
 use super::ICON_PLAY;
 use super::ViewState;
 use super::channel_display_name;
-use super::fallback_hue;
 use super::find_channel;
-use super::initials;
 use super::recording_count;
 use crate::format::format_ago;
 use crate::format::format_bytes;
@@ -71,21 +69,9 @@ pub(super) fn recording_facts(recording: &RecordingView, now_ms: i64) -> String 
 pub(super) fn RecordingAvatar(state: UiState, recording: Rc<RecordingView>) -> impl IntoView {
     let channels = state.channels;
     let id = recording.key().channel;
-    let known = Signal::derive_local(move || find_channel(channels, id));
     let name = Signal::derive_local(move || recording_name(channels, &recording));
-    let state = StoredValue::new_local(state);
     view! {
-        for channel in move || known.get(), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
-            ChannelAvatar(state = state.get_value(), channel = channel)
-        }
-        if move || known.get().is_none() {
-            box(
-                class = "avatar avatar-small",
-                style:background-color = Some(format!("oklch(0.540 0.110 {:.1})", fallback_hue(id)))
-            ) {
-                text {{move || initials(&name.get())}}
-            }
-        }
+        AvatarOf(state = state, id = id, name = name)
     }
 }
 

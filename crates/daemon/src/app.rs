@@ -51,7 +51,6 @@ use siphon_shared::riffle::quic::PairingWindow;
 use siphon_shared::riffle::quic::Peers;
 use siphon_shared::riffle::quic::SharedTrust;
 use siphon_shared::riffle::quic::Trust;
-use siphon_shared::store;
 use siphon_shared::store::StoreError;
 use tracing::info;
 use tracing::warn;
@@ -173,6 +172,7 @@ type Conns = BTreeMap<usize, riffle::Conn>;
 /// Everything the app needs at startup.
 pub struct AppInit {
     pub config: Config,
+    pub private: crate::config::Private,
     pub config_path: PathBuf,
     /// The database chat is saved in. `None` saves none, whatever the config
     /// says.
@@ -241,9 +241,6 @@ pub enum JobDone {
     AccountAvatarResolved(u64, Option<u128>),
     /// A streak-list read finished.
     StreaksFetched(Generation, Result<crate::watchpoints::StreaksData, String>),
-    /// One heartbeat went out, or failed and logged it. Credit is only ever
-    /// known from a later read, so nothing follows from either.
-    HeartbeatDone,
     /// A points-context catch-up for one channel finished.
     PointsContextFetched(
         Generation,
@@ -483,6 +480,7 @@ impl Save {
 /// All daemon state, owned by the one loop.
 pub struct App {
     pub(crate) config: Config,
+    pub(crate) private: crate::config::Private,
     pub(crate) config_path: PathBuf,
     pub(crate) client: Rc<Client>,
     pub(crate) registry: Registry,
@@ -523,7 +521,7 @@ pub struct App {
     pub(crate) chat_history: Option<crate::chat::history::History>,
     pub(crate) chat_history_path: Option<PathBuf>,
     /// Runtime watchpoints state (slots, rows, balance); the persisted
-    /// attempts/claims live in `config.watchpoints`.
+    /// attempts/claims live in `private.watchpoints`.
     pub(crate) watchpoints: crate::watchpoints::Watchpoints,
     /// The account's Drops; the handlers live in `drops.rs`.
     pub(crate) drops: crate::drops::Drops,
@@ -539,9 +537,9 @@ pub struct App {
     /// its handlers live in `update.rs`.
     pub(crate) updates: update::Updates,
 
-    /// Telemetry diff state: the last arena/downloader/pipeline views
-    /// published, so unchanged summaries are not re-published per tick.
-    last_published: crate::metrics::LastPublished,
+    /// The pipeline views as last published, so that one that did not change is
+    /// not published again every tick.
+    published_pipelines: Vec<siphon_shared::riffle::PipelineView>,
 
     save: Save,
     /// The pairing-trust subsystem's state (allowlist, verifier
@@ -558,6 +556,7 @@ impl App {
     pub fn new(init: AppInit) -> Self {
         let AppInit {
             config,
+            private,
             config_path,
             chat_history_path,
             client,
@@ -614,6 +613,7 @@ impl App {
         // authenticates and points can credit from the first cycle.
         Self {
             config,
+            private,
             config_path,
             client,
             registry,
@@ -683,7 +683,7 @@ impl App {
             cheers: crate::cheers::Cheers::default(),
             own_emotes: crate::own_emotes::OwnEmotes::default(),
             updates: update::Updates::default(),
-            last_published: crate::metrics::LastPublished::default(),
+            published_pipelines: Vec::new(),
             save: Save::Idle,
             trust_state: riffle::TrustState {
                 trust,
@@ -1449,7 +1449,6 @@ impl App {
             JobDone::StreaksFetched(epoch, result) => {
                 self.on_streaks_fetched(epoch, result);
             }
-            JobDone::HeartbeatDone => {}
             JobDone::PointsContextFetched(epoch, channel_id, result) => {
                 self.on_points_context_fetched(epoch, channel_id, result);
             }
@@ -2697,30 +2696,17 @@ impl App {
     pub(crate) fn publish_telemetry(&mut self) {
         self.telemetry_at = Instant::now() + crate::constants::TELEMETRY_INTERVAL;
         let views = self.registry.views();
-        let mut seen = Vec::with_capacity(views.len());
-        for view in views {
-            let changed = self
-                .last_published
-                .pipelines
-                .get(&view.key)
-                .is_none_or(|old| old != &view);
-            if changed {
+        for view in &views {
+            if !self.published_pipelines.contains(view) {
                 self.bus.publish(Update::PipelineUpsert(view.clone()));
             }
-            seen.push(view.key.clone());
-            self.last_published.pipelines.insert(view.key.clone(), view);
         }
-        let removed: Vec<StreamKey> = self
-            .last_published
-            .pipelines
-            .keys()
-            .filter(|key| !seen.contains(key))
-            .cloned()
-            .collect();
-        for key in removed {
-            self.last_published.pipelines.remove(&key);
-            self.bus.publish(Update::PipelineRemove(key));
+        for old in &self.published_pipelines {
+            if !views.iter().any(|view| view.key == old.key) {
+                self.bus.publish(Update::PipelineRemove(old.key.clone()));
+            }
         }
+        self.published_pipelines = views;
     }
 
     pub fn publish_conn_health(&mut self) {
@@ -2750,10 +2736,13 @@ impl App {
     }
 
     fn spawn_save(&self) {
-        let config = self.config.clone();
+        let stored = crate::config::Stored {
+            config: self.config.clone(),
+            private: self.private.clone(),
+        };
         let path = self.config_path.clone();
         self.spawn_job(
-            async move { JobDone::SaveFinished(store::write_async(&path, &config).await) },
+            async move { JobDone::SaveFinished(crate::config::save(&path, stored).await) },
         );
     }
 
@@ -3147,6 +3136,7 @@ pub mod tests {
         let (jobs_tx, jobs_rx) = kanal::unbounded();
         App::new(AppInit {
             config: Config::default(),
+            private: crate::config::Private::default(),
             config_path: std::env::temp_dir().join("siphon-test-config.json"),
             chat_history_path: None,
             client: Rc::new(Client::new()),

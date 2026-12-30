@@ -402,7 +402,6 @@ table! {
         goes -> BigInt,
         gone -> BigInt,
         name -> Text,
-        login -> Nullable<Text>,
     }
 }
 
