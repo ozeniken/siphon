@@ -116,26 +116,27 @@ crates/daemon/src/chat/hermes.rs   pin/prediction/poll payload decoding (or in c
 
 ```rust
 pub struct ChatState {
-    socket: Link<Irc>,             // down | connecting | open, chat/link.rs
-    rooms: HashMap<u64, Room>,     // by channel id; only desired rooms exist
-    conn_rooms: HashMap<usize, HashSet<u64>>,  // per-connection desired sets (slot index)
+    socket: Link<Irc>,             // down | connecting | open, link.rs
+    rooms: HashMap<u64, Room>,     // by channel id; each lists the connections that have it open
     send_gate: SendGate,           // one send per 1.5 s, inside Twitch's 20/30 s
     account_login: Option<String>, // NICK, from login_state/config.account
 }
 ```
 
-`Link<T>` is the life of one socket, shared by IRC, the 7TV `EventAPI` and
-BTTV: attempts with exponential backoff, which starts over once a connection
+`Link<T>` is the life of one socket, shared by Hermes, IRC, the 7TV `EventAPI`
+and BTTV: attempts with exponential backoff, which starts over once a connection
 stayed up 30 s, and a check for peers that went away. After 60 s without a
 byte the peer is asked for an answer (an IRC `PING` on Twitch, a WebSocket ping
-on BTTV; 7TV has its own heartbeat) and has 30 s to give one. `T` is the
-protocol's own state, for IRC `welcomed` (001 seen) and the last `JOIN` sent per
-room. A connect attempt that has not come back after 20 s is given up and the next
-one follows: one that hung used to keep chat off until a restart. With no room open all three sockets close. The app
-loop arms one more read future beside the Hermes ones (`Event::Chat`),
-biased after Hermes; handlers run in the loop turn, so sends are awaited
-there like Hermes subscribes. `WsStream::send` cancels the armed read by
-design — the same contract Hermes already lives with.
+on BTTV; 7TV and Hermes have their own heartbeat) and has 30 s to give one. `T`
+is the protocol's own state, for IRC the last `JOIN` sent per room, and says how
+long a welcome (001) may take. When Hermes names a new address, the link connects
+it beside the current socket, which serves until the new one is welcomed.
+Owners call `step` on every pass and act on its answer: connect, lost, ready. A
+connect attempt that has not come back after 20 s is given up and the next one
+follows: one that hung used to keep chat off until a restart. With no room open
+all three chat sockets close. The app loop reads every link's `next()`, Hermes
+first, and one job (`JobDone::Connected`) brings the outcome of every attempt.
+Sends are queued, see "Sends do not wait" in `architecture.md`.
 
 Connect flow: `WsStream::connect(CHAT_URL)` → send `PASS oauth:<tv access>`
 then `NICK <login>` (order matters) → `CAP REQ :twitch.tv/commands
@@ -155,9 +156,8 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
   member stays when its stream ends, and an offline channel can be put on the
   wall for its chat alone.
   Idempotent and self-healing on reconnect.
-- The daemon unions `conn_rooms` into the desired set. A room joins on
-  0→1 watchers and parts on 1→0. `close_conn` (which becomes `&mut self`)
-  drops the slot's set.
+- Each room lists the connections that have it open. It joins with the first one
+  and parts with the last one. `close_conn` takes a connection out of every room.
 - Cap: Twitch allows 100 concurrent rooms per account. The wall caps at 9,
   but the daemon still guards: past 100 the extras stay
   `ChatRoomStatus::Failed("chat room limit")` and it logs.
@@ -165,14 +165,8 @@ scale and Twitch suppresses them above 1000-user rooms) → on `001` +
   channel is renamed, the room is parted and joined again under the new login.
   Lines are matched to rooms by their `room-id` tag, and the few without one by
   the login the room was joined under.
-- Hermes chat topics register on the same 0→1 / 1→0 edges:
-  `Topic::PinnedChatUpdates(id)`, `Topic::PredictionsChannel(id)`,
-  `Topic::Polls(id)` added to `hermes::Topic` (public, not OAuth-gated),
-  registered/unregistered through the existing `sub_ids` /
-  `pending_unsubscribes` machinery. `Topic::PredictionsUser(account_id)` is
-  OAuth-gated like the points topics and registers on login.
-- `Topic::Raid`, `Topic::HypeTrain` and `Topic::SharedChat` register the same
-  way, and `Topic::ChatUser(account_id)` like `PredictionsUser`
+- `Topic::for_room` lists the Hermes topics of an open room, `Topic::for_account`
+  those of the signed-in account. They are registered and dropped with them
   (`chat/live.rs`). `Topic::Follows(account_id)` and
   `Topic::Subscriptions(account_id)` say when the account follows or
   subscribes anywhere.

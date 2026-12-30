@@ -128,7 +128,10 @@ impl Viewer<'_> {
         } = &mut kind
         {
             let seen = match reward {
-                RewardId::Custom(id) => room.redeemed.get(id),
+                RewardId::Custom(id) => room
+                    .redeemed
+                    .iter()
+                    .find_map(|(known, label)| (known == id).then_some(label)),
                 RewardId::Automatic(_) => None,
             };
             (*title, *cost) = seen.map_or_else(

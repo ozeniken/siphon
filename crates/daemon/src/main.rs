@@ -24,6 +24,7 @@ mod identity;
 // Two accessors only its tests read.
 #[allow(dead_code)]
 mod lane;
+mod link;
 mod login;
 mod media;
 mod menu;
@@ -482,7 +483,7 @@ async fn wait_for_stream_up(id: u64, is_live: impl AsyncFn() -> bool) {
                 continue;
             }
             Err(error) => {
-                if since.elapsed() >= constants::HERMES_STABLE_UP {
+                if since.elapsed() >= constants::SOCKET_STABLE_UP {
                     delay = std::time::Duration::from_secs(1);
                 }
                 tracing::warn!(target: "record", %error, "lost hermes, reconnecting in {delay:?}");

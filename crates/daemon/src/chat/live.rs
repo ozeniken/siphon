@@ -2,7 +2,6 @@
 //! signed-in account's own timeouts and bans there. Hermes tells all of it;
 //! the join query says what was already under way.
 
-use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
@@ -27,6 +26,7 @@ use crate::gql::ChannelDetail;
 use crate::gql::fetch_channels;
 use crate::query::Operation;
 use crate::rewards::array;
+use crate::utils::Few as _;
 
 const JOIN_RAID: Operation = Operation::new(
     "JoinRaid",
@@ -332,7 +332,7 @@ impl App {
             }
             if let Some(detail) = self.channels_state.by_id.get(&channel) {
                 known.push(Sharer::from(detail));
-            } else if self.chat.sharers_asked.insert(channel) {
+            } else if self.chat.sharers_asked.add(channel) {
                 unknown.push(channel);
             }
         }
@@ -369,12 +369,12 @@ impl App {
 
     /// Keeps who these channels are, for the rooms and messages that name them.
     pub(crate) fn learn_sharers(&mut self, sharers: Vec<Sharer>) {
-        let mut changed: HashSet<u64> = HashSet::new();
+        let mut changed: Vec<u64> = Vec::new();
         for sharer in sharers {
             let id = sharer.id;
             if self.chat.sharers.get(&id) != Some(&sharer) {
                 self.chat.sharers.insert(id, sharer);
-                changed.insert(id);
+                changed.add(id);
             }
         }
         if changed.is_empty() {
@@ -389,7 +389,7 @@ impl App {
     }
 
     /// Draws again the messages that came from these channels.
-    fn republish_shared(&mut self, sources: &HashSet<u64>) {
+    fn republish_shared(&mut self, sources: &[u64]) {
         let pictures: Vec<ImageKey> = sources
             .iter()
             .filter_map(|source| self.chat.sharers.get(source)?.picture.clone())

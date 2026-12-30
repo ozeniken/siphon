@@ -10,7 +10,6 @@
 //! until a retry reaches it.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::num::NonZeroU64;
@@ -43,6 +42,7 @@ use crate::http::Replay;
 use crate::query;
 use crate::query::GqlError;
 use crate::query::Operation;
+use crate::utils::Few as _;
 
 /// Emotes by code. The merged maps hold the same emotes again, so copying an
 /// entry copies no text.
@@ -173,9 +173,9 @@ pub struct PersonalEmotes {
     /// The signed-in account, whose sets are never the ones to go.
     pub own: Option<NonZeroU64>,
     /// Twitch user id -> set ids entitled to that user.
-    pub by_owner: HashMap<u64, HashSet<String>>,
+    pub by_owner: HashMap<u64, Vec<String>>,
     /// Set id -> owning Twitch user ids.
-    pub by_set: HashMap<Arc<str>, HashSet<u64>>,
+    pub by_set: HashMap<Arc<str>, Vec<u64>>,
     /// Loaded set id -> parsed emote codes.
     pub sets: HashMap<String, EmoteMap>,
     /// Owner -> merged personal map across their loaded sets.
@@ -213,11 +213,11 @@ impl PersonalEmotes {
         if owners.is_empty() {
             self.order.push_back(set_id.to_owned());
         }
-        if owners.insert(owner) {
+        if owners.add(owner) {
             self.by_owner
                 .entry(owner)
                 .or_default()
-                .insert(set_id.to_owned());
+                .add(set_id.to_owned());
             self.rebuild_owner(owner);
             affected.push(owner);
         }
@@ -237,7 +237,7 @@ impl PersonalEmotes {
             self.sets.remove(&oldest);
             for old_owner in self.by_set.remove(oldest.as_str()).unwrap_or_default() {
                 if let Some(sets) = self.by_owner.get_mut(&old_owner) {
-                    sets.remove(&oldest);
+                    sets.drop_item(&oldest);
                     if sets.is_empty() {
                         self.by_owner.remove(&old_owner);
                     }
@@ -255,17 +255,17 @@ impl PersonalEmotes {
     /// Removes one entitlement pair. Returns the affected owner when it
     /// actually existed.
     pub fn remove_entitlement(&mut self, owner: u64, set_id: &str) -> Option<u64> {
-        let removed = self.by_set.get_mut(set_id)?.remove(&owner);
+        let removed = self.by_set.get_mut(set_id)?.drop_item(&owner);
         if !removed {
             return None;
         }
         if let Some(sets) = self.by_owner.get_mut(&owner) {
-            sets.remove(set_id);
+            sets.retain(|id| id != set_id);
             if sets.is_empty() {
                 self.by_owner.remove(&owner);
             }
         }
-        if self.by_set.get(set_id).is_some_and(HashSet::is_empty) {
+        if self.by_set.get(set_id).is_some_and(Vec::is_empty) {
             self.by_set.remove(set_id);
             self.sets.remove(set_id);
             self.order.retain(|id| id != set_id);
@@ -281,9 +281,8 @@ impl PersonalEmotes {
     /// Stores a freshly fetched set and rebuilds every owner's merged map.
     /// Returns the affected owners.
     pub fn set_loaded(&mut self, set_id: &str, map: EmoteMap) -> Vec<u64> {
-        let owners: Vec<u64> = match self.by_set.get(set_id) {
-            Some(owners) => owners.iter().copied().collect(),
-            None => return Vec::new(),
+        let Some(owners) = self.by_set.get(set_id).cloned() else {
+            return Vec::new();
         };
         self.sets.insert(set_id.to_owned(), map);
         for owner in &owners {
