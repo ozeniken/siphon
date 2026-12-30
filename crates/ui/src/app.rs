@@ -3980,9 +3980,9 @@ fn ChatDockBody(
     }
 }
 
-/// The channel points of the room in the dock, which open its rewards, the
-/// account's Bits, and the bonus chest while one is
-/// open.
+/// The account's Bits, the channel points of the room in the dock, which open
+/// its rewards, the drops, and the bonus chest while one is open. The chest
+/// always keeps its size; what does not fit beside it is left out from the end.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
@@ -4015,6 +4015,11 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
         })
     });
     let intents = Rc::clone(&view.intents);
+    let claim = UnsyncCallback::new(move |()| {
+        if let Some(channel) = claimable.get_untracked() {
+            intents.send(Request::ClaimPoints { channel });
+        }
+    });
     let rewards = view.wall.rewards;
     let emote_picker = view.wall.emote_picker;
     let bits = state.bits;
@@ -4024,82 +4029,111 @@ fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVie
     });
     let mode = view.mode;
     let rail_tab = view.rail_tab;
+    let bits_label = move || format!("{} Bits", format_balance(bits.get().unwrap_or_default()));
+    let points_label = move || {
+        let balance = balance.get().map_or_else(String::new, format_balance);
+        if points.get().is_some_and(|points| points.credited) {
+            format!("{balance} channel points, earning now")
+        } else {
+            format!("{balance} channel points")
+        }
+    };
+    let drops_label = move || match ready.get() {
+        0 => "Drops".to_owned(),
+        1 => "1 drop ready to claim".to_owned(),
+        ready => format!("{ready} drops ready to claim"),
+    };
+    let streak_label = move || format!("Watch streak: {}", streak.get().unwrap_or_default());
 
     view! {
         row(class = "points-bar") {
             if move || bits.get().is_some() {
-                row(
-                    class = "pb-bits",
-                    a11y:label = move || format!("{} Bits", format_balance(bits.get().unwrap_or_default()))
-                ) {
-                    vector(class = "pb-bits-icon", prop:svg = ICON_BITS)
-                    text(class = "pb-balance") {{move || format_balance(bits.get().unwrap_or_default())}}
+                Tooltip {
+                    TooltipTrigger {
+                        row(class = "pb-item", a11y:label = bits_label) {
+                            vector(class = "pb-bits-icon", prop:svg = ICON_BITS)
+                            text(class = "pb-balance") {{move || short_balance(bits.get().unwrap_or_default())}}
+                        }
+                    }
+                    TooltipContent {{bits_label}}
                 }
             }
             if move || balance.get().is_some() {
-                control(
-                    class = "pb-open",
-                    class:open = move || rewards.open.get(),
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!(
-                        "{} channel points, show rewards",
-                        balance.get().map_or_else(String::new, format_balance)
-                    ),
-                    on:click = move |_| if rewards.open.get_untracked() {
-                        rewards.close();
-                    } else {
-                        emote_picker.set(false);
-                        rewards.open.set(true);
+                Tooltip {
+                    TooltipTrigger {
+                        control(
+                            class = "pb-item pb-open",
+                            class:open = move || rewards.open.get(),
+                            tabindex = Focus::Sequential,
+                            a11y:label = move || format!("{}, show rewards", points_label()),
+                            on:click = move |_| if rewards.open.get_untracked() {
+                                rewards.close();
+                            } else {
+                                emote_picker.set(false);
+                                rewards.open.set(true);
+                            }
+                        ) {
+                            image(
+                                class = "pb-icon",
+                                class:hidden = move || icon.get().is_none(),
+                                src = move || icon.get()
+                            )
+                            vector(
+                                class = "pb-points",
+                                class:hidden = move || icon.get().is_some(),
+                                prop:svg = ICON_POINTS
+                            )
+                            text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, short_balance)}}
+                        }
                     }
-                ) {
-                    image(
-                        class = "pb-icon",
-                        class:hidden = move || icon.get().is_none(),
-                        src = move || icon.get()
-                    )
-                    vector(
-                        class = "pb-points",
-                        class:hidden = move || icon.get().is_some(),
-                        prop:svg = ICON_POINTS
-                    )
-                    text(class = "pb-balance") {{move || balance.get().map_or_else(String::new, format_balance)}}
+                    TooltipContent {{points_label}}
                 }
             }
             if move || drops.with(|drops| drops.is_some()) {
-                control(
-                    class = "pb-open",
-                    tabindex = Focus::Sequential,
-                    a11y:label = move || format!("{}, open them on Home", drops.with(|drops| drops::tab_label(drops.as_deref()))),
-                    on:click = move |_| {
-                        rail_tab.set(RailTab::Drops);
-                        mode.set(Mode::Home);
-                    }
-                ) {
-                    vector(class = "pb-points", prop:svg = ICON_GIFT)
-                    if move || ready.get() > 0 {
-                        text(class = "pb-balance") {{move || ready.get().to_string()}}
-                    }
-                }
-            }
-            if move || streak.get().is_some() {
-                text(class = "pb-streak") {{move || format!("🔥 {}", streak.get().unwrap_or_default())}}
-            }
-            if move || points.get().is_some_and(|points| points.credited) {
-                text(class = "pb-earning") {"Earning"}
-            }
-            if move || claimable.get().is_some() {
-                control(
-                    class = "pb-claim",
-                    tabindex = Focus::Sequential,
-                    on:click = {
-                        let intents = Rc::clone(&intents);
-                        move |_| {
-                            if let Some(channel) = claimable.get_untracked() {
-                                intents.send(Request::ClaimPoints { channel });
+                Tooltip {
+                    TooltipTrigger {
+                        control(
+                            class = "pb-item pb-open",
+                            tabindex = Focus::Sequential,
+                            a11y:label = move || format!("{}, open them on Home", drops_label()),
+                            on:click = move |_| {
+                                rail_tab.set(RailTab::Drops);
+                                mode.set(Mode::Home);
+                            }
+                        ) {
+                            vector(class = "pb-points", prop:svg = ICON_GIFT)
+                            if move || ready.get() > 0 {
+                                text(class = "pb-balance") {{move || ready.get().to_string()}}
                             }
                         }
                     }
-                ) {"Claim bonus"}
+                    TooltipContent {{drops_label}}
+                }
+            }
+            if move || streak.get().is_some() {
+                Tooltip {
+                    TooltipTrigger {
+                        row(class = "pb-item", a11y:label = streak_label) {
+                            text(class = "pb-streak") {{move || format!("🔥 {}", streak.get().unwrap_or_default())}}
+                        }
+                    }
+                    TooltipContent {{streak_label}}
+                }
+            }
+        }
+        if move || claimable.get().is_some() {
+            Tooltip {
+                TooltipTrigger {
+                    control(
+                        class = "pb-claim",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Claim bonus points",
+                        on:click = move |_| claim.run(())
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_CHEST)
+                    }
+                }
+                TooltipContent {"Claim bonus points"}
             }
         }
     }
@@ -5915,6 +5949,19 @@ fn format_balance(amount: u64) -> String {
     out
 }
 
+/// A balance short enough for the row under the message box: exact below
+/// 10,000, then `62K` and `1.2M`. Rounds down, so it never shows more than
+/// the account has.
+fn short_balance(amount: u64) -> String {
+    let (unit, suffix) = match amount {
+        0..10_000 => return format_balance(amount),
+        10_000..1_000_000 => return format!("{}K", amount / 1_000),
+        1_000_000..1_000_000_000 => (1_000_000, 'M'),
+        _ => (1_000_000_000, 'B'),
+    };
+    format!("{}.{}{suffix}", amount / unit, amount % unit / (unit / 10))
+}
+
 const fn is_recorded(pipeline: &PipelineView) -> bool {
     pipeline.recording || pipeline.disk.is_some()
 }
@@ -6113,6 +6160,7 @@ const ICON_CHEVRON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0
 const ICON_COPY: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M9 9h11v11H9zM5 15H4V4h11v1" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_BITS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 3L4.5 14 12 21l7.5-7z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/><path d="M4.5 14L12 11.5l7.5 2.5L12 21z" fill="currentColor"/></svg>"#;
 const ICON_GIFT: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11h16v9H4zM3 7h18v4H3zM12 7v13M12 7S10.500 3 8 3a2 2 0 0 0 0 4zM12 7s1.500-4 4-4a2 2 0 0 1 0 4z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
+const ICON_CHEST: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 11V9a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2M3 11h18v8H3zM12 10v5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
 const ICON_POINTS: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M12 7a5 5 0 0 1 5 5" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_EMOTE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/><path d="M8 14a4.500 4.500 0 0 0 8 0M9 9.500v.01M15 9.500v.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/></svg>"#;
 const ICON_FOLLOW: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>"#;
@@ -6121,6 +6169,21 @@ const ICON_THREAD: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_big_balance_is_shortened_and_never_rounded_up() {
+        for (amount, short) in [
+            (0, "0"),
+            (9_999, "9,999"),
+            (10_000, "10K"),
+            (62_936, "62K"),
+            (999_999, "999K"),
+            (1_299_999, "1.2M"),
+            (2_000_000_000, "2.0B"),
+        ] {
+            assert_eq!(short_balance(amount), short);
+        }
+    }
+
     #[test]
     fn a_gift_is_cut_around_the_names_in_it() {
         let person = GiftText::new("A gifted a Tier 1 sub to Bee!", "A", Some("Bee"));

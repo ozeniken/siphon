@@ -223,7 +223,11 @@ in `app.rs`.
   gets one of Twitch's fifteen defaults by name. One bar above the list shows one
   card at a time (pin, poll, prediction, raid, hype train, shared chat; see
   `chat.md`), with a chevron on each side and one that hides the body. Bits,
-  points, the bonus chest and the Drops button sit under the composer. Scrolling
+  points, the Drops button, the streak and the bonus chest sit under the
+  composer. The dock's width is fixed, so that row is short on purpose: balances
+  from 10,000 are cut (`62K`, `1.2M`), the chest is only an icon, and the full
+  numbers and "earning now" show on hover. If it still does not fit, whole items
+  drop out from the end; the chest and Chat never shrink. Scrolling
   up pauses the list and offers a way back.
 - A link opens in the browser on a click. An emote or badge under the pointer
   shows larger with its name, on one card the whole dock shares

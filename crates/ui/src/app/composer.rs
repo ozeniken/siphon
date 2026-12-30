@@ -576,7 +576,6 @@ pub(super) fn ChatComposer(
             }
             row(class = "composer-row") {
                 ChatPoints(state = state, view = view, room = room)
-                spacer()
                 control(
                     class = "chat-send",
                     class:disabled = blocked,
