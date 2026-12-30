@@ -325,7 +325,7 @@ export function notifyHeld(room: string, id: string, status: string): void {
   }
 }
 
-function pushToTopic(topic: string, payload: object): void {
+export function pushToTopic(topic: string, payload: object): void {
   for (const client of liveClients) {
     for (const sub of client.subs.values()) {
       if (sub.topic === topic) {

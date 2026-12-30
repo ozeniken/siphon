@@ -184,7 +184,7 @@ async fn fetch(
         );
     }
     query.push_str(" } }");
-    let data = super::emote::fetch_seven_tv_gql(client, &query, sonic_rs::json!({})).await?;
+    let data = super::emote::ask_seven_tv(client, &sonic_rs::json!({ "query": query })).await?;
     Some(
         users
             .iter()
