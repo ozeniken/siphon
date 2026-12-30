@@ -174,12 +174,23 @@ rule already exists in `auth.rs`; keep it.
    Skip `onsite-notifications` in v1: the streak list supersedes break
    notices, and the TS CLI's notice-regex path was the brittle part.
 
-## GQL additions (`gql.rs`)
+## GraphQL (`query.rs`)
 
-Generalise `post()` into an authed variant (headers: TV `Client-ID`,
-`Authorization: OAuth <TV access token>`, `X-Device-Id` — no
-`Client-Integrity` header anywhere). Operations, all raw query strings except where a persisted
-hash already exists in-tree:
+Every GraphQL request goes through `query.rs`, Twitch's and 7TV's. A request is
+an `Operation`: Twitch's own go by their hash (`Operation::new`), and ours carry
+their text (`Operation::written`). Use Twitch's where one gives exactly what is
+needed. Ours are `UsersByIds` and `UserByLogin` (one document, the same fields),
+`SiphonChatJoin`, `SiphonChatArt`, and `SendEvents`, which has no hash. Each of
+the first four saves requests.
+
+`Auth` signs with the TV login: `Client-Id`, `Authorization: OAuth <token>`,
+`X-Device-Id`, no `Client-Integrity` header anywhere. `read` runs one query,
+`read_all` several in one request (Twitch takes an array of operations and
+answers with an array), and `change` a mutation, which is never sent twice.
+Signed out, `ask` sends the web client's ID.
+
+Prefer a Hermes push to asking again. A read is for how things are at the start,
+and after events were lost.
 
 - `BatchGetWatchStreaks($filter)` — filters `ALL` and `NEEDS_PROGRESS`.
   `NEEDS_PROGRESS` can name a channel that just went offline; cross-check
@@ -201,10 +212,10 @@ hash already exists in-tree:
   The direct `spade.twitch.tv/track` POST the vendor miner uses is legacy
   client residue (still in settings, never POSTed to by the current
   transmitter) and is not implemented.
-- `PlaybackAccessToken` — reuse `variant.rs` (persisted hash already there).
+- `PlaybackAccessToken` — lives in `variant.rs`.
   Farm sessions must check the token JSON actually carries a non-null
   `user_id`; an anonymous token earns no Drops and must not count as healthy.
-- `ChannelPointsContext` (persisted hash already in the TS CLI) for balance
+- `ChannelPointsContext` for balance
   and `availableClaim` catch-up on `stream-up`/baseline.
 - Drops (deferred, unscheduled): `CurrentDrop` for authoritative progress
   and `ClaimDropRewards` for claiming. Campaign discovery (`Inventory`)

@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 use crate::http::Client;
-use crate::persisted::Auth;
+use crate::query::Auth;
 use crate::utils::Generation;
 
 /// Pictures that land before a menu is sent again, so that a hundred of them

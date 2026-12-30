@@ -6,7 +6,6 @@
 
 use std::rc::Rc;
 
-use futures_util::future::try_join;
 use siphon_shared::riffle::AutomaticReward;
 use siphon_shared::riffle::Currency;
 use siphon_shared::riffle::EmoteModifier;
@@ -34,14 +33,12 @@ use crate::chat::image::TwitchEmoteId;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::http::Client;
-use crate::http::Replay;
 use crate::menu::ChannelRead;
 use crate::menu::Menu;
 use crate::menu::Menus;
-use crate::persisted::Auth;
-use crate::persisted::Operation;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
 use crate::watchpoints::num_field;
 use crate::watchpoints::points_context_query;
 use crate::watchpoints::str_field;
@@ -187,10 +184,8 @@ fn emote_picture(emote: &RewardEmoteView) -> ImageKey {
 }
 
 async fn read_bits(client: &Client, auth: &Auth) -> Result<Option<u64>, String> {
-    let (status, value) = auth
-        .post(client, &BITS_BALANCE.body(&json!({})), Replay::Safe)
-        .await?;
-    let data = answer_data("the Bits balance", status, &value)?;
+    let query = BITS_BALANCE.body(&json!({}));
+    let data = auth.read(client, "the Bits balance", &query).await?;
     Ok(num_field(&data["currentUser"], &["bitsBalance"]))
 }
 
@@ -200,15 +195,14 @@ impl ChannelRead for RewardsRead {
     const SIGNED_OUT: &'static str = "Sign in to Twitch to use channel points.";
 
     async fn read(client: &Client, auth: &Auth, channel: u64, login: &str) -> Result<Self, String> {
-        let context_query = points_context_query(login);
-        let viewer_query = VIEWER.body(&json!({ "channelLogin": login }));
-        let (context, viewer) = Box::pin(try_join(
-            auth.post(client, &context_query, Replay::Safe),
-            auth.post(client, &viewer_query, Replay::Safe),
-        ))
-        .await?;
-        let context = answer_data("the rewards", context.0, &context.1)?;
-        let viewer = answer_data("the subscription", viewer.0, &viewer.1)?;
+        let queries = [
+            ("the rewards", points_context_query(login)),
+            (
+                "the subscription",
+                VIEWER.body(&json!({ "channelLogin": login })),
+            ),
+        ];
+        let [context, viewer] = auth.read_all(client, queries).await?;
         let community = &context["community"];
         if num_field(community, &["id"]) != Some(channel) {
             return Err(format!("Twitch does not know {login} as this channel"));
@@ -592,19 +586,18 @@ async fn redeem(
     field: &str,
 ) -> Result<Redeemed, Unsent> {
     // Never sent twice, and an answer that is lost may still have cost points.
-    let (status, value) = auth
-        .post(client, body, Replay::Never)
-        .await
-        .map_err(|error| {
-            tracing::info!(target: "rewards", "no answer to a redemption: {error}");
-            Unsent::Unknown(
-                "Twitch did not answer, so this may be paid already. Check your balance before \
-                 you try again."
-                    .to_owned(),
-            )
-        })?;
-    let data = answer_data("The redemption", status, &value).map_err(Unsent::Refused)?;
-    parse_redeemed(data, field)
+    let data = auth.change(client, body).await.map_err(|error| {
+        if !error.unanswered() {
+            return Unsent::Refused(error.about("The redemption"));
+        }
+        tracing::info!(target: "rewards", "no answer to a redemption: {error}");
+        Unsent::Unknown(
+            "Twitch did not answer, so this may be paid already. Check your balance before \
+             you try again."
+                .to_owned(),
+        )
+    })?;
+    parse_redeemed(&data, field)
 }
 
 fn parse_redeemed(data: &Value, field: &str) -> Result<Redeemed, Unsent> {

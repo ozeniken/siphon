@@ -13,7 +13,7 @@ use crate::app::App;
 use crate::app::JobDone;
 use crate::gql;
 use crate::gql::ChannelDetail;
-use crate::gql::GqlError;
+use crate::query::GqlError;
 use crate::utils::Few as _;
 
 /// Which connection has which channel open.

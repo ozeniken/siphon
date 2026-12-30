@@ -7,7 +7,6 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use futures_util::future::try_join;
 use siphon_shared::riffle::BadgeChoices;
 use siphon_shared::riffle::BadgeId;
 use siphon_shared::riffle::ChatBadge;
@@ -23,15 +22,13 @@ use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 use crate::chat::irc::parse_color;
 use crate::http::Client;
-use crate::http::Replay;
 use crate::menu::ChannelRead;
 use crate::menu::Menu;
 use crate::menu::Menus;
-use crate::persisted::Auth;
-use crate::persisted::Operation;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::rewards::array;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
 use crate::watchpoints::str_field;
 
 const BADGES: Operation = Operation::new(
@@ -156,11 +153,11 @@ impl ChannelRead for Identity {
 
     async fn read(client: &Client, auth: &Auth, _: u64, login: &str) -> Result<Self, String> {
         let variables = json!({ "channelLogin": login });
-        let (badges, look) = Box::pin(try_join(
-            auth.read(client, "the badges", &BADGES, &variables),
-            auth.read(client, "the chat identity", &LOOK, &variables),
-        ))
-        .await?;
+        let queries = [
+            ("the badges", BADGES.body(&variables)),
+            ("the chat identity", LOOK.body(&variables)),
+        ];
+        let [badges, look] = auth.read_all(client, queries).await?;
         parse(&badges, &look).ok_or_else(|| "Twitch did not name the account".to_owned())
     }
 
@@ -256,18 +253,16 @@ fn parse_change(data: &Value, field: &str) -> Result<(), String> {
 }
 
 async fn change(client: &Client, auth: &Auth, body: &Value, field: &str) -> Result<(), String> {
-    let answer = auth.post(client, body, Replay::Never).await;
-    let (status, value) = answer.map_err(|error| {
-        tracing::info!(target: "chat", "no answer to {field}: {error}");
-        "Twitch did not answer. Try again.".to_owned()
-    })?;
-    match answer_data(field, status, &value) {
-        Ok(data) => parse_change(data, field),
-        Err(error) => {
-            tracing::info!(target: "chat", "{error}");
-            Err("Twitch refused this change.".to_owned())
+    let data = auth.change(client, body).await.map_err(|error| {
+        tracing::info!(target: "chat", "{}", error.about(field));
+        if error.unanswered() {
+            "Twitch did not answer. Try again."
+        } else {
+            "Twitch refused this change."
         }
-    }
+        .to_owned()
+    })?;
+    parse_change(&data, field)
 }
 
 impl App {

@@ -14,13 +14,12 @@ use serde::de::IgnoredAny;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::Presence;
-use thiserror::Error;
 
 use crate::app::JobDone;
-use crate::constants::DEFAULT_CLIENT_ID;
-use crate::constants::MAX_JSON;
 use crate::http::Client;
-use crate::http::StatusCode;
+use crate::query::GqlError;
+use crate::query::Operation;
+use crate::query::post_signed_out;
 use crate::time::parse_iso_ms;
 
 /// The GQL baseline's state.
@@ -66,25 +65,22 @@ pub struct Channels {
 /// and well inside `MAX_JSON`. The baseline asks for every followed channel.
 const IDS_PER_REQUEST: usize = 100;
 
-const GQL_TIMEOUT: Duration = Duration::from_secs(15);
+/// Both operations, for the same fields: a channel somebody types has only its
+/// login, and the ones at start are asked for all at once.
+const CHANNELS: &str = "
+query UsersByIds($ids: [ID!]) { users(ids: $ids) { ...Channel } }
+query UserByLogin($login: String!) { user(login: $login) { ...Channel } }
+fragment Channel on User {
+  id login chatColor displayName profileImageURL(width: 70)
+  broadcastSettings { title game { id name displayName } }
+  stream { viewersCount collaborationViewersCount id createdAt }
+  lastBroadcast { startedAt }
+}";
+const USERS_BY_IDS: Operation = Operation::written("UsersByIds", CHANNELS);
+const USER_BY_LOGIN: Operation = Operation::written("UserByLogin", CHANNELS);
 
-const USERS_BY_IDS_QUERY: &str = "query UsersByIds($ids:[ID!]){users(ids:$ids){id login chatColor displayName profileImageURL(width:70) broadcastSettings{title game{id name displayName}}stream{viewersCount collaborationViewersCount id createdAt}lastBroadcast{startedAt}}}";
-const USER_BY_LOGIN_QUERY: &str = "query UserByLogin($login:String!){user(login:$login){id login chatColor displayName profileImageURL(width:70) broadcastSettings{title game{id name displayName}}stream{viewersCount collaborationViewersCount id createdAt}lastBroadcast{startedAt}}}";
-
-#[derive(Debug, Error)]
-pub enum GqlError {
-    #[error("http: {0}")]
-    Http(#[from] crate::http::Error),
-    #[error("json: {0}")]
-    Json(#[from] sonic_rs::Error),
-    #[error("gql returned status {0}")]
-    Status(StatusCode),
-    #[error("request timed out")]
-    Timeout,
-    /// Twitch answered 200 with `errors` and no data.
-    #[error("gql refused the query: {0}")]
-    Refused(String),
-}
+/// How long a picture may take to answer, and then to arrive.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// One resolved channel, including the stream identity the disk output needs.
 // The points flags are four independent bits of watchpoints standing;
@@ -495,37 +491,6 @@ impl GqlUser {
     }
 }
 
-/// One signed-out query as the web client.
-#[allow(clippy::future_not_send, reason = "compio tasks are !Send by design")]
-pub async fn post_anonymous(client: &Client, body: &[u8]) -> Result<Vec<u8>, GqlError> {
-    post(client, DEFAULT_CLIENT_ID, body).await
-}
-
-fn configured_client_id(configured: Option<&str>) -> &str {
-    configured.unwrap_or(DEFAULT_CLIENT_ID)
-}
-
-async fn post(client: &Client, client_id: &str, body: &[u8]) -> Result<Vec<u8>, GqlError> {
-    let mut response = crate::http::timeout(
-        GQL_TIMEOUT,
-        client.post(
-            crate::constants::gql_endpoint(),
-            "application/json",
-            body,
-            &[("Client-ID", client_id)],
-        ),
-    )
-    .await
-    .map_err(|_| GqlError::Timeout)??;
-    if !response.status.is_success() {
-        return Err(GqlError::Status(response.status));
-    }
-    let body = crate::http::timeout(GQL_TIMEOUT, response.body.read_to_end(MAX_JSON))
-        .await
-        .map_err(|_| GqlError::Timeout)??;
-    Ok(body)
-}
-
 /// Resolves one login. `user: None` means the login does not resolve
 /// (unknown login or an unparseable user, the latter also carrying its
 /// `impossible:` note); `Err` is a transport or decode failure.
@@ -534,13 +499,9 @@ pub async fn fetch_channel(
     client_id: Option<&str>,
     login: &str,
 ) -> Result<FetchedChannel, GqlError> {
-    let body = sonic_rs::to_vec(&sonic_rs::json!({
-        "query": USER_BY_LOGIN_QUERY,
-        "variables": { "login": login },
-        "operationName": "UserByLogin",
-    }))?;
+    let body = USER_BY_LOGIN.body(&sonic_rs::json!({ "login": login }));
     tracing::info!(target: "gql", "request: login={login:?}");
-    let payload = post(client, configured_client_id(client_id), &body).await?;
+    let payload = post_signed_out(client, client_id, &body).await?;
     let mut fetched = parse_user(&payload)?;
     fetched.user = fetched
         .user
@@ -584,13 +545,10 @@ pub async fn fetch_channels(
         impossibles: Vec::new(),
     };
     for ids in ids.chunks(IDS_PER_REQUEST) {
-        let body = sonic_rs::to_vec(&sonic_rs::json!({
-            "query": USERS_BY_IDS_QUERY,
-            "variables": { "ids": ids.iter().map(ToString::to_string).collect::<Vec<_>>() },
-            "operationName": "UsersByIds",
-        }))?;
+        let ids_text: Vec<String> = ids.iter().map(ToString::to_string).collect();
+        let body = USERS_BY_IDS.body(&sonic_rs::json!({ "ids": ids_text }));
         tracing::info!(target: "gql", "request: ids={ids:?}");
-        let payload = post(client, configured_client_id(client_id), &body).await?;
+        let payload = post_signed_out(client, client_id, &body).await?;
         let page = parse_users(&payload)?;
         fetched.users.extend(page.users);
         fetched.impossibles.extend(page.impossibles);
@@ -668,14 +626,14 @@ fn parse_users(payload: &[u8]) -> Result<FetchedChannels, GqlError> {
 /// The caller hashes and writes the body, so nothing is created for a failed
 /// transfer and a truncated download leaves no file behind.
 pub async fn fetch_bytes(client: &Client, url: &str, limit: usize) -> Result<Vec<u8>, GqlError> {
-    let mut response = crate::http::timeout(GQL_TIMEOUT, client.get(url))
+    let mut response = crate::http::timeout(PICTURE_TIMEOUT, client.get(url))
         .await
         .map_err(|_| GqlError::Timeout)??;
     if !response.status.is_success() {
         return Err(GqlError::Status(response.status));
     }
     Ok(
-        crate::http::timeout(GQL_TIMEOUT, response.body.read_to_end(limit))
+        crate::http::timeout(PICTURE_TIMEOUT, response.body.read_to_end(limit))
             .await
             .map_err(|_| GqlError::Timeout)??,
     )

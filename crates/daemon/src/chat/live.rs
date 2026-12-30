@@ -23,9 +23,10 @@ use super::irc;
 use super::iso_ms;
 use crate::app::App;
 use crate::app::JobDone;
-use crate::http::Replay;
-use crate::persisted::Operation;
-use crate::watchpoints::answer_data;
+use crate::gql::ChannelDetail;
+use crate::gql::fetch_channels;
+use crate::query::Operation;
+use crate::rewards::array;
 
 const JOIN_RAID: Operation = Operation::new(
     "JoinRaid",
@@ -35,9 +36,6 @@ const LEAVE_RAID: Operation = Operation::new(
     "LeaveRaid",
     "b422736f8f5b41b2eb7156f5fe86fd21d1d983467a4b23382b1697f0edf39f96",
 );
-
-/// Who is in a shared chat. Hermes gives only channel IDs.
-pub(super) const SHARED_FIELDS: &str = "status participants { status channel { id owner { displayName profileImageURL(width: 70) } } }";
 
 /// A channel in a shared chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,24 +175,32 @@ fn own_ban_change(pubsub: &sonic_rs::Value, account: u64) -> Option<(u64, Option
     Some((id(&data["channel_id"])?, ban))
 }
 
-async fn fetch_shared_with(client: &crate::http::Client, channel: u64) -> Option<Vec<Sharer>> {
-    let body = sonic_rs::json!({
-        "query": format!(
-            "query SiphonSharedChat($channelID: ID!) {{ sharedChatSession(channelID: $channelID) {{ {SHARED_FIELDS} }} }}"
-        ),
-        "variables": { "channelID": channel.to_string() },
-    });
-    match super::post_chat_gql(client, None, &body).await {
-        Ok((200, value)) if !value["data"].is_null() => {
-            Some(shared_with(&value["data"]["sharedChatSession"], channel))
-        }
-        Ok((status, _)) => {
-            tracing::info!(target: "chat", "shared chat of {channel} returned {status}");
-            None
-        }
-        Err(error) => {
-            tracing::info!(target: "chat", "shared chat of {channel} failed: {error}");
-            None
+/// The other channels in the session of a `shared-chat-channel-v1` payload,
+/// which names them by ID only. `None` for a payload without one.
+fn sharing_change(pubsub: &sonic_rs::Value, channel: u64) -> Option<Vec<u64>> {
+    if pubsub["type"].as_str() == Some("session-ended") {
+        return Some(Vec::new());
+    }
+    let session = &pubsub["data"]["session"];
+    if session["status"].as_str()? != "ACTIVE" {
+        return Some(Vec::new());
+    }
+    let active = array(&session["participants"])
+        .filter(|participant| participant["status"].as_str() == Some("ACTIVE"));
+    Some(
+        active
+            .filter_map(|participant| id(&participant["channel_id"]))
+            .filter(|&id| id != channel)
+            .collect(),
+    )
+}
+
+impl From<&ChannelDetail> for Sharer {
+    fn from(channel: &ChannelDetail) -> Self {
+        Self {
+            id: channel.id,
+            name: channel.display_name.clone(),
+            picture: Some(channel.profile_image_url.as_str().into()),
         }
     }
 }
@@ -242,15 +248,12 @@ impl App {
         let body = operation.body(&sonic_rs::json!({ "input": { "raidID": raid_id } }));
         let client = Rc::clone(&self.client);
         self.spawn_job(async move {
-            let result = match auth.post(&client, &body, Replay::Never).await {
-                Ok((status, value)) => answer_data("The raid", status, &value).and_then(|data| {
-                    if data[field].is_null() {
-                        Err("Twitch did not count you in or out of the raid.".to_owned())
-                    } else {
-                        Ok(())
-                    }
-                }),
-                Err(error) => Err(error),
+            let result = match auth.change(&client, &body).await {
+                Ok(data) if data[field].is_null() => {
+                    Err("Twitch did not count you in or out of the raid.".to_owned())
+                }
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.about("The raid")),
             };
             JobDone::RaidAnswered(channel, result)
         });
@@ -294,32 +297,60 @@ impl App {
         }
     }
 
-    /// One Hermes shared chat payload. It names nobody, so ask who is in it.
+    /// One Hermes shared chat payload.
     pub(crate) fn on_shared_chat(&mut self, channel: u64, pubsub: &sonic_rs::Value) {
         let Some(room) = self.chat.rooms.get_mut(&channel) else {
             return;
         };
+        let Some(sharing) = sharing_change(pubsub, channel) else {
+            tracing::info!(target: "chat", "a shared chat push for {channel} names no session");
+            self.start_join_query(channel);
+            return;
+        };
         room.moved.shared = true;
-        if pubsub["type"].as_str() == Some("session-ended") {
-            self.set_shared_with(channel, Vec::new());
+        self.want_sharers(&sharing);
+        self.change_room_state(channel, |room| room.shared_with = sharing);
+    }
+
+    /// The names of the channels a room shares its chat with, as far as they
+    /// are known.
+    pub(super) fn sharer_names(&self, room: &Room) -> Vec<String> {
+        let sharers = room.shared_with.iter();
+        sharers
+            .filter_map(|id| Some(self.chat.sharers.get(id)?.name.clone()))
+            .collect()
+    }
+
+    /// Finds out who these channels are. Asked once for each: a busy chat must
+    /// not repeat a request that fails.
+    pub(super) fn want_sharers(&mut self, channels: &[u64]) {
+        let mut known = Vec::new();
+        let mut unknown = Vec::new();
+        for &channel in channels {
+            if self.chat.sharers.contains_key(&channel) {
+                continue;
+            }
+            if let Some(detail) = self.channels_state.by_id.get(&channel) {
+                known.push(Sharer::from(detail));
+            } else if self.chat.sharers_asked.insert(channel) {
+                unknown.push(channel);
+            }
+        }
+        if !known.is_empty() {
+            self.learn_sharers(known);
+        }
+        if unknown.is_empty() {
             return;
         }
-        self.ask_shared_with(channel);
-    }
-
-    fn ask_shared_with(&self, channel: u64) {
         let client = Rc::clone(&self.client);
+        let client_id = self.client_id.clone();
         self.spawn_job(async move {
-            JobDone::ChatSharedWith(channel, fetch_shared_with(&client, channel).await)
+            let found = fetch_channels(&client, client_id.as_deref(), &unknown).await;
+            let users = found
+                .inspect_err(|error| tracing::info!(target: "chat", "who shares a chat: {error}"))
+                .map_or_else(|_| Vec::new(), |found| found.users);
+            JobDone::ChatSharers(users.iter().map(Sharer::from).collect())
         });
-    }
-
-    /// Finds out who a message in `channel` came from. Asked once for each
-    /// source: a busy chat must not repeat a request that fails.
-    pub(super) fn want_sharer(&mut self, channel: u64, source: u64) {
-        if !self.chat.sharers.contains_key(&source) && self.chat.sharers_asked.insert(source) {
-            self.ask_shared_with(channel);
-        }
     }
 
     /// The shared chat as the join query found it.
@@ -330,13 +361,14 @@ impl App {
             .get(&channel)
             .is_some_and(|room| !room.moved.shared)
         {
-            self.set_shared_with(channel, sharers);
+            let sharing = sharers.iter().map(|sharer| sharer.id).collect();
+            self.learn_sharers(sharers);
+            self.change_room_state(channel, |room| room.shared_with = sharing);
         }
     }
 
-    pub(crate) fn set_shared_with(&mut self, channel: u64, sharers: Vec<Sharer>) {
-        let names = sharers.iter().map(|sharer| sharer.name.clone()).collect();
-        self.change_room_state(channel, |room| room.shared_with = names);
+    /// Keeps who these channels are, for the rooms and messages that name them.
+    pub(crate) fn learn_sharers(&mut self, sharers: Vec<Sharer>) {
         let mut changed: HashSet<u64> = HashSet::new();
         for sharer in sharers {
             let id = sharer.id;
@@ -345,8 +377,14 @@ impl App {
                 changed.insert(id);
             }
         }
-        if !changed.is_empty() {
-            self.republish_shared(&changed);
+        if changed.is_empty() {
+            return;
+        }
+        self.republish_shared(&changed);
+        for (&channel, room) in &self.chat.rooms {
+            if room.shared_with.iter().any(|id| changed.contains(id)) {
+                self.publish_room_state(channel);
+            }
         }
     }
 
@@ -561,21 +599,27 @@ mod tests {
             assert_eq!(sources(&app), [None, None], "nobody knows channel 8 yet");
 
             let picture = ImageKey::from("https://p/8.png");
-            app.set_shared_with(
-                7,
-                vec![Sharer {
-                    id: 8,
-                    name: "There".to_owned(),
-                    picture: Some(picture.clone()),
-                }],
-            );
+            app.learn_sharers(vec![Sharer {
+                id: 8,
+                name: "There".to_owned(),
+                picture: Some(picture.clone()),
+            }]);
             assert_eq!(sources(&app), [None, from(None)]);
 
             let image = super::super::emote::CachedImage { id: 5, size: None };
             app.on_emote_image_cached(&picture, Some(image));
             assert_eq!(sources(&app), [None, from(Some(5))]);
 
-            app.set_shared_with(7, Vec::new());
+            let push = |kind: &str, status: &str| {
+                json(&format!(
+                    r#"{{"type":"{kind}","data":{{"session":{{"session_id":"s","host_channel_id":"7","status":"{status}","participants":[{{"participant_id":"a","channel_id":"7","status":"ACTIVE"}},{{"participant_id":"b","channel_id":"8","status":"ACTIVE"}},{{"participant_id":"c","channel_id":"9","status":"INVITED"}}]}}}}}}"#
+                ))
+            };
+            let names = |app: &App| app.chat_snapshot_rooms().remove(0).shared_with;
+            app.on_shared_chat(7, &push("session-updated", "ACTIVE"));
+            assert_eq!(names(&app), ["There"], "nobody had to be asked");
+            app.on_shared_chat(7, &push("session-ended", "ENDED"));
+            assert_eq!(names(&app), [""; 0]);
             assert_eq!(sources(&app), [None, from(Some(5))], "it still came from there");
         });
     }
