@@ -476,7 +476,7 @@ impl App {
         {
             self.bus.publish(Update::ChatEchoed {
                 nonce,
-                message: Box::new(self.view_of(channel, room, msg)),
+                message: Box::new(self.viewer().view_of(channel, room, msg)),
             });
         }
         None

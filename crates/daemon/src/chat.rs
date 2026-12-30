@@ -30,7 +30,6 @@ use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatColor;
 use siphon_shared::riffle::ChatKind;
-use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
@@ -48,7 +47,6 @@ use siphon_shared::riffle::ModerationAction;
 use siphon_shared::riffle::ModerationView;
 use siphon_shared::riffle::OwnBan;
 use siphon_shared::riffle::OwnStanding;
-use siphon_shared::riffle::PinnedChatView;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionStatus;
 use siphon_shared::riffle::PredictionView;
@@ -60,7 +58,6 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SendAs;
-use siphon_shared::riffle::SharedSource;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::YourBet;
 use siphon_shared::riffle::parse_uuid;
@@ -100,6 +97,7 @@ pub mod poll;
 mod preload;
 mod sets;
 mod standing;
+mod view;
 pub use sets::SetAnswer;
 pub use sets::SetKey;
 pub mod image;
@@ -620,7 +618,7 @@ impl App {
                 .ring
                 .iter()
                 .skip(room.ring.len().saturating_sub(CHAT_SNAPSHOT_RECENT))
-                .filter_map(|row| self.row_view(channel, room, row))
+                .filter_map(|row| self.viewer().row_view(channel, room, row))
                 .collect();
             rooms.push(ChatRoomView {
                 channel,
@@ -632,8 +630,8 @@ impl App {
                 own_ban: room.own_ban,
                 shared_with: room.shared_with.clone(),
                 followed: room.followed_list(),
-                points_icon: self.points_icon(room),
-                pinned: self.pin_view(channel, room),
+                points_icon: self.viewer().points_icon(room),
+                pinned: self.viewer().pin_view(channel, room),
                 prediction: self.shown_prediction(room),
                 poll: room.shown_poll(),
                 raid: room.raid.clone(),
@@ -645,192 +643,17 @@ impl App {
         rooms
     }
 
-    fn row_view(&self, channel: u64, room: &Room, row: &RingRow) -> Option<ChatRow> {
-        Some(match row {
-            RingRow::Message(id) => {
-                ChatRow::Message(self.view_of(channel, room, room.messages.get(id)?))
-            }
-            RingRow::Moderation(moderation) => {
-                ChatRow::Moderation(self.moderation_view(moderation))
-            }
-            RingRow::Redemption(redemption) => {
-                ChatRow::Redemption(self.redemption_view(redemption))
-            }
-        })
-    }
-
-    /// One redemption as the UI draws it.
-    fn redemption_view(&self, redemption: &RedemptionView) -> RedemptionView {
-        let mut view = redemption.clone();
-        self.dress(&mut view.user);
-        view.user.blocked = self.is_blocked(view.channel, view.user.id);
-        view
-    }
-
     /// Publishes the redemptions of the chatters that `of` picks.
     fn republish_redemptions(&self, of: impl Fn(NonZeroU64) -> bool) {
         for room in self.chat.rooms.values() {
             for redemption in room.redemptions() {
                 if redemption.user.id.is_some_and(&of) {
-                    let view = self.redemption_view(redemption);
+                    let view = self.viewer().redemption_view(redemption);
                     self.bus
                         .publish(Update::ChatRow(Box::new(ChatRow::Redemption(view))));
                 }
             }
         }
-    }
-
-    /// One message as the UI draws it, with the pictures that have landed so
-    /// far.
-    fn view_of(&self, channel: u64, room: &Room, msg: &ChatMsg) -> ChatMessageView {
-        let images = &self.chat.images;
-        let global = &self.chat.globals;
-        let mut sender = msg.sender.clone();
-        for badge in &mut sender.badges {
-            let Some(art) = twitch_art::badge(
-                &room.emotes.twitch,
-                &global.twitch,
-                &badge.set,
-                &badge.version,
-            ) else {
-                continue;
-            };
-            badge.image = images.get(&art.image).map(|image| image.id);
-            badge.title.clone_from(&art.title);
-        }
-        let mut segments = emote::build_segments(
-            &msg.text,
-            &msg.twitch,
-            msg.reply
-                .as_ref()
-                .map(|reply| reply.sender_display_name.as_str()),
-            images,
-            &room.emotes,
-            global,
-            msg.sender
-                .id
-                .and_then(|id| self.chat.personal.for_owner(id.get())),
-            self.config.chat_third_party_emotes,
-        );
-        if msg.bits.is_some() {
-            segments =
-                twitch_art::apply_cheers(segments, &room.emotes.twitch, &global.twitch, images);
-        }
-        if let Some((key, code)) = msg.giant() {
-            enlarge(&mut segments, code, images.get(&key));
-        }
-        let mut kind = msg.kind.clone();
-        if let ChatKind::Effect {
-            effect: MessageEffect::EmoteParty,
-            falling,
-        } = &mut kind
-        {
-            *falling = self
-                .chat
-                .party
-                .iter()
-                .filter_map(|key| Some(images.get(key)?.id))
-                .collect();
-        }
-        if let ChatKind::Redeemed {
-            reward,
-            title,
-            cost,
-        } = &mut kind
-        {
-            let seen = match reward {
-                RewardId::Custom(id) => room.redeemed.get(id),
-                RewardId::Automatic(_) => None,
-            };
-            (*title, *cost) = seen.map_or_else(
-                || self.reward_label(channel, *reward),
-                |(title, cost)| (Some(title.clone()), Some(*cost)),
-            );
-        }
-        self.dress(&mut sender);
-        sender.blocked = self.is_blocked(channel, sender.id);
-        let mut reply = msg.reply.clone();
-        if let Some(reply) = &mut reply {
-            reply.sender_blocked = self.is_blocked(channel, reply.sender);
-        }
-        ChatMessageView {
-            channel,
-            id: msg.id.clone(),
-            sender,
-            sent_at_ms: msg.sent_at_ms,
-            kind,
-            text: msg.text.clone(),
-            segments,
-            reply,
-            bits: msg.bits,
-            first_msg: msg.first_msg,
-            deleted: msg.deleted,
-            delivery: msg.delivery,
-            source: self.sharer(msg).map(|sharer| SharedSource {
-                display_name: sharer.name.clone(),
-                picture: sharer
-                    .picture
-                    .as_ref()
-                    .and_then(|key| images.get(key))
-                    .map(|image| image.id),
-            }),
-            mention: self.is_mention(room, msg),
-        }
-    }
-
-    /// Whether a message is for the signed-in account.
-    fn is_mention(&self, room: &Room, msg: &ChatMsg) -> bool {
-        let Some(login) = self.chat.account_login.as_deref() else {
-            return false;
-        };
-        // A row without a sender is not a message.
-        if msg.sender.id.is_none() || msg.sender.id == self.chat.account_id {
-            return false;
-        }
-        msg.text
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .any(|word| word.eq_ignore_ascii_case(login))
-            || msg.reply.as_ref().is_some_and(|reply| {
-                (reply.sender.is_some() && reply.sender == self.chat.account_id)
-                    || room.followed.contains(reply.root())
-            })
-    }
-
-    /// The room's pin card. The room's own copy of the message says more than
-    /// the pin's does: badges, emotes, whether it was deleted.
-    fn pin_view(&self, channel: u64, room: &Room) -> Option<PinnedChatView> {
-        let pin = room.pinned.as_ref()?;
-        let msg = room.messages.get(&pin.message.id).unwrap_or(&pin.message);
-        Some(PinnedChatView {
-            pin_id: pin.id.clone(),
-            message: self.view_of(channel, room, msg),
-            pinned_by_display_name: pin.by_display_name.clone(),
-            ends_at_ms: pin.ends_at_ms,
-        })
-    }
-
-    /// Hands `found` each picture a message draws, until it returns
-    /// true.
-    fn draws(&self, room: &Room, msg: &ChatMsg, mut found: impl FnMut(&ImageKey) -> bool) -> bool {
-        msg.twitch
-            .iter()
-            .any(|(_, _, id)| found(&ImageKey::TwitchEmote(id.clone())))
-            || msg.giant().is_some_and(|(key, _)| found(&key))
-            || self
-                .sharer(msg)
-                .and_then(|sharer| sharer.picture.as_ref())
-                .is_some_and(&mut found)
-            || msg
-                .art(&room.emotes, &self.chat.globals, &self.chat.party)
-                .any(&mut found)
-            || (self.config.chat_third_party_emotes && {
-                let owner = msg.sender.id;
-                let personal = owner.and_then(|id| self.chat.personal.for_owner(id.get()));
-                msg.text.split_whitespace().any(|token| {
-                    emote::resolve_third_party(token, &room.emotes, &self.chat.globals, personal)
-                        .is_some_and(|def| found(&def.image))
-                })
-            })
     }
 
     /// Requests every picture a message of this room draws.
@@ -839,7 +662,7 @@ impl App {
             return;
         };
         let mut images: Vec<ImageKey> = Vec::new();
-        self.draws(room, msg, |image| {
+        self.viewer().draws(room, msg, |image| {
             images.push(image.clone());
             false
         });
@@ -861,7 +684,7 @@ impl App {
             return;
         };
         self.bus.publish(Update::ChatRow(Box::new(ChatRow::Message(
-            self.view_of(channel, room, msg),
+            self.viewer().view_of(channel, room, msg),
         ))));
         if room
             .pinned
@@ -870,12 +693,6 @@ impl App {
         {
             self.publish_pinned(channel);
         }
-    }
-
-    /// The channel's own points icon, once downloaded.
-    fn points_icon(&self, room: &Room) -> Option<u128> {
-        let icon = room.emotes.twitch.points_icon.as_ref()?;
-        self.chat.images.get(icon).map(|image| image.id)
     }
 
     fn publish_room_state(&self, channel: u64) {
@@ -892,7 +709,7 @@ impl App {
             own_ban: room.own_ban,
             shared_with: room.shared_with.clone(),
             followed: room.followed_list(),
-            points_icon: self.points_icon(room),
+            points_icon: self.viewer().points_icon(room),
         });
     }
 
@@ -1452,27 +1269,18 @@ impl App {
                 self.publish_room_state(channel);
             }
             for msg in room.ring_messages() {
-                if self.shows(room, msg, key) {
+                if self.viewer().shows(room, msg, key) {
                     self.publish_chat_message(channel, &msg.id);
                 }
             }
             if let Some(pin) = &room.pinned
                 && !room.messages.contains_key(&pin.message.id)
-                && self.shows(room, &pin.message, key)
+                && self.viewer().shows(room, &pin.message, key)
             {
                 self.publish_pinned(channel);
             }
         }
         self.republish_redemptions(|user| self.chat.cosmetics.wears(user.get(), key));
-    }
-
-    /// Whether a message, its sender's paint and badge included, shows
-    /// `image`.
-    fn shows(&self, room: &Room, msg: &ChatMsg, image: &ImageKey) -> bool {
-        msg.sender
-            .id
-            .is_some_and(|user| self.chat.cosmetics.wears(user.get(), image))
-            || self.draws(room, msg, |own| own == image)
     }
 
     /// Loads Twitch's global badges and cheermotes once; a room's own come
@@ -1547,14 +1355,14 @@ impl App {
         for msg in room.ring_messages() {
             if of_sender(msg) {
                 ids.push(msg.id.clone());
-                self.draws(room, msg, |image| {
+                self.viewer().draws(room, msg, |image| {
                     images.insert(image.clone());
                     false
                 });
             }
         }
         if let Some(msg) = pin {
-            self.draws(room, msg, |image| {
+            self.viewer().draws(room, msg, |image| {
                 images.insert(image.clone());
                 false
             });
@@ -1885,7 +1693,7 @@ impl App {
             .chat
             .rooms
             .get(&channel)
-            .and_then(|room| self.pin_view(channel, room));
+            .and_then(|room| self.viewer().pin_view(channel, room));
         self.bus.publish(Update::ChatPin { channel, pinned });
     }
 
@@ -2176,7 +1984,7 @@ impl App {
             return;
         }
         room.push(RingRow::Redemption(Box::new(redemption.clone())));
-        let view = self.redemption_view(&redemption);
+        let view = self.viewer().redemption_view(&redemption);
         self.bus
             .publish(Update::ChatRow(Box::new(ChatRow::Redemption(view))));
     }
@@ -2658,7 +2466,8 @@ impl App {
         for channel in self.room_ids() {
             self.refresh_set(SetKey::Room(channel, Provider::SevenTv));
         }
-        let personal: Vec<Rc<str>> = self.chat.personal.by_set.keys().cloned().collect();
+        let personal: Vec<std::sync::Arc<str>> =
+            self.chat.personal.by_set.keys().cloned().collect();
         for set_id in personal {
             self.refresh_set(SetKey::Personal(set_id.to_string()));
         }
@@ -3033,7 +2842,7 @@ impl App {
             action,
         };
         room.push(RingRow::Moderation(moderation.clone()));
-        let view = self.moderation_view(&moderation);
+        let view = self.viewer().moderation_view(&moderation);
         self.bus
             .publish(Update::ChatRow(Box::new(ChatRow::Moderation(view))));
     }
@@ -4161,7 +3970,8 @@ mod tests {
                 app.handle_chat_text(&privmsg(id, user, tags, text)).await;
                 let room = &app.chat.rooms[&1];
                 assert_eq!(
-                    app.is_mention(room, &room.messages[&MessageId::from_twitch(id)]),
+                    app.viewer()
+                        .is_mention(room, &room.messages[&MessageId::from_twitch(id)]),
                     mention,
                     "{text}"
                 );

@@ -2,7 +2,7 @@
 //! looking one up for a message on screen needs no string.
 
 use std::fmt;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use siphon_shared::riffle::parse_uuid;
 
@@ -17,7 +17,7 @@ pub enum TwitchEmoteId {
     /// `emotesv2_` and 32 hex digits.
     V2(u128),
     /// Any other spelling, such as a modified emote's `25_HF`.
-    Other(Rc<str>),
+    Other(Arc<str>),
 }
 
 impl From<&str> for TwitchEmoteId {
@@ -53,7 +53,7 @@ pub enum ImageKey {
     TwitchBadge(u128),
     /// A picture that is only known by its URL: third-party emotes, cheers
     /// and the pictures channels and chatters upload.
-    Url(Rc<str>),
+    Url(Arc<str>),
 }
 
 impl ImageKey {

@@ -15,7 +15,6 @@ use siphon_shared::riffle::Update;
 use sonic_rs::JsonContainerTrait as _;
 use sonic_rs::JsonValueTrait as _;
 
-use super::ChatMsg;
 use super::MessageId;
 use super::Room;
 use super::epoch_ms;
@@ -313,11 +312,6 @@ impl App {
         self.spawn_job(async move {
             JobDone::ChatSharedWith(channel, fetch_shared_with(&client, channel).await)
         });
-    }
-
-    /// The other channel a message came from, once it is known who that is.
-    pub(super) fn sharer(&self, msg: &ChatMsg) -> Option<&Sharer> {
-        self.chat.sharers.get(&msg.source?)
     }
 
     /// Finds out who a message in `channel` came from. Asked once for each
