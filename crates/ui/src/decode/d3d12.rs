@@ -60,6 +60,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// player's pending bound and the mapped frame together.
 const POOL_BOUND: usize = 96;
 
+/// A plane set that this many frames went by without is let go of. A burst
+/// makes the pool grow, and its textures are video memory.
+const UNUSED_FRAMES: u64 = 240;
+
 /// `AVD3D12VADeviceContext` (`libavutil/hwcontext_d3d12va.h`), spelled out:
 /// bindgen would drag the whole of `d3d12.h` in to read it.
 #[repr(C)]
@@ -310,9 +314,14 @@ impl Copier {
         // SAFETY: reading a live fence.
         let done = unsafe { self.fence.raw.GetCompletedValue() };
         let idle = |slot: &PoolSlot| Arc::strong_count(&slot.planes) == 1 && slot.value <= done;
-        // A resolution change leaves the old shape's slots behind.
-        self.pool
-            .retain(|slot| !idle(slot) || (slot.planes.size == size && slot.planes.wide == wide));
+        // A resolution change leaves the old shape's slots behind, and a burst
+        // more of them than are needed. The first idle one is always taken, so
+        // those at the end are the ones that go unused.
+        let oldest = self.value.saturating_sub(UNUSED_FRAMES);
+        self.pool.retain(|slot| {
+            !idle(slot)
+                || (slot.planes.size == size && slot.planes.wide == wide && slot.value >= oldest)
+        });
         if let Some(index) = self.pool.iter().position(idle) {
             return Ok(index);
         }

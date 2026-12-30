@@ -16,7 +16,7 @@ use crate::app::App;
 use crate::app::JobDone;
 use crate::gql;
 use crate::gql::ChannelDetail;
-use crate::gql::GqlError;
+use crate::query::GqlError;
 
 /// What each connection has open, by channel id.
 #[derive(Default)]

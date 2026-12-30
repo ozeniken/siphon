@@ -1,0 +1,40 @@
+--- a/src/config.rs	2026-12-30 07:19:27.358425489 +0000
++++ b/src/config.rs	2026-12-30 07:19:27.401372656 +0000
+@@ -395,17 +395,29 @@
+         let aligned_n_bins = align_up(n_bins, 256);
+         let bin_headers = BufferSize::new(binning_wgs * aligned_n_bins);
+ 
+-        // The following buffer sizes have been hand picked to accommodate the vello test scenes as
+-        // well as paris-30k. These should instead get derived from the scene layout using
+-        // reasonable heuristics.
++        // Upstream allocates one fixed size, 165 MiB, for its largest test scenes. That is
++        // the most here, and what a scene of this size can need otherwise, so that a window
++        // with a few icons does not hold all of it. Too small a buffer draws nothing at all,
++        // so the estimates are high. Powers of two keep the number of sizes in the pool low.
++        let sized = |need: u32, most_bits: u32| {
++            need.clamp(1 << (most_bits - 3), 1 << most_bits)
++                .next_power_of_two()
++        };
++        let target_tiles = workgroups.fine.0.saturating_mul(workgroups.fine.1);
++        let path_tiles = n_paths.saturating_mul(target_tiles);
++        let n_lines = layout.path_tags_size().saturating_mul(64);
+         let bin_data = BufferSize::new(1 << 18);
+-        let tiles = BufferSize::new(1 << 21);
+-        let lines = BufferSize::new(1 << 21);
+-        let seg_counts = BufferSize::new(1 << 21);
+-        let segments = BufferSize::new(1 << 21);
++        let tiles = BufferSize::new(sized(path_tiles, 21));
++        let lines = BufferSize::new(sized(n_lines, 21));
++        let seg_counts = BufferSize::new(sized(n_lines, 21));
++        let segments = BufferSize::new(sized(n_lines, 21));
+         // 16 * 16 (1 << 8) is one blend spill, so this allows for 4096 spills.
+         let blend_spill = BufferSize::new(1 << 20);
+-        let ptcl = BufferSize::new(1 << 23);
++        // Every tile of the target starts with 64 words.
++        let ptcl_words = target_tiles
++            .saturating_mul(128)
++            .saturating_add(path_tiles.min(1 << 21).saturating_mul(4));
++        let ptcl = BufferSize::new(sized(ptcl_words, 23));
+         Self {
+             path_reduced,
+             path_reduced2,

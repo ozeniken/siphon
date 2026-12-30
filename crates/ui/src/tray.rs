@@ -101,6 +101,8 @@ use crate::notify::wide;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayAction {
     Show,
+    /// Not a click: time to look what a window in the tray still needs.
+    Look,
     Restart,
     Quit,
 }
@@ -341,6 +343,25 @@ unsafe extern "system" fn event_target_proc(
 fn dispatch(action: TrayAction) {
     if let Some(ui) = UI_HANDLE.get() {
         ui.post(move || dispatch_local(action));
+    }
+}
+
+/// Sends [`TrayAction::Look`] every `period`, for as long as `wanted` says so. A
+/// hidden window's own timers wait for a frame it is not given.
+pub fn look_while(period: std::time::Duration, wanted: impl Fn() -> bool + Send + 'static) {
+    let started = std::thread::Builder::new()
+        .name("tray look".to_owned())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(period);
+                if !wanted() {
+                    break;
+                }
+                dispatch(TrayAction::Look);
+            }
+        });
+    if let Err(error) = started {
+        tracing::warn!(target: "tray", "could not start the tray's timer: {error}");
     }
 }
 

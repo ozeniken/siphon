@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -82,6 +83,65 @@ pub fn folders(config: &Config, output: Option<PathBuf>) -> Vec<PathBuf> {
     folders
 }
 
+/// A broadcast's folder among the recordings.
+pub struct Broadcast {
+    pub id: NonZeroU64,
+    /// Whose folder it is in. A broadcast that an older Siphon or the `record`
+    /// command recorded is in none.
+    pub channel: Option<u64>,
+    pub path: PathBuf,
+}
+
+/// Where `broadcast` of `channel` is recorded: `<channel>/<broadcast>` in
+/// `output`. What an older Siphon began without the channel goes on there, so
+/// that an update in the middle of a broadcast does not split it.
+pub fn broadcast_folder(output: &Path, channel: u64, broadcast: u64, variant: &str) -> PathBuf {
+    let begun = output.join(broadcast.to_string());
+    if begun.join(variant).is_dir() {
+        return begun;
+    }
+    output.join(channel.to_string()).join(broadcast.to_string())
+}
+
+/// Every broadcast `folder` has. A folder named with a number is a channel's when
+/// it holds such folders itself, and a broadcast's otherwise: no quality of
+/// Twitch's is a bare number. Blocks on the disk.
+pub fn broadcasts(folder: &Path) -> Vec<Broadcast> {
+    let mut found = Vec::new();
+    for (id, path) in numbered(folder) {
+        let inside = numbered(&path);
+        if inside.is_empty() {
+            found.push(Broadcast {
+                id,
+                channel: None,
+                path,
+            });
+        }
+        found.extend(inside.into_iter().map(|(broadcast, path)| Broadcast {
+            id: broadcast,
+            channel: Some(id.get()),
+            path,
+        }));
+    }
+    found
+}
+
+/// The folders in `folder` that are named with an ID.
+fn numbered(folder: &Path) -> Vec<(NonZeroU64, PathBuf)> {
+    subfolders(folder)
+        .filter_map(|(name, path)| Some((name.parse().ok()?, path)))
+        .collect()
+}
+
+pub fn subfolders(folder: &Path) -> impl Iterator<Item = (String, PathBuf)> + use<> {
+    fs::read_dir(folder)
+        .into_iter()
+        .flat_map(Iterator::flatten)
+        // Not through a link: `file_type` describes the entry itself.
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.path())))
+}
+
 /// One pass over the recording folders.
 pub struct Sweep {
     folders: Vec<PathBuf>,
@@ -116,23 +176,20 @@ impl Sweep {
     pub fn run(&self, now: SystemTime) -> Vec<About> {
         self.folders
             .iter()
-            .filter_map(|folder| fs::read_dir(folder).ok())
-            .flat_map(Iterator::flatten)
-            .filter_map(|entry| self.expire(&entry, now))
+            .flat_map(|folder| broadcasts(folder))
+            .filter_map(|broadcast| self.expire(&broadcast, now))
             .collect()
     }
 
-    fn expire(&self, entry: &fs::DirEntry, now: SystemTime) -> Option<About> {
-        let broadcast: u64 = entry.file_name().to_str()?.parse().ok()?;
-        // Not through a link: `file_type` describes the entry itself.
-        if !entry.file_type().ok()?.is_dir() || self.writing.contains(&broadcast) {
+    fn expire(&self, broadcast: &Broadcast, now: SystemTime) -> Option<About> {
+        if self.writing.contains(&broadcast.id.get()) {
             return None;
         }
-        let dir = entry.path();
-        let about = About::read(&dir)?;
+        let dir = &broadcast.path;
+        let about = About::read(dir)?;
         let keep = self.channels.get(&about.channel).unwrap_or(&self.keep);
         let days = u32::try_from(keep.days()?).ok()?;
-        let files = media(&dir);
+        let files = media(dir);
         let newest = files
             .iter()
             .filter_map(|file| fs::metadata(file).ok()?.modified().ok())
@@ -140,7 +197,7 @@ impl Sweep {
         if now.duration_since(newest).ok()? < DAY * days {
             return None;
         }
-        if let Err(error) = delete(&dir, &files) {
+        if let Err(error) = delete(dir, &files) {
             tracing::warn!(target: "storage", "could not delete {}: {error}", dir.display());
             return None;
         }
@@ -181,8 +238,9 @@ fn is_media(name: &OsStr) -> bool {
     }
 }
 
-/// Deletes the recording and the folders it leaves empty. Anything else in them
-/// is not ours, so it stays, and so does what says whose it was.
+/// Deletes the recording and the folders it leaves empty, but for the channel's:
+/// a recorder may be about to use that one. Anything else in them is not ours, so
+/// it stays, and so does what says whose it was.
 fn delete(broadcast: &Path, files: &[PathBuf]) -> io::Result<()> {
     for file in files {
         fs::remove_file(file)?;
@@ -418,6 +476,31 @@ mod tests {
         assert_eq!(sweep.run(in_days(31)).len(), 1);
         assert!(!other.exists());
         assert!(forever.exists() && writing.exists());
+    }
+
+    #[test]
+    fn a_channels_folder_holds_its_broadcasts() {
+        let folder = Folder::new("channels");
+        let old = folder.recording("100", None);
+        folder.recording("7/200", Some(7));
+        folder.recording("7/300", None);
+        folder.recording("holiday/400", Some(7));
+        let mut found: Vec<_> = broadcasts(&folder.0)
+            .into_iter()
+            .map(|broadcast| (broadcast.id.get(), broadcast.channel))
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, [(100, None), (200, Some(7)), (300, Some(7))]);
+
+        let place = |broadcast, variant| broadcast_folder(&folder.0, 7, broadcast, variant);
+        assert_eq!(place(500, "chunked"), folder.0.join("7").join("500"));
+        assert_eq!(place(100, "chunked"), old, "it goes on where it began");
+
+        let sweep = Sweep::new(&config(Keep::Week, &[]), Some(folder.0.clone()), Vec::new())
+            .expect("sweep");
+        assert_eq!(sweep.run(in_days(8)).len(), 1);
+        assert!(!folder.0.join("7/200").exists());
+        assert!(folder.0.join("7/300").exists() && old.exists());
     }
 
     #[test]

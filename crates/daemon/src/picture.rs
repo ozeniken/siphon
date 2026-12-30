@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use siphon_shared::riffle::RpcError;
 
-use crate::gql::GqlError;
 use crate::http::Client;
 use crate::http::StatusCode;
+use crate::query::GqlError;
 
 /// Delays before the retry attempts of a picture whose first download
 /// failed. A connect can lose a race with a slow DNS answer or a CDN edge —

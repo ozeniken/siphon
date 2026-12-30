@@ -260,6 +260,10 @@ impl Bell {
 
     /// Waits for a ring, or returns at once when there was one since the last
     /// wait.
+    #[cfg_attr(
+        not(video_backend),
+        allow(dead_code, reason = "only a player reads it")
+    )]
     pub fn wait(&self) {
         let rung = self
             .rung
@@ -274,6 +278,10 @@ impl Bell {
 
 /// A player's end of its feed. `bell` rings for every message, and when the feed
 /// ends.
+#[cfg_attr(
+    not(video_backend),
+    allow(dead_code, reason = "only a player reads it")
+)]
 pub struct Feed {
     pub messages: kanal::Receiver<FeedMsg>,
     pub bell: Arc<Bell>,

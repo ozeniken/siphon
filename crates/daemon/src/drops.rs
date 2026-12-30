@@ -30,24 +30,25 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::http::Client;
-use crate::http::Replay;
+use crate::query::Auth;
+use crate::query::Operation;
 use crate::time::parse_iso_ms;
 use crate::utils::Generation;
-use crate::watchpoints::answer_data;
-use crate::watchpoints::is_sha256_hex;
 use crate::watchpoints::num_field;
-use crate::watchpoints::post_authed;
 use crate::watchpoints::push_fields;
 use crate::watchpoints::str_field;
 
-/// `Inventory`, `ViewerRewardDropInventory` and `DropsPage_ClaimDropRewards` as
-/// Twitch's Drops page sends them (its public scripts, 2026-12-27).
-const INVENTORY_HASH: &str = "5327cc774d7423990c03e57aed7eb3ad66275ffcb7079d91055771f065fd4cc4";
-const REWARDS_HASH: &str = "828f9f0bdbc735ce3162519717f918b811902984580389a67ad733c684291e62";
-const CLAIM_HASH: &str = "3b8a08f5a35dc95d7de229dea731a106a9aa9fa2e84c8f693fd159943f273e4f";
-
-const _: () = assert!(
-    is_sha256_hex(INVENTORY_HASH) && is_sha256_hex(REWARDS_HASH) && is_sha256_hex(CLAIM_HASH)
+const INVENTORY: Operation = Operation::new(
+    "Inventory",
+    "5327cc774d7423990c03e57aed7eb3ad66275ffcb7079d91055771f065fd4cc4",
+);
+const REWARDS: Operation = Operation::new(
+    "ViewerRewardDropInventory",
+    "828f9f0bdbc735ce3162519717f918b811902984580389a67ad733c684291e62",
+);
+const CLAIM: Operation = Operation::new(
+    "DropsPage_ClaimDropRewards",
+    "3b8a08f5a35dc95d7de229dea731a106a9aa9fa2e84c8f693fd159943f273e4f",
 );
 
 /// How often the list is read when no push asks for it sooner.
@@ -486,37 +487,6 @@ impl RewardCampaign {
     }
 }
 
-/// Who a request is made as.
-struct Credential {
-    access: String,
-    device_id: u128,
-    session_id: u128,
-    user_id: u64,
-}
-
-async fn read_inventory<T: DeserializeOwned>(
-    client: &Client,
-    who: &Credential,
-    operation: &str,
-    hash: &str,
-) -> Result<Option<T>, String> {
-    let body = json!({
-        "operationName": operation,
-        "variables": {},
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": hash } },
-    });
-    let (status, value) = post_authed(
-        client,
-        &who.access,
-        who.device_id,
-        who.session_id,
-        &body,
-        Replay::Safe,
-    )
-    .await?;
-    parse_inventory(answer_data(operation, status, &value)?)
-}
-
 fn parse_inventory<T: DeserializeOwned>(data: &Value) -> Result<Option<T>, String> {
     let answer: Answer<T> = sonic_rs::from_value(data).map_err(|error| error.to_string())?;
     // A dead token still gets an answer, for nobody.
@@ -524,12 +494,21 @@ fn parse_inventory<T: DeserializeOwned>(data: &Value) -> Result<Option<T>, Strin
     Ok(user.inventory)
 }
 
-async fn fetch_drops(client: &Client, who: &Credential) -> Result<Vec<AccountDrop>, String> {
-    let timed: Option<TimedInventory> =
-        read_inventory(client, who, "Inventory", INVENTORY_HASH).await?;
-    let rewards: Option<RewardInventory> =
-        read_inventory(client, who, "ViewerRewardDropInventory", REWARDS_HASH).await?;
-    Ok(collect(timed, rewards, who.user_id))
+async fn fetch_drops(
+    client: &Client,
+    auth: &Auth,
+    user_id: u64,
+) -> Result<Vec<AccountDrop>, String> {
+    let queries = [
+        ("the drops", INVENTORY.body(&json!({}))),
+        ("the reward drops", REWARDS.body(&json!({}))),
+    ];
+    let [timed, rewards] = auth.read_all(client, queries).await?;
+    Ok(collect(
+        parse_inventory(&timed)?,
+        parse_inventory(&rewards)?,
+        user_id,
+    ))
 }
 
 fn collect(
@@ -556,22 +535,13 @@ fn collect(
     list
 }
 
-async fn claim(client: &Client, who: &Credential, instance: &str) -> Result<(), String> {
-    let body = json!({
-        "operationName": "DropsPage_ClaimDropRewards",
-        "variables": { "input": { "dropInstanceID": instance } },
-        "extensions": { "persistedQuery": { "version": 1, "sha256Hash": CLAIM_HASH } },
-    });
-    let (status, value) = post_authed(
-        client,
-        &who.access,
-        who.device_id,
-        who.session_id,
-        &body,
-        Replay::Never,
-    )
-    .await?;
-    parse_claim(answer_data("the claim", status, &value)?)
+async fn claim(client: &Client, auth: &Auth, instance: &str) -> Result<(), String> {
+    let body = CLAIM.body(&json!({ "input": { "dropInstanceID": instance } }));
+    let data = auth
+        .change(client, &body)
+        .await
+        .map_err(|error| error.about("the claim"))?;
+    parse_claim(&data)
 }
 
 /// Whether the drop is the account's now. The statuses that count as claimed are
@@ -607,17 +577,6 @@ fn parse_claim(data: &Value) -> Result<(), String> {
 }
 
 impl App {
-    fn drops_credential(&mut self) -> Option<Credential> {
-        let user_id = self.config.account.as_ref()?.user_id;
-        let (access, device_id, session_id) = self.authed_parts()?;
-        Some(Credential {
-            access,
-            device_id,
-            session_id,
-            user_id,
-        })
-    }
-
     /// When the next read is due, for the loop's deadline. `None` while signed
     /// out or while one runs, whose answer wakes the loop.
     pub(crate) fn drops_deadline(&self) -> Option<Instant> {
@@ -629,14 +588,17 @@ impl App {
         if self.drops_deadline().is_none_or(|due| Instant::now() < due) {
             return;
         }
-        let Some(who) = self.drops_credential() else {
+        let account = self.config.account.as_ref().map(|account| account.user_id);
+        let (Some(auth), Some(user_id)) = (self.auth(), account) else {
             return;
         };
         self.drops.reading = true;
         self.drops.read_at = Some(Instant::now() + READ_EVERY);
         let client = Rc::clone(&self.client);
         let epoch = self.drops.epoch;
-        self.spawn_job(async move { JobDone::DropsRead(epoch, fetch_drops(&client, &who).await) });
+        self.spawn_job(async move {
+            JobDone::DropsRead(epoch, fetch_drops(&client, &auth, user_id).await)
+        });
     }
 
     /// Forgets the account's drops; the next one's are read when it signs in.
@@ -761,8 +723,8 @@ impl App {
     }
 
     fn send_claim(&mut self, id: u128) -> Result<(), RpcError> {
-        let who = self
-            .drops_credential()
+        let auth = self
+            .auth()
             .ok_or_else(|| RpcError::BadRequest("Log in to claim drops".to_owned()))?;
         let drop = self.drops.find(id).ok_or(RpcError::NotFound)?;
         if !drop.ready {
@@ -777,7 +739,7 @@ impl App {
         let client = Rc::clone(&self.client);
         let epoch = self.drops.epoch;
         self.spawn_job(async move {
-            JobDone::DropClaimed(epoch, id, claim(&client, &who, &instance).await)
+            JobDone::DropClaimed(epoch, id, claim(&client, &auth, &instance).await)
         });
         Ok(())
     }
