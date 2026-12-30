@@ -17,8 +17,8 @@ use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::image::ImageKey;
 
-/// Chatters asked about in one request.
-const BATCH: usize = 25;
+/// Chatters asked about in one request. 7TV refuses 12 as too complex.
+const BATCH: usize = 10;
 /// Chatters remembered before the cache starts over.
 const CAP: usize = 4096;
 /// The pause after a request failed.

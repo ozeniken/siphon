@@ -2471,6 +2471,9 @@ pub const SHEET: &str = css!(
     min-height: 0;
     background-color: var(--paper);
 }
+.live-picker .zui-scroll-area__viewport {
+    overflow-x: hidden;
+}
 .live-picker-body {
     display: flex;
     flex-direction: column;

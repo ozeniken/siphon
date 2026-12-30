@@ -460,8 +460,12 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         let page = browse.get().filter(|_| !mini_on.get());
         page.or_else(|| empty.get().then_some(Browse::Channels))
     });
-    // The chat of what plays, or of a past broadcast instead of the channels'.
-    let past_chat = Signal::derive_local(move || past.with(Option::is_some));
+    // A past broadcast has its own chat, beside those of the channels.
+    let past_plays = Signal::derive_local(move || past.with(Option::is_some));
+    let past_chat_on = wall.past_chat;
+    let past_chat = Signal::derive_local(move || past_plays.get() && past_chat_on.get());
+    let pill_active =
+        Signal::derive_local(move || active_chat.get().filter(|_| !past_chat.get()));
     // The mini player has room for one alone.
     let mini_stream = wall.mini_stream;
     let filled = wall.filled;
@@ -793,20 +797,23 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
 
             column(class = "chat-dock", a11y:label = "Chat") {
                 row(class = "chat-head") {
-                    if move || past_chat.get() {
+                    if move || past_plays.get() && rooms.get().is_empty() {
                         text(class = "chat-title") {"Chat back then"}
                     } else {
-                        if move || rooms.get().len() < 2 && chats.get().is_empty() {
+                        if move || !past_plays.get() && rooms.get().len() < 2 && chats.get().is_empty() {
                             text(class = "chat-title") {"Chat"}
                         } else {
                             row(class = "chat-pills", a11y:role = Role::TabList, a11y:label = "Chats") {
                                 { chat_pill.mark() }
+                                if move || past_plays.get() {
+                                    PastPill(shown = past_chat_on, pill = chat_pill)
+                                }
                                 for id in move || rooms.get(), key = |id: &u64| *id {
                                     ChatPill(
                                         id = id,
                                         state = pill_state.get_value(),
                                         view = pill_view.get_value(),
-                                        active = active_chat,
+                                        active = pill_active,
                                         pill = chat_pill
                                     )
                                 }
@@ -1887,6 +1894,24 @@ fn AddStreamList(
                     }
                 }
             }
+        }
+    }
+}
+
+/// The tab with the chat of the past broadcast that plays.
+#[component]
+fn PastPill(shown: RwSignal<bool, LocalStorage>, pill: TabPill) -> impl IntoView {
+    let node = NodeRef::new();
+    pill.follow(node, Signal::derive_local(move || shown.get()));
+    view! {
+        row(class = "chat-tab", node_ref = node) {
+            control(
+                class = "chat-pill",
+                class:on = move || shown.get(),
+                tabindex = Focus::Sequential,
+                a11y:role = Role::Tab,
+                on:click = move |_| shown.set(true)
+            ) {"Back then"}
         }
     }
 }

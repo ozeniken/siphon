@@ -910,6 +910,7 @@ impl WatchContext {
         if !playing || refused {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
             self.wall.past_at.set(past.start_ms);
+            self.wall.past_chat.set(true);
             self.wall.past.set(Some(past));
         }
         self.wall.browse.set(None);
@@ -1921,6 +1922,8 @@ struct Wall {
     /// Where it is, in broadcast milliseconds: a new connection plays on from
     /// there.
     past_at: Rc<Cell<u64>>,
+    /// The chat from then is on top, and not one of the channels'.
+    past_chat: RwSignal<bool, LocalStorage>,
     /// The page that is open over what plays. With nothing playing there is
     /// always one.
     browse: RwSignal<Option<Browse>, LocalStorage>,
@@ -2039,6 +2042,7 @@ impl Wall {
         Self {
             past: RwSignal::new_local(None),
             past_at: Rc::default(),
+            past_chat: RwSignal::new_local(true),
             browse: RwSignal::new_local(None),
             order: RwSignal::new_local(Vec::new()),
             pointed: RwSignal::new_local(None),
@@ -2264,6 +2268,7 @@ impl Wall {
             self.chats.update(|chats| chats.push(id));
         }
         self.active_chat.set(Some(id));
+        self.past_chat.set(false);
         self.chat_closed.set(false);
     }
 
@@ -4640,6 +4645,7 @@ fn ChatPill(
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             wall.active_chat.set(Some(id));
+            wall.past_chat.set(false);
         }
     };
     let offline = offline_signal(channels, id);
