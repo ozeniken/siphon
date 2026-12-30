@@ -4,7 +4,6 @@
 //! `sonic_rs`, so the backend keeps one TLS/connection stack.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::time::Duration;
 use std::time::Instant;
@@ -51,11 +50,11 @@ impl Baseline {
 pub struct Channels {
     pub by_id: HashMap<u64, ChannelDetail>,
     /// Avatar downloads in flight, so a refresh does not start a second one.
-    pub avatars_pending: HashSet<u64>,
+    pub avatars_pending: Vec<u64>,
     pub pending: Vec<String>,
     /// Followed channels the last baseline did not return. The user is asked
     /// about one only when the next misses it too.
-    pub unseen: HashSet<u64>,
+    pub unseen: Vec<u64>,
     /// The GQL baseline: owed at startup and after every welcome,
     /// retried on a minute clock until it succeeds, and never fetched
     /// twice at once.

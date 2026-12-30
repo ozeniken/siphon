@@ -2753,11 +2753,16 @@ thread_local! {
 #[cfg(windows)]
 static TRAY_STAY: AtomicU32 = AtomicU32::new(0);
 
-/// How often a window in the tray looks after its streams. The first look closes
-/// the graphics device and the pictures, late enough for Windows to have faded
-/// the window out.
+/// When a window in the tray first looks after itself, and closes the graphics
+/// device and the pictures: late enough for Windows to have faded it out.
 #[cfg(windows)]
-const TRAY_LOOK: Duration = Duration::from_secs(2);
+const TRAY_FIRST_LOOK: Duration = Duration::from_secs(2);
+
+/// How often it looks after its streams from then on. Often enough within a
+/// segment for [`CatchUp`] to see the least media there is, or it speeds up until
+/// the sound runs dry.
+#[cfg(windows)]
+const TRAY_LOOK: Duration = Duration::from_millis(100);
 
 /// Ends the app. Quit means quit: the daemon goes down with the UI instead of
 /// outliving it headless.
@@ -2776,7 +2781,9 @@ fn hide_to_tray(window: &WindowHandle) {
         let stay = TRAY_STAYS.get().wrapping_add(1).max(1);
         TRAY_STAYS.set(stay);
         TRAY_STAY.store(stay, Ordering::Relaxed);
-        crate::tray::look_while(TRAY_LOOK, move || TRAY_STAY.load(Ordering::Relaxed) == stay);
+        crate::tray::look_while(TRAY_FIRST_LOOK, TRAY_LOOK, move || {
+            TRAY_STAY.load(Ordering::Relaxed) == stay
+        });
     }
 }
 

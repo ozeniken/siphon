@@ -1382,8 +1382,8 @@ ones are decoded already and gone. A paused stream closes at once and is sought 
 where it is on Open, since its packets are held. Until a frame is there, the tile
 shows its blurred preview.
 
-No frame runs the watch tick in the tray, so every two seconds the tray's timer
-thread asks the UI thread to look (`tick_in_tray`): it steers and reports the
+No frame runs the watch tick in the tray, so ten times a second the tray's
+timer thread asks the UI thread to look (`tick_in_tray`): it steers and reports the
 streams like the tick does, and closes those that have ended. It opens none.
 
 ZGUI never learns of this. It holds a stand-in for the renderer, and its glyphs

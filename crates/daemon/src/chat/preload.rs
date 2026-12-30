@@ -1,7 +1,6 @@
 //! The emotes somebody can type in a room, and their pictures, downloaded
 //! before anybody uses one.
 
-use std::collections::HashSet;
 use std::collections::VecDeque;
 
 use siphon_shared::riffle::ChatKind;
@@ -17,6 +16,7 @@ use super::emote::Provider;
 use super::emote::SetChange;
 use super::image::ImageKey;
 use crate::app::App;
+use crate::utils::Few as _;
 
 /// Preloads running at once. A message's own pictures do not wait for them.
 const AT_ONCE: usize = 8;
@@ -28,7 +28,7 @@ const NAMED: usize = 10;
 #[derive(Debug, Default)]
 pub struct Preload {
     queue: VecDeque<ImageKey>,
-    running: HashSet<ImageKey>,
+    running: Vec<ImageKey>,
 }
 
 impl App {
@@ -55,14 +55,14 @@ impl App {
             }
             self.chat.images_pending.insert(image.clone(), false);
             self.fetch_image(&image);
-            self.chat.preload.running.insert(image);
+            self.chat.preload.running.push(image);
         }
     }
 
     /// A picture landed, or could not be had. Once the last one has, the rooms'
     /// lists are worth asking for again.
     pub(super) fn on_preloaded(&mut self, image: &ImageKey) {
-        if !self.chat.preload.running.remove(image) {
+        if !self.chat.preload.running.drop_item(image) {
             return;
         }
         self.run_preloads();

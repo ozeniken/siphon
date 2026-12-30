@@ -348,16 +348,18 @@ fn dispatch(action: TrayAction) {
 
 /// Sends [`TrayAction::Look`] every `period`, for as long as `wanted` says so. A
 /// hidden window's own timers wait for a frame it is not given.
-pub fn look_while(period: std::time::Duration, wanted: impl Fn() -> bool + Send + 'static) {
+pub fn look_while(
+    first: std::time::Duration,
+    period: std::time::Duration,
+    wanted: impl Fn() -> bool + Send + 'static,
+) {
     let started = std::thread::Builder::new()
         .name("tray look".to_owned())
         .spawn(move || {
-            loop {
-                std::thread::sleep(period);
-                if !wanted() {
-                    break;
-                }
+            std::thread::sleep(first);
+            while wanted() {
                 dispatch(TrayAction::Look);
+                std::thread::sleep(period);
             }
         });
     if let Err(error) = started {
