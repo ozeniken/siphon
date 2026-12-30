@@ -1610,9 +1610,7 @@ impl WatchContext {
         });
         // The player's counters at the heartbeat cadence, beside the daemon's
         // own stream-update lines: puts vs presented (slot overwrites),
-        // ring-overflow samples, underruns, and what the feed into the
-        // decoders dropped on the way.
-        let media = self.state.media.get_untracked();
+        // ring-overflow samples and underruns.
         let stats = tile.player.stats();
         tracing::debug!(
             target: "media",
@@ -1625,8 +1623,6 @@ impl WatchContext {
             samples_dropped = stats.audio_samples_dropped,
             underruns = stats.underruns,
             resyncs = stats.resyncs,
-            feed_dropped_video = media.map_or(0, |view| view.dropped_feed_video),
-            feed_dropped_audio = media.map_or(0, |view| view.dropped_feed_audio),
             "player stats"
         );
         tile.last_heartbeat = now;
@@ -3643,7 +3639,11 @@ fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl IntoView {
 /// A channel's picture, or its initials until the picture is here.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn ChannelAvatar(state: UiState, channel: RwSignal<ChannelView, LocalStorage>) -> impl IntoView {
+fn ChannelAvatar(
+    state: UiState,
+    channel: RwSignal<ChannelView, LocalStorage>,
+    #[prop(default = "avatar avatar-small")] class: &'static str,
+) -> impl IntoView {
     let paths = state.avatars.paths;
     let path = Signal::derive_local(move || {
         let id = channel.with(|c| c.avatar)?;
@@ -3651,17 +3651,42 @@ fn ChannelAvatar(state: UiState, channel: RwSignal<ChannelView, LocalStorage>) -
     });
     let background = Signal::derive_local(move || {
         let hue = channel.with(|c| chat_hue(c.chat_color));
-        format!("oklch(0.540 0.110 {hue:.1})")
+        avatar_color(hue)
     });
     view! {
         box(
-            class = "avatar avatar-small",
+            class = class,
             style:background-color = move || Some(background.get())
         ) {
             if move || path.get().is_some() {
                 image(class = "avatar-img", src = move || path.get())
             } else {
                 text {{move || initials(&channel.with(channel_display_name))}}
+            }
+        }
+    }
+}
+
+/// The picture of a channel that may not be listed any more: then the initials
+/// of `name`.
+#[component]
+#[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
+fn AvatarOf(
+    state: UiState,
+    id: u64,
+    name: Signal<String, LocalStorage>,
+    #[prop(default = "avatar avatar-small")] class: &'static str,
+) -> impl IntoView {
+    let channels = state.channels;
+    let known = Signal::derive_local(move || find_channel(channels, id));
+    let state = StoredValue::new_local(state);
+    view! {
+        for channel in move || known.get(), key = move |_: &RwSignal<ChannelView, LocalStorage>| id {
+            ChannelAvatar(state = state.get_value(), channel = channel, class = class)
+        }
+        if move || known.get().is_none() {
+            box(class = class, style:background-color = Some(avatar_color(fallback_hue(id)))) {
+                text {{move || initials(&name.get())}}
             }
         }
     }
@@ -3883,16 +3908,10 @@ fn ChannelRow(
     channel: RwSignal<ChannelView, LocalStorage>,
 ) -> impl IntoView {
     let id = channel.get_untracked().id;
+    let avatar_state = state.clone();
     let display_name = Signal::derive_local(move || channel.with(channel_display_name));
     let login = Signal::derive_local(move || channel.with(|c| c.login.clone()));
-    let initials = Signal::derive_local(move || initials(&display_name.get()));
-    let avatar_path = Signal::derive_local(move || {
-        let id = channel.with(|c| c.avatar)?;
-        state.avatars.paths.with(|paths| paths.get(&id).cloned())
-    });
-    let hue = Signal::derive_local(move || channel.with(|c| chat_hue(c.chat_color)));
     let edge_color = Signal::derive_local(move || chat_css_color(channel.with(|c| c.chat_color)));
-    let avatar_bg = Signal::derive_local(move || format!("oklch(0.540 0.110 {:.1})", hue.get()));
     let live = Signal::derive_local(move || channel.with(|c| c.live));
     let recording =
         Signal::derive_local(move || !recording_keys(&state.pipelines.get(), id).is_empty());
@@ -4023,16 +4042,7 @@ fn ChannelRow(
                     class:is-error = move || error.get().is_some(),
                     var:--channel-color = move || Some(edge_color.get()),
                 ) {
-                    box(
-                        class = "avatar",
-                        style:background-color = move || Some(avatar_bg.get())
-                    ) {
-                        if move || avatar_path.get().is_some() {
-                            image(class = "avatar-img", src = move || avatar_path.get())
-                        } else {
-                            text {{move || initials.get()}}
-                        }
-                    }
+                    ChannelAvatar(state = avatar_state.clone(), channel = channel, class = "avatar")
                     column(class = "ch-main") {
                         row(class = "ch-name-line") {
                             box(
@@ -4321,52 +4331,14 @@ fn RecordingRow(
 ) -> impl IntoView {
     let key = pipeline.get_untracked().key;
     let channels = state.channels;
-    let login = Signal::derive_local(move || {
-        login_for(channels, pipeline.with(|pipeline| pipeline.key.channel))
-    });
-    let hue = Signal::derive_local(move || {
-        let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
-        channels
-            .get()
-            .iter()
-            .find(|row| row.with_untracked(|channel| channel.id == channel_id))
-            .map_or_else(
-                || fallback_hue(channel_id),
-                |row| row.with(|channel| chat_hue(channel.chat_color)),
-            )
-    });
-    let avatar_path = Signal::derive_local(move || {
-        let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
-        let avatar = channels
-            .get()
-            .iter()
-            .find(|row| row.with_untracked(|channel| channel.id == channel_id))
-            .and_then(|row| row.with(|channel| channel.avatar))?;
-        state
-            .avatars
-            .paths
-            .with(|paths| paths.get(&avatar).cloned())
-    });
+    let id = key.channel;
     let edge_color = Signal::derive_local(move || {
-        let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
-        channels
-            .get()
-            .iter()
-            .find(|row| row.with_untracked(|channel| channel.id == channel_id))
-            .map_or_else(
-                || format!("oklch(0.549 0.140 {:.1})", hue.get()),
-                |row| row.with(|channel| chat_css_color(channel.chat_color)),
-            )
+        find_channel(channels, id).map_or_else(
+            || format!("oklch(0.549 0.140 {:.1})", fallback_hue(id)),
+            |row| row.with(|channel| chat_css_color(channel.chat_color)),
+        )
     });
-    let avatar_bg = Signal::derive_local(move || format!("oklch(0.523 0.111 {:.1})", hue.get()));
-    let name = Signal::derive_local(move || {
-        let channel_id = pipeline.with(|pipeline| pipeline.key.channel);
-        channels
-            .get()
-            .iter()
-            .find(|row| row.with_untracked(|channel| channel.id == channel_id))
-            .map_or_else(|| login.get(), |row| row.with(channel_display_name))
-    });
+    let name = name_signal(channels, id);
     let title =
         Signal::derive_local(move || pipeline.with(|pipeline| pipeline.title.trim().to_owned()));
     let active = Signal::derive_local(move || {
@@ -4414,7 +4386,6 @@ fn RecordingRow(
         let bytes = pipeline.with(|pipeline| pipeline.disk.as_ref().map_or(0, |disk| disk.bytes));
         format_bytes(bytes)
     });
-    let initials_sig = Signal::derive_local(move || initials(&login.get()));
     let stop_key = key.clone();
     let stop = UnsyncCallback::new({
         let intents = Rc::clone(&view.intents);
@@ -4432,16 +4403,7 @@ fn RecordingRow(
             var:--channel-color = move || Some(edge_color.get())
         ) {
             row(class = "rec-row") {
-                box(
-                    class = "avatar rec-avatar",
-                    style:background-color = move || Some(avatar_bg.get())
-                ) {
-                    if move || avatar_path.get().is_some() {
-                        image(class = "avatar-img", src = move || avatar_path.get())
-                    } else {
-                        text {{move || initials_sig.get()}}
-                    }
-                }
+                AvatarOf(state = state, id = id, name = name, class = "avatar rec-avatar")
                 column(class = "rec-main") {
                     text(class = "rec-title") {{move || name.get()}}
                     if move || !title.get().is_empty() {
@@ -6975,6 +6937,11 @@ fn hue_signal(
     })
 }
 
+/// What an avatar without a picture shows behind its initials.
+fn avatar_color(hue: f32) -> String {
+    format!("oklch(0.540 0.110 {hue:.1})")
+}
+
 /// What a tile without a picture shows behind its initials.
 fn tile_gradient(hue: f32) -> String {
     format!(
@@ -7178,18 +7145,6 @@ fn log_line(
             )
         },
     )
-}
-
-/// The login of a channel, for display: pipelines are keyed by channel id.
-fn login_for(
-    channels: RwSignal<Rc<Vec<RwSignal<ChannelView, LocalStorage>>>, LocalStorage>,
-    channel: u64,
-) -> String {
-    channels
-        .get()
-        .iter()
-        .find(|row| row.get().id == channel)
-        .map_or_else(String::default, |row| row.get().login)
 }
 
 /// The pipelines of a channel that are being recorded.

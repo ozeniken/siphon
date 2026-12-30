@@ -74,11 +74,10 @@ pub const TWITCH_TOKEN_ENDPOINT: &str = "https://id.twitch.tv/oauth2/token";
 /// queued; the listener logs and drops on overflow.
 pub const ACCEPT_QUEUE: usize = 64;
 
-/// The variants the debug channel pretends the mock offers. `test` keeps them
-/// for the release-profile test binary.
-#[cfg(any(test, debug_assertions))]
+/// The variants the mock offers.
+#[cfg(test)]
 pub const DEBUG_VARIANT_ID: &str = "1080p";
-#[cfg(any(test, debug_assertions))]
+#[cfg(test)]
 pub const DEBUG_PORTRAIT_VARIANT_ID: &str = "1080p-portrait";
 
 /// Downloader tasks pulling from the fetch queue: one per segment in flight.

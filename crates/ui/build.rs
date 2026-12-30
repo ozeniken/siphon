@@ -21,18 +21,7 @@ use std::process::Command;
 fn main() {
     font();
     icon();
-    video_backend();
     libav();
-}
-
-/// Sets `video_backend` where the `video` feature has a decoder behind it:
-/// VA-API on Linux, D3D12 Video on Windows.
-fn video_backend() {
-    println!("cargo:rustc-check-cfg=cfg(video_backend)");
-    let target = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if env::var_os("CARGO_FEATURE_VIDEO").is_some() && matches!(&*target, "linux" | "windows") {
-        println!("cargo:rustc-cfg=video_backend");
-    }
 }
 
 /// Embeds the brand icon in the executable as a Windows resource.
@@ -217,7 +206,7 @@ fn zip_entry(archive: &[u8], wanted: &str) -> Result<Vec<u8>, String> {
     Err(format!("{wanted} not in archive"))
 }
 
-/// Generates the libav bindings the `video` feature's decoder calls, and
+/// Generates the libav bindings the decoder calls, and
 /// links the three libraries it uses.
 ///
 /// Bindgen against the installed headers, allowlisted to the decode
@@ -230,16 +219,14 @@ fn zip_entry(archive: &[u8], wanted: &str) -> Result<Vec<u8>, String> {
 /// shared build whose `bin` directory holds the DLLs the program loads.
 /// Headers are the caller's responsibility, as with libplacebo's probe.
 fn libav() {
-    if env::var_os("CARGO_FEATURE_VIDEO").is_none() {
-        return;
-    }
     let includes = match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("linux") => pkg_config_includes(),
         Ok("windows") => {
             println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
-            let root = PathBuf::from(env::var_os("FFMPEG_DIR").expect(
-                "set FFMPEG_DIR to a shared FFmpeg build (include/ and lib/) for the video feature",
-            ));
+            let root = PathBuf::from(
+                env::var_os("FFMPEG_DIR")
+                    .expect("set FFMPEG_DIR to a shared FFmpeg build (include/ and lib/)"),
+            );
             println!(
                 "cargo:rustc-link-search=native={}",
                 root.join("lib").display()

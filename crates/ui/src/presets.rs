@@ -36,7 +36,6 @@ const SHADERS: &str = "shaders";
 const MAX_DEPTH: usize = 8;
 
 /// One user shader a preset runs.
-#[cfg_attr(not(video_backend), allow(dead_code))]
 pub struct Shader {
     pub path: PathBuf,
     pub text: Vec<u8>,
@@ -45,10 +44,6 @@ pub struct Shader {
 }
 
 /// A preset ready to draw with.
-#[cfg_attr(
-    not(video_backend),
-    allow(dead_code, reason = "only video is drawn with one")
-)]
 pub struct Preset {
     pub options: Options,
     /// `target-peak`: the display's peak in nits, where the file overrides it.
@@ -196,7 +191,6 @@ impl Library {
     }
 
     /// Records what became of a preset's shaders on the GPU.
-    #[cfg(video_backend)]
     pub fn set_shader_problems(&self, preset: &PresetRef, problems: &[String]) {
         for problem in problems {
             tracing::warn!(target: "presets", "{}: {problem}", preset.name());
@@ -214,7 +208,6 @@ impl Library {
 
     /// Adds what failed while drawing with a preset. Called for every frame that
     /// something is wrong with, so it only takes note of what is new.
-    #[cfg(video_backend)]
     pub fn add_shader_problems(&self, preset: &PresetRef, problems: Vec<String>) {
         let mut all = self.shader_problems.borrow_mut();
         let known = all.entry(preset.clone()).or_default();
@@ -234,7 +227,6 @@ impl Library {
     }
 
     /// Says whether the window is in HDR, which some presets need.
-    #[cfg(video_backend)]
     pub fn set_hdr(&self, hdr: bool) {
         if self.hdr.replace(Some(hdr)) != Some(hdr) {
             self.news.set(true);
@@ -247,7 +239,6 @@ impl Library {
     }
 
     /// Whether `channel` is a stream that gets the main preset.
-    #[cfg(video_backend)]
     pub fn is_main(&self, channel: u64) -> bool {
         !self.auxiliary.borrow().contains(&channel)
     }
@@ -1309,7 +1300,6 @@ mod tests {
 
     /// A shader that fails on every frame is one problem, and it goes away when
     /// the preset is loaded again.
-    #[cfg(video_backend)]
     #[test]
     fn a_failing_shader_is_reported_once() {
         let library = Library::empty();
@@ -1323,7 +1313,6 @@ mod tests {
         assert_eq!(shaders(), None);
     }
 
-    #[cfg(video_backend)]
     #[test]
     fn a_preset_for_hdr_says_so_in_sdr() {
         let folder = Folder::new("hdr");

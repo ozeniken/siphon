@@ -15,7 +15,6 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-#[cfg(video_backend)]
 use std::time::Instant;
 
 use libplacebo_sys as pl;
@@ -44,13 +43,9 @@ use crate::atlas_copy::AtlasCopy;
 use crate::atlas_copy::Shape;
 use crate::chain::Chain;
 use crate::decode::VideoSlot;
-#[cfg(video_backend)]
 use crate::placebo::Drawn;
-#[cfg(video_backend)]
 use crate::placebo::LoadedPreset;
-#[cfg(video_backend)]
 use crate::placebo::Picture;
-#[cfg(video_backend)]
 use crate::placebo::PictureRenderer;
 use crate::placebo::Placebo;
 use crate::settings::Display;
@@ -61,7 +56,6 @@ pub type VideoRect = (f32, f32, f32, f32);
 
 /// A decoded frame mapped into libplacebo textures for presenting.
 /// The frame reference is kept so the surfaces outlive the map.
-#[cfg(video_backend)]
 struct MappedVideo {
     frame: crate::decode::DecodedFrame,
     pl_frame: pl::pl_frame,
@@ -76,7 +70,6 @@ pub struct UiRenderer {
     placebo: Rc<Placebo>,
     /// The settings and the presets, read per frame so a change shows on the
     /// next one.
-    #[cfg_attr(not(video_backend), allow(dead_code))]
     display: Rc<Display>,
     /// ZGUI's interface, wrapped for the overlay pass.
     ui: pl::pl_tex,
@@ -88,48 +81,35 @@ pub struct UiRenderer {
     width: u32,
     height: u32,
     /// Every watched lane's frame slot, by stream (set by the app when
-    /// a lane's player starts, removed when it stops), when this
-    /// platform has video at all.
-    #[cfg_attr(not(video_backend), allow(dead_code))]
+    /// a lane's player starts, removed when it stops).
     video: Arc<Mutex<HashMap<StreamKey, Arc<VideoSlot>>>>,
     /// Where each wall tile sits, by channel id, re-read every present.
-    #[cfg_attr(not(video_backend), allow(dead_code))]
     video_rect: Arc<Mutex<HashMap<u64, VideoRect>>>,
     /// The frame currently mapped for presenting, per stream.
-    #[cfg(video_backend)]
     mapped: HashMap<StreamKey, MappedVideo>,
     /// The slot each mapped frame came from: a new player brings a new slot,
     /// and the old one's last picture must not stay up in its place.
-    #[cfg(video_backend)]
     mapped_slots: HashMap<StreamKey, Arc<VideoSlot>>,
     /// The decoder backend's frame-to-libplacebo bridge.
-    #[cfg(video_backend)]
     mapper: crate::decode::Mapper,
     /// What each stream is drawn with, kept while its frame is mapped.
-    #[cfg(video_backend)]
     renderers: HashMap<StreamKey, StreamRenderer>,
     /// The presets in use, loaded for this GPU: the main stream's and the
     /// other tiles'.
-    #[cfg(video_backend)]
     main_preset: Option<LoadedPreset>,
-    #[cfg(video_backend)]
     tile_preset: Option<LoadedPreset>,
     /// How many frames were mapped so far, which numbers the next one.
-    #[cfg(video_backend)]
     frames_mapped: u64,
-    #[cfg(video_backend)]
     tally: Tally,
     /// Replaced mapped frames awaiting unmap: retired during
     /// `update_mapped_all`, unmapped at its end once the GPU is done with
     /// each one's own textures, without draining the whole pipeline.
-    #[cfg(video_backend)]
     retired: Vec<MappedVideo>,
     /// When the last frame-import refusal was logged. Refusals are
     /// transient at a low rate (measured: a few per minute, the next
     /// frame maps fine), so they retry every frame and warn at most
     /// this often — never latch: a latched refusal froze the picture
     /// for good while the decoder kept putting frames.
-    #[cfg(video_backend)]
     last_import_warn: Option<Instant>,
     /// Last, so that the device is there until everything above has let go of
     /// what it has on it.
@@ -140,7 +120,6 @@ pub struct UiRenderer {
 /// How long the window waits for the graphics card to be done with a replaced
 /// frame. That takes milliseconds, unless the card hangs; Windows resets one
 /// that does after two seconds.
-#[cfg(video_backend)]
 const GPU_WAIT: Duration = Duration::from_secs(2);
 
 /// Whether the card has gone past [`GPU_WAIT`] and has not answered since.
@@ -152,13 +131,11 @@ pub fn gpu_is_stuck() -> bool {
 }
 
 /// One stream's renderer, and whether it last drew the main stream.
-#[cfg(video_backend)]
 struct StreamRenderer {
     picture: PictureRenderer,
     main: bool,
 }
 
-#[cfg(video_backend)]
 impl StreamRenderer {
     /// Puts one frame into `target`'s crop with its preset.
     fn present(
@@ -182,13 +159,11 @@ impl StreamRenderer {
 }
 
 /// How often the tally is logged.
-#[cfg(video_backend)]
 const TALLY_EVERY: Duration = Duration::from_secs(10);
 
 /// How many pictures the window was put together from since the last log line,
 /// how many of them had to be filtered, and how many frames there were to
 /// filter.
-#[cfg(video_backend)]
 struct Tally {
     since: Instant,
     windows: u32,
@@ -197,7 +172,6 @@ struct Tally {
     reused: u32,
 }
 
-#[cfg(video_backend)]
 impl Tally {
     fn new() -> Self {
         Self {
@@ -312,25 +286,15 @@ impl UiRenderer {
             height,
             video,
             video_rect,
-            #[cfg(video_backend)]
             mapped: HashMap::new(),
-            #[cfg(video_backend)]
             mapped_slots: HashMap::new(),
-            #[cfg(video_backend)]
             mapper: crate::decode::Mapper::new(),
-            #[cfg(video_backend)]
             renderers: HashMap::new(),
-            #[cfg(video_backend)]
             main_preset: None,
-            #[cfg(video_backend)]
             tile_preset: None,
-            #[cfg(video_backend)]
             frames_mapped: 0,
-            #[cfg(video_backend)]
             tally: Tally::new(),
-            #[cfg(video_backend)]
             retired: Vec::new(),
-            #[cfg(video_backend)]
             last_import_warn: None,
         })
     }
@@ -531,7 +495,6 @@ impl UiRenderer {
     /// textures alias the frame's surfaces). A failed import retries on
     /// the next frame (refusals are transient at a low rate; the warning
     /// is rate-limited instead of latching the picture off).
-    #[cfg(video_backend)]
     fn update_mapped_all(&mut self) {
         // Frames are only left here by a card that hangs. No others are mapped
         // until it is done with them.
@@ -628,7 +591,6 @@ impl UiRenderer {
     /// surfaces the GPU may still be reading from the last present). A full
     /// `pl_gpu_finish` here stalled VAAPI decode submissions queued behind the
     /// renders (measured: decode threads blocking in bursts at every present).
-    #[cfg(video_backend)]
     fn unmap_retired(&mut self, wait: Duration) -> bool {
         let deadline = Instant::now() + wait;
         for mut mapped in std::mem::take(&mut self.retired) {
@@ -655,7 +617,6 @@ impl UiRenderer {
 
     /// Retires the key's mapped frame for the batched unmap at the end
     /// of `update_mapped_all` (see the `retired` field).
-    #[cfg(video_backend)]
     fn retire_key(&mut self, key: &StreamKey) {
         if let Some(old) = self.mapped.remove(key) {
             self.retired.push(old);
@@ -664,7 +625,6 @@ impl UiRenderer {
 
     /// Unmaps one mapped frame now. The caller finishes the GPU first:
     /// the mapped textures alias the frame's surfaces until then.
-    #[cfg(video_backend)]
     fn unmap_key(&mut self, key: &StreamKey) {
         if let Some(mut mapped) = self.mapped.remove(key) {
             self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
@@ -673,7 +633,6 @@ impl UiRenderer {
 
     /// Follows the preset settings, the files behind them and which stream is
     /// the main one, and gives every mapped stream a renderer.
-    #[cfg(video_backend)]
     fn update_presets(&mut self) {
         for main in [true, false] {
             let name = self.display.preset(main);
@@ -722,18 +681,13 @@ impl UiRenderer {
         clippy::cast_precision_loss,
         reason = "window and video sizes are well inside f32's exact integer range"
     )]
-    #[cfg_attr(not(video_backend), allow(clippy::needless_pass_by_ref_mut))]
     fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
         // Before the chain borrow below: this needs `&mut self`.
-        #[cfg(video_backend)]
-        {
-            self.update_mapped_all();
-            self.update_presets();
-        }
+        self.update_mapped_all();
+        self.update_presets();
         let Some(chain) = self.chain.as_ref() else {
             return outcome;
         };
-        #[cfg(video_backend)]
         self.display.presets().set_hdr(chain.hdr());
         let Some(acquired) = chain.begin() else {
             return outcome;
@@ -755,7 +709,6 @@ impl UiRenderer {
 
         // Per-tile video passes: each mapped frame letterboxed into its
         // tile's rect.
-        #[cfg(video_backend)]
         let (passes, pass_count) = {
             let rects = self
                 .video_rect
@@ -783,9 +736,6 @@ impl UiRenderer {
             }
             (passes, n)
         };
-        #[cfg(not(video_backend))]
-        let pass_count = 0;
-        #[cfg(video_backend)]
         for (key, renderer) in &mut self.renderers {
             let shown = passes[..pass_count]
                 .iter()
@@ -818,7 +768,6 @@ impl UiRenderer {
         target.overlays = std::ptr::null();
         target.num_overlays = 0;
         let mut rendered = true;
-        #[cfg(video_backend)]
         if pass_count > 0 {
             self.placebo.clear(&target);
             let white = chain.hdr().then(crate::chain::sdr_white);
@@ -899,12 +848,10 @@ impl UiRenderer {
 }
 
 /// Most video passes one frame draws: every tile of a full wall.
-#[cfg(video_backend)]
 const MAX_PASSES: usize = crate::app::WALL_CAP;
 
 /// Letterboxes a `video_width`×`video_height` image into `area`
 /// (physical px), centered, preserving aspect.
-#[cfg(video_backend)]
 #[allow(
     clippy::cast_precision_loss,
     reason = "video sizes are well inside f32's exact integer range"
@@ -925,19 +872,16 @@ fn fit_rect(area: VideoRect, video_width: u32, video_height: u32) -> pl::pl_rect
 
 impl Drop for UiRenderer {
     fn drop(&mut self) {
-        #[cfg(video_backend)]
-        {
-            self.placebo.finish();
-            let keys: Vec<StreamKey> = self.mapped.keys().cloned().collect();
-            for key in keys {
-                self.unmap_key(&key);
-            }
-            for mut mapped in self.retired.drain(..) {
-                self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
-            }
-            GPU_STUCK.store(false, Ordering::Relaxed);
-            self.mapper.destroy(&self.placebo);
+        self.placebo.finish();
+        let keys: Vec<StreamKey> = self.mapped.keys().cloned().collect();
+        for key in keys {
+            self.unmap_key(&key);
         }
+        for mut mapped in self.retired.drain(..) {
+            self.mapper.unmap(&self.placebo, &mut mapped.pl_frame);
+        }
+        GPU_STUCK.store(false, Ordering::Relaxed);
+        self.mapper.destroy(&self.placebo);
         self.placebo.destroy_texture(&mut self.ui);
         self.placebo
             .destroy_semaphore(&self.gpu, &mut self.handover);
@@ -1048,7 +992,7 @@ impl Renderer for UiRenderer {
     }
 }
 
-#[cfg(all(test, video_backend))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

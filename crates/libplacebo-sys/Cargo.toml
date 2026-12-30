@@ -21,12 +21,6 @@ autobenches = false
 name = "libplacebo_sys"
 path = "src/lib.rs"
 
-[features]
-# libplacebo's libav glue (`pl_map_avframe_ex` and friends) is header-only and
-# needs FFmpeg's headers to compile. Off by default so a UI-only build needs no
-# FFmpeg at all; the video path turns it on.
-libav = []
-
 [build-dependencies]
 bindgen = "0.73.2"
 cc = "1.11.1"
@@ -40,13 +34,13 @@ system-deps = "10"
 libplacebo = "0"
 
 # The Vulkan headers are only an include-path source for bindgen, so a missing
-# `vulkan.pc` is not fatal. The libav glue is gated on the crate feature, and on
-# Windows FFmpeg comes from FFMPEG_DIR rather than pkg-config.
+# `vulkan.pc` is not fatal. The libav glue needs FFmpeg's headers; on Windows
+# FFmpeg comes from FFMPEG_DIR rather than pkg-config.
 [package.metadata.system-deps.'cfg(not(windows))']
 vulkan = { version = "0", optional = true }
-libavutil = { version = "0", feature = "libav" }
-libavcodec = { version = "0", feature = "libav" }
-libavformat = { version = "0", feature = "libav" }
+libavutil = "0"
+libavcodec = "0"
+libavformat = "0"
 
 [lints]
 workspace = true

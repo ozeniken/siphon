@@ -49,8 +49,7 @@ let
     # either. The dependency set is identical, only the members' version lines
     # are rewritten (see `depsSrc` in flake.nix).
     cargoVendorDir = cargoLib.vendorDeps;
-    # `video` is the UI's decode path; `msvc.env` points it at FFmpeg.
-    cargoExtraArgs = "--locked --target x86_64-pc-windows-msvc --features siphon-ui/video";
+    cargoExtraArgs = "--locked --target x86_64-pc-windows-msvc";
 
     nativeBuildInputs = msvc.nativeBuildInputs ++ [
       # `stylo`'s build script regenerates its property tables with Python; the
