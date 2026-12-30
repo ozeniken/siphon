@@ -667,7 +667,8 @@ impl CatchUp {
             // It was paused.
             self.samples.clear();
         }
-        self.gained += (f64::from(self.current_speed) - 1.0) * since_last.as_secs_f64();
+        let faster = f64::from(self.current_speed) - 1.0;
+        self.gained = faster.mul_add(since_last.as_secs_f64(), self.gained);
         self.samples.push_back((now, remaining + self.gained));
         while self
             .samples
