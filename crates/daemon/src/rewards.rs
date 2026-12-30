@@ -29,7 +29,6 @@ use sonic_rs::json;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::chat::image::ImageKey;
-use crate::chat::image::TwitchEmoteId;
 use crate::chat::outbox::Paid;
 use crate::chat::outbox::Unsent;
 use crate::http::Client;
@@ -126,14 +125,13 @@ struct Reading {
     stale: bool,
 }
 
-/// What a channel offers. The views' pictures stay empty here; they are filled
-/// in as the list is published.
+/// What a channel offers.
 #[derive(Debug, Default)]
 pub struct RewardList {
     rewards: Vec<Reward>,
     emotes: Vec<RewardEmoteView>,
-    /// The emotes' pictures, in the same order.
-    emote_pictures: Vec<ImageKey>,
+    /// The pictures of both.
+    pictures: Vec<ImageKey>,
 }
 
 #[derive(Debug)]
@@ -141,7 +139,6 @@ struct Reward {
     view: RewardView,
     /// The price in points Twitch lists, also for one paid with Bits.
     points: Option<u64>,
-    picture: Option<ImageKey>,
 }
 
 /// One read of a channel's rewards.
@@ -176,11 +173,6 @@ pub struct Redeemed {
     balance: Option<u64>,
     /// The emote Twitch picked.
     emote: Option<String>,
-}
-
-/// What names an emote's picture, the same as in a chat message.
-fn emote_picture(emote: &RewardEmoteView) -> ImageKey {
-    ImageKey::TwitchEmote(TwitchEmoteId::from(emote.id.as_str()))
 }
 
 async fn read_bits(client: &Client, auth: &Auth) -> Result<Option<u64>, String> {
@@ -244,29 +236,17 @@ impl Menu for RewardList {
         &mut app.rewards.lists
     }
 
-    fn pictures(&self) -> impl Iterator<Item = &ImageKey> {
-        let rewards = self
-            .rewards
-            .iter()
-            .filter_map(|reward| reward.picture.as_ref());
-        rewards.chain(&self.emote_pictures)
+    fn pictures(&self) -> &[ImageKey] {
+        &self.pictures
     }
 
-    fn view(&self, channel: u64, picture: impl Fn(&ImageKey) -> Option<u128>) -> Update {
-        let rewards = self.rewards.iter().map(|reward| RewardView {
-            image: reward.picture.as_ref().and_then(&picture),
-            ..reward.view.clone()
-        });
-        let emotes = self.emotes.iter().zip(&self.emote_pictures);
-        let emotes = emotes.map(|(emote, key)| RewardEmoteView {
-            image: picture(key),
-            ..emote.clone()
-        });
+    fn view(&self, channel: u64) -> Update {
+        let rewards = self.rewards.iter().map(|reward| reward.view.clone());
         Update::Rewards {
             channel,
             rewards: Ok(RewardsView {
                 rewards: rewards.collect(),
-                emotes: emotes.collect(),
+                emotes: self.emotes.clone(),
             }),
         }
     }
@@ -288,6 +268,7 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
     };
 
     let mut rewards = Vec::new();
+    let mut pictures = Vec::new();
     for (automatic, raw) in array(&settings["automaticRewards"])
         .map(|raw| (true, raw))
         .chain(array(&settings["customRewards"]).map(|raw| (false, raw)))
@@ -324,6 +305,9 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
         let Some(cost) = prices.iter().find_map(price) else {
             continue;
         };
+        let picture = str_field(&raw["image"], &["url2x", "url"])
+            .or_else(|| str_field(&raw["defaultImage"], &["url2x", "url"]))
+            .map(ImageKey::from);
         rewards.push(Reward {
             view: RewardView {
                 id,
@@ -335,7 +319,7 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
                     .or_else(|| str_field(raw, &["defaultBackgroundColor"]))
                     .and_then(|color| u32::from_str_radix(color.strip_prefix('#')?, 16).ok())
                     .unwrap_or(DEFAULT_COLOR),
-                image: None,
+                image: picture.as_ref().map(ImageKey::id),
                 needs_text: match id {
                     RewardId::Custom(_) => raw["isUserInputRequired"].as_bool() == Some(true),
                     RewardId::Automatic(kind) => matches!(
@@ -346,10 +330,8 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
                 state: reward_state(raw, subscribed, times_redeemed(raw_id), now_ms),
             },
             points: num_field(raw, &["cost"]),
-            picture: str_field(&raw["image"], &["url2x", "url"])
-                .or_else(|| str_field(&raw["defaultImage"], &["url2x", "url"]))
-                .map(ImageKey::from),
         });
+        pictures.extend(picture);
     }
     rewards.sort_by_key(|reward| (reward.view.currency == Currency::Bits, reward.view.cost));
 
@@ -359,17 +341,19 @@ fn parse_rewards(channel: &Value, subscribed: bool, now_ms: i64) -> RewardList {
             RewardId::Automatic(AutomaticReward::ChooseEmote | AutomaticReward::ModifyEmote)
         )
     });
-    let emotes: Vec<_> = if offers_emotes {
-        array(&settings["emoteVariants"])
-            .filter_map(parse_emote)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let mut emotes = Vec::new();
+    if offers_emotes {
+        for raw in array(&settings["emoteVariants"]) {
+            if let Some((emote, picture)) = parse_emote(raw) {
+                emotes.push(emote);
+                pictures.push(picture);
+            }
+        }
+    }
     RewardList {
         rewards,
-        emote_pictures: emotes.iter().map(emote_picture).collect(),
         emotes,
+        pictures,
     }
 }
 
@@ -439,7 +423,7 @@ fn reward_state(raw: &Value, subscribed: bool, redeemed: u64, now_ms: i64) -> Re
     }
 }
 
-fn parse_emote(raw: &Value) -> Option<RewardEmoteView> {
+fn parse_emote(raw: &Value) -> Option<(RewardEmoteView, ImageKey)> {
     let modified = array(&raw["modifications"])
         .filter_map(|change| {
             let modifier = match change["modifier"]["id"].as_str()? {
@@ -453,13 +437,16 @@ fn parse_emote(raw: &Value) -> Option<RewardEmoteView> {
             Some((modifier, str_field(change, &["id"])?.to_owned()))
         })
         .collect();
-    Some(RewardEmoteView {
-        id: str_field(raw, &["id"])?.to_owned(),
+    let id = str_field(raw, &["id"])?;
+    let picture = ImageKey::TwitchEmote(id.into());
+    let emote = RewardEmoteView {
+        id: id.to_owned(),
         name: str_field(&raw["emote"], &["token"])?.to_owned(),
-        image: None,
+        image: picture.id(),
         unlockable: raw["isUnlockable"].as_bool() == Some(true),
         modified,
-    })
+    };
+    Some((emote, picture))
 }
 
 /// The mutation that redeems a reward: its body, and the field that answers.
@@ -1012,7 +999,6 @@ mod tests {
                 state: RewardState::Available,
             },
             points: Some(10),
-            picture: None,
         }
     }
 
@@ -1038,7 +1024,9 @@ mod tests {
         assert_eq!(list.emotes.len(), 0);
         let spice = &list.rewards[3];
         assert_eq!(spice.view.color, 0x00_f593);
-        assert_eq!(spice.picture, Some("https://example.com/2.png".into()));
+        let picture = ImageKey::from("https://example.com/2.png");
+        assert_eq!(spice.view.image, Some(picture.id()));
+        assert!(list.pictures.contains(&picture));
     }
 
     #[test]
@@ -1094,7 +1082,8 @@ mod tests {
     #[test]
     fn an_emote_keeps_the_changes_siphon_can_name() {
         let settings = value(SETTINGS);
-        let emote = parse_emote(&settings["communityPointsSettings"]["emoteVariants"][0]).unwrap();
+        let raw = &settings["communityPointsSettings"]["emoteVariants"][0];
+        let (emote, _) = parse_emote(raw).unwrap();
         assert_eq!(emote.name, "Kappa");
         assert_eq!(
             emote.modified,

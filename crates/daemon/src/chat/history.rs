@@ -6,7 +6,6 @@
 //! app's loop never waits for the disk.
 
 use std::collections::HashSet;
-use std::num::NonZeroU16;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -24,6 +23,7 @@ use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::HypeTrainView;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::ModerationView;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::PollView;
 use siphon_shared::riffle::PredictionView;
 use siphon_shared::riffle::RaidView;
@@ -34,17 +34,16 @@ use siphon_shared::riffle::RoomModes;
 use siphon_shared::riffle::RpcError;
 
 use super::ChatMsg;
-use super::EMOTE_CACHE;
 use super::Pin;
 use super::RingRow;
 use super::Sharer;
 use super::cosmetics::Cosmetic;
-use super::emote::CachedImage;
 use super::emote::EmoteMap;
 use super::emote::Provider;
 use super::image::ImageKey;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
+use crate::picture::CACHE;
 
 mod cards;
 mod code;
@@ -117,7 +116,7 @@ pub enum Event {
     /// The channels a room shares its chat with.
     SharedWith(u64, Vec<u64>),
     /// Something drew this picture, and it is in the cache.
-    Picture(ImageKey, CachedImage),
+    Picture(ImageKey),
 }
 
 /// How a message got into a chat.
@@ -151,18 +150,18 @@ pub struct RoomLook {
 #[derive(Clone, Copy)]
 struct Pictures {
     /// A picture's bytes.
-    read: fn(u128) -> Option<Vec<u8>>,
+    read: fn(PictureId) -> Option<Vec<u8>>,
     /// Whether there is a file with the picture.
-    has: fn(u128) -> bool,
+    has: fn(PictureId) -> bool,
     /// Puts back one whose file is gone.
-    write: fn(u128, &[u8]),
+    write: fn(PictureId, &[u8]),
 }
 
-const CACHE: Pictures = Pictures {
-    read: |id| std::fs::read(EMOTE_CACHE.path_for(id)?).ok(),
-    has: |id| EMOTE_CACHE.cached(id),
+const FILES: Pictures = Pictures {
+    read: |id| std::fs::read(CACHE.path(id)).ok(),
+    has: |id| CACHE.find(id).is_some(),
     write: |id, bytes| {
-        if let Err(error) = EMOTE_CACHE.restore(id, bytes) {
+        if let Err(error) = CACHE.write_blocking(id, bytes) {
             tracing::info!(target: "chat", "could not put back picture {id:032x}: {error}");
         }
     },
@@ -208,7 +207,7 @@ impl History {
     /// Saves to the database at `path`, which is made when there is none, once
     /// the thread `before` is done with it.
     pub fn open(path: PathBuf, before: Thread) -> Self {
-        Self::open_with(path, CACHE, before)
+        Self::open_with(path, FILES, before)
     }
 
     fn open_with(path: PathBuf, pictures: Pictures, before: Thread) -> Self {
@@ -410,10 +409,7 @@ impl App {
             self.record_around(channel);
             let pin = room.pinned.as_ref().map(|pin| &pin.message);
             for msg in room.ring_messages().chain(pin) {
-                self.viewer().draws(room, msg, |image| {
-                    drawn.insert(image.clone());
-                    false
-                });
+                drawn.extend(self.viewer().draws(room, msg));
             }
             drawn.extend(room.emotes.twitch.points_icon.clone());
         }
@@ -553,17 +549,17 @@ impl App {
         if history.told.contains(image) {
             return;
         }
-        if let Some(cached) = self.chat.images.get(image) {
+        if self.pictures.cached(image) {
             history.awaited.remove(image);
             history.told.insert(image.clone());
-            history.tell(Event::Picture(image.clone(), *cached));
+            history.tell(Event::Picture(image.clone()));
         } else {
             history.awaited.insert(image.clone());
         }
     }
 
     /// A picture was downloaded.
-    pub(super) fn record_landed(&mut self, image: &ImageKey) {
+    pub(crate) fn record_landed(&mut self, image: &ImageKey) {
         let history = self.chat_history.as_ref();
         if history.is_some_and(|history| history.awaited.contains(image)) {
             self.record_picture(image);
@@ -595,12 +591,6 @@ impl App {
             }
         })
     }
-}
-
-/// A stored size, unless it is none.
-fn size(width: Option<i64>, height: Option<i64>) -> Option<(NonZeroU16, NonZeroU16)> {
-    let read = |side: Option<i64>| NonZeroU16::new(u16::try_from(side?).ok()?);
-    Some((read(width)?, read(height)?))
 }
 
 #[cfg(all(test, not(miri)))]

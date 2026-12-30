@@ -9,8 +9,6 @@ table! {
     picture (id) {
         id -> BigInt,
         hash -> Binary,
-        width -> Nullable<BigInt>,
-        height -> Nullable<BigInt>,
         bytes -> Binary,
     }
 }

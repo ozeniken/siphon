@@ -36,7 +36,6 @@ use super::emotes;
 use super::emotes::EmotePickerProps;
 use super::emotes::Query;
 use super::emotes::Suggestion;
-use super::emotes::picture;
 use super::emotes::query_at;
 use super::emotes::suggestions;
 use super::identity::IdentityMenuProps;
@@ -601,7 +600,7 @@ fn SuggestionRow(
     on: Signal<bool, LocalStorage>,
     choose: UnsyncCallback<()>,
 ) -> impl IntoView {
-    let source = entry.art.as_ref().map(|art| picture(&state, art));
+    let source = entry.image.map(|image| move || state.pictures.path(image));
     let pictured = source.is_some();
     let source = move || source.as_ref().and_then(|source| source());
     view! {

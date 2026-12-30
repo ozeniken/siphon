@@ -1,7 +1,6 @@
 //! The menu that changes how the account looks in chat: its badge everywhere,
 //! its badge in this channel, and the color of its name.
 
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use siphon_shared::riffle::BadgeChoices;
@@ -14,7 +13,6 @@ use siphon_shared::riffle::Request;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
-use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
@@ -28,6 +26,7 @@ use super::ViewState;
 use super::badge_name;
 use super::display_name_for;
 use super::sender_css_color;
+use crate::pictures::Pictures;
 use crate::riffle::Redemption;
 use crate::riffle::UiState;
 
@@ -61,7 +60,7 @@ fn id_of(badge: &ChatBadge) -> BadgeId {
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn IdentityMenu(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let identities = state.identities;
     let auth = state.auth;
     let active = room.active;
@@ -85,7 +84,7 @@ pub(super) fn IdentityMenu(state: UiState, view: ViewState, room: ActiveRoom) ->
             let worn = &all.get(&channel)?.as_ref().ok()?.worn;
             worn.iter().rev().find_map(|badge| badge.image)
         })?;
-        images.with(|map| map.get(&image).cloned())
+        images.path(image)
     });
     let state = StoredValue::new_local(state);
     let view = StoredValue::new_local(view);
@@ -162,7 +161,7 @@ fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoV
             ChatColor::Generated { .. } => None,
         })
     });
-    let images = state.emotes.paths;
+    let images = state.pictures;
 
     view! {
         column(class = "identity", class:waiting = move || waiting.get()) {
@@ -171,7 +170,7 @@ fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoV
             } else {
                 row(class = "identity-preview") {
                     for badge in move || identity.get().map_or_default(|identity| identity.worn), key = |badge: &ChatBadge| (id_of(badge), badge.image) {
-                        image(class = "identity-worn", src = move || images.with(|map| map.get(&badge.image?).cloned()))
+                        image(class = "identity-worn", src = move || images.path(badge.image?))
                     }
                     text(class = "chat-sender", style:color = move || identity.with(|identity| identity.as_deref().map(name_color))) {
                         {move || identity.with(|identity| identity.as_deref().map_or_else(String::new, |identity| identity.display_name.clone()))}
@@ -229,7 +228,7 @@ fn name_color(identity: &IdentityView) -> String {
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn BadgeGrid(
-    images: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
+    images: Pictures,
     choices: Signal<BadgeChoices, LocalStorage>,
     /// Whether wearing none is a choice.
     optional: bool,
@@ -251,7 +250,7 @@ fn BadgeGrid(
             }
             for badge in move || choices.get().offered, key = |badge: &ChatBadge| (id_of(badge), badge.image) {
                 BadgeChoice(badge = badge.clone(), chosen = chosen, pick = pick, picture = Signal::derive_local(move || {
-                    images.with(|map| map.get(&badge.image?).cloned())
+                    images.path(badge.image?)
                 }))
             }
         }

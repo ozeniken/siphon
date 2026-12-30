@@ -69,10 +69,8 @@ impl Viewer<'_> {
         view
     }
 
-    /// One message as the UI draws it, with the pictures that have landed so
-    /// far.
+    /// One message as the UI draws it.
     pub(super) fn view_of(&self, channel: u64, room: &Room, msg: &ChatMsg) -> ChatMessageView {
-        let images = &self.chat.images;
         let global = &self.chat.globals;
         let mut sender = msg.sender.clone();
         for badge in &mut sender.badges {
@@ -84,7 +82,7 @@ impl Viewer<'_> {
             ) else {
                 continue;
             };
-            badge.image = images.get(&art.image).map(|image| image.id);
+            badge.image = Some(art.image.id());
             badge.title.clone_from(&art.title);
         }
         let mut segments = emote::build_segments(
@@ -93,7 +91,6 @@ impl Viewer<'_> {
             msg.reply
                 .as_ref()
                 .map(|reply| reply.sender_display_name.as_str()),
-            images,
             &room.emotes,
             global,
             msg.sender
@@ -102,11 +99,10 @@ impl Viewer<'_> {
             self.third_party,
         );
         if msg.bits.is_some() {
-            segments =
-                twitch_art::apply_cheers(segments, &room.emotes.twitch, &global.twitch, images);
+            segments = twitch_art::apply_cheers(segments, &room.emotes.twitch, &global.twitch);
         }
         if let Some((key, code)) = msg.giant() {
-            enlarge(&mut segments, code, images.get(&key));
+            enlarge(&mut segments, code, &key);
         }
         let mut kind = msg.kind.clone();
         if let ChatKind::Effect {
@@ -114,12 +110,7 @@ impl Viewer<'_> {
             falling,
         } = &mut kind
         {
-            *falling = self
-                .chat
-                .party
-                .iter()
-                .filter_map(|key| Some(images.get(key)?.id))
-                .collect();
+            *falling = self.chat.party.iter().map(ImageKey::id).collect();
         }
         if let ChatKind::Redeemed {
             reward,
@@ -150,11 +141,7 @@ impl Viewer<'_> {
             delivery: msg.delivery,
             source: self.sharer(msg).map(|sharer| SharedSource {
                 display_name: sharer.name.clone(),
-                picture: sharer
-                    .picture
-                    .as_ref()
-                    .and_then(|key| images.get(key))
-                    .map(|image| image.id),
+                picture: sharer.picture.as_ref().map(ImageKey::id),
             }),
             mention: self.is_mention(room, msg),
         }
@@ -207,33 +194,26 @@ impl Viewer<'_> {
         })
     }
 
-    /// Hands `found` each picture a message draws, until it returns
-    /// true.
-    pub(super) fn draws(
-        &self,
-        room: &Room,
-        msg: &ChatMsg,
-        mut found: impl FnMut(&ImageKey) -> bool,
-    ) -> bool {
-        msg.twitch
-            .iter()
-            .any(|(_, _, id)| found(&ImageKey::TwitchEmote(id.clone())))
-            || msg.giant().is_some_and(|(key, _)| found(&key))
-            || self
-                .sharer(msg)
-                .and_then(|sharer| sharer.picture.as_ref())
-                .is_some_and(&mut found)
-            || msg
-                .art(&room.emotes, &self.chat.globals, &self.chat.party)
-                .any(&mut found)
-            || (self.third_party && {
-                let owner = msg.sender.id;
-                let personal = owner.and_then(|id| self.chat.personal.for_owner(id.get()));
-                msg.text.split_whitespace().any(|token| {
-                    emote::resolve_third_party(token, &room.emotes, &self.chat.globals, personal)
-                        .is_some_and(|def| found(&def.image))
-                })
-            })
+    /// The pictures a message draws, but for its sender's paint and badge from
+    /// 7TV.
+    pub(super) fn draws(&self, room: &Room, msg: &ChatMsg) -> Vec<ImageKey> {
+        let twitch = msg.twitch.iter();
+        let mut pictures: Vec<ImageKey> = twitch
+            .map(|(_, _, id)| ImageKey::TwitchEmote(id.clone()))
+            .collect();
+        pictures.extend(msg.giant().map(|(key, _)| key));
+        pictures.extend(self.sharer(msg).and_then(|sharer| sharer.picture.clone()));
+        let art = msg.art(&room.emotes, &self.chat.globals, &self.chat.party);
+        pictures.extend(art.cloned());
+        if self.third_party {
+            let owner = msg.sender.id;
+            let personal = owner.and_then(|id| self.chat.personal.for_owner(id.get()));
+            pictures.extend(msg.text.split_whitespace().filter_map(|token| {
+                emote::resolve_third_party(token, &room.emotes, &self.chat.globals, personal)
+                    .map(|def| def.image.clone())
+            }));
+        }
+        pictures
     }
 
     /// The names of the channels a room shares its chat with, as far as they
@@ -243,21 +223,6 @@ impl Viewer<'_> {
         sharers
             .filter_map(|id| Some(self.chat.sharers.get(id)?.name.clone()))
             .collect()
-    }
-
-    /// The channel's own points icon, once downloaded.
-    pub(super) fn points_icon(&self, room: &Room) -> Option<u128> {
-        let icon = room.emotes.twitch.points_icon.as_ref()?;
-        self.chat.images.get(icon).map(|image| image.id)
-    }
-
-    /// Whether a message, its sender's paint and badge included, shows
-    /// `image`.
-    pub(super) fn shows(&self, room: &Room, msg: &ChatMsg, image: &ImageKey) -> bool {
-        msg.sender
-            .id
-            .is_some_and(|user| self.chat.cosmetics.wears(user.get(), image))
-            || self.draws(room, msg, |own| own == image)
     }
 
     /// Whether to mark this chatter as blocked in a channel's chat.
@@ -281,16 +246,10 @@ impl Viewer<'_> {
         let Some(cosmetic) = chatter.id.and_then(|id| self.chat.cosmetics.get(id.get())) else {
             return;
         };
-        let landed = |picture: &Option<ImageKey>| {
-            picture
-                .as_ref()
-                .and_then(|picture| self.chat.images.get(picture))
-                .map(|image| image.id)
-        };
         chatter.seven_tv = Some(Box::new(SevenTvStyle {
-            badge: landed(&cosmetic.badge),
+            badge: cosmetic.badge.as_ref().map(ImageKey::id),
             badge_title: cosmetic.badge_title.clone(),
-            image: landed(&cosmetic.picture),
+            image: cosmetic.picture.as_ref().map(ImageKey::id),
             paint: cosmetic.paint.clone(),
             shadow: cosmetic.shadow.clone(),
         }));

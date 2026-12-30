@@ -2,8 +2,10 @@
 //! changes. The fetching and parsing is in `emote.rs`.
 
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::num::NonZeroU64;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -11,6 +13,7 @@ use siphon_shared::riffle::ChatUserView;
 
 use super::emote::EmoteSet;
 use super::emote::Provider;
+use super::emote::Replaced;
 use crate::app::App;
 use crate::app::JobDone;
 
@@ -219,6 +222,18 @@ impl App {
             }
     }
 
+    /// Sends the messages of a room that have one of these codes in them again,
+    /// and says that its list of emotes changed.
+    fn republish_codes(&mut self, channel: u64, codes: &HashSet<Arc<str>>) {
+        if codes.is_empty() {
+            return;
+        }
+        self.republish_messages(channel, |msg| {
+            msg.text.split_whitespace().any(|word| codes.contains(word))
+        });
+        self.publish_emotes_changed(channel);
+    }
+
     fn adopt_set(&mut self, key: &SetKey, set: EmoteSet, fetched: bool) {
         self.preload(set.emotes.values().map(|emote| emote.image.clone()));
         match key {
@@ -234,17 +249,16 @@ impl App {
                         .map(|msg| msg.sender.clone())
                         .collect();
                     for sender in &senders {
-                        self.note_ffz_supporter(sender);
+                        if let Some(owner) = self.note_ffz_supporter(sender) {
+                            self.republish_owner_messages(owner);
+                        }
                     }
                 }
-                self.chat
-                    .globals
-                    .sets
-                    .replace(*provider, set.emotes, fetched);
+                let sets = &mut self.chat.globals.sets;
+                let Replaced { redrawn, .. } = sets.replace(*provider, set.emotes, fetched);
                 self.record_global_emotes(*provider);
                 for channel in self.room_ids() {
-                    self.republish_room_messages(channel, None);
-                    self.publish_emotes_changed(channel);
+                    self.republish_codes(channel, &redrawn);
                 }
             }
             SetKey::Room(channel, provider) => {
@@ -254,11 +268,11 @@ impl App {
                 if *provider == Provider::SevenTv {
                     room.emotes.seven_tv_set_id = set.seven_tv_id;
                 }
-                let change = room.emotes.sets.replace(*provider, set.emotes, fetched);
+                let sets = &mut room.emotes.sets;
+                let Replaced { redrawn, told } = sets.replace(*provider, set.emotes, fetched);
                 self.record_room_emotes(*channel, *provider);
-                self.republish_room_messages(*channel, None);
-                self.publish_emotes_changed(*channel);
-                self.tell_emote_change(*channel, *provider, &change);
+                self.republish_codes(*channel, &redrawn);
+                self.tell_emote_change(*channel, *provider, &told);
             }
             SetKey::Personal(id) => {
                 for owner in self.chat.personal.set_loaded(id, set.emotes) {

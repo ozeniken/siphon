@@ -10,6 +10,7 @@ use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteScope;
 use siphon_shared::riffle::EmoteSetView;
 use siphon_shared::riffle::EmoteSource;
+use siphon_shared::riffle::PictureId;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -19,8 +20,6 @@ use zgui_ui::prelude::*;
 
 use super::hover::Hover;
 use super::hover::Named;
-use crate::avatar::PictureKind;
-use crate::avatar::cached;
 use crate::chat_rooms::ChatRows;
 use crate::riffle::UiState;
 
@@ -31,21 +30,11 @@ const COLUMNS: usize = 7;
 /// The height of a row in the picker, in CSS pixels.
 const ROW_HEIGHT: f32 = 42.0;
 
-/// Where an emote's picture comes from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Art {
-    /// The picture's content id, once the daemon has it.
-    Known(Option<u128>),
-    /// A Twitch emote, by its id: an account can have thousands, so a picture
-    /// is asked for when it is about to be drawn.
-    Twitch(String),
-}
-
 /// One emote somebody can type.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Emote {
     code: String,
-    art: Art,
+    image: PictureId,
     source: EmoteSource,
 }
 
@@ -86,7 +75,7 @@ pub(super) fn groups(
         };
         group.emotes.extend(set.emotes.iter().map(|emote| Emote {
             code: emote.name.clone(),
-            art: Art::Twitch(emote.id.clone()),
+            image: emote.image,
             source: EmoteSource::Twitch,
         }));
     }
@@ -99,7 +88,7 @@ pub(super) fn groups(
                 .iter()
                 .map(|emote| Emote {
                     code: emote.code.clone(),
-                    art: Art::Known(emote.image),
+                    image: emote.image,
                     source: EmoteSource::ThirdParty(group.provider),
                 })
                 .collect(),
@@ -167,7 +156,7 @@ pub(super) struct Suggestion {
     /// What goes in the box.
     pub text: String,
     /// None for a name.
-    pub art: Option<Art>,
+    pub image: Option<PictureId>,
 }
 
 impl Suggestion {
@@ -190,7 +179,7 @@ pub(super) fn suggestions(
             .take(SUGGESTIONS)
             .map(|emote| Suggestion {
                 text: emote.code.clone(),
-                art: Some(emote.art.clone()),
+                image: Some(emote.image),
             })
             .collect(),
         Wanted::Name => {
@@ -209,7 +198,7 @@ pub(super) fn suggestions(
                 .take(SUGGESTIONS)
                 .map(|sender| Suggestion {
                     text: format!("@{}", sender.display_name),
-                    art: None,
+                    image: None,
                 })
                 .collect()
         }
@@ -327,23 +316,13 @@ pub(super) fn EmotePicker(
 fn EmoteCell(state: UiState, emote: Emote, pick: UnsyncCallback<String>) -> impl IntoView {
     let Emote {
         code,
-        art,
+        image,
         source: whose,
     } = emote;
-    let source = picture(&state, &art);
-    let missing = {
-        let source = source.clone();
-        move || source().is_none()
-    };
-    let known = state.emote_pictures;
-    let name = code.clone();
-    let (enter, leave) = Hover::over_with(move || Named {
-        image: match &art {
-            Art::Known(image) => *image,
-            Art::Twitch(id) => known.with_untracked(|known| known.get(id).copied()),
-        },
-        name: name.clone(),
-        size: None,
+    let pictures = state.pictures;
+    let (enter, leave) = Hover::over(Named {
+        image: Some(image),
+        name: code.clone(),
         source: Some(whose),
         added: Vec::new(),
     });
@@ -358,40 +337,9 @@ fn EmoteCell(state: UiState, emote: Emote, pick: UnsyncCallback<String>) -> impl
             on:pointer_leave = leave,
             on:click = move |_| pick.run(picked.clone())
         ) {
-            image(src = source)
-            text(class = "chat-emote-fallback", class:hidden = move || !missing()) {{short}}
+            image(src = move || pictures.path(image))
+            text(class = "chat-emote-fallback", class:hidden = move || pictures.has(image)) {{short}}
         }
-    }
-}
-
-/// Where an emote's picture is. The ones already in this client's cache skip
-/// the shared table, which every new picture changes.
-pub(super) fn picture(state: &UiState, art: &Art) -> impl Fn() -> Option<String> + Clone + 'static {
-    let twitch = match art {
-        Art::Twitch(id) => Some(id.clone()),
-        Art::Known(_) => None,
-    };
-    if let Some(id) = &twitch {
-        state.want_emote_pictures(std::iter::once(id.clone()));
-    }
-    let known = state.emote_pictures;
-    let image = match art {
-        Art::Known(image) => *image,
-        Art::Twitch(id) => known.with_untracked(|known| known.get(id).copied()),
-    };
-    let here = image.and_then(|id| cached(PictureKind::Emote, id));
-    if let Some(id) = image
-        && here.is_none()
-    {
-        state.ensure_emote(id);
-    }
-    let paths = state.emotes.paths;
-    move || {
-        here.clone().or_else(|| {
-            let image =
-                image.or_else(|| known.with(|known| known.get(twitch.as_ref()?).copied()))?;
-            paths.with(|paths| paths.get(&image).cloned())
-        })
     }
 }
 
@@ -411,7 +359,7 @@ mod tests {
                 .iter()
                 .map(|code| Emote {
                     code: (*code).to_owned(),
-                    art: Art::Known(None),
+                    image: 1,
                     source: EmoteSource::Twitch,
                 })
                 .collect(),
@@ -428,6 +376,7 @@ mod tests {
             emotes: vec![OwnEmoteView {
                 id: "1".to_owned(),
                 name: name.to_owned(),
+                image: 1,
             }],
         };
         let twitch = [
@@ -441,7 +390,7 @@ mod tests {
             scope,
             emotes: vec![ListedEmote {
                 code: "wow".to_owned(),
-                image: Some(1),
+                image: 1,
             }],
         };
         let third_party = [listed(EmoteScope::Global), listed(EmoteScope::Channel)];

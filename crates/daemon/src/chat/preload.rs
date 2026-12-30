@@ -7,6 +7,7 @@ use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::EmoteGroup;
 use siphon_shared::riffle::EmoteScope;
 use siphon_shared::riffle::ListedEmote;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::Update;
@@ -28,18 +29,16 @@ const NAMED: usize = 10;
 #[derive(Debug, Default)]
 pub struct Preload {
     queue: VecDeque<ImageKey>,
-    running: Vec<ImageKey>,
+    running: Vec<PictureId>,
 }
 
 impl App {
     /// Downloads these pictures. Every room shares them.
     pub(crate) fn preload(&mut self, pictures: impl IntoIterator<Item = ImageKey>) {
-        let images = &self.chat.images;
-        self.chat.preload.queue.extend(
-            pictures
-                .into_iter()
-                .filter(|image| !images.contains_key(image)),
-        );
+        for picture in pictures {
+            self.know_picture(&picture);
+            self.chat.preload.queue.push_back(picture);
+        }
         self.run_preloads();
     }
 
@@ -48,28 +47,16 @@ impl App {
             let Some(image) = self.chat.preload.queue.pop_front() else {
                 return;
             };
-            if self.chat.images.contains_key(&image)
-                || self.chat.images_pending.contains_key(&image)
-            {
-                continue;
+            if self.want_picture(&image) {
+                self.chat.preload.running.push(image.id());
             }
-            self.chat.images_pending.insert(image.clone(), false);
-            self.fetch_image(&image);
-            self.chat.preload.running.push(image);
         }
     }
 
-    /// A picture landed, or could not be had. Once the last one has, the rooms'
-    /// lists are worth asking for again.
-    pub(super) fn on_preloaded(&mut self, image: &ImageKey) {
-        if !self.chat.preload.running.drop_item(image) {
-            return;
-        }
-        self.run_preloads();
-        if self.chat.preload.running.is_empty() {
-            for channel in self.room_ids() {
-                self.publish_emotes_changed(channel);
-            }
+    /// A picture is here, or could not be had.
+    pub(crate) fn on_preloaded(&mut self, image: PictureId) {
+        if self.chat.preload.running.drop_item(&image) {
+            self.run_preloads();
         }
     }
 
@@ -101,20 +88,20 @@ impl App {
             .map(|(scope, provider, sets)| EmoteGroup {
                 provider,
                 scope,
-                emotes: self.listed(&sets),
+                emotes: Self::listed(&sets),
             })
             .filter(|group| !group.emotes.is_empty())
             .collect();
         Ok(Response::ChatEmotes(groups))
     }
 
-    fn listed(&self, sets: &[&EmoteMap]) -> Vec<ListedEmote> {
+    fn listed(sets: &[&EmoteMap]) -> Vec<ListedEmote> {
         let mut emotes: Vec<ListedEmote> = sets
             .iter()
             .flat_map(|set| set.iter())
             .map(|(code, emote)| ListedEmote {
                 code: code.to_string(),
-                image: self.chat.images.get(&emote.image).map(|image| image.id),
+                image: emote.image.id(),
             })
             .collect();
         emotes.sort_by_cached_key(|emote| emote.code.to_lowercase());

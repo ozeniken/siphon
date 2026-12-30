@@ -589,14 +589,8 @@ impl Stage {
 
     /// Every picture arrives at once.
     fn land(&mut self) {
-        let wanted: Vec<ImageKey> = self.app.chat.images_pending.keys().cloned().collect();
-        for key in wanted {
-            let side = NonZeroU16::new(28);
-            let image = CachedImage {
-                id: crate::picture::id(key.to_string().as_bytes()),
-                size: side.zip(side),
-            };
-            self.app.on_emote_image_cached(&key, Some(image));
+        for id in self.app.pictures.loading() {
+            self.app.on_picture_loaded(id, true);
         }
     }
 
@@ -745,7 +739,7 @@ fn every_moment_plays_back_as_it_was() {
             scope.spawn(move || play(seed));
         }
     });
-    let icon = &crate::picture::id(b"https://icon");
+    let icon = &ImageKey::from("https://icon").id();
     let restored = RESTORED.lock().expect("no test failed").contains(icon);
     assert!(restored);
 }

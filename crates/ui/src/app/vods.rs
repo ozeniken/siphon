@@ -503,7 +503,7 @@ pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
     let prefs = Memo::new(move |_| settings.with(|settings| settings.chat));
     let show_ts =
         Signal::derive_local(move || settings.with(|settings| settings.chat.show_timestamps));
-    let images = state.emotes.paths;
+    let images = state.pictures;
     let points_icon = room.points_icon(images);
     let items = room.items(prefs, account_id);
     let of = Signal::derive_local(move || {

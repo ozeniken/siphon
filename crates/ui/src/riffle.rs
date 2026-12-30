@@ -48,6 +48,7 @@ use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::Origin;
 use siphon_shared::riffle::Pairing;
+use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::ReplyRef;
@@ -76,10 +77,11 @@ use zgui::reactive::prelude::Update as _;
 use zgui::reactive::prelude::*;
 use zgui::runtime::image::ImageBytes;
 
-use crate::avatar::PictureKind;
 use crate::chat_rooms::ChatRooms;
 use crate::media::Feed;
 use crate::media::LaneConfig;
+use crate::pictures::Picture;
+use crate::pictures::Pictures;
 use crate::presets::Library;
 use crate::shared::Shared;
 
@@ -104,16 +106,10 @@ pub enum UiEvent {
         nonce: u128,
         error: RpcError,
     },
-    /// One avatar's bytes landed in this client's cache: the content id and the
-    /// local file the image element can read.
-    Avatar {
-        id: u128,
-        path: Option<String>,
-    },
-    /// One emote image landed in this client's cache, like [`Self::Avatar`].
-    EmoteImage {
-        id: u128,
-        path: Option<String>,
+    /// What came of asking for a picture: `None` is one that could not be had.
+    Picture {
+        id: PictureId,
+        picture: Option<Picture>,
     },
     /// The emotes that can be typed in a channel's chat.
     ChatEmotes {
@@ -223,6 +219,8 @@ impl Wake {
 pub enum Intent {
     /// Travels to the daemon this window is connected to.
     Rpc(Request),
+    /// Has a picture in this machine's folder.
+    Picture(PictureId),
     /// Stays with the worker, which owns the connection.
     Daemon(DaemonStep),
 }
@@ -259,7 +257,7 @@ impl IntentSender {
     /// until the worker drains it, so a wake that races an update cannot drop a
     /// user action.
     ///
-    /// Returns `false` when the queue is full or the worker is gone; the caller
+    /// Returns `false` when the worker is gone; the caller
     /// is free to ignore that, the intent will simply not be applied.
     pub fn send(&self, request: Request) -> bool {
         self.queue(Intent::Rpc(request))
@@ -293,26 +291,19 @@ impl IntentSender {
         self.queue(Intent::Daemon(DaemonStep::UseLocal));
     }
 
-    /// Asks the worker for one avatar's bytes.
-    ///
-    /// A query rather than an intent, but it travels the same queue: the worker
-    /// fetches it in the background and reports the local path as
-    /// [`UiEvent::Avatar`], so the frame loop never waits on a picture. `false`
-    /// as for [`Self::send`].
-    pub fn fetch_avatar(&self, id: u128) -> bool {
-        self.send(Request::GetAvatar { id })
-    }
-
-    /// Asks the worker for one emote's bytes.
-    pub fn fetch_emote(&self, id: u128) -> bool {
-        self.send(Request::GetEmoteImage { id })
+    /// Asks the worker for a picture, which it answers with
+    /// [`UiEvent::Picture`].
+    pub fn fetch_picture(&self, id: PictureId) -> bool {
+        self.queue(Intent::Picture(id))
     }
 }
 
-/// Creates the intent channel, its sender and the shared wake.
+/// Creates the intent channel, its sender and the shared wake. It has no limit:
+/// the worker empties it with or without a connection, and drawing a full chat
+/// asks for many pictures at once.
 #[must_use]
 pub fn intent_channel() -> (IntentSender, kanal::Receiver<Intent>, Arc<Wake>) {
-    let (tx, rx) = kanal::bounded(INTENT_CAP);
+    let (tx, rx) = kanal::unbounded();
     let wake = Wake::new();
     (
         IntentSender {
@@ -346,7 +337,7 @@ struct Mentions {
     /// The channels' names, by id.
     names: HashMap<u64, crate::notify::Room>,
     /// When the last one in each channel was sent: a message comes again when
-    /// its pictures arrive.
+    /// how it is drawn changes.
     told: HashMap<u64, i64>,
 }
 
@@ -388,9 +379,6 @@ const FEED_CAP: usize = 256;
 const CONFIG_CAP: usize = 64;
 /// How many decoded events the worker buffers before dropping the oldest.
 const IN_FLIGHT_CAP: usize = 1024;
-/// How many user intents may queue. A person cannot click fast enough to fill
-/// this unless something is already wrong.
-const INTENT_CAP: usize = 256;
 
 /// Why one connection ended.
 enum End {
@@ -588,6 +576,8 @@ impl Worker {
             while let Ok(Some(intent)) = self.intents.try_recv() {
                 match intent {
                     Intent::Rpc(request) => self.refuse(&request),
+                    // Asked for again once there is a connection.
+                    Intent::Picture(_) => {}
                     Intent::Daemon(step) => {
                         if let Some(next) = self.choose_daemon(step).await {
                             return Err(next);
@@ -607,19 +597,6 @@ impl Worker {
         const OFFLINE: &str = "not connected to the daemon, so nothing was done";
 
         match request {
-            // Forgotten, so the next row that carries it asks again.
-            Request::GetAvatar { id } => {
-                let _ = self.events.try_send(UiEvent::Avatar {
-                    id: *id,
-                    path: None,
-                });
-            }
-            Request::GetEmoteImage { id } => {
-                let _ = self.events.try_send(UiEvent::EmoteImage {
-                    id: *id,
-                    path: None,
-                });
-            }
             Request::GetPreview { channel } => {
                 let _ = self.events.try_send(UiEvent::Preview {
                     channel: *channel,
@@ -794,21 +771,12 @@ impl Worker {
                 // fetched on its own task: the update stream keeps flowing while the
                 // bytes arrive.
                 match intent {
-                    Intent::Rpc(Request::GetAvatar { id }) => {
+                    Intent::Picture(id) => {
                         let client = Rc::clone(client);
                         let events = events.clone();
                         compio::runtime::spawn(async move {
-                            let path = crate::avatar::fetch(&client, PictureKind::Avatar, id).await;
-                            send_event(&events, UiEvent::Avatar { id, path }).await;
-                        })
-                        .detach();
-                    }
-                    Intent::Rpc(Request::GetEmoteImage { id }) => {
-                        let client = Rc::clone(client);
-                        let events = events.clone();
-                        compio::runtime::spawn(async move {
-                            let path = crate::avatar::fetch(&client, PictureKind::Emote, id).await;
-                            send_event(&events, UiEvent::EmoteImage { id, path }).await;
+                            let picture = crate::pictures::fetch(&client, id).await;
+                            send_event(&events, UiEvent::Picture { id, picture }).await;
                         })
                         .detach();
                     }
@@ -821,17 +789,17 @@ impl Worker {
                             else {
                                 return;
                             };
-                            let images: Vec<u128> = groups
+                            let images: Vec<PictureId> = groups
                                 .iter()
                                 .flat_map(|group| &group.emotes)
-                                .filter_map(|emote| emote.image)
+                                .map(|emote| emote.image)
                                 .collect();
                             send_event(&events, UiEvent::ChatEmotes { channel, groups }).await;
                             // Into this client's cache before anybody opens the
                             // picker. One after another: a chat picture that is
                             // needed now goes in between.
                             for image in images {
-                                crate::avatar::fetch(&client, PictureKind::Emote, image).await;
+                                crate::pictures::fetch(&client, image).await;
                             }
                         })
                         .detach();
@@ -1280,9 +1248,8 @@ pub struct UiState {
     /// restart, and nothing in the daemon knows it exists.
     pub notices: RwSignal<Rc<Vec<Notice>>, LocalStorage>,
     pub logs: RwSignal<Vec<Shared<LogEntry>>, LocalStorage>,
-    /// Where each avatar's bytes live in this client's cache, keyed by the
-    /// content id a row carries. A row draws its initials until its id is here.
-    pub avatars: Pictures,
+    /// Profile pictures, emotes, badges: whatever a row names by its id.
+    pub pictures: Pictures,
     /// The pairing panel's state: what its button does and what its status line
     /// says. Driven by the worker's pairing events.
     pub pair: RwSignal<PairPhase, LocalStorage>,
@@ -1293,9 +1260,6 @@ pub struct UiState {
     /// Chat rooms by channel, each row replaced whole when its pin,
     /// prediction or modes move; messages upsert into the row's ring.
     pub chat_rooms: ChatRooms,
-    /// Where each emote's bytes live in this client's cache, keyed by the
-    /// content id a segment carries. Mirrors `avatars`.
-    pub emotes: Pictures,
     pub previews: Previews,
     /// The latest refused-send notice per channel, for the composer line.
     pub chat_notices: RwSignal<Rc<HashMap<u64, String>>, LocalStorage>,
@@ -1322,9 +1286,6 @@ pub struct UiState {
     /// The Twitch emotes the account can use in each channel, or why they
     /// could not be read.
     pub own_emotes: RwSignal<Rc<PerChannel<Vec<EmoteSetView>>>, LocalStorage>,
-    /// The content id of each Twitch emote's picture, for those asked for with
-    /// [`Self::want_emote_pictures`].
-    pub emote_pictures: RwSignal<Rc<HashMap<String, u128>>, LocalStorage>,
     /// The queue to the RPC worker, so a row whose picture is not cached can ask
     /// for it without the frame loop waiting.
     intents: IntentSender,
@@ -1380,66 +1341,6 @@ pub enum Redemption {
     /// The name of the emote Twitch picked, when it picks one.
     Done(Option<String>),
     Refused(String),
-}
-
-/// One kind of picture, by content id: where each one's bytes live in this
-/// client's cache, and which ones are on their way.
-///
-/// A picture is asked for once, so a viewer-count tick does not ask again. An
-/// attempt that failed is forgotten: the next row that carries the id asks
-/// again, and by then the daemon may have the picture.
-#[derive(Clone)]
-pub struct Pictures {
-    pub paths: RwSignal<Rc<HashMap<u128, String>>, LocalStorage>,
-    requests: Rc<RefCell<HashSet<u128>>>,
-    kind: PictureKind,
-    fetch: fn(&IntentSender, u128) -> bool,
-}
-
-impl Pictures {
-    fn new(kind: PictureKind, fetch: fn(&IntentSender, u128) -> bool) -> Self {
-        Self {
-            paths: RwSignal::new_local(Rc::new(HashMap::new())),
-            requests: Rc::default(),
-            kind,
-            fetch,
-        }
-    }
-
-    /// Makes sure one picture is in the cache or on its way.
-    fn ensure(&self, id: u128, intents: &IntentSender) {
-        if self.paths.with_untracked(|paths| paths.contains_key(&id))
-            || self.requests.borrow().contains(&id)
-        {
-            return;
-        }
-        // A picture an earlier run cached needs no round trip at all.
-        if let Some(path) = crate::avatar::cached(self.kind, id) {
-            self.answer(id, Some(path));
-        } else if (self.fetch)(intents, id) {
-            self.requests.borrow_mut().insert(id);
-        }
-    }
-
-    /// Records where a picture's bytes are, which is what the image element was
-    /// waiting for, or that the attempt failed.
-    fn answer(&self, id: u128, path: Option<String>) {
-        self.requests.borrow_mut().remove(&id);
-        let Some(path) = path else { return };
-        if self
-            .paths
-            .with_untracked(|paths| paths.get(&id) == Some(&path))
-        {
-            return;
-        }
-        let mut paths = (*self.paths.get_untracked()).clone();
-        paths.insert(id, path);
-        self.paths.set(Rc::new(paths));
-    }
-
-    fn forget_requests(&self) {
-        self.requests.borrow_mut().clear();
-    }
 }
 
 /// How long a stream's preview is shown before it is fetched again. Twitch
@@ -1686,7 +1587,7 @@ impl Vods {
 }
 
 /// How long the chat of a moment stays before it is asked for again, while that
-/// moment is still the one: its pictures come later.
+/// moment is still the one: what its chatters wear on 7TV comes later.
 const PAST_CHAT_AGAIN: Duration = Duration::from_secs(3);
 const PAST_CHAT_EVERY: Duration = Duration::from_secs(1);
 /// When an answer is given up on.
@@ -1978,11 +1879,10 @@ impl UiState {
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
             logs: RwSignal::new_local(state.logs.into_iter().map(Shared::new).collect()),
-            avatars: Pictures::new(PictureKind::Avatar, IntentSender::fetch_avatar),
+            pictures: Pictures::new(intents.clone()),
             pair: RwSignal::new_local(PairPhase::Idle),
             app_id: Some(crate::service::APP_ID),
             chat_rooms: ChatRooms::new(),
-            emotes: Pictures::new(PictureKind::Emote, IntentSender::fetch_emote),
             previews: Previews::new(),
             chat_notices: RwSignal::new_local(Rc::new(HashMap::new())),
             chat_emotes: RwSignal::new_local(HashMap::new()),
@@ -1995,7 +1895,6 @@ impl UiState {
             follow_changes: RwSignal::new_local(Rc::new(HashMap::new())),
             cheers: RwSignal::new_local(Rc::new(HashMap::new())),
             own_emotes: RwSignal::new_local(Rc::new(HashMap::new())),
-            emote_pictures: RwSignal::new_local(Rc::new(HashMap::new())),
             intents,
             muted: Rc::new(RefCell::new(HashMap::new())),
             notice_seq: Rc::new(Cell::new(1)),
@@ -2020,8 +1919,7 @@ impl UiState {
                 .clear();
         }
         // Whatever the old connection never answered is still unanswered.
-        self.avatars.forget_requests();
-        self.emotes.forget_requests();
+        self.pictures.ask_again();
         self.previews.forget_requests();
         // The new daemon has read no rewards yet, and says nothing about a
         // redemption the old one had under way.
@@ -2033,7 +1931,6 @@ impl UiState {
         self.follow_changes.set(Rc::new(HashMap::new()));
         self.cheers.set(Rc::new(HashMap::new()));
         self.own_emotes.set(Rc::new(HashMap::new()));
-        self.emote_pictures.set(Rc::new(HashMap::new()));
     }
 
     /// How an earlier redemption of this reward went is no longer of
@@ -2057,17 +1954,6 @@ impl UiState {
         });
     }
 
-    /// Asks for the pictures of these Twitch emotes, but for those already
-    /// here.
-    pub fn want_emote_pictures(&self, ids: impl Iterator<Item = String>) {
-        let ids: Vec<String> = self
-            .emote_pictures
-            .with_untracked(|known| ids.filter(|id| !known.contains_key(id)).collect());
-        if !ids.is_empty() {
-            self.intents.send(Request::GetEmotePictures { ids });
-        }
-    }
-
     pub fn redemption_sent(&self, channel: u64, reward: RewardId) {
         self.set_redemption(channel, reward, Redemption::Waiting);
     }
@@ -2080,28 +1966,13 @@ impl UiState {
 
     /// Everything, from a snapshot: a new connection, or a resync of this one.
     fn reset(&self, state: Snapshot) {
-        // Captured before the moves below: the account's picture id, from
-        // the authoritative auth view or the config cache behind it.
-        let account_avatar = state
-            .auth
-            .account
-            .as_ref()
-            .and_then(|account| account.avatar)
-            .or_else(|| {
-                state
-                    .config
-                    .account
-                    .as_ref()
-                    .and_then(|account| account.avatar)
-            });
         self.conn.set(state.conn);
         self.error.set(state.error);
         self.update.set(state.update);
         self.auth.set(state.auth);
         self.set_drops(state.drops);
         self.config.set(state.config);
-        self.ensure_account_avatar(account_avatar);
-        self.ensure_avatars(&state.channels);
+        self.want_avatars(&state.channels);
         sync_rows(self.channels, state.channels, |channel| channel.id);
         self.reorder();
         self.pending.set(Rc::new(state.pending));
@@ -2111,17 +1982,6 @@ impl UiState {
         sync_rows(self.lanes, state.lanes, |lane| lane.key.clone());
         // Chat rooms resync whole: the snapshot's ring is authoritative, and
         // racing append-only updates dedupe by id as they land.
-        for room in &state.chat_rooms {
-            if let Some(icon) = room.view.points_icon {
-                self.ensure_emote(icon);
-            }
-            for row in &room.recent {
-                self.ensure_pictures(row);
-            }
-            if let Some(pinned) = &room.view.pinned {
-                self.ensure_message_pictures(&pinned.message);
-            }
-        }
         self.chat_rooms.reset(state.chat_rooms);
         self.logs
             .set(state.logs.into_iter().map(Shared::new).collect());
@@ -2129,7 +1989,7 @@ impl UiState {
     }
 
     fn upsert_channel(&self, view: ChannelView) {
-        self.ensure_avatars(std::slice::from_ref(&view));
+        self.want_avatars(std::slice::from_ref(&view));
         let (id, followed) = (view.id, view.followed);
         let changed = self.channels.with_untracked(|rows| {
             rows.iter()
@@ -2271,78 +2131,12 @@ impl UiState {
         });
     }
 
-    /// Makes sure the signed-in account's picture is fetched like a row's: the
-    /// top bar and the Settings account row draw from the same cache.
-    fn ensure_account_avatar(&self, id: Option<u128>) {
-        if let Some(id) = id {
-            self.ensure_avatar(id);
+    /// Has the channels' pictures here even when no row is drawn: a toast shows
+    /// one too.
+    fn want_avatars(&self, views: &[ChannelView]) {
+        for id in views.iter().filter_map(|view| view.avatar) {
+            self.pictures.want(id);
         }
-    }
-
-    /// Makes sure every row's picture is either in this client's cache or on its
-    /// way, and does nothing for one that already is.
-    fn ensure_avatars(&self, views: &[ChannelView]) {
-        for view in views {
-            if let Some(id) = view.avatar {
-                self.ensure_avatar(id);
-            }
-        }
-    }
-
-    fn ensure_avatar(&self, id: u128) {
-        self.avatars.ensure(id, &self.intents);
-    }
-
-    /// As [`Self::ensure_emotes_in`], for a sender's badge pictures.
-    fn ensure_badges(&self, sender: &ChatUserView) {
-        let seven_tv = sender
-            .seven_tv
-            .iter()
-            .flat_map(|style| [style.badge, style.image])
-            .flatten();
-        for image in sender
-            .badges
-            .iter()
-            .filter_map(|badge| badge.image)
-            .chain(seven_tv)
-        {
-            self.ensure_emote(image);
-        }
-    }
-
-    /// Makes sure every picture a message draws is cached or asked for.
-    fn ensure_message_pictures(&self, message: &ChatMessageView) {
-        self.ensure_emotes_in(&message.segments);
-        self.ensure_badges(&message.sender);
-        if let Some(picture) = message.source.as_ref().and_then(|source| source.picture) {
-            self.ensure_emote(picture);
-        }
-        if let ChatKind::Effect { falling, .. } = &message.kind {
-            for image in falling {
-                self.ensure_emote(*image);
-            }
-        }
-    }
-
-    /// Makes sure every emote image in these segments is cached or asked
-    /// for.
-    fn ensure_emotes_in(&self, segments: &[ChatSegment]) {
-        for segment in segments {
-            if let ChatSegment::Emote { picture, .. }
-            | ChatSegment::GiantEmote(picture)
-            | ChatSegment::Cheer { picture, .. }
-            | ChatSegment::Modifier {
-                picture: Some(picture),
-                ..
-            } = segment
-            {
-                self.ensure_emote(picture.image);
-            }
-        }
-    }
-
-    pub fn ensure_emote(&self, id: u128) {
-        self.emotes.ensure(id, &self.intents);
     }
 
     /// Asks for the third-party emotes of a channel's chat, unless they are
@@ -2468,7 +2262,6 @@ impl UiState {
 
     /// Twitch's own copy of a message shown by [`Self::show_sent`] is here.
     fn replace_sent(&self, nonce: u128, message: ChatMessageView) {
-        self.ensure_message_pictures(&message);
         self.note_mention(&message);
         let sent = ChatRowId::Message(MessageId::Local(nonce));
         self.chat_rooms.rename(&sent, ChatRow::Message(message));
@@ -2498,15 +2291,6 @@ impl UiState {
         });
     }
 
-    /// Makes sure the pictures one chat row draws are cached or asked for.
-    fn ensure_pictures(&self, row: &ChatRow) {
-        match row {
-            ChatRow::Message(message) => self.ensure_message_pictures(message),
-            ChatRow::Redemption(redemption) => self.ensure_badges(&redemption.user),
-            ChatRow::Moderation(_) => {}
-        }
-    }
-
     /// Puts a new mention in the notification list. The toast for it comes from
     /// [`crate::notify`]'s own thread.
     fn note_mention(&self, message: &ChatMessageView) {
@@ -2534,7 +2318,6 @@ impl UiState {
     /// Applies one row to its room's ring: dedupe by id, cap the ring, and let
     /// a deletion tombstone replace the row in place.
     fn apply_chat_row(&self, row: ChatRow) {
-        self.ensure_pictures(&row);
         if let ChatRow::Message(message) = &row {
             self.note_mention(message);
         }
@@ -2579,9 +2362,6 @@ impl UiState {
     }
 
     fn set_drops(&self, drops: Option<Vec<DropView>>) {
-        for picture in drops.iter().flatten().filter_map(|drop| drop.picture) {
-            self.ensure_avatar(picture);
-        }
         if *self.drops.get_untracked() != drops {
             self.drops.set(Rc::new(drops));
         }
@@ -2682,8 +2462,6 @@ impl UiState {
             // preference for a channel that is no longer followed is left alone:
             // it is inert, and pruning it would lose the switches on a re-add.
             Update::Config(config) => {
-                let account_avatar = config.account.as_ref().and_then(|account| account.avatar);
-                self.ensure_account_avatar(account_avatar);
                 let ids: Vec<u64> = config.channels.iter().map(|channel| channel.id).collect();
                 retain_rows(self.channels, |channel| {
                     !channel.followed || ids.contains(&channel.id)
@@ -2736,8 +2514,6 @@ impl UiState {
             Update::Error(error) => self.error.set(error),
             Update::Update(update) => self.update.set(update),
             Update::Auth(auth) => {
-                let account_avatar = auth.account.as_ref().and_then(|account| account.avatar);
-                self.ensure_account_avatar(account_avatar);
                 self.auth.set(auth);
             }
             // The configuration is the media task's, which got it from the
@@ -2751,9 +2527,6 @@ impl UiState {
             }
             Update::ChatRow(row) => self.apply_chat_row(*row),
             Update::ChatPin { channel, pinned } => {
-                if let Some(pinned) = &pinned {
-                    self.ensure_message_pictures(&pinned.message);
-                }
                 self.chat_rooms.change(channel, |room| room.pinned = pinned);
             }
             Update::ChatPrediction {
@@ -2784,9 +2557,6 @@ impl UiState {
                 followed,
                 points_icon,
             } => {
-                if let Some(icon) = points_icon {
-                    self.ensure_emote(icon);
-                }
                 self.chat_rooms.change(channel, |room| {
                     room.status = status;
                     room.room_state = room_state;
@@ -2815,13 +2585,6 @@ impl UiState {
             }
             Update::Bits(bits) => self.bits.set(bits),
             Update::Rewards { channel, rewards } => {
-                if let Ok(offered) = &rewards {
-                    let pictures = offered.rewards.iter().map(|reward| reward.image);
-                    let emotes = offered.emotes.iter().map(|emote| emote.image);
-                    for image in pictures.chain(emotes).flatten() {
-                        self.ensure_emote(image);
-                    }
-                }
                 let mut all = (*self.rewards.get_untracked()).clone();
                 all.insert(channel, rewards);
                 self.rewards.set(Rc::new(all));
@@ -2836,17 +2599,6 @@ impl UiState {
                 self.set_redemption(channel, reward, redemption);
             }
             Update::Identity { channel, identity } => {
-                if let Ok(view) = &identity {
-                    let offered = view.global.offered.iter().chain(&view.channel.offered);
-                    for image in view
-                        .worn
-                        .iter()
-                        .chain(offered)
-                        .filter_map(|badge| badge.image)
-                    {
-                        self.ensure_emote(image);
-                    }
-                }
                 update_map(self.identities, |all| {
                     all.insert(channel, identity);
                 });
@@ -2865,15 +2617,6 @@ impl UiState {
                 self.set_follow_change(channel, how);
             }
             Update::Cheers { channel, cheers } => {
-                if let Ok(view) = &cheers {
-                    let tiers = view
-                        .cheermotes
-                        .iter()
-                        .flat_map(|cheermote| &cheermote.tiers);
-                    for image in tiers.filter_map(|(_, image)| *image) {
-                        self.ensure_emote(image);
-                    }
-                }
                 update_map(self.cheers, |all| {
                     all.insert(channel, cheers);
                 });
@@ -2881,12 +2624,6 @@ impl UiState {
             Update::OwnEmotes { channel, sets } => update_map(self.own_emotes, |all| {
                 all.insert(channel, sets);
             }),
-            Update::EmotePictures(landed) => {
-                for (_, image) in &landed {
-                    self.ensure_emote(*image);
-                }
-                update_map(self.emote_pictures, |all| all.extend(landed));
-            }
         }
     }
 
@@ -2913,8 +2650,7 @@ impl UiState {
                 nonce,
                 error,
             } => self.refuse_sent(channel, nonce, &error),
-            UiEvent::Avatar { id, path } => self.avatars.answer(id, path),
-            UiEvent::EmoteImage { id, path } => self.emotes.answer(id, path),
+            UiEvent::Picture { id, picture } => self.pictures.answer(id, picture),
             UiEvent::ChatEmotes { channel, groups } => self.chat_emotes.update(|lists| {
                 lists.insert(channel, Rc::new(groups));
             }),
@@ -2934,14 +2670,6 @@ impl UiState {
                 }
             }
             UiEvent::PastChat { stream_id, room } => {
-                if let Some(room) = &room {
-                    for row in &room.recent {
-                        self.ensure_pictures(row);
-                    }
-                    if let Some(pinned) = &room.view.pinned {
-                        self.ensure_message_pictures(&pinned.message);
-                    }
-                }
                 self.vods.chat.answer(stream_id, room.map(|room| *room));
             }
             UiEvent::Unplayable { key, reason } => {
@@ -3296,53 +3024,6 @@ mod tests {
         });
     }
 
-    /// One id is asked for once. A viewer count that ticks must not ask again,
-    /// and the answer is what a row draws, so it needs no republish.
-    #[test]
-    fn an_avatar_is_asked_for_once_and_then_drawn_from_the_event() {
-        mounted(|| {
-            let (intents, intent_rx, _wake) = intent_channel();
-            let state = UiState::new(
-                RwSignal::new_local(ClientSettings::default()),
-                Rc::new(Library::empty()),
-                intents,
-            );
-            let id = 7u128;
-            let mut row = view(1, 10);
-            row.avatar = Some(id);
-            state.reset(Snapshot {
-                channels: vec![row],
-                ..Snapshot::default()
-            });
-
-            let asked = intent_rx.try_recv().unwrap().expect("a request");
-            assert!(matches!(asked, Intent::Rpc(Request::GetAvatar { id: asked }) if asked == id));
-
-            state.apply(Update::ChannelUpsert(Box::new(ChannelView {
-                avatar: Some(id),
-                ..view(1, 99)
-            })));
-            assert!(
-                intent_rx.try_recv().unwrap().is_none(),
-                "a tick must not ask for a picture twice"
-            );
-
-            state.apply_event(UiEvent::Avatar {
-                id,
-                path: Some("/tmp/avatar.png".to_owned()),
-            });
-            assert_eq!(
-                state
-                    .avatars
-                    .paths
-                    .get_untracked()
-                    .get(&id)
-                    .map(String::as_str),
-                Some("/tmp/avatar.png")
-            );
-        });
-    }
-
     #[test]
     fn a_drop_is_news_when_finished_refused_or_claimed() {
         mounted(|| {
@@ -3565,53 +3246,6 @@ mod tests {
         });
     }
 
-    /// An emote image is asked for once per id, like an avatar.
-    #[test]
-    fn an_emote_is_asked_for_once_and_then_drawn_from_the_event() {
-        mounted(|| {
-            let (intents, intent_rx, _wake) = intent_channel();
-            let state = UiState::new(
-                RwSignal::new_local(ClientSettings::default()),
-                Rc::new(Library::empty()),
-                intents,
-            );
-            let mut msg = chat_msg("m1", "hi", 7);
-            msg.segments = vec![ChatSegment::Emote {
-                picture: siphon_shared::riffle::EmotePicture {
-                    image: 9,
-                    code: "Kappa".to_owned(),
-                    size: None,
-                    source: siphon_shared::riffle::EmoteSource::Twitch,
-                },
-                zero_width: false,
-            }];
-            state.apply(Update::ChatRow(Box::new(ChatRow::Message(msg.clone()))));
-            let asked = intent_rx.try_recv().unwrap().expect("a request");
-            assert!(
-                matches!(asked, Intent::Rpc(Request::GetEmoteImage { id: 9 })),
-                "asked: {asked:?}"
-            );
-            state.apply(Update::ChatRow(Box::new(ChatRow::Message(msg))));
-            assert!(
-                intent_rx.try_recv().unwrap().is_none(),
-                "a second message must not ask twice"
-            );
-            state.apply_event(UiEvent::EmoteImage {
-                id: 9,
-                path: Some("/tmp/emote.png".to_owned()),
-            });
-            assert_eq!(
-                state
-                    .emotes
-                    .paths
-                    .get_untracked()
-                    .get(&9)
-                    .map(String::as_str),
-                Some("/tmp/emote.png")
-            );
-        });
-    }
-
     /// A state that would write the settings document, with the write taken
     /// out: a test asserts the signal and must not touch the person's file.
     fn unpersisted() -> UiState {
@@ -3705,34 +3339,6 @@ mod tests {
                 state.pair.get_untracked(),
                 PairPhase::Failed("wrong code".to_owned())
             );
-        });
-    }
-
-    /// A picture whose request never left, or came back without one, is asked
-    /// for again by the next row that carries it.
-    #[test]
-    fn a_picture_that_did_not_arrive_is_asked_for_again() {
-        mounted(|| {
-            let (intents, intent_rx, _wake) = intent_channel();
-            while intents.fetch_avatar(0) {}
-            let state = UiState::new(
-                RwSignal::new_local(ClientSettings::default()),
-                Rc::new(Library::empty()),
-                intents,
-            );
-            let asked = || {
-                let mut row = view(1, 10);
-                row.avatar = Some(8);
-                state.apply(Update::ChannelUpsert(Box::new(row)));
-                std::iter::from_fn(|| intent_rx.try_recv().ok().flatten())
-                    .filter(|intent| matches!(intent, Intent::Rpc(Request::GetAvatar { id: 8 })))
-                    .count()
-            };
-            assert_eq!(asked(), 0, "the queue was full");
-            assert_eq!(asked(), 1);
-            assert_eq!(asked(), 0, "it is on its way");
-            state.apply_event(UiEvent::Avatar { id: 8, path: None });
-            assert_eq!(asked(), 1);
         });
     }
 
