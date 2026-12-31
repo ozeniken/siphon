@@ -46,12 +46,14 @@ pub struct Window(Option<isize>);
 impl Window {
     /// Only the window's own thread is told its handle.
     pub fn of(surface: &Arc<dyn Surface>) -> Self {
-        Self(
-            match surface.window_handle().map(|window| window.as_raw()) {
-                Ok(RawWindowHandle::Win32(window)) => Some(window.hwnd.get()),
-                _ => None,
-            },
-        )
+        let handle = surface.gpu().and_then(|surface| {
+            let handle = surface.window_handle().ok()?;
+            Some(handle.as_raw())
+        });
+        Self(match handle {
+            Some(RawWindowHandle::Win32(window)) => Some(window.hwnd.get()),
+            _ => None,
+        })
     }
 }
 
