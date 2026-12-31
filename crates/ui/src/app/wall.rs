@@ -154,6 +154,8 @@ pub(super) struct Wall {
     pub(super) tray: TrayUi,
     /// The rewards panel.
     pub(super) rewards: RewardsUi,
+    /// Whether the search in the saved chat is open in the dock.
+    pub(super) searching: RwSignal<bool, LocalStorage>,
     /// Whether the chat dock is put away outside full screen.
     pub(super) chat_closed: RwSignal<bool, LocalStorage>,
     /// Whether the chat list stays at its newest message.
@@ -244,6 +246,7 @@ impl Wall {
             poll_pick: RwSignal::new_local(None),
             raids: RaidsUi::new(),
             bet_amount: RwSignal::new_local(String::new()),
+            searching: RwSignal::new_local(false),
             chat_closed: RwSignal::new_local(false),
             chat_following: RwSignal::new_local(true),
             chat_away: RwSignal::new_local(false),

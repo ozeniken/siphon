@@ -164,6 +164,21 @@ pub(super) fn chat_items(
 }
 
 impl ChatItem {
+    /// A message without the chat around it.
+    pub(super) fn alone(row: Shared<ChatRow>, hide_blocked: bool) -> Self {
+        let msg = row.message();
+        let reply = msg.and_then(|msg| msg.reply.as_ref());
+        Self {
+            times: 1,
+            has_thread: false,
+            can_pin: false,
+            is_pinned: false,
+            highlight: msg.and_then(highlight),
+            reply_blocked: hide_blocked && reply.is_some_and(|reply| reply.sender_blocked),
+            row,
+        }
+    }
+
     /// The row it is, also after it changed.
     pub(super) fn id(&self) -> ChatRowId {
         self.row.id()

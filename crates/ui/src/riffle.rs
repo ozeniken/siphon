@@ -24,8 +24,10 @@ use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelView;
+use siphon_shared::riffle::ChatFound;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatMessageView;
+use siphon_shared::riffle::ChatQuery;
 use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatRowId;
@@ -150,6 +152,11 @@ pub enum UiEvent {
     PastChat {
         stream_id: NonZeroU64,
         room: Option<Box<ChatRoomSnapshot>>,
+    },
+    /// The saved messages that a query finds, or why there is no answer.
+    ChatFound {
+        query: ChatQuery,
+        result: Result<ChatFound, String>,
     },
     /// The daemon cannot play this past broadcast, and why.
     Unplayable {
@@ -613,9 +620,10 @@ impl Worker {
             }
             request @ (Request::GetVods { .. }
             | Request::OpenVod { .. }
-            | Request::GetPastChat { .. }) => {
+            | Request::GetPastChat { .. }
+            | Request::SearchChat(_)) => {
                 let refused = Err(RpcError::Failed(OFFLINE.to_owned()));
-                if let Some(event) = vod_answer(request, refused) {
+                if let Some(event) = past_answer(request, refused) {
                     let _ = self.events.try_send(event);
                 }
             }
@@ -845,13 +853,14 @@ impl Worker {
                     Intent::Rpc(
                         request @ (Request::GetVods { .. }
                         | Request::OpenVod { .. }
-                        | Request::GetPastChat { .. }),
+                        | Request::GetPastChat { .. }
+                        | Request::SearchChat(_)),
                     ) => {
                         let client = Rc::clone(client);
                         let events = events.clone();
                         compio::runtime::spawn(async move {
                             let answer = client.request(request.clone()).await;
-                            if let Some(event) = vod_answer(&request, answer) {
+                            if let Some(event) = past_answer(&request, answer) {
                                 send_event(&events, event).await;
                             }
                         })
@@ -1231,6 +1240,8 @@ pub struct UiState {
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
     /// The VODs of the channels whose page was opened, and what is asked of them.
     pub vods: Vods,
+    /// The search in the saved chat.
+    pub search: ChatSearch,
     /// The past broadcasts that could not be opened, and why.
     pub unplayable: Rc<RefCell<FewMap<StreamKey, String>>>,
     /// The per-stream feed senders registry (see `UiEvent::FeedSinks`),
@@ -1410,8 +1421,9 @@ impl Previews {
     }
 }
 
-/// What the answer to a request about past broadcasts is to the window.
-fn vod_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<UiEvent> {
+/// What the answer to a request about past broadcasts or saved chat is to the
+/// window.
+fn past_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<UiEvent> {
     let reason = |answer: Result<Response, RpcError>| match answer {
         Ok(_) => "the daemon gave another answer".to_owned(),
         Err(RpcError::Failed(reason)) => reason,
@@ -1439,8 +1451,131 @@ fn vod_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<U
                 _ => None,
             },
         },
+        Request::SearchChat(ref query) => UiEvent::ChatFound {
+            query: query.clone(),
+            result: match answer {
+                Ok(Response::ChatFound(found)) => Ok(found),
+                other => Err(reason(other)),
+            },
+        },
         _ => return None,
     })
+}
+
+/// A saved message that was found.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct FoundRow {
+    pub channel: u64,
+    pub sent_at_ms: i64,
+    /// The message, always.
+    pub row: Shared<ChatRow>,
+}
+
+/// What a [`ChatSearch`] has found so far.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Findings {
+    /// The newest first.
+    pub rows: Rc<Vec<FoundRow>>,
+    /// Where the next page starts, if there is one.
+    next: Option<i64>,
+    pub loading: bool,
+    pub failure: Option<String>,
+}
+
+impl Findings {
+    pub const fn more(&self) -> bool {
+        self.next.is_some()
+    }
+}
+
+/// One search in the saved chat, page by page.
+#[derive(Clone)]
+pub struct ChatSearch {
+    pub findings: RwSignal<Findings, LocalStorage>,
+    /// What was asked last. Another answer is of no use.
+    asked: Rc<RefCell<Option<ChatQuery>>>,
+}
+
+impl ChatSearch {
+    pub fn new() -> Self {
+        Self {
+            findings: RwSignal::new_local(Findings::default()),
+            asked: Rc::default(),
+        }
+    }
+
+    /// Looks for something else. What was found before stays until the answer is
+    /// here. The list that is there already stays as it is, with its place.
+    pub fn ask(&self, query: ChatQuery, intents: &IntentSender) {
+        let known = self.asked.borrow().as_ref().is_some_and(|asked| {
+            let before = query.before;
+            ChatQuery {
+                before,
+                ..asked.clone()
+            } == query
+        });
+        let useful = |findings: &Findings| findings.failure.is_none() && !findings.rows.is_empty();
+        if known && query.before.is_none() && self.findings.with_untracked(useful) {
+            return;
+        }
+        self.findings.update(|findings| {
+            findings.loading = true;
+            findings.failure = None;
+        });
+        *self.asked.borrow_mut() = Some(query.clone());
+        intents.send(Request::SearchChat(query));
+    }
+
+    /// Asks for the next page.
+    pub fn ask_older(&self, intents: &IntentSender) {
+        let next = self
+            .findings
+            .with_untracked(|findings| findings.next.filter(|_| !findings.loading));
+        let query = self.asked.borrow().clone();
+        if let (Some(next), Some(query)) = (next, query) {
+            let before = Some(next);
+            self.ask(ChatQuery { before, ..query }, intents);
+        }
+    }
+
+    /// Forgets the search and what it found.
+    pub fn clear(&self) {
+        self.asked.borrow_mut().take();
+        self.findings.set(Findings::default());
+    }
+
+    fn answer(&self, query: &ChatQuery, result: Result<ChatFound, String>) {
+        if self.asked.borrow().as_ref() != Some(query) {
+            return;
+        }
+        self.findings.update(|findings| {
+            findings.loading = false;
+            let page = match result {
+                Ok(page) => page,
+                Err(failure) => {
+                    findings.failure = Some(failure);
+                    return;
+                }
+            };
+            findings.next = page.found.last().filter(|_| page.more).map(|last| last.at);
+            let rows = Rc::make_mut(&mut findings.rows);
+            if query.before.is_none() {
+                rows.clear();
+            }
+            rows.extend(page.found.into_iter().map(|found| FoundRow {
+                channel: found.message.channel,
+                sent_at_ms: found.message.sent_at_ms,
+                row: Shared::new(ChatRow::Message(found.message)),
+            }));
+        });
+    }
+
+    /// Whatever was asked is not answered any more.
+    fn forget(&self) {
+        if self.findings.with_untracked(|findings| findings.loading) {
+            self.findings.update(|findings| findings.loading = false);
+        }
+    }
 }
 
 /// A channel's list of VODs.
@@ -1465,7 +1600,27 @@ pub enum VodOpening {
 pub struct Vods {
     pub lists: RwSignal<Rc<FewMap<u64, VodList>>, LocalStorage>,
     pub opening: RwSignal<Option<VodOpening>, LocalStorage>,
+    /// The moment of a channel that somebody wants to see.
+    pub jump: RwSignal<Option<Jump>, LocalStorage>,
     pub chat: PastChat,
+}
+
+/// On the way to a moment of a channel that was on air once.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Jump {
+    pub channel: u64,
+    /// The moment, since the Unix epoch.
+    pub at_ms: i64,
+    pub step: JumpStep,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum JumpStep {
+    /// For what has that moment.
+    Looking,
+    /// Until this broadcast's VOD can play.
+    Opening(NonZeroU64),
+    Failed(String),
 }
 
 impl Vods {
@@ -1473,6 +1628,7 @@ impl Vods {
         Self {
             lists: RwSignal::new_local(Rc::default()),
             opening: RwSignal::new_local(None),
+            jump: RwSignal::new_local(None),
             chat: PastChat {
                 rooms: ChatRooms::new(),
                 missing: RwSignal::new_local(false),
@@ -1546,6 +1702,7 @@ impl Vods {
         {
             self.opening.set(None);
         }
+        self.jump.set(None);
         self.chat.asked.set(None);
     }
 }
@@ -1844,6 +2001,7 @@ impl UiState {
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
             vods: Vods::new(),
+            search: ChatSearch::new(),
             unplayable: Rc::default(),
             feed_sinks: Rc::new(RefCell::new(None)),
             notices: RwSignal::new_local(Rc::new(Vec::new())),
@@ -1878,6 +2036,7 @@ impl UiState {
         self.recordings.set(None);
         self.unplayable.borrow_mut().clear();
         self.vods.forget();
+        self.search.forget();
         // Lane numbers start again too, so nothing may reach a player that was
         // opened on the old connection. The window opens its players again when
         // it sees that their lanes are gone.
@@ -2634,6 +2793,7 @@ impl UiState {
             UiEvent::PastChat { stream_id, room } => {
                 self.vods.chat.answer(stream_id, room.map(|room| *room));
             }
+            UiEvent::ChatFound { query, result } => self.search.answer(&query, result),
             UiEvent::Unplayable { key, reason } => {
                 self.unplayable.borrow_mut().insert(key, reason);
             }

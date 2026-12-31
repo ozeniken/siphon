@@ -2664,6 +2664,78 @@ pub const SHEET: &str = css!(
 .past-chat .chat-msg-actions {
     display: none;
 }
+.chat-head .chat-search-btn.on {
+    color: var(--ink);
+    background-color: oklch(1 0 0 / 0.12);
+}
+.search-form {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+}
+.app .search-input {
+    width: 100%;
+    height: 34px;
+    font-size: 13px;
+}
+.search-list {
+    flex: 1;
+    min-height: 0;
+}
+.found-list {
+    display: flex;
+    flex-direction: column;
+    padding: 4px 0 10px;
+}
+.found {
+    display: flex;
+    flex-direction: column;
+    padding: 6px 0 2px;
+}
+.found-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 0 6px 0 12px;
+    font-size: 12px;
+    color: var(--ink-3);
+}
+.found-when {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.found-watch {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 7px;
+    border: 0;
+    border-radius: 5px;
+    background-color: transparent;
+    color: var(--ink-2);
+    font-size: 12px;
+}
+.found-watch:hover {
+    background-color: oklch(1 0 0 / 0.12);
+    color: var(--ink);
+}
+.found-watch .icon {
+    width: 9px;
+    height: 9px;
+}
+.found-problem {
+    padding: 2px 12px;
+    font-size: 12px;
+    color: var(--ink-2);
+}
 .pick-name,
 .pick-line {
     display: block;

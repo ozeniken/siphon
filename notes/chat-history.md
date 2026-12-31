@@ -60,7 +60,8 @@ large again (217 to 337 MB for two million made-up messages), and most searches 
 few milliseconds there. A word finds those that start with it, not those that have it in
 the middle. A found message is drawn by the live code, too, with only the emotes and
 badges it names read from the database. Whether a timeout took it down is worked out
-when it is read.
+when it is read. The window's side is `crates/ui/src/app/chat_search.rs`: the search in
+the chat dock, and `FoundMessageView`, which draws one found message for whoever asks.
 
 **Its own thread.** SQLite blocks, and the loop must not. Events gather for up to
 a second and are written in one transaction. The daemon is killed rather than

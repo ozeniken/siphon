@@ -41,6 +41,10 @@ the media playlist has.
 A muted piece is listed as `N-unmuted.ts` and refused. The same piece as `N-muted.ts`
 is there, so that one is fetched. The next chunk is fetched while one plays.
 
+**Going to a moment.** `jump_to` takes a channel and a time, and plays the recording
+that has it, or else the VOD (`follow_jump`). A message found in the saved chat uses it,
+five seconds early.
+
 ## Chat
 
 The window asks for the chat at a moment, about once a second while it plays
