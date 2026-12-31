@@ -111,6 +111,20 @@ async fn get_muted(
     })))
 }
 
+/// Whether [`get`] would find the sound of a segment. `old` is for a broadcast that
+/// no edge has in its cache any more: only one name can answer then, and it does so
+/// in every quality or in none.
+pub async fn has_sound(client: &Client, url: &str, old: bool) -> bool {
+    let mut places = places(url);
+    if places.is_empty() {
+        return true;
+    }
+    if old {
+        places.truncate(1);
+    }
+    first_there(client, places).await.is_some()
+}
+
 /// The address at which Twitch gives a segment to everybody.
 pub fn silent(url: &str) -> String {
     url.replace(MARKS[1], SILENT)
@@ -283,6 +297,25 @@ mod tests {
             }
         });
         format!("http://{address}")
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn it_is_known_beforehand_whether_the_sound_is_there() {
+        let host = serve(vec![
+            ("/best/1-unmuted.ts", Vec::new()),
+            ("/audio_only/2.ts", Vec::new()),
+        ]);
+        let sound = |name: &str, old| {
+            let url = format!("{host}/best/{name}");
+            crate::testing::run(async { has_sound(&Client::new(), &url, old).await })
+        };
+        assert!(sound("0.ts", false));
+        assert!(sound("1-muted.ts", true));
+        assert!(sound("2-muted.ts", false));
+        // Not looked for in the caches any more.
+        assert!(!sound("2-muted.ts", true));
+        assert!(!sound("3-muted.ts", false));
     }
 
     /// What is downloaded for the muted chunk 7 of the quality `best`.

@@ -712,9 +712,12 @@ fn App(
         let watch = Rc::clone(&watch);
         let opening = state.vods.opening;
         let jump = state.vods.jump;
+        let vods = state.vods.clone();
+        let intents = Rc::clone(&intents);
         move |_previous: Option<()>| match opening.get() {
             Some(VodOpening::Ready(vod, detail)) => {
                 opening.set(None);
+                vods.ask_silent(&vod, &intents);
                 let past = PastBroadcast::vod(vod, detail);
                 let from_ms = vods::opened_for(jump, past.stream_id())
                     .map(|jump| past.position_ms(jump.at_ms));

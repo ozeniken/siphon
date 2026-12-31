@@ -24,6 +24,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AUDIO_ONLY;
+use siphon_shared::riffle::SilentPart;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::VodAccess;
 use siphon_shared::riffle::VodDetail;
@@ -81,6 +82,12 @@ const REMEMBERED_MS: i64 = 60 * 24 * 60 * 60 * 1_000;
 const SETTLED_MS: i64 = 60 * 60 * 1_000;
 /// How many private broadcasts are looked for at once, each on every domain.
 const LOOKED_FOR_AT_ONCE: usize = 4;
+
+/// How long after a broadcast an edge can still have a chunk with its sound in its
+/// cache. It was about a day (`notes/vods.md`, "Muted chunks").
+const CACHED_MS: i64 = 3 * 24 * 60 * 60 * 1_000;
+/// How many muted chunks are looked for at once, each in up to four places.
+const LISTENED_TO_AT_ONCE: usize = 8;
 
 /// One chunk is at most 12 s of the best quality.
 pub const MAX_CHUNK: usize = 64 * 1024 * 1024;
@@ -507,6 +514,49 @@ impl Vods {
         Some(timeline)
     }
 
+    /// A VOD's renditions, which are read when they were not yet.
+    async fn opened(
+        &self,
+        channel: u64,
+        login: &str,
+        auth: Option<&Auth>,
+        stream_id: NonZeroU64,
+    ) -> Result<Rc<Opened>, VodError> {
+        let known = self.opened.borrow().get(&stream_id).cloned();
+        match known {
+            Some(opened) => Ok(opened),
+            None => self.read_master(channel, login, auth, stream_id).await,
+        }
+    }
+
+    /// Where a VOD stays without sound: its muted chunks, except those whose sound
+    /// is still somewhere.
+    pub async fn silent_parts(
+        &self,
+        channel: u64,
+        login: &str,
+        auth: Option<&Auth>,
+        stream_id: NonZeroU64,
+    ) -> Result<Vec<SilentPart>, VodError> {
+        let opened = self.opened(channel, login, auth, stream_id).await?;
+        let best = opened.variants.first().ok_or(VodError::Gone)?;
+        let timeline = self.timeline(&opened, best).await.ok_or(VodError::Gone)?;
+        let old = timeline
+            .origin_ms(0)
+            .and_then(|began| began.checked_add_unsigned(timeline.end_ms))
+            .is_some_and(|ended| ended < now_ms() - CACHED_MS);
+        let silent = futures_util::stream::iter(&timeline.segments)
+            .map(async |chunk| {
+                let sound = unmute::has_sound(&self.client, &chunk.url, old).await;
+                (!sound).then(|| (chunk.meta.start_ms.get(), chunk.meta.end_ms().get()))
+            })
+            .buffered(LISTENED_TO_AT_ONCE)
+            .filter_map(std::future::ready)
+            .collect::<Vec<_>>()
+            .await;
+        Ok(joined(silent))
+    }
+
     /// Opens the VOD `key` names, to be played.
     pub async fn play(
         &self,
@@ -515,14 +565,7 @@ impl Vods {
         auth: Option<&Auth>,
     ) -> Result<Past, VodError> {
         let stream_id = key.stream_id.ok_or(VodError::Gone)?;
-        let known = self.opened.borrow().get(&stream_id).cloned();
-        let opened = match known {
-            Some(opened) => opened,
-            None => {
-                self.read_master(key.channel, login, auth, stream_id)
-                    .await?
-            }
-        };
+        let opened = self.opened(key.channel, login, auth, stream_id).await?;
         let variant = variant::choose_variant(&opened.variants, key.quality.as_ref())
             .or_else(|| opened.variants.first())
             .ok_or(VodError::Gone)?;
@@ -744,6 +787,18 @@ async fn source_size(client: &Client, playlist: &str) -> Option<(NonZeroU16, Non
     size.await.or(usual)
 }
 
+/// Chunks without sound, in order, as the stretches they make.
+fn joined(chunks: Vec<(u64, u64)>) -> Vec<SilentPart> {
+    let mut parts: Vec<SilentPart> = Vec::new();
+    for (start_ms, end_ms) in chunks {
+        match parts.last_mut() {
+            Some(last) if last.end_ms >= start_ms => last.end_ms = end_ms,
+            _ => parts.push(SilentPart { start_ms, end_ms }),
+        }
+    }
+    parts
+}
+
 /// The chunks of a playlist, as what a lane plays.
 fn pieces(timeline: &DvrTimeline) -> Vec<Piece> {
     let mut pieces: Vec<Piece> = Vec::with_capacity(timeline.segments.len());
@@ -873,6 +928,14 @@ mod tests {
         "publishedAt":"2026-12-29T22:22:48Z","viewCount":7,"game":{"displayName":"Chess"},
         "broadcastIdentifier":{"id":"320440554711"},"self":{"isRestricted":true},
         "previewThumbnailURL":"https://vod-secure.twitch.tv/_404/404_processing_320x180.png"}"#;
+
+    #[test]
+    fn silent_chunks_in_a_row_are_one_part() {
+        let part = |start_ms, end_ms| SilentPart { start_ms, end_ms };
+        let chunks = vec![(0, 10), (10, 20), (40, 50), (60, 70), (70, 75)];
+        assert_eq!(joined(chunks), [part(0, 20), part(40, 50), part(60, 75)]);
+        assert_eq!(joined(Vec::new()), []);
+    }
 
     #[test]
     fn a_video_of_the_page_is_read() {

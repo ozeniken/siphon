@@ -9,6 +9,7 @@ use siphon_shared::few::FewMap;
 use siphon_shared::riffle::ChannelRef;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Request;
+use siphon_shared::riffle::SilentPart;
 use siphon_shared::settings::PresetRef;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -1062,6 +1063,18 @@ fn WallTile(
     let wall = view.wall.clone();
     let past = wall.past;
     let recorded = Signal::derive_local(move || past.with(Option::is_some));
+    let known_silent = state.vods.silent;
+    let silent = Signal::derive_local(move || {
+        // A recording of the same broadcast has its own sound.
+        let vod = past.with(|past| match &past.as_ref()?.what {
+            What::Vod(vod, _) => Some(vod.stream_id),
+            What::Recording(_) => None,
+        });
+        known_silent
+            .get()
+            .filter(|(stream_id, _)| Some(*stream_id) == vod)
+            .map_or_else(Vec::new, |(_, parts)| parts)
+    });
     let live_name = name_signal(channels, id);
     let display_name = Signal::derive_local(move || {
         past.get()
@@ -1448,7 +1461,7 @@ fn WallTile(
             }
             column(class = "tile-bottom", on:pointer_down = hold) {
                 if move || !offline.get() {
-                    SeekBar(id = id, view = bar_view.clone(), playback = playback, readout = readout, paused = paused)
+                    SeekBar(id = id, view = bar_view.clone(), silent = silent, playback = playback, readout = readout, paused = paused)
                 }
                 row(class = "tile-controls") {
                     if move || !offline.get() {
@@ -1611,6 +1624,7 @@ fn mini_ended(mini: MiniPlayer) -> impl IntoView {
 fn SeekBar(
     id: u64,
     view: ViewState,
+    silent: Signal<Vec<SilentPart>, LocalStorage>,
     playback: Signal<Playback, LocalStorage>,
     readout: Signal<Readout, LocalStorage>,
     paused: Signal<bool, LocalStorage>,
@@ -1657,6 +1671,13 @@ fn SeekBar(
         })
     });
     let percent = |share: f64| Some(format!("{:.3}%", share * 100.0));
+    // Only a VOD has them, and its bar starts with the broadcast.
+    let of_bar = move |ms: u64| {
+        let end_ms = playback
+            .with(Playback::bar_ms)
+            .map_or(0, |(_, end_ms)| end_ms);
+        percent(ms as f64 / end_ms.max(1) as f64)
+    };
 
     view! {
         box(
@@ -1693,6 +1714,13 @@ fn SeekBar(
         ) {
             box(class = "seek__track", node_ref = track) {
                 box(class = "seek__played", style:width = move || percent(shown.get())) {}
+                for part in move || silent.get(), key = |part: &SilentPart| *part {
+                    box(
+                        class = "seek__silent",
+                        style:left = move || of_bar(part.start_ms),
+                        style:width = move || of_bar(part.end_ms - part.start_ms)
+                    ) {}
+                }
                 box(class = "seek__thumb", style:left = move || percent(shown.get())) {}
                 if move || bubble.get().is_some() {
                     // Kept off the ends, where the tile would cut it.

@@ -60,6 +60,7 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SendAs;
+use siphon_shared::riffle::SilentPart;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -148,6 +149,11 @@ pub enum UiEvent {
     VodOpened {
         stream_id: NonZeroU64,
         result: Result<VodDetail, String>,
+    },
+    /// Where a VOD stays without sound.
+    SilentParts {
+        stream_id: NonZeroU64,
+        parts: Vec<SilentPart>,
     },
     /// Who somebody in a chat is, or why that could not be read.
     UserCard {
@@ -628,6 +634,7 @@ impl Worker {
             }
             request @ (Request::GetVods { .. }
             | Request::OpenVod { .. }
+            | Request::GetSilentParts { .. }
             | Request::GetUserCard { .. }
             | Request::GetPastChat { .. }
             | Request::SearchChat(_)) => {
@@ -862,6 +869,7 @@ impl Worker {
                     Intent::Rpc(
                         request @ (Request::GetVods { .. }
                         | Request::OpenVod { .. }
+                        | Request::GetSilentParts { .. }
                         | Request::GetUserCard { .. }
                         | Request::GetPastChat { .. }
                         | Request::SearchChat(_)),
@@ -1464,6 +1472,11 @@ fn query_answer(request: &Request, answer: Result<Response, RpcError>) -> Option
                 other => Err(reason(other)),
             },
         },
+        Request::GetSilentParts { stream_id, .. } => match answer {
+            Ok(Response::SilentParts(parts)) => UiEvent::SilentParts { stream_id, parts },
+            // The bar is only without its marks then.
+            _ => return None,
+        },
         Request::GetPastChat { stream_id, .. } => UiEvent::PastChat {
             stream_id,
             room: match answer {
@@ -1622,6 +1635,8 @@ pub struct Vods {
     pub opening: RwSignal<Option<VodOpening>, LocalStorage>,
     /// The moment of a channel that somebody wants to see.
     pub jump: RwSignal<Option<Jump>, LocalStorage>,
+    /// The VOD that was played last, and where it has no sound.
+    pub silent: RwSignal<Option<(NonZeroU64, Vec<SilentPart>)>, LocalStorage>,
     pub chat: PastChat,
 }
 
@@ -1649,6 +1664,7 @@ impl Vods {
             lists: RwSignal::new_local(Rc::default()),
             opening: RwSignal::new_local(None),
             jump: RwSignal::new_local(None),
+            silent: RwSignal::new_local(None),
             chat: PastChat {
                 rooms: ChatRooms::new(),
                 missing: RwSignal::new_local(false),
@@ -1711,6 +1727,27 @@ impl Vods {
             Ok(detail) => VodOpening::Ready(vod, Rc::new(detail)),
             Err(reason) => VodOpening::Failed(vod, reason),
         }));
+    }
+
+    /// Asks where a VOD that starts to play has no sound.
+    pub fn ask_silent(&self, vod: &VodView, intents: &IntentSender) {
+        self.silent.set(Some((vod.stream_id, Vec::new())));
+        intents.send(Request::GetSilentParts {
+            channel: vod.channel,
+            stream_id: vod.stream_id,
+        });
+    }
+
+    fn silent_answered(&self, stream_id: NonZeroU64, parts: Vec<SilentPart>) {
+        // Another one may play by now.
+        let asked = |silent: &Option<(NonZeroU64, _)>| {
+            silent
+                .as_ref()
+                .is_some_and(|(asked, _)| *asked == stream_id)
+        };
+        if self.silent.with_untracked(asked) {
+            self.silent.set(Some((stream_id, parts)));
+        }
     }
 
     /// Whatever was asked is not answered any more.
@@ -2812,6 +2849,9 @@ impl UiState {
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
+            UiEvent::SilentParts { stream_id, parts } => {
+                self.vods.silent_answered(stream_id, parts);
+            }
             UiEvent::UserCard {
                 channel,
                 login,

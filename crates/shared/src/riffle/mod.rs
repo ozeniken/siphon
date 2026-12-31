@@ -158,6 +158,7 @@ pub use protocol::SendAs;
 pub use protocol::ServerMessage;
 pub use protocol::SevenTvStyle;
 pub use protocol::SharedSource;
+pub use protocol::SilentPart;
 pub use protocol::Snapshot;
 pub use protocol::StreamConfig;
 pub use protocol::StreamEvent;
