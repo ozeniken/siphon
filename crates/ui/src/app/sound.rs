@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn the_default_is_a_choice_of_its_own() {
-        assert!(!value_of(None).is_empty());
+        assert_ne!(value_of(None), "");
     }
 
     #[test]
