@@ -332,11 +332,7 @@ is gone is recorded silent and unmarked.
   that channel.
 - `recording.quality`, or a channel's `rules.quality`, caps the height that
   "record when live" records.  Record once names its own.
-- `recording.keep`, or a channel's `rules.keep`, deletes a broadcast that many
-  days after its files last changed (`storage.rs`).  It looks ten minutes after
-  a start or a changed rule, then every hour.  Only a folder with a
-  `recording.json` is ever deleted, and only the files a recorder names, so
-  recordings from before that file existed stay.
+- Nothing deletes a recording by itself. Only the user does ("Deleting a recording").
 - `recording.minFreeGb` stops the recordings of a folder whose disk has less
   than that free, looked at every 20 s, and shows an error.  The channel's next
   broadcast is tried again.
@@ -373,6 +369,38 @@ may be on another machine.
   broadcast time, so the seek bar shows the jump.
 - A segment that can't be read or demuxed is skipped with a warning. A recording
   whose files are gone is an error the Watch page shows.
+
+## Deleting a recording
+
+The window asks (`DeleteRecording`), after the user confirmed it, and the daemon deletes
+one after another (`storage.rs`). `Update::RecordingsChanged` then has every window ask for
+the list again.
+
+- Deleting takes one quality, and the broadcast's folder with the last one. Only the
+  files a recorder names go, the indexes last, so what a crash leaves is still listed. A
+  broadcast that is still recorded is refused.
+
+## Saving a clip
+
+`media/part.rs` cuts a part of a stream into an MP4 without encoding anything again, and
+`media/mp4.rs` writes the file. The daemon has the media and the window's PC gets the
+file, so it goes over the connection: `CutPart` opens it, each `ReadPart` answers with the
+next 256 KiB at most, and none is the end. `crates/ui/src/part.rs` writes them to
+`Videos/Siphon`, as `.mp4.part` until it is whole.
+
+- The file is made front to back: a `mdat` for about each second, the `moov` last. Neither
+  side holds the media in memory, only the tables.
+- It begins at the keyframe before the start. An edit list hides what comes before the
+  start and after the end, so players show the exact part.
+- Picture and sound share one offset from the container clock to the file's. The audio
+  track's clock is its sample rate: with 90 kHz, FFmpeg cut the sound in the wrong place.
+- A hole takes no time in the file: what follows it comes right after what was before.
+- A recording and a VOD are opened a second time for it, apart from the lane that plays.
+- A live stream is cut in the quality its lane has then (`media/aired.rs`). The newest half
+  minute is in memory. What is older, or was covered by an ad, comes from the archive
+  Twitch makes meanwhile. Both are on one timeline; a frame is the same from either. What
+  was just on screen may still be arriving, so it waits up to 12 s for that. A clip from
+  before what there is gets refused.
 
 ## Testing
 

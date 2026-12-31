@@ -172,6 +172,7 @@ enum Key {
     Follow(u64),
     Cheers(u64),
     OwnEmotes(u64),
+    Recordings,
 }
 
 impl Key {
@@ -202,6 +203,7 @@ impl Key {
             Update::Follow { channel, .. } => Some(Self::Follow(*channel)),
             Update::Cheers { channel, .. } => Some(Self::Cheers(*channel)),
             Update::OwnEmotes { channel, .. } => Some(Self::OwnEmotes(*channel)),
+            Update::RecordingsChanged => Some(Self::Recordings),
             // The event log and stream events are append-only; coalescing would lose
             // entries, and for a stream event the transition *is* the value. Lanes are per
             // connection and written straight to the owning connection's outbound queue,

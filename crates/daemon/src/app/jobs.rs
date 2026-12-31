@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -16,6 +17,7 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::Update;
 use siphon_shared::riffle::VodView;
 use siphon_shared::riffle::quic;
 use siphon_shared::store::StoreError;
@@ -40,6 +42,7 @@ use crate::http::ws::WsStream;
 use crate::identity::Identity;
 use crate::link::Peer;
 use crate::login::CredentialChange;
+use crate::media::part::Part;
 use crate::query::GqlError;
 use crate::registry::Job;
 use crate::riffle;
@@ -167,8 +170,11 @@ pub enum JobDone {
     UserCardRead(Asker, Result<crate::user_card::Card, RpcError>),
     /// A channel's VODs were listed, and the pictures they name.
     VodsListed(Asker, Result<(Vec<VodView>, Vec<ImageKey>), GqlError>),
-    /// Old recordings were deleted: which.
-    Swept(Vec<crate::storage::About>),
+    /// A part of a recording to read on from, if there is more of it, and the
+    /// answer to the request it was opened or read for.
+    Part(Asker, Option<Box<Part>>, Result<Response, RpcError>),
+    /// A recording was deleted for this request.
+    RecordingDeleted(Asker, io::Result<()>),
     /// The folders being recorded to whose disk is nearly full.
     ShortOfSpace(Vec<PathBuf>),
     SaveFinished(Result<(), StoreError>),
@@ -242,7 +248,7 @@ pub enum JobDone {
 pub struct InOrder(Option<compio::runtime::JoinHandle<()>>);
 
 impl InOrder {
-    pub(super) fn spawn(
+    pub(crate) fn spawn(
         &mut self,
         jobs: &kanal::Sender<Box<JobDone>>,
         job: impl Future<Output = JobDone> + 'static,
@@ -429,7 +435,24 @@ impl App {
                 let result = Ok(self.past_chat(channel, at_ms, saved, comments));
                 self.answer(conns, asker, result);
             }
-            JobDone::Swept(deleted) => self.on_swept(deleted),
+            JobDone::Part(asker, part, answer) => {
+                if let Some(conn) = conns.get_mut(&asker.conn) {
+                    conn.part = part;
+                }
+                self.answer(conns, asker, answer);
+            }
+            JobDone::RecordingDeleted(asker, deleted) => {
+                // Also after a failure: some of it may be gone.
+                self.bus.publish(Update::RecordingsChanged);
+                let answer = deleted.map(|()| Response::Ack).map_err(|error| {
+                    RpcError::Failed(if error.kind() == io::ErrorKind::NotFound {
+                        "This recording's files are gone.".to_owned()
+                    } else {
+                        format!("Couldn't delete this recording: {error}")
+                    })
+                });
+                self.answer(conns, asker, answer);
+            }
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();

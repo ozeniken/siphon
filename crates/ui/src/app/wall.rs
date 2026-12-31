@@ -34,6 +34,7 @@ use super::layout;
 use super::mini;
 use super::raid::RaidsUi;
 use super::rewards::RewardsUi;
+use super::save_part::Picked;
 use super::sound::Outputs;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncGroup;
@@ -80,6 +81,8 @@ pub(super) struct Wall {
     /// Where it is, in broadcast milliseconds: a new connection plays on from
     /// there.
     pub(super) past_at: Rc<Cell<u64>>,
+    /// The part of it to save as a file.
+    pub(super) part: Picked,
     /// Where each past broadcast goes on, and when that was last written down.
     pub(super) places: RwSignal<Places, LocalStorage>,
     place_noted: Rc<Cell<Option<std::time::Instant>>>,
@@ -222,6 +225,7 @@ impl Wall {
         Self {
             past: RwSignal::new_local(None),
             past_at: Rc::default(),
+            part: Picked::new(),
             places: RwSignal::new_local(siphon_shared::places::load(APP_ID)),
             place_noted: Rc::default(),
             past_chat: RwSignal::new_local(true),

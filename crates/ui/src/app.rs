@@ -84,6 +84,7 @@ mod rail;
 mod recording;
 mod recordings;
 mod rewards;
+mod save_part;
 mod settings_page;
 mod sound;
 mod sync;
@@ -103,6 +104,7 @@ use self::engine::arm_watch;
 use self::home::HomeViewProps;
 use self::home::Restore;
 use self::hover::HoverCardProps;
+use self::recordings::DeleteRecordingProps;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::tile::WatchState;
@@ -166,6 +168,8 @@ struct ViewState {
     open_draft: RwSignal<String, LocalStorage>,
     /// Plays a recording in place of the wall.
     play_recording: UnsyncCallback<Rc<RecordingView>>,
+    /// The recording that is deleted once the person says yes to it.
+    deleting: RwSignal<Option<Rc<RecordingView>>, LocalStorage>,
     /// Plays a VOD in place of the wall. [`crate::riffle::Vods::opening`] says how
     /// that goes.
     play_vod: UnsyncCallback<Rc<VodView>>,
@@ -884,6 +888,7 @@ fn App(
         open_channel,
         open_draft,
         play_recording,
+        deleting: RwSignal::new_local(None),
         play_vod,
         jump_to,
         wall: wall.clone(),
@@ -893,6 +898,7 @@ fn App(
         seek_to,
     };
 
+    let _saved = StoredValue::new_local(save_part::tell_when_saved(&state));
     let _raids = StoredValue::new_local(raid::follow_joined(&state, &view_state));
 
     let maximized = window.maximized();
@@ -924,6 +930,8 @@ fn App(
     let watch_view = view_state.clone();
     let home_mode = view_state.mode;
     let watch_mode = view_state.mode;
+    let delete_state = state.clone();
+    let delete_view = view_state.clone();
     let settings_state = state.clone();
     let settings_view = view_state.clone();
     let settings_mode = view_state.mode;
@@ -1032,6 +1040,8 @@ fn App(
             if move || settings_mode.get() == Mode::Settings {
                 SettingsDesk(state = settings_state.clone(), view = settings_view.clone())
             }
+
+            DeleteRecording(state = delete_state, view = delete_view)
 
             Show(when = move || !maximized.get() && fullscreen.get().is_none()) {
                 Grip(edge = ResizeEdge::North, class = "grip grip--n")

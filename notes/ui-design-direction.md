@@ -143,13 +143,13 @@ plain tool labels, no explanatory narration.
   the bottom of the section list says what the two mean.
 - **Channels**: a filterable channel list with what differs from a new channel
   under each name, and that channel's settings beside it: record when live,
-  quality, vertical copy, keep, folder (`SetChannelRules`), notifications and
+  quality, vertical copy, folder (`SetChannelRules`), notifications and
   their sound, claiming chests. A select follows the setting for all channels
   as `Default (…)`; Vertical copy set to the same as all channels follows it
   too. `Use defaults` undoes all of it. Undo after removing a channel brings
   its rules back.
 - **Recording**: recording directory with inline edit + Save/Disable
-  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality, keep and
+  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality and
   the free space to stop at (`SetRecordingRules`), and the Record button's own
   quality. **Notifications**: title and game changes, mentions in chat, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
@@ -266,6 +266,11 @@ in `app/wall.rs` and `app/chat*.rs`.
   returns to it. Live channels come first, as cards that watch when clicked, then the
   offline ones, then the recordings of every channel (`crates/ui/src/app/recordings.rs`).
   Each channel has `Chat` and `VODs`.
+- A recording's row has a bin, which asks first. Recordings are never cleaned up by
+  themselves (Ozen, 2026-12-31), so there is nothing to pin.
+- `Save a clip` in the settings menu of any stream, live or past, saves an MP4 on this PC.
+  It starts with the last 30 seconds; buttons take more, and `Now` takes the moment on
+  screen as the start or the end.
 - `VODs` opens a page of its own (`crates/ui/src/app/vods.rs`): what Twitch lists, the
   private VODs and Siphon's recordings together, newest first, 50 at a time. A mark in
   the corner of the picture tells what is not public. Closing a VOD comes back here.

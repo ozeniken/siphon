@@ -12,7 +12,6 @@ use siphon_shared::build::version_with_commit;
 use siphon_shared::riffle::ChannelRules;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::Config;
-use siphon_shared::riffle::Keep;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::RecordingRules;
 use siphon_shared::riffle::Request;
@@ -354,7 +353,6 @@ fn changes(record: bool, rules: &ChannelRules, prefs: ChannelPrefs) -> Vec<&'sta
         (rules.quality.is_some(), "Own quality"),
         (rules.vertical_copy == Some(true), "Vertical copy on"),
         (rules.vertical_copy == Some(false), "Vertical copy off"),
-        (rules.keep.is_some(), "Own keep time"),
         (rules.folder.is_some(), "Own folder"),
         (prefs.notify_live != default.notify_live, "Live alert off"),
         (
@@ -417,17 +415,6 @@ fn quality_labels() -> Vec<String> {
         .iter()
         .map(|(_, label)| (*label).to_owned())
         .collect()
-}
-
-fn keep_labels() -> Vec<String> {
-    Keep::ALL
-        .iter()
-        .map(|keep| keep.label().to_owned())
-        .collect()
-}
-
-fn keep_from_label(label: &str) -> Option<Keep> {
-    Keep::ALL.into_iter().find(|keep| keep.label() == label)
 }
 
 /// The amounts of free space the recording page offers, in GB. `0` never stops.
@@ -634,30 +621,6 @@ fn ChannelSettings(
             }
         },
     );
-    let keep_default = Signal::derive_local(move || {
-        default_label(config.with(|config| config.recording.keep.label()))
-    });
-    let keep = Binding::controlled(
-        Signal::derive_local(move || {
-            rules
-                .get()
-                .keep
-                .map_or_else(|| keep_default.get(), |keep| keep.label().to_owned())
-        }),
-        {
-            let intents = Rc::clone(&view.intents);
-            move |label: String| {
-                set_rules(config, &intents, id, |rules| {
-                    rules.keep = keep_from_label(&label);
-                });
-            }
-        },
-    );
-    let keep_options = Signal::derive_local(move || {
-        let mut options = keep_labels();
-        options.insert(0, keep_default.get());
-        options
-    });
     let claim_chests =
         Binding::controlled(Signal::derive_local(move || rules.get().claim_chests), {
             let intents = Rc::clone(&view.intents);
@@ -761,13 +724,6 @@ fn ChannelSettings(
                         name = "Vertical copy",
                         sub = "Also save the 9:16 picture when the stream sends one.",
                         checked = vertical_copy,
-                        last = false
-                    )
-                    SettingSelect(
-                        name = "Keep",
-                        sub = "Recordings older than this are deleted.",
-                        value = keep,
-                        options = keep_options,
                         last = false
                     )
                     row(class = "setting-row last") {
@@ -886,19 +842,6 @@ fn RecordingSettings(state: UiState, view: ViewState) -> impl IntoView {
             }
         },
     );
-    let keep = Binding::controlled(
-        Signal::derive_local(move || {
-            config.with(|config| config.recording.keep.label().to_owned())
-        }),
-        {
-            let intents = Rc::clone(&view.intents);
-            move |label: String| {
-                if let Some(keep) = keep_from_label(&label) {
-                    set_recording(config, &intents, |rules| rules.keep = keep);
-                }
-            }
-        },
-    );
     let free_space =
         Signal::derive_local(move || config.with(|config| config.recording.min_free_gb));
     let free_spaces = Signal::derive_local(move || with_current(&FREE_SPACE, free_space.get()));
@@ -960,13 +903,6 @@ fn RecordingSettings(state: UiState, view: ViewState) -> impl IntoView {
             sub = "For channels that are recorded when live.",
             value = quality,
             options = Signal::derive_local(quality_labels),
-            last = false
-        )
-        SettingSelect(
-            name = "Keep",
-            sub = "Recordings older than this are deleted, except ones made before this setting existed.",
-            value = keep,
-            options = Signal::derive_local(keep_labels),
             last = false
         )
         SettingSelect(
@@ -1804,12 +1740,12 @@ mod tests {
             ..default
         };
         let rules = ChannelRules {
-            keep: Some(Keep::Month),
+            quality: Some(PreferredQuality::P720),
             ..ChannelRules::default()
         };
         assert_eq!(
             changes(true, &rules, quiet),
-            ["Recorded", "Own keep time", "Live alert off"]
+            ["Recorded", "Own quality", "Live alert off"]
         );
     }
 
