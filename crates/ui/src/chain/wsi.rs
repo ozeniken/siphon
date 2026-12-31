@@ -317,6 +317,13 @@ impl Chain {
         })
     }
 
+    /// The compositor does not say.
+    #[cfg(not(windows))]
+    #[allow(clippy::unused_self, reason = "the Windows chain has the same call")]
+    pub const fn is_minimized(&self) -> bool {
+        false
+    }
+
     /// A resize has no steps of its own here.
     #[allow(clippy::unused_self, reason = "the Windows chain has the same call")]
     pub const fn is_resizing(&self) -> bool {

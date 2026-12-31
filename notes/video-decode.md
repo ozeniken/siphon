@@ -292,7 +292,8 @@ above:
     `UiRenderer::follow` copies them over, for every frame of ZGUI's and at every
     watch tick. A tile that moves takes its picture along in the same frame.
   * While a border is dragged on Windows every frame belongs to a size step, so the
-    window's thread presents, video included.
+    window's thread presents, video included. The watch tick does it, every 8 ms
+    then. A minimized window takes its frames but draws none.
   * On Windows the refreshes are those of the monitor the window is on
     (`IDXGIOutput::WaitForVBlank`), asked anew at every refresh, as a full screen
     window is shown at exactly those. `DCompositionWaitForCompositorClock` follows

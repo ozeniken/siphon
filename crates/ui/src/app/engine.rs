@@ -58,6 +58,8 @@ pub(super) struct WatchContext {
     pub(super) screen: Stage,
     /// How many frames had been shown at the last tick.
     pub(super) drawn: Cell<u64>,
+    /// Whether the last tick asked for the next one within a frame or so.
+    pub(super) hurry: Cell<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -563,7 +565,7 @@ impl WatchContext {
         self.report(&mut current, &look, moved);
         self.screen
             .play(!current.tiles.is_empty() && self.mode.get_untracked() == Mode::Watch);
-        self.screen.follow();
+        self.hurry.set(self.screen.follow());
         *self.watch.borrow_mut() = Some(current);
     }
 
@@ -1178,7 +1180,11 @@ pub(super) fn arm_watch(
             .borrow()
             .as_ref()
             .is_some_and(|current| !current.tiles.is_empty());
-        let every = if playing { PLAY_TICK } else { IDLE_TICK };
+        let every = match (playing, context.hurry.get()) {
+            (true, true) => HELD_TICK,
+            (true, false) => PLAY_TICK,
+            (false, _) => IDLE_TICK,
+        };
         if let Some(slot) = next.upgrade() {
             arm_watch(
                 context,
@@ -1192,6 +1198,10 @@ pub(super) fn arm_watch(
 
 /// How often the watch tick runs while a stream plays, and while none does.
 const PLAY_TICK: Duration = Duration::from_millis(50);
+
+/// The same while a border is held: the ticks then show the video, as each frame of
+/// the window may belong to a size step. See [`Stage::follow`].
+const HELD_TICK: Duration = Duration::from_millis(8);
 
 pub(super) const IDLE_TICK: Duration = Duration::from_millis(250);
 

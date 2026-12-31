@@ -10,6 +10,7 @@ use raw_window_handle::RawWindowHandle;
 use tracing::info;
 use tracing::warn;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 use zgui::platform::GpuSurface;
 use zgui::platform::Surface;
 use zgui_render_wgpu::Gpu;
@@ -45,6 +46,7 @@ pub struct Chain {
     gpu_surface: Arc<dyn GpuSurface>,
     display: Rc<crate::settings::Display>,
     size: (u32, u32),
+    window: Option<HWND>,
     /// The window's own, so they outlive a change of backend.
     _corners: Option<Corners>,
     _drags: Option<Drags>,
@@ -73,6 +75,7 @@ impl Chain {
             gpu_surface: Arc::clone(gpu_surface),
             display: Rc::clone(display),
             size: (width, height),
+            window,
             _corners: window.map(Corners::round),
             _drags: window.map(Drags::watch),
             // Before a backend, which picks its format by it.
@@ -145,6 +148,13 @@ impl Chain {
             Backend::None => ui,
         };
         self.size
+    }
+
+    /// Whether nothing of the window can be seen because it is minimized.
+    pub fn is_minimized(&self) -> bool {
+        // SAFETY: a plain query, which also takes the handle of a closed window.
+        self.window
+            .is_some_and(|window| unsafe { IsIconic(window) }.as_bool())
     }
 
     /// Whether the size of the window is being dragged.

@@ -699,6 +699,7 @@ fn App(
         device: watch_device,
         screen,
         drawn: Cell::new(0),
+        hurry: Cell::new(false),
     });
     #[cfg(windows)]
     let _ = tray_watch.set(Rc::clone(&watch));

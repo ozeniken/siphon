@@ -314,24 +314,27 @@ impl Stage {
 
     /// Has the video follow the settings and the wall, which ZGUI's frames do on
     /// their own. While a border is held it also shows the video: that is up to
-    /// this thread then.
-    pub fn follow(&self) {
+    /// this thread then. Returns whether it has to be called again within a frame or
+    /// so, and not only at the next tick.
+    pub fn follow(&self) -> bool {
         let handle = self.0.borrow();
         let Some(handle) = &*handle else {
-            return;
+            return false;
         };
         let mut shared = match handle.shared.try_lock() {
             Ok(shared) => shared,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            // A picture is being shown. There is another tick soon.
-            Err(TryLockError::WouldBlock) => return,
+            // A picture is being shown.
+            Err(TryLockError::WouldBlock) => return true,
         };
         if let Some(renderer) = shared.awake_mut() {
             renderer.follow();
         }
-        if shared.awake().is_some_and(UiRenderer::is_resizing) {
+        let resizing = shared.awake().is_some_and(UiRenderer::is_resizing);
+        if resizing {
             shared.present_video(handle.ticks.next(), true);
         }
+        resizing
     }
 }
 

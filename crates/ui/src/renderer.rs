@@ -732,8 +732,13 @@ impl UiRenderer {
         self.chain.as_ref().is_some_and(Chain::is_resizing)
     }
 
+    fn is_minimized(&self) -> bool {
+        self.chain.as_ref().is_some_and(Chain::is_minimized)
+    }
+
     /// Puts the frames that belong to `refresh` on screen, under the interface as
-    /// it was last drawn. Does nothing when there are no new ones.
+    /// it was last drawn. Does nothing when there are no new ones,
+    /// and draws nothing while the window is minimized.
     ///
     /// `own_thread` says whether this is the window's thread.
     pub fn present_video(&mut self, refresh: Refresh, own_thread: bool) {
@@ -741,8 +746,9 @@ impl UiRenderer {
         if self.is_resizing() && !own_thread {
             return;
         }
+        // The pictures are taken all the same, or they would pile up.
         self.update_mapped_all(refresh);
-        if self.owed {
+        if self.owed && !self.is_minimized() {
             self.update_renderers();
             self.compose(if own_thread {
                 Wait::Compositor
