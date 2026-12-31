@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 60; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 61; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -2470,6 +2470,8 @@ pub enum Request {
         channel: u64,
         at_ms: i64,
     },
+    /// Saved messages, for [`Response::ChatFound`].
+    SearchChat(ChatQuery),
     /// The third-party emotes that can be typed in a room, for
     /// [`Response::ChatEmotes`].
     GetChatEmotes {
@@ -2487,6 +2489,46 @@ pub enum Request {
     GetPreview {
         channel: u64,
     },
+}
+
+/// Which saved messages to look for. Those that fit all of it are found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatQuery {
+    /// In every channel when `None`.
+    pub channel: Option<u64>,
+    pub from: Option<ChatAuthor>,
+    /// Words that all have to be there, each at least as the start of one. What is
+    /// in double quotes has to be there as it stands. Empty finds every message.
+    pub text: String,
+    /// Only older ones than [`FoundMessage::at`] of the last one there is, for
+    /// the next page.
+    pub before: Option<i64>,
+}
+
+/// Who wrote a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAuthor {
+    Id(NonZeroU64),
+    /// By a name they had, in any case.
+    Name(String),
+}
+
+/// One page of the messages found, the newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFound {
+    pub found: Vec<FoundMessage>,
+    /// Whether there are older ones.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundMessage {
+    /// Its place among all messages. Not a time: that is
+    /// [`ChatMessageView::sent_at_ms`].
+    pub at: i64,
+    /// As it was drawn when it came, except that `deleted` and `delivery` are what
+    /// became of it.
+    pub message: ChatMessageView,
 }
 
 /// A successful query result. Intents answer `Ack`.
@@ -2512,6 +2554,7 @@ pub enum Response {
     /// then. What only concerned the account is left out, except for its bets
     /// and votes.
     ChatAt(Option<Box<ChatRoomSnapshot>>),
+    ChatFound(ChatFound),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].

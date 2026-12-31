@@ -11,8 +11,11 @@ use rand::SeedableRng as _;
 use rand::rngs::StdRng;
 use siphon_shared::riffle::BetResult;
 use siphon_shared::riffle::Channel;
+use siphon_shared::riffle::ChatAuthor;
+use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatSegment;
+use siphon_shared::riffle::FoundMessage;
 use siphon_shared::riffle::OutcomeColor;
 use siphon_shared::riffle::PollChoiceView;
 use siphon_shared::riffle::PollVote;
@@ -711,6 +714,66 @@ fn assert_varied(seen: &BTreeMap<i64, ChatRoomSnapshot>) {
     assert!(segments.is_superset(&(0..4).collect()), "{segments:?}");
 }
 
+fn find(folder: &Folder, query: &ChatQuery) -> ChatFound {
+    search::find(&mut folder.open(), FAKE, query, true).expect("the database reads")
+}
+
+const EVERYTHING: ChatQuery = ChatQuery {
+    channel: None,
+    from: None,
+    text: String::new(),
+    before: None,
+};
+
+/// Each message is found once, as the window was sent it when it came.
+fn compare_found(folder: &Folder, seen: &BTreeMap<i64, ChatRoomSnapshot>) {
+    let mut found: Vec<FoundMessage> = Vec::new();
+    loop {
+        let page = find(
+            folder,
+            &ChatQuery {
+                before: found.last().map(|last| last.at),
+                ..EVERYTHING
+            },
+        );
+        found.extend(page.found);
+        if !page.more {
+            break;
+        }
+    }
+    assert!(found.is_sorted_by(|a, b| a.at > b.at), "the newest first");
+    let mut compared = 0;
+    for FoundMessage { message, .. } in &found {
+        let of_it = |room: &ChatRoomSnapshot| {
+            let mut messages = room.recent.iter().filter_map(ChatRow::message);
+            messages.find(|msg| msg.id == message.id).cloned()
+        };
+        let mut views = seen.values().filter_map(of_it);
+        let Some(first) = views.next() else {
+            continue;
+        };
+        let last = views.next_back().unwrap_or_else(|| first.clone());
+        assert!(message.deleted || !last.deleted, "{message:?}");
+        assert_eq!(message.delivery, last.delivery);
+        let first = ChatMessageView {
+            deleted: message.deleted,
+            delivery: message.delivery,
+            ..first
+        };
+        assert_eq!(*message, first);
+        compared += 1;
+    }
+    assert!(compared > 200, "only {compared} messages were found");
+    if let Some((_, end)) = seen.last_key_value() {
+        for msg in end.recent.iter().filter_map(ChatRow::message) {
+            let saved = found.iter().find(|found| found.message.id == msg.id);
+            if let Some(saved) = saved {
+                assert_eq!(saved.message.deleted, msg.deleted, "{msg:?}");
+            }
+        }
+    }
+}
+
 fn play(seed: u64) {
     in_runtime(async {
         let folder = Folder::new();
@@ -726,6 +789,7 @@ fn play(seed: u64) {
         stage.app.chat_history = None;
         compare(&folder, &stage.seen);
         assert_varied(&stage.seen);
+        compare_found(&folder, &stage.seen);
         let mut db = folder.open();
         assert!(read_back(&mut db, before + 1000).is_none(), "closed");
         assert!(read_back(&mut db, 1000).is_none(), "before it all");
@@ -789,6 +853,119 @@ fn turning_saving_off_and_on_does_not_wait() {
     drop(second);
     let visits = schema::visit::table.count().get_result(&mut folder.open());
     assert_eq!(visits, Ok(1));
+}
+
+/// Writes messages down, each a room, a chatter and what they said.
+fn say(folder: &Folder, said: &[(u64, u64, &str)]) {
+    let mut writer = Writer::new(folder.open(), FAKE.read).expect("a writer");
+    for (ms, &(room, who, text)) in (1_000..).zip(said) {
+        let msg = ChatMsg::plain(
+            MessageId::Twitch(rand::random()),
+            chatter(who),
+            ms,
+            ChatKind::Normal,
+            text.to_owned(),
+        );
+        let event = Event::Message {
+            room,
+            msg: Box::new(msg),
+            mention: false,
+            arrival: Arrival::Live,
+        };
+        writer.apply_whole(ms, event).expect("it is written");
+    }
+}
+
+#[test]
+fn messages_are_found_by_their_words_and_their_sender() {
+    let folder = Folder::new();
+    say(
+        &folder,
+        &[
+            (1, 20, "Good game everyone"),
+            (1, 21, "a good clean game"),
+            (2, 20, "gamers, héllo_there"),
+            (2, 20, "nice 😂😂"),
+            (1, 22, "???"),
+        ],
+    );
+    let texts = |query: ChatQuery| -> Vec<String> {
+        let page = find(&folder, &query);
+        assert!(!page.more);
+        let found = page.found.into_iter();
+        found.map(|found| found.message.text).collect()
+    };
+    let text = |text: &str| {
+        texts(ChatQuery {
+            text: text.to_owned(),
+            ..EVERYTHING
+        })
+    };
+    assert_eq!(
+        text("GAME good"),
+        ["a good clean game", "Good game everyone"]
+    );
+    assert_eq!(text("\"good game\""), ["Good game everyone"]);
+    assert_eq!(
+        text("\"good game"),
+        ["Good game everyone"],
+        "not closed yet"
+    );
+    assert_eq!(text("gam").len(), 3, "the start of a word");
+    assert_eq!(text("g"), [""; 0], "one letter is a word");
+    assert_eq!(text("a").len(), 1);
+    assert_eq!(text("hello"), ["gamers, héllo_there"]);
+    assert_eq!(text("hello_the"), ["gamers, héllo_there"]);
+    assert_eq!(text("😂"), ["nice 😂😂"]);
+    assert_eq!(text("game ???").len(), 3, "a sign is no word");
+    for nothing in ["ame", "???", "* OR", "NOT text:", "good -clean"] {
+        let found = text(nothing);
+        assert!(found.is_empty() || nothing == "good -clean", "{found:?}");
+    }
+    assert_eq!(text("").len(), 5);
+
+    let from = |from, channel, text: &str| {
+        texts(ChatQuery {
+            channel,
+            from: Some(from),
+            text: text.to_owned(),
+            before: None,
+        })
+    };
+    let by_id = ChatAuthor::Id(NonZeroU64::new(20).expect("an id"));
+    let by_name = ChatAuthor::Name("CHATTER20".to_owned());
+    for author in [by_id, by_name] {
+        assert_eq!(from(author.clone(), None, "").len(), 3);
+        assert_eq!(from(author.clone(), Some(1), ""), ["Good game everyone"]);
+        assert_eq!(from(author, None, "gamer"), ["gamers, héllo_there"]);
+    }
+    let nobody = ChatAuthor::Name("nobody".to_owned());
+    assert_eq!(from(nobody, None, ""), [""; 0]);
+}
+
+/// Somebody has saved chat from before it could be searched.
+#[test]
+fn chat_from_before_can_be_searched() {
+    let folder = Folder::new();
+    std::fs::create_dir_all(&folder.0).expect("a folder");
+    let path = folder.db();
+    let mut old = SqliteConnection::establish(path.to_str().expect("text")).expect("it opens");
+    for step in &STEPS[..2] {
+        old.batch_execute(step).expect("the step is made");
+    }
+    old.batch_execute(
+        "PRAGMA user_version = 2;
+         INSERT INTO look (id, room, chatter, name) VALUES (1, 1, 20, 'Someone');
+         INSERT INTO message (id, room, uuid, lag, look, flags, kind, text)
+         VALUES (1024, 1, zeroblob(16), 0, 1, 0, 0, 'from long ago');",
+    )
+    .expect("a message");
+    drop(old);
+    let query = ChatQuery {
+        text: "long".to_owned(),
+        ..EVERYTHING
+    };
+    assert_eq!(find(&folder, &query).found.len(), 1);
 }
 
 /// What is written twice, or was there before a crash, is not saved again.

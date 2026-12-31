@@ -3,7 +3,7 @@
 The daemon saves the chats that are open to `chat.db`, an SQLite database in the
 state folder, so that a chat can be shown again as it was at any moment. "Save
 chat" in Settings turns it off. Only the daemon opens the file: the window can be
-on another machine, so it asks (`GetChatAt`).
+on another machine, so it asks (`GetChatAt`, `SearchChat`).
 
 The code is `crates/daemon/src/chat/history.rs` and the folder beside it:
 
@@ -12,6 +12,7 @@ The code is `crates/daemon/src/chat/history.rs` and the folder beside it:
 - `code.rs` turns kinds, rewards, picture ids and so on into numbers and bytes.
   The numbers are part of the file: add to them, never change one.
 - `write.rs` writes one `Event` down. `replay.rs` reads a room back.
+- `search.rs` finds messages (`SearchChat`), with what `search.sql` adds.
 - `cards.rs` does both for the cards over a chat: predictions, polls, raids and
   hype trains.
 - `history.rs` has the events, the thread, and what the app calls (`record_*`).
@@ -51,6 +52,15 @@ timeout or a cleared chat takes down is not stored: the same code works it out
 again. When you change what a room does with a message, playback follows. When you
 add something to a message or a room, add it to the schema, or the test
 `every_moment_plays_back_as_it_was` fails once its stage has it.
+
+**Finding messages** is one query for everybody: by words, by who wrote them, by
+channel, in pages. SQLite's own full-text index (FTS5) has the words and reads the
+text from `message`, and triggers keep it up to date. It makes the file about half as
+large again (217 to 337 MB for two million made-up messages), and most searches take a
+few milliseconds there. A word finds those that start with it, not those that have it in
+the middle. A found message is drawn by the live code, too, with only the emotes and
+badges it names read from the database. Whether a timeout took it down is worked out
+when it is read.
 
 **Its own thread.** SQLite blocks, and the loop must not. Events gather for up to
 a second and are written in one transaction. The daemon is killed rather than
