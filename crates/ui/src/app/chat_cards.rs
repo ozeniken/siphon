@@ -99,7 +99,7 @@ fn ChatPinCardBody(
                 text(class = "pin-sender") {{move || pinned.get().map_or_else(String::new, |pinned| {
                     pinned.message.sender.display_name.clone()
                 })}}
-                ChatSegments(segments = segments, images = images)
+                ChatSegments(segments = segments, images = images, names = None)
             }
             row(class = "pin-head") {
                 if move || can_pin.get() {

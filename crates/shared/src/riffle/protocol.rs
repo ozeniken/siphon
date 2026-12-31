@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 60; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 62; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1199,6 +1199,32 @@ pub struct ChatUserView {
     pub seven_tv: Option<Box<SevenTvStyle>>,
     /// The signed-in account has blocked them, and does not moderate this chat.
     pub blocked: bool,
+}
+
+/// Who somebody in a chat is, for [`Response::UserCard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserCardView {
+    pub id: NonZeroU64,
+    pub login: String,
+    pub display_name: String,
+    pub picture: Option<PictureId>,
+    /// When the account was made.
+    pub created_at_ms: Option<i64>,
+    /// How many months they have subscribed to the channel in all. 0 also when
+    /// Twitch does not say.
+    pub months: u32,
+    /// The subscription they have now.
+    pub subscription: Option<UserSubscription>,
+}
+
+/// A subscription somebody has now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserSubscription {
+    /// 1 to 3.
+    pub tier: u32,
+    pub prime: bool,
+    /// Somebody else paid for it.
+    pub gift: bool,
 }
 
 /// What kind of row a chat message is.
@@ -2396,6 +2422,12 @@ pub enum Request {
         /// The moment, since the Unix epoch.
         at_ms: i64,
     },
+    /// Who somebody in a channel's chat is, for [`Response::UserCard`].
+    /// [`RpcError::NotFound`] when Twitch has nobody by that name.
+    GetUserCard {
+        channel: u64,
+        login: String,
+    },
     GetSnapshot,
     /// Asks for [`Response::Picture`]. The answer waits for the download when
     /// the daemon does not have the picture yet; [`RpcError::NotFound`] is one
@@ -2470,6 +2502,8 @@ pub enum Request {
         channel: u64,
         at_ms: i64,
     },
+    /// Saved messages, for [`Response::ChatFound`].
+    SearchChat(ChatQuery),
     /// The third-party emotes that can be typed in a room, for
     /// [`Response::ChatEmotes`].
     GetChatEmotes {
@@ -2489,6 +2523,47 @@ pub enum Request {
     },
 }
 
+/// Which saved messages to look for. Those that fit all of it are found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatQuery {
+    /// In every channel when `None`.
+    pub channel: Option<u64>,
+    pub from: Option<ChatAuthor>,
+    /// Words that all have to be there, each at least as the start of one. What is
+    /// in double quotes has to be there as it stands. Empty finds every message.
+    pub text: String,
+    /// Only older ones than [`FoundMessage::at`] of the last one there is, for
+    /// the next page.
+    pub before: Option<i64>,
+}
+
+/// Who wrote a message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAuthor {
+    Id(NonZeroU64),
+    /// By a name they had, in any case. Everybody whose name starts with it when
+    /// nobody has that name.
+    Name(String),
+}
+
+/// One page of the messages found, the newest first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatFound {
+    pub found: Vec<FoundMessage>,
+    /// Whether there are older ones.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundMessage {
+    /// Its place among all messages. Not a time: that is
+    /// [`ChatMessageView::sent_at_ms`].
+    pub at: i64,
+    /// As it was drawn when it came, except that `deleted` and `delivery` are what
+    /// became of it.
+    pub message: ChatMessageView,
+}
+
 /// A successful query result. Intents answer `Ack`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Response {
@@ -2502,6 +2577,7 @@ pub enum Response {
     /// The newest rows at that moment. `None` when neither Siphon nor Twitch has
     /// the chat of that broadcast.
     PastChat(Option<Box<ChatRoomSnapshot>>),
+    UserCard(Box<UserCardView>),
     /// The position the daemon will start serving a [`Request::StreamSeek`], or
     /// a recording's [`Request::StreamOpen`], from; the client discards decoded frames before its own target.
     StreamStarted(StreamStarted),
@@ -2512,6 +2588,7 @@ pub enum Response {
     /// then. What only concerned the account is left out, except for its bets
     /// and votes.
     ChatAt(Option<Box<ChatRoomSnapshot>>),
+    ChatFound(ChatFound),
     /// The channel a [`Request::VisitChannel`] opened.
     Channel(Box<ChannelView>),
     /// The JPEG for a [`Request::GetPreview`], at most [`MAX_PREVIEW`].

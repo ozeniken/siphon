@@ -16,7 +16,9 @@ use diesel::connection::SimpleConnection as _;
 use diesel::connection::TransactionManager as _;
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
+use siphon_shared::riffle::ChatFound;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatQuery;
 use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::Delivery;
@@ -49,15 +51,17 @@ mod cards;
 mod code;
 mod replay;
 mod schema;
+mod search;
 mod write;
 
 use write::Writer;
 
 /// What makes the database, one step for each version of it (`PRAGMA
 /// user_version`). One that people have is not changed any more.
-const STEPS: [&str; 2] = [
+const STEPS: [&str; 3] = [
     include_str!("history/schema.sql"),
     include_str!("history/cards.sql"),
+    include_str!("history/search.sql"),
 ];
 
 /// How long events gather before they are written to the disk together. What a
@@ -175,6 +179,11 @@ enum Job {
         at_ms: i64,
         third_party: bool,
         answer: kanal::Sender<Result<Option<ChatRoomSnapshot>, String>>,
+    },
+    Search {
+        query: ChatQuery,
+        third_party: bool,
+        answer: kanal::Sender<Result<ChatFound, String>>,
     },
 }
 
@@ -325,6 +334,14 @@ fn gather(
             } => {
                 let found = replay::room_at(&mut writer.db, pictures, room, at_ms, third_party);
                 // Whoever asked may be gone.
+                let _ = answer.send(found.map_err(|error| error.to_string()));
+            }
+            Job::Search {
+                query,
+                third_party,
+                answer,
+            } => {
+                let found = search::find(&mut writer.db, pictures, &query, third_party);
                 let _ = answer.send(found.map_err(|error| error.to_string()));
             }
         }
@@ -572,23 +589,56 @@ impl App {
         channel: u64,
         at_ms: i64,
     ) -> Result<impl Future<Output = Result<Response, RpcError>> + use<>, RpcError> {
+        let answered = self.ask_history(move |third_party, answer| Job::Read {
+            room: channel,
+            at_ms,
+            third_party,
+            answer,
+        })?;
+        Ok(async move { Ok(Response::ChatAt(answered.await?.map(Box::new))) })
+    }
+
+    /// Finds saved messages.
+    pub(crate) fn search_chat(
+        &self,
+        query: ChatQuery,
+    ) -> Result<impl Future<Output = Result<Response, RpcError>> + use<>, RpcError> {
+        let answered = self.ask_history(move |third_party, answer| Job::Search {
+            query,
+            third_party,
+            answer,
+        })?;
+        let blocked = self.chat.blocks.users.clone();
+        Ok(async move {
+            let mut answer = answered.await?;
+            for found in &mut answer.found {
+                let sender = &mut found.message.sender;
+                sender.blocked = sender.id.is_some_and(|id| blocked.contains(&id));
+            }
+            Ok(Response::ChatFound(answer))
+        })
+    }
+
+    /// Gives the thread something to read, and returns its answer. `job` is told
+    /// whether third-party emotes are drawn.
+    fn ask_history<T, F>(
+        &self,
+        job: F,
+    ) -> Result<impl Future<Output = Result<T, RpcError>> + use<T, F>, RpcError>
+    where
+        F: FnOnce(bool, kanal::Sender<Result<T, String>>) -> Job,
+    {
         let history = self
             .chat_history
             .as_ref()
             .ok_or_else(|| RpcError::BadRequest("chat is not being saved".to_owned()))?;
         let (answer, answered) = kanal::bounded(1);
-        history.send(Job::Read {
-            room: channel,
-            at_ms,
-            third_party: self.config.chat_third_party_emotes,
-            answer,
-        });
+        history.send(job(self.config.chat_third_party_emotes, answer));
         Ok(async move {
-            match answered.as_async().recv().await {
-                Ok(Ok(room)) => Ok(Response::ChatAt(room.map(Box::new))),
-                Ok(Err(error)) => Err(RpcError::Failed(error)),
-                Err(_) => Err(RpcError::Failed("there is no chat history".to_owned())),
-            }
+            let answer = answered.as_async().recv().await;
+            answer
+                .unwrap_or_else(|_| Err("there is no chat history".to_owned()))
+                .map_err(RpcError::Failed)
         })
     }
 }

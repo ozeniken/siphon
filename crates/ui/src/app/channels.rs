@@ -170,7 +170,7 @@ pub(super) fn channel_named(
     })
 }
 
-fn initials(display_name: &str) -> String {
+pub(super) fn initials(display_name: &str) -> String {
     let mut initials = display_name
         .split_whitespace()
         .filter_map(|part| part.chars().next())

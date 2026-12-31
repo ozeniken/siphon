@@ -29,6 +29,7 @@ use super::chat::format_balance;
 use super::chat_rows::Shown;
 use super::chat_rows::shown;
 use super::chat_text::ChatSegmentsProps;
+use super::chat_text::Names;
 use super::colors::sender_css_color;
 use super::hover::Hover;
 use super::hover::Named;
@@ -45,6 +46,7 @@ use crate::chat_rooms::ChatRows;
 use crate::pictures::Pictures;
 use crate::riffle::UiState;
 use crate::shared::Shared;
+use crate::user_card::Whom;
 
 /// Why a chat row stands out.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -164,6 +166,21 @@ pub(super) fn chat_items(
 }
 
 impl ChatItem {
+    /// A message without the chat around it.
+    pub(super) fn alone(row: Shared<ChatRow>, hide_blocked: bool) -> Self {
+        let msg = row.message();
+        let reply = msg.and_then(|msg| msg.reply.as_ref());
+        Self {
+            times: 1,
+            has_thread: false,
+            can_pin: false,
+            is_pinned: false,
+            highlight: msg.and_then(highlight),
+            reply_blocked: hide_blocked && reply.is_some_and(|reply| reply.sender_blocked),
+            row,
+        }
+    }
+
     /// The row it is, also after it changed.
     pub(super) fn id(&self) -> ChatRowId {
         self.row.id()
@@ -228,7 +245,15 @@ fn RedeemedLabel(
 /// A chatter's name, in their color and 7TV paint, behind their 7TV badge.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
-fn ChatSender(state: UiState, sender: ChatUserView, images: Pictures) -> impl IntoView {
+pub(super) fn ChatSender(
+    state: UiState,
+    sender: ChatUserView,
+    /// Whose card a click opens.
+    opens: Option<Whom>,
+    images: Pictures,
+) -> impl IntoView {
+    let card = state.user_card;
+    let clickable = opens.is_some();
     let settings = state.settings;
     let color = Some(sender_css_color(sender.color, &sender.login));
     let name = sender.display_name;
@@ -269,11 +294,15 @@ fn ChatSender(state: UiState, sender: ChatUserView, images: Pictures) -> impl In
         }
         text(
             class = "chat-sender",
+            class:opens = move || clickable,
             class:painted = painted,
             attr:text-fill-src = picture,
             style:color = move || color.clone(),
             style:background-image = paint,
-            style:text-shadow = shadow
+            style:text-shadow = shadow,
+            on:click = move |_| if let Some(whom) = &opens {
+                card.open(whom.clone());
+            }
         ) {{name}}
     }
 }
@@ -381,7 +410,7 @@ pub(super) fn ChatItemView(
                             if move || show_ts.get() {
                                 text(class = "chat-time") {{crate::format::clock(row.at_ms)}}
                             }
-                            ChatSender(state = state, sender = row.user, images = images)
+                            ChatSender(state = state, opens = Some(Whom::sender(row.channel, &row.user)), sender = row.user, images = images)
                             RedeemedLabel(label = (redeemed, Some(row.cost)), icon = points_icon)
                         }
                         row(class = "chat-msg-actions", class:below = move || place.below.get()) {
@@ -503,6 +532,11 @@ fn ChatMessageRow(
     let falls = !falling.is_empty();
     let falling = StoredValue::new_local(falling_emotes(&falling));
     let sender = msg.sender.clone();
+    let channel = msg.channel;
+    let names = Some(Names {
+        channel,
+        card: state.user_card,
+    });
     let badges = msg.sender.badges.clone();
     let segments = msg.segments.clone();
     let segments_sig = Signal::derive_local(move || segments.clone());
@@ -605,13 +639,13 @@ fn ChatMessageRow(
                     ChatBadgeView(picture = chip.1, label = chip.2.clone(), name = chip.3.clone(), round = false, images = images)
                 }
                 if move || !nameless {
-                    ChatSender(state = state.clone(), sender = sender.clone(), images = images)
+                    ChatSender(state = state.clone(), sender = sender.clone(), opens = Some(Whom::sender(channel, &sender)), images = images)
                 }
                 text(class = "chat-colon", class:hidden = move || nameless) {":"}
                 if move || changes_emotes {
                     text(class = "chat-redeemed") {{emotes_changed.clone().unwrap_or_default()}}
                 }
-                ChatSegments(segments = segments_sig, images = images)
+                ChatSegments(segments = segments_sig, images = images, names = names)
                 if move || bits.is_some() {
                     text(class = "chat-bits") {{format!("◆{}", bits.unwrap_or(0))}}
                 }

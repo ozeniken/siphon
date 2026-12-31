@@ -211,19 +211,28 @@ impl WatchContext {
         }
     }
 
-    /// Plays a past broadcast from where it was left, or from its start, in place of
-    /// the wall. The tick opens it.
-    pub(super) fn play(&self, past: PastBroadcast) {
+    /// Plays a past broadcast in place of the wall, from this moment of it or else
+    /// from where it was left. The tick opens it. One that plays already goes on, or
+    /// goes to that moment.
+    pub(super) fn play(&self, past: PastBroadcast, from_ms: Option<u64>) {
         let key = self.wall.past_key(&past);
-        let playing = self
-            .wall
-            .past
-            .with_untracked(|playing| playing.as_ref() == Some(&past));
+        let playing = self.wall.past.with_untracked(|playing| {
+            let playing = playing.as_ref().map(|playing| self.wall.past_key(playing));
+            playing.as_ref() == Some(&key)
+        });
         let refused = self.state.unplayable.borrow_mut().remove(&key).is_some();
         if !playing || refused {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
+            let from_ms = from_ms.map(|from_ms| within(&past, from_ms));
             self.wall.past_chat.set(true);
             self.wall.set_past(Some(past));
+            if let Some(from_ms) = from_ms {
+                self.wall.past_at.set(from_ms);
+            }
+        } else if let Some(from_ms) = from_ms {
+            // For a player that is not there yet, and for one that is.
+            self.wall.past_at.set(within(&past, from_ms));
+            self.seek_to(key.channel, from_ms);
         }
         self.wall.browse.set(None);
         self.wall.set_paused(key.channel, false);
