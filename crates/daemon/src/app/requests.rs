@@ -218,8 +218,9 @@ impl App {
                 channel,
                 stream_id,
                 from_ms,
+                to_ms,
             } => {
-                self.get_silent_parts(asker, channel, stream_id, from_ms)?;
+                self.get_silent_parts(asker, channel, stream_id, (from_ms, to_ms))?;
                 return Ok(None);
             }
             Request::GetPastChat {
@@ -415,12 +416,12 @@ impl App {
         asker: Asker,
         channel: u64,
         stream_id: NonZeroU64,
-        from_ms: u64,
+        stretch: (u64, u64),
     ) -> Result<(), RpcError> {
         let (login, auth) = self.vod_channel(channel)?;
         let vods = Rc::clone(&self.vods);
         self.answer_later(asker, async move {
-            let silent = vods.silent_parts(channel, &login, auth.as_ref(), stream_id, from_ms);
+            let silent = vods.silent_parts(channel, &login, auth.as_ref(), stream_id, stretch);
             silent
                 .await
                 .map(Response::SilentParts)

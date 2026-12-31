@@ -732,7 +732,7 @@ fn App(
         move |_previous: Option<()>| match opening.get() {
             Some(VodOpening::Ready(vod, detail)) => {
                 opening.set(None);
-                vods.find_silent(&vod);
+                let (playing, end_ms) = (Rc::clone(&vod), detail.end_ms);
                 let past = PastBroadcast::vod(vod, detail);
                 let from_ms = vods::opened_for(jump, past.stream_id())
                     .map(|jump| past.position_ms(jump.at_ms));
@@ -742,6 +742,8 @@ fn App(
                     jump.set(None);
                 }
                 watch.play(past, from_ms);
+                // It is asked from where that starts to play.
+                vods.find_silent(&playing, end_ms);
             }
             Some(VodOpening::Failed(vod, reason)) => {
                 if let Some(wanted) = vods::opened_for(jump, vod.stream_id) {
@@ -753,7 +755,11 @@ fn App(
         }
     });
     let _vod_effect = StoredValue::new_local(vod_effect);
-    let _silent_effect = StoredValue::new_local(state.vods.follow_silent(Rc::clone(&intents)));
+    let silent_effect = state.vods.follow_silent(Rc::clone(&intents), {
+        let past_at = Rc::clone(&wall.past_at);
+        move || past_at.get()
+    });
+    let _silent_effect = StoredValue::new_local(silent_effect);
     let _jump_effect = StoredValue::new_local(vods::follow_jump(&state, &watch, play_vod));
     let jump_to = UnsyncCallback::new({
         let vods = state.vods.clone();
