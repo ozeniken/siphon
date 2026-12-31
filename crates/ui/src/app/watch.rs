@@ -57,7 +57,6 @@ use super::layout::lines;
 use super::mini::ICON_MINI;
 use super::mini::ICON_MINI_LEAVE;
 use super::mini::MiniPlayer;
-use super::mini::RESTORE;
 use super::player_menu::PlayerMenuProps;
 use super::recordings::RecordingListProps;
 use super::recordings::any_recorded;
@@ -283,11 +282,10 @@ pub(super) fn toggle_fullscreen(window: &WindowHandle, wall: &Wall) {
         wall.restore_maximized.set(wall.mini.restore(window));
         // Leaving full screen goes back to the size the window has now, so it
         // needs its normal one first.
-        let handle = set_timeout(RESTORE, {
+        wall.mini.once_restored({
             let window = window.clone();
             move || window.set_fullscreen(Some(FullscreenMode::Borderless))
         });
-        std::mem::forget(handle);
         return;
     }
     if window.fullscreen().get_untracked().is_some() {

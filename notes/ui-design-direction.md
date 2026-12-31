@@ -334,8 +334,9 @@ plays on without a break.
   (`WM_SIZING`), and a window snapped to an edge gets the shape 200 ms later. Wayland
   has no way to ask for a shape. Asking for a size after a resize made the window jump
   between the two for good (sway), so there the video gets black bars instead.
-- Below 400 px the volume slider is only in the settings menu, which stays inside
-  the window and scrolls.
+- It goes down to 160 by 90. Below 400 px the volume slider is only in the settings
+  menu, which stays inside the window and scrolls. Below 240 px the menu, the title and
+  "Skip to live" go too.
 - `ui.json` remembers its size and place. The place is in physical pixels, because a
   CSS position means something else on a screen with another scale. A place on a
   screen that is gone is not used. The first time it opens at the bottom right.
