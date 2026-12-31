@@ -939,8 +939,12 @@ fn messages_are_found_by_their_words_and_their_sender() {
         assert_eq!(from(author.clone(), Some(1), ""), ["Good game everyone"]);
         assert_eq!(from(author, None, "gamer"), ["gamers, héllo_there"]);
     }
-    let nobody = ChatAuthor::Name("nobody".to_owned());
-    assert_eq!(from(nobody, None, ""), [""; 0]);
+    let name = |name: &str| ChatAuthor::Name(name.to_owned());
+    let several = from(name("Chatter2"), Some(1), "game");
+    assert_eq!(several, ["a good clean game", "Good game everyone"]);
+    for nobody in ["nobody", "hatter20", "c", "chatter_"] {
+        assert_eq!(from(name(nobody), None, ""), [""; 0], "{nobody}");
+    }
 }
 
 /// Somebody has saved chat from before it could be searched.

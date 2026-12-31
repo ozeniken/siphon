@@ -45,6 +45,13 @@ is there, so that one is fetched. The next chunk is fetched while one plays.
 that has it, or else the VOD (`follow_jump`). A message found in the saved chat uses it,
 five seconds early.
 
+**Going on where it was left.** The window keeps the place in each broadcast
+(`crates/shared/src/places.rs`, `places.json` beside `ui.json`). It counts from the start
+of the broadcast, as a VOD and every recording of it do, so they share one place. It is
+written every 30 seconds, when something else plays, and when the window closes. The first
+15 seconds change nothing, so a short look does not lose the place. With less than 30
+seconds left the broadcast counts as watched and starts over. The 500 noted last are kept.
+
 ## Chat
 
 The window asks for the chat at a moment, about once a second while it plays

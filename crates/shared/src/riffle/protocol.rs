@@ -2509,7 +2509,8 @@ pub struct ChatQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatAuthor {
     Id(NonZeroU64),
-    /// By a name they had, in any case.
+    /// By a name they had, in any case. Everybody whose name starts with it when
+    /// nobody has that name.
     Name(String),
 }
 

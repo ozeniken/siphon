@@ -211,8 +211,8 @@ impl WatchContext {
         }
     }
 
-    /// Plays a past broadcast in place of the wall, from this moment of it or
-    /// else from its start. The tick opens it. One that plays already goes on, or
+    /// Plays a past broadcast in place of the wall, from this moment of it or else
+    /// from where it was left. The tick opens it. One that plays already goes on, or
     /// goes to that moment.
     pub(super) fn play(&self, past: PastBroadcast, from_ms: Option<u64>) {
         let key = self.wall.past_key(&past);
@@ -223,10 +223,12 @@ impl WatchContext {
         let refused = self.state.unplayable.borrow_mut().remove(&key).is_some();
         if !playing || refused {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
-            let from_ms = from_ms.map_or(past.start_ms, |from_ms| within(&past, from_ms));
+            let from_ms = from_ms.map(|from_ms| within(&past, from_ms));
             self.wall.past_chat.set(true);
             self.wall.set_past(Some(past));
-            self.wall.past_at.set(from_ms);
+            if let Some(from_ms) = from_ms {
+                self.wall.past_at.set(from_ms);
+            }
         } else if let Some(from_ms) = from_ms {
             // For a player that is not there yet, and for one that is.
             self.wall.past_at.set(within(&past, from_ms));
@@ -1034,6 +1036,7 @@ impl WatchContext {
                 && let Some(position) = position
             {
                 self.wall.past_at.set(position);
+                self.wall.keep_place();
                 self.follow_past_chat(position);
             }
             let live = edge

@@ -55,23 +55,32 @@ fn words(text: &str) -> Option<String> {
     (!words.is_empty()).then(|| words.join(" "))
 }
 
-/// Every look of somebody, in every room.
+/// Everybody who had a name from `first` to `last`, both in lower case.
+fn named(db: &mut SqliteConnection, first: &str, last: &str) -> QueryResult<Vec<i64>> {
+    let login = look::login.between(first, last);
+    let name = look::name.between(first, last);
+    let lower_name = lower(look::name).between(first, last);
+    look::table
+        .filter(login.or(name).or(look::login.is_null().and(lower_name)))
+        .filter(look::chatter.is_not_null())
+        .select(look::chatter.assume_not_null())
+        .distinct()
+        .load(db)
+}
+
+/// Every look of whoever is meant, in every room.
 fn looks(db: &mut SqliteConnection, of: &ChatAuthor) -> QueryResult<Vec<i64>> {
     let chatters: Vec<i64> = match of {
         ChatAuthor::Id(chatter) => vec![int(chatter.get())],
         ChatAuthor::Name(name) => {
             let name = name.to_lowercase();
-            look::table
-                .filter(
-                    look::login
-                        .eq(&name)
-                        .or(look::login.is_null().and(lower(look::name).eq(&name)))
-                        .or(look::name.eq(&name)),
-                )
-                .filter(look::chatter.is_not_null())
-                .select(look::chatter.assume_not_null())
-                .distinct()
-                .load(db)?
+            let exact = named(db, &name, &name)?;
+            // One letter starts too many names, as with words.
+            if exact.is_empty() && name.chars().nth(1).is_some() {
+                named(db, &name, &format!("{name}{}", char::MAX))?
+            } else {
+                exact
+            }
         }
     };
     look::table
