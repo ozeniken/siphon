@@ -83,7 +83,7 @@ pub enum Error {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrackInfo {
     /// `tkhd` track ID, which is what `tfhd` names the track by.
-    id: u32,
+    pub(super) id: u32,
     /// Bytes per NAL length prefix, from `avcC`/`hvcC`. Audio tracks carry the
     /// default and no audio path reads it.
     nal_length_size: u8,
@@ -560,16 +560,16 @@ fn is_keyframe(codec: VideoCodec, nal: &[u8]) -> bool {
 
 /// The fields of a `tfhd` the sample tables can fall back to.
 #[derive(Clone, Copy)]
-struct Tfhd {
-    track_id: u32,
-    base_data_offset: Option<u64>,
+pub(super) struct Tfhd {
+    pub(super) track_id: u32,
+    pub(super) base_data_offset: Option<u64>,
     default_duration: Option<u32>,
     default_size: Option<u32>,
-    default_base_is_moof: bool,
+    pub(super) default_base_is_moof: bool,
 }
 
 impl Tfhd {
-    fn parse(body: &[u8]) -> Result<Self, Error> {
+    pub(super) fn parse(body: &[u8]) -> Result<Self, Error> {
         let mut reader = Reader::new(body);
         let version = reader.u8()?;
         let flags = reader.u24()?;
@@ -608,7 +608,7 @@ fn read_default(reader: &mut Reader<'_>, flags: u32, flag: u32) -> Result<Option
 }
 
 /// `tfdt`: the decode time the fragment's first sample starts at.
-fn parse_tfdt(body: &[u8]) -> Result<i64, Error> {
+pub(super) fn parse_tfdt(body: &[u8]) -> Result<i64, Error> {
     let mut reader = Reader::new(body);
     let version = reader.u8()?;
     reader.skip(3)?;
@@ -872,7 +872,7 @@ fn find_descriptor(mut buf: &[u8], wanted: u8, depth: u8) -> Result<&[u8], Error
 }
 
 /// The first child box of `parent` with type `kind`.
-fn child<'a>(parent: &IsoBox<'a>, kind: [u8; 4]) -> Result<Option<IsoBox<'a>>, Error> {
+pub(super) fn child<'a>(parent: &IsoBox<'a>, kind: [u8; 4]) -> Result<Option<IsoBox<'a>>, Error> {
     child_at(parent.body, parent.start + parent.header, kind)
 }
 
@@ -891,15 +891,15 @@ fn child_at(body: &[u8], base: usize, kind: [u8; 4]) -> Result<Option<IsoBox<'_>
 /// One ISO-BMFF box: its type, where its header starts in the fed buffer, and
 /// its payload.
 #[derive(Clone, Copy)]
-struct IsoBox<'a> {
-    kind: [u8; 4],
-    start: usize,
-    header: usize,
-    body: &'a [u8],
+pub(super) struct IsoBox<'a> {
+    pub(super) kind: [u8; 4],
+    pub(super) start: usize,
+    pub(super) header: usize,
+    pub(super) body: &'a [u8],
 }
 
 impl<'a> IsoBox<'a> {
-    const fn children(&self) -> Boxes<'a> {
+    pub(super) const fn children(&self) -> Boxes<'a> {
         Boxes::new(self.body, self.start + self.header)
     }
 }
@@ -908,14 +908,14 @@ impl<'a> IsoBox<'a> {
 ///
 /// Sizes are checked against the bytes actually present: a declared length that
 /// overruns its parent is an error, and it never sizes an allocation.
-struct Boxes<'a> {
+pub(super) struct Boxes<'a> {
     buf: &'a [u8],
     base: usize,
     pos: usize,
 }
 
 impl<'a> Boxes<'a> {
-    const fn new(buf: &'a [u8], base: usize) -> Self {
+    pub(super) const fn new(buf: &'a [u8], base: usize) -> Self {
         Self { buf, base, pos: 0 }
     }
 }
@@ -1047,7 +1047,7 @@ impl<'a> Reader<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::path::Path;
 
     use super::*;
@@ -1249,12 +1249,12 @@ mod tests {
         );
     }
 
-    fn iso(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+    pub fn iso(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
         let size = u32::try_from(8 + body.len()).expect("a small box");
         [&size.to_be_bytes()[..], &kind, body].concat()
     }
 
-    fn words(words: &[u32]) -> Vec<u8> {
+    pub fn words(words: &[u32]) -> Vec<u8> {
         words.iter().flat_map(|word| word.to_be_bytes()).collect()
     }
 
@@ -1270,7 +1270,7 @@ mod tests {
     }
 
     /// Track 1 is AV1, which is not demuxed; track 2 is AAC-LC, 48 kHz stereo.
-    fn av1_and_aac() -> Vec<u8> {
+    pub fn av1_and_aac() -> Vec<u8> {
         let av01 = iso(*b"av01", &[0; VISUAL_ENTRY]);
         let descriptors = [
             &[0x03, 22, 0, 0, 0][..],

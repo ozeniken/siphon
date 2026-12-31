@@ -475,6 +475,7 @@ pub(super) fn spawn_fetch(
         let send = downloaders
             .send(FetchRequest {
                 url: chunk.url.into(),
+                map: chunk.map,
                 writer,
                 span,
                 done: Some(done_tx),
