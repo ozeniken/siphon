@@ -750,8 +750,14 @@ fn App(
         let wall = wall.clone();
         move |_previous: Option<()>| {
             if let Some(Opening::Found(id)) = state.opening.get() {
+                let channels = state.channels.get_untracked();
+                if wall.raids.found(&wall, &channels, id) {
+                    state.visit_opened(id);
+                    state.opening.set(None);
+                    return;
+                }
                 if wall.chat_wanted.take() {
-                    wall.open_chat(&state.channels.get_untracked(), id);
+                    wall.open_chat(&channels, id);
                 } else {
                     start_watch.run(id);
                 }
