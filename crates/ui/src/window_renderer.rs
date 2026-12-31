@@ -409,9 +409,9 @@ impl WindowRenderer {
             .name("siphon-present".to_owned())
             .spawn({
                 let handle = handle.clone();
-                let surface = Arc::clone(surface);
+                let window = refresh::Window::of(surface);
                 move || {
-                    let display = refresh::Display::new(&surface);
+                    let display = refresh::Display::new(&window);
                     present_video(&handle.shared, &handle.orders, &handle.ticks, display);
                 }
             })

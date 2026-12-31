@@ -1,98 +1,239 @@
-//! The refreshes as Windows' compositor keeps them.
+//! The refreshes of the monitor the window is on.
 //!
-//! Its clock runs at the pace of one display, seen to be the main and fastest one.
-//! A window on a slower one is looked at more often than it needs, which costs next
-//! to nothing: only a new picture is presented.
+//! Each monitor has its own, and a full screen window is shown at exactly those.
+//! Windows' compositor clock is no use for that: it runs at the pace of one
+//! monitor, the fastest one, wherever the window is.
 
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use raw_window_handle::HasWindowHandle as _;
+use raw_window_handle::RawWindowHandle;
+use tracing::info;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::DirectComposition::DCompositionWaitForCompositorClock;
 use windows::Win32::Graphics::Dwm::DWM_TIMING_INFO;
 use windows::Win32::Graphics::Dwm::DwmGetCompositionTimingInfo;
-use windows::Win32::System::Performance::QueryPerformanceCounter;
-use windows::Win32::System::Performance::QueryPerformanceFrequency;
+use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
+use windows::Win32::Graphics::Dxgi::IDXGIFactory1;
+use windows::Win32::Graphics::Dxgi::IDXGIOutput;
+use windows::Win32::Graphics::Gdi::DEVMODEW;
+use windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS;
+use windows::Win32::Graphics::Gdi::EnumDisplaySettingsW;
+use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+use windows::Win32::Graphics::Gdi::MonitorFromWindow;
+use windows::core::PCWSTR;
 use zgui::platform::Surface;
 
+use super::Rhythm;
 use super::Tick;
 use super::USUAL;
 
-/// How long a wait lasts when no refresh comes, as with the display asleep.
+/// How long a wait for the compositor lasts when no refresh comes, as with the
+/// display asleep.
 const TIMEOUT_MS: u32 = 100;
-/// What the wait returns after that.
+/// What that wait returns then.
 const WAIT_TIMEOUT: u32 = 258;
+/// How often the monitor is asked whether it still refreshes as often.
+const LOOK: Duration = Duration::from_secs(1);
 
-/// Waits for the refreshes of the display.
+/// The window whose monitor is waited for.
+pub struct Window(Option<isize>);
+
+impl Window {
+    /// Only the window's own thread is told its handle.
+    pub fn of(surface: &Arc<dyn Surface>) -> Self {
+        Self(
+            match surface.window_handle().map(|window| window.as_raw()) {
+                Ok(RawWindowHandle::Win32(window)) => Some(window.hwnd.get()),
+                _ => None,
+            },
+        )
+    }
+}
+
+/// Waits for the refreshes of the monitor the window is on.
 pub struct Display {
-    /// Counts of the performance counter in a second.
-    frequency: u64,
-    interval: Duration,
+    window: Option<HWND>,
+    monitor: Option<Monitor>,
+    looked: Instant,
+    rhythm: Rhythm,
+    /// When the last wait was over.
+    woken: Instant,
+    /// How many waits in a row were over at once.
+    hasty: u32,
+}
+
+struct Monitor {
+    handle: HMONITOR,
+    /// Goes out of date when the monitors change.
+    factory: IDXGIFactory1,
+    /// Nothing if no graphics card has this monitor, as over Remote Desktop.
+    output: Option<IDXGIOutput>,
 }
 
 impl Display {
-    pub fn new(_surface: &Arc<dyn Surface>) -> Self {
-        let mut frequency = 0;
-        // SAFETY: writes the local it is given. It cannot fail since Windows XP.
-        let _ = unsafe { QueryPerformanceFrequency(&raw mut frequency) };
+    pub fn new(window: &Window) -> Self {
+        let now = Instant::now();
         Self {
-            frequency: u64::try_from(frequency).unwrap_or(0).max(1),
-            interval: USUAL,
+            window: window.0.map(|window| HWND(window as *mut c_void)),
+            monitor: None,
+            looked: now,
+            rhythm: Rhythm::new(compositor_interval()),
+            woken: now,
+            hasty: 0,
         }
     }
 
     /// Returns right after the next refresh, or after [`TIMEOUT_MS`] if there is
     /// none.
     pub fn wait(&mut self) -> Tick {
-        // SAFETY: a plain wait.
-        let result = unsafe { DCompositionWaitForCompositorClock(None, TIMEOUT_MS) };
-        // No handles were given, so 0 is the clock. With the display off the call
-        // fails at once, and must not spin.
-        if result != 0 && result != WAIT_TIMEOUT {
-            std::thread::sleep(Duration::from_millis(u64::from(TIMEOUT_MS)));
-        }
-        let at = (result == 0).then(|| self.passed()).flatten();
-        Tick {
-            at: at.unwrap_or_else(Instant::now),
-            interval: self.interval,
-        }
-    }
-
-    /// The refresh that just passed. Also takes over how often they come.
-    ///
-    /// DWM names the one of the last frame it composed: one to come while it is
-    /// busy, or one long past while nothing on screen changes. All of them are
-    /// whole periods from it.
-    fn passed(&mut self) -> Option<Instant> {
-        let mut info = DWM_TIMING_INFO {
-            cbSize: size_of::<DWM_TIMING_INFO>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: writes the local it is given; since Windows 8.1 it takes no window.
-        unsafe { DwmGetCompositionTimingInfo(HWND::default(), &raw mut info) }.ok()?;
-        let now = Instant::now();
-        let mut counter = 0;
-        // SAFETY: writes the local it is given.
-        unsafe { QueryPerformanceCounter(&raw mut counter) }.ok()?;
-        let vblank = info.qpcVBlank.cast_signed();
-        let period = info.qpcRefreshPeriod.cast_signed();
-        if vblank == 0 || period <= 0 {
-            return None;
-        }
-        self.interval = self.duration(period);
-        // A wake may come a moment before the refresh it is for.
-        let early = period / 8;
-        let since = (counter - vblank + early).rem_euclid(period) - early;
-        if since < 0 {
-            now.checked_add(self.duration(since))
+        self.follow_window();
+        let output = self
+            .monitor
+            .as_ref()
+            .and_then(|monitor| monitor.output.as_ref());
+        if let Some(output) = output {
+            // SAFETY: a plain wait. It fails if the monitor has gone.
+            if unsafe { output.WaitForVBlank() }.is_ok() {
+                self.hold_back();
+            } else {
+                // Asked for again at the next look.
+                self.monitor = None;
+                self.rhythm = Rhythm::new(compositor_interval());
+                wait_for_compositor();
+            }
         } else {
-            now.checked_sub(self.duration(since))
+            wait_for_compositor();
+        }
+        self.woken = Instant::now();
+        self.rhythm.woken(self.woken)
+    }
+
+    /// With the monitor asleep the wait is over at once, and must not spin. One
+    /// such wait may also just follow a late one.
+    fn hold_back(&mut self) {
+        let interval = self.rhythm.named;
+        let since = self.woken.elapsed();
+        if since >= interval / 2 {
+            self.hasty = 0;
+            return;
+        }
+        self.hasty += 1;
+        if self.hasty > 1 {
+            std::thread::sleep(interval.saturating_sub(since));
         }
     }
 
-    fn duration(&self, counts: i64) -> Duration {
-        let nanos = u128::from(counts.unsigned_abs()) * 1_000_000_000 / u128::from(self.frequency);
-        Duration::from_nanos(nanos as u64)
+    /// Goes by the monitor the window is on now.
+    fn follow_window(&mut self) {
+        let Some(window) = self.window else {
+            return;
+        };
+        // SAFETY: a plain query, which also takes the handle of a closed window.
+        let handle = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST) };
+        let look = self.looked.elapsed() >= LOOK;
+        let same = self.monitor.as_ref().is_some_and(|monitor| {
+            monitor.handle == handle
+                // SAFETY: a plain query.
+                && (!look || unsafe { monitor.factory.IsCurrent() }.as_bool())
+        });
+        // Without a monitor it is looked for once a second, not at every refresh.
+        if !look && (same || self.monitor.is_none() && self.rhythm.tick.is_some()) {
+            return;
+        }
+        self.looked = Instant::now();
+        if !same {
+            self.monitor = Monitor::find(handle);
+        }
+        let interval = self
+            .monitor
+            .as_ref()
+            .and_then(|monitor| monitor.output.as_ref())
+            .and_then(interval_of)
+            .unwrap_or_else(compositor_interval);
+        if !same || interval != self.rhythm.named {
+            self.rhythm = Rhythm::new(interval);
+            info!(
+                target: "ui",
+                hz = 1.0 / interval.as_secs_f64(),
+                own_clock = self.monitor.as_ref().is_some_and(|monitor| monitor.output.is_some()),
+                "video follows this monitor"
+            );
+        }
+    }
+}
+
+impl Monitor {
+    fn find(handle: HMONITOR) -> Option<Self> {
+        // SAFETY: plain creation.
+        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+        let output = output_of(&factory, handle);
+        Some(Self {
+            handle,
+            factory,
+            output,
+        })
+    }
+}
+
+fn output_of(factory: &IDXGIFactory1, monitor: HMONITOR) -> Option<IDXGIOutput> {
+    // SAFETY: a plain query, which fails past the last one.
+    let adapters = (0..).map_while(|index| unsafe { factory.EnumAdapters1(index) }.ok());
+    for adapter in adapters {
+        // SAFETY: a plain query, which fails past the last one.
+        let outputs = (0..).map_while(|index| unsafe { adapter.EnumOutputs(index) }.ok());
+        for output in outputs {
+            // SAFETY: a plain query.
+            let description = unsafe { output.GetDesc() };
+            if description.is_ok_and(|description| description.Monitor == monitor) {
+                return Some(output);
+            }
+        }
+    }
+    None
+}
+
+fn interval_of(output: &IDXGIOutput) -> Option<Duration> {
+    // SAFETY: a plain query.
+    let description = unsafe { output.GetDesc() }.ok()?;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let name = PCWSTR(description.DeviceName.as_ptr());
+    // SAFETY: the name ends in a zero, and `mode` says how large it is.
+    let known = unsafe { EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &raw mut mode) };
+    // 0 and 1 stand for "whatever the hardware does".
+    (known.as_bool() && mode.dmDisplayFrequency > 1)
+        .then(|| Duration::from_secs(1) / mode.dmDisplayFrequency)
+}
+
+/// How often the compositor's clock ticks.
+fn compositor_interval() -> Duration {
+    let mut info = DWM_TIMING_INFO {
+        cbSize: size_of::<DWM_TIMING_INFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: writes the local it is given; since Windows 8.1 it takes no window.
+    let known = unsafe { DwmGetCompositionTimingInfo(HWND::default(), &raw mut info) };
+    let rate = info.rateRefresh;
+    if known.is_err() || rate.uiNumerator == 0 || rate.uiDenominator == 0 {
+        return USUAL;
+    }
+    Duration::from_secs(1) * rate.uiDenominator / rate.uiNumerator
+}
+
+/// Waits for the clock of Windows' compositor, for want of a monitor's own.
+fn wait_for_compositor() {
+    // SAFETY: a plain wait.
+    let result = unsafe { DCompositionWaitForCompositorClock(None, TIMEOUT_MS) };
+    // No handles were given, so 0 is the clock. With the display off the call
+    // fails at once, and must not spin.
+    if result != 0 && result != WAIT_TIMEOUT {
+        std::thread::sleep(Duration::from_millis(u64::from(TIMEOUT_MS)));
     }
 }

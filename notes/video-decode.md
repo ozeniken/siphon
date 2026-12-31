@@ -293,10 +293,14 @@ above:
     watch tick. A tile that moves takes its picture along in the same frame.
   * While a border is dragged on Windows every frame belongs to a size step, so the
     window's thread presents, video included.
-  * On Windows the refreshes come from `DCompositionWaitForCompositorClock`. It
-    follows one display (measured with 320 and 144 Hz ones: the 320 Hz one, which
-    is also the main one). On Linux they are worked out from what the compositor
-    last reported.
+  * On Windows the refreshes are those of the monitor the window is on
+    (`IDXGIOutput::WaitForVBlank`), asked anew at every refresh, as a full screen
+    window is shown at exactly those. `DCompositionWaitForCompositorClock` follows
+    one monitor wherever the window is (measured with 320 and 144 Hz ones: the
+    320 Hz one, which is also the main one), so it is only used where no graphics
+    card has the monitor. A thread is sometimes woken late, so `Rhythm` smooths the
+    times. On Linux they are worked out from what the compositor last reported,
+    which is about the window's own display.
 - Which frame belongs to a refresh is up to `VideoSlot::take`: the one meant for the
   time nearest to it. The sound's clock goes in steps of a buffer, so it is
   smoothed first (`Steady`), and the line between two refreshes keeps away from

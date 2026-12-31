@@ -9,6 +9,15 @@ use zgui::platform::Surface;
 use super::Tick;
 use super::USUAL;
 
+/// The window whose display is waited for.
+pub struct Window(Arc<dyn Surface>);
+
+impl Window {
+    pub fn of(surface: &Arc<dyn Surface>) -> Self {
+        Self(Arc::clone(surface))
+    }
+}
+
 /// Waits for the refreshes of the display a window is on.
 ///
 /// The compositor says when it last showed a frame and how often it does, which
@@ -19,9 +28,9 @@ pub struct Display {
 }
 
 impl Display {
-    pub fn new(surface: &Arc<dyn Surface>) -> Self {
+    pub fn new(window: &Window) -> Self {
         Self {
-            surface: Arc::clone(surface),
+            surface: Arc::clone(&window.0),
             last: Instant::now(),
         }
     }
