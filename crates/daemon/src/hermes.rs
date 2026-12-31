@@ -1300,11 +1300,15 @@ impl App {
             );
             return;
         };
-        tracing::info!(
-            target: "hermes",
-            "notification on {topic}: {}",
-            sonic_rs::to_string(&pubsub).unwrap_or_default()
-        );
+        // Every live channel sends a viewer count twice a minute. Those would
+        // be most of the log, and push out what it is kept for.
+        if pubsub["type"].as_str() != Some("viewcount") {
+            tracing::info!(
+                target: "hermes",
+                "notification on {topic}: {}",
+                sonic_rs::to_string(&pubsub).unwrap_or_default()
+            );
+        }
         match topic {
             Topic::BroadcastSettingsUpdate(id) => {
                 self.on_broadcast_settings_update(id, &pubsub);
