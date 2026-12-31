@@ -166,6 +166,12 @@ pub(super) struct Wall {
     /// Whether a key was used last: the focused stream shows its controls then,
     /// wherever the pointer is.
     pub(super) keys_used: RwSignal<bool, LocalStorage>,
+    /// The window's content without the menus that open over it.
+    pub(super) page: NodeRef,
+    /// What holds every video and its controls.
+    pub(super) area: NodeRef,
+    /// Whether the keyboard moved to where it is by Tab, rather than by a click.
+    pub(super) tabbed: Rc<Cell<bool>>,
     /// Per-tile surface nodes, by channel id (created at tile mount).
     tile_surfaces: Rc<RefCell<FewMap<u64, NodeRef>>>,
     /// The streams whose catch-up is not [`CatchUpWish::Auto`].
@@ -249,6 +255,9 @@ impl Wall {
             chat_away: RwSignal::new_local(false),
             controls_idle: RwSignal::new_local(false),
             keys_used: RwSignal::new_local(false),
+            page: NodeRef::new(),
+            area: NodeRef::new(),
+            tabbed: Rc::new(Cell::new(false)),
             tile_surfaces: Rc::new(RefCell::new(FewMap::new())),
             catch_up: RwSignal::new_local(FewMap::new()),
             quality: RwSignal::new_local(FewMap::new()),
