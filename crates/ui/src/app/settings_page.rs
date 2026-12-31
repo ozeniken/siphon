@@ -168,6 +168,11 @@ impl SettingsView {
         }
     }
 
+    /// Turns to the Twitch account.
+    pub(super) fn open_account(&self) {
+        self.page.set(Page::Connections);
+    }
+
     /// Turns to one channel's settings.
     pub(super) fn open_channel(&self, id: u64) {
         self.filter.set(String::new());

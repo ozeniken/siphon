@@ -55,15 +55,25 @@ plain tool labels, no explanatory narration.
 
 ## Top bar
 
-- 44px, paper background, one hairline bottom border. Left: logo (embedded
-  `icons/icon-small.png` through `ImageBytes`), "Siphon" wordmark, divider, daemon
-  status (pulsing green dot when connected, amber while connecting, pipeline
-  and recording counts — hidden below 900px). Center: Home / Watch /
-  Settings segmented pill in a grey-4 track with the active segment paper-on-ink. Right: account
-  login/avatar from `config.account` (dim grey avatar when signed out), then
-  46px minimize / maximize-restore / close caption buttons. The logo/window
-  icon source stays in `crates/ui/icons/`. `icon-small.png` and the 16 to 48px
-  images in `icon.ico` are a simplified drawing; the larger ones are detailed.
+- 44px, paper background, one hairline bottom border. It holds only what is acted
+  on, or what is unusual right now:
+  - Left: logo (embedded `icons/icon-small.png` through `ImageBytes`) and "Siphon"
+    wordmark; on Watch, `Channels`, which is `Back` while that page is open;
+    `Connecting…` with an amber dot, only once a connection has been missing for
+    two seconds; a violet dot with how many streams are being recorded, only while
+    one is, which opens Recordings on Home. A working connection and the number of
+    pipelines are not shown; the log under Notifications on Home has them.
+  - Center: Home / Watch / Settings segmented pill in a grey-4 track with the
+    active segment paper-on-ink. It moves left when the right side needs the room.
+  - Right: on Watch, `Add stream`, chat and full screen; then the account, which
+    is in the same place on every page; then 46px minimize / maximize-restore /
+    close caption buttons. Signed in, the account is only its picture, with the
+    name in a tooltip, and a click opens it in Settings. Signed out it is only
+    `Log in`. While a login waits, its code and `Cancel` are there.
+  - At 1100px and below, the buttons drop their words and keep their icons.
+- The logo/window icon source stays in `crates/ui/icons/`. `icon-small.png` and the
+  16 to 48px images in `icon.ico` are a simplified drawing; the larger ones are
+  detailed.
 - Below the bar: the dismissible error strip (`Update::Error`) and update
   banner (`UpdateView`) when present; both run in either mode.
 
