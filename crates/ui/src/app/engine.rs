@@ -14,6 +14,7 @@ use siphon_shared::settings::Speed;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
+use zgui::view::Timers;
 
 use super::Mode;
 use super::catch_up::CATCH_UP_AUTO_WITHIN;
@@ -1165,14 +1166,22 @@ fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f3
 /// The timer only borrows the slot its handle is in. ZGUI drops a closing
 /// window's timers while it holds their list, so a timer that owned a handle
 /// would cancel into that list and panic.
+///
+/// Not the free `set_timeout`: every call of that leaves a cleanup with the
+/// window, which keeps the timer's memory until the window closes. At this pace
+/// that is about 20 MB an hour.
 pub(super) fn arm_watch(
     context: Rc<WatchContext>,
     slot: &Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
     due: std::time::Instant,
 ) {
+    let Some(timers) = Timers::current() else {
+        tracing::error!(target: "ui", "the watch tick has no window to run in");
+        return;
+    };
     let next = Rc::downgrade(slot);
     let delay = due.saturating_duration_since(std::time::Instant::now());
-    let handle = set_timeout(delay, move || {
+    let handle = timers.set_timeout(delay, move || {
         context.tick();
         let playing = context
             .watch
