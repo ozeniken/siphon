@@ -202,7 +202,6 @@ impl Layout {
         stream_id: NonZeroU64,
         variant: &str,
         source: Option<RecordedChannel>,
-        kept: Option<bool>,
     ) -> Option<RecordingView> {
         let (first, last) = (self.pieces.first()?, self.pieces.last()?);
         let recorded_at_ms = self.recorded_at_ms.or_else(|| {
@@ -217,7 +216,6 @@ impl Layout {
             start_ms: first.start_ms,
             end_ms: last.end_ms,
             bytes: self.media.iter().map(|media| u64::from(media.len)).sum(),
-            kept,
         })
     }
 }
@@ -233,7 +231,6 @@ pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
             }
             // Its folder says whose it is, also when nothing else does.
             let about = About::read(&path);
-            let kept = about.as_ref().map(|about| about.keep);
             let source = about.map(|about| about.channel()).or_else(|| {
                 channel.map(|id| RecordedChannel {
                     id,
@@ -246,7 +243,7 @@ pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
                     .iter()
                     .any(|view| view.stream_id == id && *view.variant == *variant);
                 if !listed {
-                    views.extend(Layout::read(&dir).view(id, &variant, source.clone(), kept));
+                    views.extend(Layout::read(&dir).view(id, &variant, source.clone()));
                 }
             }
         }
@@ -284,13 +281,6 @@ fn find(folders: &[PathBuf], key: &StreamKey) -> Option<(PathBuf, PathBuf, Layou
 pub fn delete(folders: &[PathBuf], key: &StreamKey) -> io::Result<()> {
     let (broadcast, dir, _) = find(folders, key).ok_or(io::ErrorKind::NotFound)?;
     storage::delete_variant(&broadcast, &dir)
-}
-
-/// Keeps the broadcast of the recording `key` names when its time is over, or no
-/// longer does. Blocks on the disk.
-pub fn keep(folders: &[PathBuf], key: &StreamKey, keep: bool) -> io::Result<()> {
-    let (broadcast, ..) = find(folders, key).ok_or(io::ErrorKind::NotFound)?;
-    About::set_keep(&broadcast, keep)
 }
 
 /// Opens the recording `key` names in one of `folders`, to be played.

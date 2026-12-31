@@ -1125,18 +1125,13 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     text-align: left;
 }
-.past-actions {
-    flex: none;
-    display: flex;
-}
-.past-actions .icon-btn {
+.past .past-delete {
     color: var(--ink-3);
 }
-.past-actions .icon-btn:hover,
-.past-actions .icon-btn.on {
+.past .past-delete:hover {
     color: var(--ink);
 }
-.past-actions .icon {
+.past .past-delete .icon {
     width: 16px;
     height: 16px;
 }
@@ -2393,6 +2388,7 @@ pub const SHEET: &str = css!(
     line-height: 1.4;
     color: var(--ink-3);
 }
+.part-back,
 .part-moment,
 .part-save {
     display: flex;
@@ -2403,8 +2399,19 @@ pub const SHEET: &str = css!(
     padding: 0 10px;
     font-size: 13.5px;
 }
+.part-back .menu-label,
 .part-moment .menu-label {
     width: 40px;
+    flex: none;
+}
+.part-back {
+    gap: 6px;
+}
+.part-back .btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0;
+    font-size: 12.5px;
 }
 .app .part-time,
 .part-time.part-time {

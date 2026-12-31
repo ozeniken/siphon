@@ -2,11 +2,8 @@
 //! setting; a row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
-use std::rc::Rc;
-
 use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::QualityView;
-use siphon_shared::riffle::RecordingView;
 use siphon_shared::settings::Speed;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -26,7 +23,6 @@ use super::preset_menu::PresetPageProps;
 use super::preset_menu::PresetRowProps;
 use super::rail::recording_keys;
 use super::save_part::SavePageProps;
-use super::save_part::played_recording;
 use super::sound::SoundPageProps;
 use super::sound::SoundRowProps;
 use super::sync::SYNC_COLORS;
@@ -93,8 +89,6 @@ fn MenuPages(
     let has_qualities = Signal::derive_local(move || {
         past.with(|past| past.as_ref().is_none_or(PastBroadcast::is_vod))
     });
-    let recording_view = view.clone();
-    let recording = Signal::derive_local(move || played_recording(&recording_view));
     let part_view = StoredValue::new_local(view.clone());
     let saving = state.saving;
     let saving_value = move || match saving.get() {
@@ -322,13 +316,11 @@ fn MenuPages(
                     settings = settings,
                     open = UnsyncCallback::new(move |()| page.set(Page::Sound))
                 )
-                if move || recording.get().is_some() {
-                    MenuRow(
-                        label = "Save a part",
-                        value = Signal::derive_local(saving_value),
-                        open = UnsyncCallback::new(move |()| page.set(Page::Part))
-                    )
-                }
+                MenuRow(
+                    label = "Save a clip",
+                    value = Signal::derive_local(saving_value),
+                    open = UnsyncCallback::new(move |()| page.set(Page::Part))
+                )
                 row(class = "menu-slider") {
                     text(class = "menu-label") {"Volume"}
                     Slider(value = set_volume, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "menu-fader")
@@ -425,11 +417,11 @@ fn MenuPages(
                 back = UnsyncCallback::new(move |()| page.set(Page::Main))
             )
         }
-        for recording in move || recording.get().filter(|_| page.get() == Page::Part), key = |recording: &Rc<RecordingView>| recording.key() {
+        if move || page.get() == Page::Part {
             SavePage(
+                id = id,
                 state = preset_state.get_value(),
                 view = part_view.get_value(),
-                recording = recording,
                 back = UnsyncCallback::new(move |()| page.set(Page::Main))
             )
         }

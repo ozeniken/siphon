@@ -13,6 +13,7 @@ pub use segment::SegmentMeta;
 pub use segment::WallMs;
 
 pub mod aac;
+pub mod aired;
 pub mod codec;
 pub mod dvr;
 pub mod fmp4;

@@ -93,7 +93,6 @@ pub use protocol::FollowersOnly;
 pub use protocol::HypeTrainView;
 pub use protocol::IdentityChange;
 pub use protocol::IdentityView;
-pub use protocol::Keep;
 pub use protocol::LaneState;
 pub use protocol::LaneView;
 pub use protocol::ListedEmote;

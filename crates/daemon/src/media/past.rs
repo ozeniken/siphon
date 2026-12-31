@@ -1,7 +1,7 @@
 //! A past broadcast that is being played: a recording of Siphon's own, or what
-//! Twitch kept of it.
+//! Twitch kept of it. Or what a live one aired so far, for a part to be saved.
 //!
-//! Both are a list of pieces of media in time order. Only where the bytes of one
+//! Each is a list of pieces of media in time order. Only where the bytes of one
 //! come from differs.
 
 use std::io;
@@ -9,6 +9,7 @@ use std::io;
 use siphon_shared::riffle::StreamStarted;
 
 use crate::disk::library::Files;
+use crate::media::aired::Aired;
 use crate::media::wire::Container;
 use crate::media::wire::SegmentSource;
 use crate::registry::LanePlace;
@@ -31,6 +32,7 @@ pub struct Piece {
 enum Store {
     Disk(Files),
     Twitch(Chunks),
+    Aired(Aired),
 }
 
 pub struct Past {
@@ -50,6 +52,11 @@ impl Past {
         Self::new(Store::Twitch(chunks), pieces)
     }
 
+    /// What a live stream aired, whose `media` is `pieces`.
+    pub fn aired(media: Aired, pieces: Vec<Piece>) -> io::Result<Self> {
+        Self::new(Store::Aired(media), pieces)
+    }
+
     fn new(store: Store, pieces: Vec<Piece>) -> io::Result<Self> {
         if pieces.is_empty() {
             return Err(io::ErrorKind::NotFound.into());
@@ -66,6 +73,7 @@ impl Past {
         match &self.store {
             Store::Disk(files) => files.media(piece).await,
             Store::Twitch(chunks) => chunks.media(piece).await,
+            Store::Aired(aired) => aired.media(piece).await,
         }
     }
 
@@ -73,6 +81,7 @@ impl Past {
         match &self.store {
             Store::Disk(files) => files.init(init).await,
             Store::Twitch(chunks) => chunks.init(init).await,
+            Store::Aired(aired) => aired.init(init).await,
         }
     }
 

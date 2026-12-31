@@ -52,7 +52,7 @@ pub enum LaneFound {
 }
 
 /// What a lane's media comes from.
-enum LaneSource {
+pub(super) enum LaneSource {
     Pipeline(Rc<StreamRuntime>),
     Past(Rc<Past>),
 }
@@ -123,7 +123,7 @@ impl App {
     }
 
     /// Opens the past broadcast `key` names, or says what to tell the user.
-    fn open_past(
+    pub(super) fn open_past(
         &mut self,
         key: StreamKey,
     ) -> Result<impl Future<Output = Result<Past, String>> + 'static, RpcError> {
@@ -340,7 +340,7 @@ impl App {
 
     /// What feeds `key`'s lane, or will: a past broadcast it has open, or else the
     /// pipeline.
-    fn lane_source(&self, conn: &riffle::Conn, key: &StreamKey) -> Option<LaneSource> {
+    pub(super) fn lane_source(&self, conn: &riffle::Conn, key: &StreamKey) -> Option<LaneSource> {
         if let Some(past) = conn.past.get(key) {
             return Some(LaneSource::Past(Rc::clone(past)));
         }

@@ -1235,7 +1235,6 @@ mod tests {
             start_ms: 60_000,
             end_ms: 600_000,
             bytes: 0,
-            kept: None,
         }));
         assert!(has_ended(&recording, 600_100, false), "past it");
         assert!(has_ended(&recording, 599_200, true), "short of it");

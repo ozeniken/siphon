@@ -163,9 +163,6 @@ pub struct RecordingView {
     pub start_ms: u64,
     pub end_ms: u64,
     pub bytes: u64,
-    /// Whether it stays when its keep time is over. `None` for a recording that
-    /// names no channel: Siphon never cleans those up.
-    pub kept: Option<bool>,
 }
 
 /// The channel of a recording, as it was then.
@@ -415,7 +412,6 @@ pub struct ChannelRules {
     pub quality: Option<PreferredQuality>,
     /// Also record the other orientation of a dual-format broadcast.
     pub vertical_copy: Option<bool>,
-    pub keep: Option<Keep>,
     /// Where this channel's recordings go instead of [`Config::record_dir`].
     pub folder: Option<String>,
     pub claim_chests: bool,
@@ -426,54 +422,8 @@ impl Default for ChannelRules {
         Self {
             quality: None,
             vertical_copy: None,
-            keep: None,
             folder: None,
             claim_chests: true,
-        }
-    }
-}
-
-/// How long a finished recording stays on disk.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Keep {
-    #[default]
-    Forever,
-    Week,
-    TwoWeeks,
-    Month,
-    ThreeMonths,
-}
-
-impl Keep {
-    pub const ALL: [Self; 5] = [
-        Self::Forever,
-        Self::Week,
-        Self::TwoWeeks,
-        Self::Month,
-        Self::ThreeMonths,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Forever => "Forever",
-            Self::Week => "7 days",
-            Self::TwoWeeks => "14 days",
-            Self::Month => "30 days",
-            Self::ThreeMonths => "90 days",
-        }
-    }
-
-    /// `None` keeps it for good.
-    #[must_use]
-    pub const fn days(self) -> Option<u64> {
-        match self {
-            Self::Forever => None,
-            Self::Week => Some(7),
-            Self::TwoWeeks => Some(14),
-            Self::Month => Some(30),
-            Self::ThreeMonths => Some(90),
         }
     }
 }
@@ -484,7 +434,6 @@ impl Keep {
 pub struct RecordingRules {
     /// The quality "record when live" records. "Record once" names its own.
     pub quality: PreferredQuality,
-    pub keep: Keep,
     /// Recording stops while its disk has less than this free; `0` never does.
     pub min_free_gb: u32,
 }
@@ -2100,7 +2049,7 @@ pub enum Update {
     Lane(LaneView),
     /// The lane was closed. Sent only to the connection that owned it.
     LaneRemove(StreamKey),
-    /// A recording was deleted, or is kept or not: the list is another one now.
+    /// A recording was deleted: the list is another one now.
     RecordingsChanged,
     /// The codec configuration of one lane, sent once per (re)configuration
     /// before any access unit under it is offered: a live open sends it with
@@ -2388,13 +2337,8 @@ pub enum Request {
     DeleteRecording {
         key: StreamKey,
     },
-    /// Keeps a recording when its keep time is over, or no longer does. It counts
-    /// for the whole broadcast, in every quality it was recorded in.
-    KeepRecording {
-        key: StreamKey,
-        keep: bool,
-    },
-    /// Begins to cut a part out of a recording, between two moments in broadcast
+    /// Begins to cut a part out of a past broadcast, or of what a live stream aired
+    /// that the connection has a lane for, between two moments in broadcast
     /// milliseconds. Its file, an MP4, is then read with [`Self::ReadPart`]. A
     /// connection has one part at a time: this ends the one before.
     CutPart {

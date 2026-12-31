@@ -171,10 +171,8 @@ pub enum JobDone {
     /// A part of a recording to read on from, if there is more of it, and the
     /// answer to the request it was opened or read for.
     Part(Asker, Option<Box<Part>>, Result<Response, RpcError>),
-    /// A recording was deleted, or is kept or not, for this request.
-    RecordingChanged(Asker, io::Result<()>),
-    /// Old recordings were deleted: which.
-    Swept(Vec<crate::storage::About>),
+    /// A recording was deleted for this request.
+    RecordingDeleted(Asker, io::Result<()>),
     /// The folders being recorded to whose disk is nearly full.
     ShortOfSpace(Vec<PathBuf>),
     SaveFinished(Result<(), StoreError>),
@@ -437,19 +435,18 @@ impl App {
                 }
                 self.answer(conns, asker, answer);
             }
-            JobDone::RecordingChanged(asker, changed) => {
+            JobDone::RecordingDeleted(asker, deleted) => {
                 // Also after a failure: some of it may be gone.
                 self.bus.publish(Update::RecordingsChanged);
-                let answer = changed.map(|()| Response::Ack).map_err(|error| {
+                let answer = deleted.map(|()| Response::Ack).map_err(|error| {
                     RpcError::Failed(if error.kind() == io::ErrorKind::NotFound {
                         "This recording's files are gone.".to_owned()
                     } else {
-                        format!("Couldn't change this recording: {error}")
+                        format!("Couldn't delete this recording: {error}")
                     })
                 });
                 self.answer(conns, asker, answer);
             }
-            JobDone::Swept(deleted) => self.on_swept(deleted),
             JobDone::ShortOfSpace(folders) => self.on_short_of_space(folders),
             JobDone::SaveFinished(result) => {
                 let owed = self.save.finished();

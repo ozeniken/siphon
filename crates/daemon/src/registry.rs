@@ -17,6 +17,7 @@
 
 use std::cell::Cell;
 use std::cell::RefCell;
+use std::io;
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
@@ -59,11 +60,13 @@ use crate::downloader::FetchRequest;
 use crate::gql::fetch_renamed;
 use crate::http::Client;
 use crate::http::timeout;
+use crate::media::aired;
 use crate::media::dvr;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
 use crate::media::lane::LaneConsumer;
 use crate::media::lane::Vod;
+use crate::media::past::Past;
 use crate::media::wire::Container;
 use crate::media::wire::SegmentSource;
 use crate::metrics::DiskMetrics;
@@ -545,6 +548,55 @@ impl StreamRuntime {
         let _ = timeout(PATIENCE, ready).await;
     }
 
+    /// What this stream aired between two moments, to save a part of it. What was
+    /// just seen may still be arriving, so this waits for that.
+    pub(crate) fn aired(
+        self: Rc<Self>,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> impl Future<Output = io::Result<Past>> {
+        /// Longer than a segment takes, and the archive's next refresh.
+        const PATIENCE: Duration = Duration::from_secs(12);
+        async move {
+            let _following = self.dvr.follow();
+            let wake = ConsumerWake::new();
+            self.wakes.register(&wake);
+            self.dvr.subscribe(&wake);
+            let arrived = async {
+                while !self.has_aired(from_ms, to_ms) {
+                    wake.wait().await;
+                }
+            };
+            let _ = timeout(PATIENCE, arrived).await;
+            let window: Vec<LiveSegment> = {
+                let window = self.live_window.borrow();
+                let closed = window.iter().filter(|segment| segment.reader.is_closed());
+                closed.cloned().collect()
+            };
+            let init = self.init.borrow().clone();
+            let archive = self.dvr.snapshot().unwrap_or_default();
+            let client = Rc::clone(&self.client);
+            let wakes = Rc::clone(&self.wakes);
+            aired::open(client, wakes, &archive, window, init, from_ms..to_ms)
+        }
+    }
+
+    /// Whether all there will be between two moments is there.
+    fn has_aired(&self, from_ms: u64, to_ms: u64) -> bool {
+        let window = self.live_window.borrow();
+        let Some(first) = window.first() else {
+            return false;
+        };
+        let live_start = first.meta.start_ms.get();
+        let archived = from_ms >= live_start
+            || self.dvr.is_absent()
+            || (self.dvr.snapshot().is_some() && self.dvr.covers(live_start.min(to_ms) - 1));
+        let arriving = window
+            .iter()
+            .any(|segment| segment.meta.start_ms.get() < to_ms && !segment.reader.is_closed());
+        archived && !arriving
+    }
+
     fn before_window(&self, target_ms: u64) -> bool {
         self.live_window
             .borrow()
@@ -668,7 +720,7 @@ pub async fn seek_point(
 }
 
 /// Reads one spool to its end into `out`, reusing the buffer across segments.
-async fn read_to_end(reader: &Reader, wake: &ConsumerWake, out: &mut Vec<u8>) {
+pub async fn read_to_end(reader: &Reader, wake: &ConsumerWake, out: &mut Vec<u8>) {
     let mut reader = reader.clone();
     while let Some(view) = reader.next_view(wake).await {
         out.extend_from_slice(view.as_init());
@@ -1286,7 +1338,6 @@ impl Registry {
                     channel: runtime.key.channel,
                     login: runtime.data.login.clone(),
                     title: runtime.data.title.clone(),
-                    keep: false,
                 }),
                 variant: runtime.variant.clone(),
                 keep_runs: self.keep_runs,

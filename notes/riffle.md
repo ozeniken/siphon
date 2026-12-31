@@ -604,7 +604,7 @@ its producer reads segments from disk or from Twitch into the same demuxer, pack
   length of the hole.
 - The channel is 0 when the recording names none.
 
-`KeepRecording`, `DeleteRecording` and the three requests that save a part (`CutPart`,
+`DeleteRecording` and the three requests that save a clip (`CutPart`,
 `ReadPart`, `DropPart`) are in `disk-complete-recording.md`. A connection has one part at
 a time, and its bytes go as answers on the control stream, one at a time, so they never
 hold up more than one 256 KiB answer.

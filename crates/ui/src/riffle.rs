@@ -823,9 +823,7 @@ impl Worker {
                         .detach();
                     }
                     Intent::StopSaving => stop_saving.set(true),
-                    Intent::Rpc(
-                        request @ (Request::DeleteRecording { .. } | Request::KeepRecording { .. }),
-                    ) => {
+                    Intent::Rpc(request @ Request::DeleteRecording { .. }) => {
                         let client = Rc::clone(client);
                         let events = events.clone();
                         compio::runtime::spawn(async move {

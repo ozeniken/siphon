@@ -229,9 +229,14 @@ impl Cutter {
         let Some(first) = first else {
             return;
         };
-        let offset = *self
+        let here = start - unit_ticks(&first, first.pts);
+        // The clock goes on from one piece to the next. Where it did not, it
+        // starts over without a word: an archive's need not be the live one's.
+        let offset = self
             .offset
-            .get_or_insert_with(|| start - unit_ticks(&first, first.pts));
+            .filter(|offset| (offset - here).abs() < TICKS)
+            .unwrap_or(here);
+        self.offset = Some(offset);
         let shown = |unit: &AccessUnit<'_>| unit_ticks(unit, unit.pts) + offset;
         if self.begin.is_none() {
             let starts = source.access_units().filter(|unit| match unit.track {

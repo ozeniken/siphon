@@ -360,7 +360,6 @@ impl App {
     }
 
     pub(super) fn rules_changed(&mut self) {
-        self.storage.reschedule();
         self.publish_config();
         self.queue_save();
     }

@@ -21,8 +21,6 @@ use super::ViewState;
 use super::channels::AvatarOfProps;
 use super::channels::channel_display_name;
 use super::channels::find_channel;
-use super::icons::ICON_PIN;
-use super::icons::ICON_PIN_FILLED;
 use super::icons::ICON_PLAY;
 use super::icons::ICON_TRASH;
 use super::rail::recording_count;
@@ -239,6 +237,7 @@ fn PastRecording(
     let row = StoredValue::new_local(Rc::clone(&recording));
     let name = Signal::derive_local(move || recording_name(channels, &row.get_value()));
     let places = view.wall.places;
+    let deleting = view.deleting;
     let facts = Signal::derive_local(move || {
         let recording = row.get_value();
         let mut facts = recording_facts(&recording, now.get());
@@ -249,9 +248,6 @@ fn PastRecording(
             }
             Some(Watched::All) => facts.push_str(" · watched"),
             None => {}
-        }
-        if recording.kept == Some(true) {
-            facts.push_str(" · kept");
         }
         facts
     });
@@ -281,54 +277,11 @@ fn PastRecording(
                 }
                 vector(class = "icon past-play", prop:svg = ICON_PLAY)
             }
-            RecordingActions(view = view, recording = Rc::clone(&recording))
-        }
-    }
-}
-
-/// The buttons that keep a recording and that delete it.
-#[component]
-#[allow(clippy::needless_pass_by_value)]
-pub(super) fn RecordingActions(view: ViewState, recording: Rc<RecordingView>) -> impl IntoView {
-    let deleting = view.deleting;
-    let intents = Rc::clone(&view.intents);
-    let kept = recording.kept;
-    let key = recording.key();
-    let keep = UnsyncCallback::new(move |()| {
-        intents.send(Request::KeepRecording {
-            key: key.clone(),
-            keep: kept == Some(false),
-        });
-    });
-    view! {
-        row(class = "past-actions") {
-            if move || kept.is_some() {
-                Tooltip {
-                    TooltipTrigger {
-                        control(
-                            class = "icon-btn",
-                            class:on = kept == Some(true),
-                            tabindex = Focus::Sequential,
-                            a11y:label = if kept == Some(true) { "Let this recording be cleaned up" } else { "Keep this recording" },
-                            on:click = move |_| keep.run(())
-                        ) {
-                            vector(class = "icon", prop:svg = if kept == Some(true) { ICON_PIN_FILLED } else { ICON_PIN })
-                        }
-                    }
-                    TooltipContent {
-                        {if kept == Some(true) {
-                            "Kept. Click to let it be cleaned up again."
-                        } else {
-                            "Keep it when its keep time runs out"
-                        }}
-                    }
-                }
-            }
             control(
-                class = "icon-btn",
+                class = "icon-btn past-delete",
                 tabindex = Focus::Sequential,
                 a11y:label = "Delete this recording",
-                on:click = move |_| deleting.set(Some(Rc::clone(&recording)))
+                on:click = move |_| deleting.set(Some(row.get_value()))
             ) {
                 vector(class = "icon", prop:svg = ICON_TRASH)
             }
@@ -415,7 +368,6 @@ mod tests {
             start_ms: 0,
             end_ms: 0,
             bytes: 0,
-            kept: None,
         }
     }
 
@@ -435,7 +387,6 @@ mod tests {
             start_ms: 60_000,
             end_ms: 3_720_000,
             bytes: 3 << 30,
-            kept: None,
         };
         assert_eq!(
             recording_facts(&recording, 3 * 3_600_000),

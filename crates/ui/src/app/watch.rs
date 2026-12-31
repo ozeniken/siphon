@@ -193,8 +193,8 @@ pub(super) struct Readout {
     /// How far behind live it is, to a hundredth of a second.
     lag_ms: Option<u64>,
     speed: f32,
-    position_ms: Option<u64>,
-    edge_ms: Option<u64>,
+    pub(super) position_ms: Option<u64>,
+    pub(super) edge_ms: Option<u64>,
     /// When it is live again if it catches up, in whole minutes since the Unix
     /// epoch, and the seconds until then. `None` when that is soon.
     caught_up: Option<(i64, u64)>,

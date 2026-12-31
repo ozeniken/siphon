@@ -664,7 +664,6 @@ mod tests {
             start_ms: 60_000,
             end_ms: 120_000,
             bytes: 0,
-            kept: None,
         }
     }
 

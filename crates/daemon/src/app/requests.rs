@@ -6,6 +6,7 @@ use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use futures_util::FutureExt as _;
 use siphon_shared::riffle::MAX_PART;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
@@ -14,6 +15,7 @@ use siphon_shared::riffle::StreamKey;
 
 use super::App;
 use super::jobs::JobDone;
+use super::lanes::LaneSource;
 use crate::cheers::CheerList;
 use crate::disk::library;
 use crate::identity::Identity;
@@ -183,14 +185,7 @@ impl App {
                     ));
                 }
                 let folders = self.recording_folders();
-                self.change_recording(asker, move || library::delete(&folders, &key));
-                return Ok(None);
-            }
-            Request::KeepRecording { key, keep } => {
-                let folders = self.recording_folders();
-                self.change_recording(asker, move || library::keep(&folders, &key, keep));
-                // Its time may be long over: there is a while to change one's mind.
-                self.storage.reschedule();
+                self.delete_recording(asker, move || library::delete(&folders, &key));
                 return Ok(None);
             }
             Request::CutPart {
@@ -199,7 +194,7 @@ impl App {
                 to_ms,
             } => {
                 conn.part = None;
-                self.cut_part(asker, key, from_ms, to_ms);
+                self.cut_part(conn, asker, key, from_ms, to_ms)?;
                 return Ok(None);
             }
             Request::ReadPart => {
@@ -404,21 +399,41 @@ impl App {
         Ok(())
     }
 
-    fn cut_part(&self, asker: Asker, key: StreamKey, from_ms: u64, to_ms: u64) {
-        let folders = self.recording_folders();
+    /// Begins to cut a part out of a past broadcast, or out of what a live stream
+    /// that `conn` plays has aired, in the quality it has now.
+    fn cut_part(
+        &mut self,
+        conn: &riffle::Conn,
+        asker: Asker,
+        key: StreamKey,
+        from_ms: u64,
+        to_ms: u64,
+    ) -> Result<(), RpcError> {
+        let nothing = |error: io::Error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                "There is nothing to save there.".to_owned()
+            } else {
+                error.to_string()
+            }
+        };
+        let open = if key.is_past() {
+            self.open_past(key)?.left_future()
+        } else {
+            let Some(LaneSource::Pipeline(stream)) = self.lane_source(conn, &key) else {
+                return Err(RpcError::NotFound);
+            };
+            let aired = stream.aired(from_ms, to_ms);
+            async move { aired.await.map_err(nothing) }.right_future()
+        };
         self.spawn_job(async move {
-            let part = library::open(folders, key)
+            let part = open
                 .await
-                .and_then(|past| Part::new(past, from_ms, to_ms));
-            let answer = part.as_ref().map(|_| Response::Ack).map_err(|error| {
-                RpcError::Failed(if error.kind() == io::ErrorKind::NotFound {
-                    "The recording has nothing there.".to_owned()
-                } else {
-                    error.to_string()
-                })
-            });
+                .and_then(|past| Part::new(past, from_ms, to_ms).map_err(nothing));
+            let answer = part.as_ref().map(|_| Response::Ack);
+            let answer = answer.map_err(|error| RpcError::Failed(error.clone()));
             JobDone::Part(asker, part.ok().map(Box::new), answer)
         });
+        Ok(())
     }
 
     fn read_part(&self, asker: Asker, mut part: Box<Part>) {
@@ -511,8 +526,8 @@ mod tests {
         let done = *app.jobs.recv().await.expect("a job");
         let answer = match &done {
             JobDone::Part(_, _, answer) => answer.clone(),
-            JobDone::RecordingChanged(_, changed) => {
-                assert!(changed.is_ok(), "{changed:?}");
+            JobDone::RecordingDeleted(_, deleted) => {
+                assert!(deleted.is_ok(), "{deleted:?}");
                 Ok(Response::Ack)
             }
             _ => panic!("another job"),
