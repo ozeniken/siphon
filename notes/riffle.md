@@ -474,6 +474,9 @@ Settings and in each stream's menu (`crates/ui/src/app/sound.rs`).
   default becomes another device. Both open the output again.
 - While the chosen device is missing, the sound is on the system's default, and
   the player looks for the chosen one every two seconds.
+- An output that does not open, or fails as soon as it has, is tried again after
+  100 ms, and after twice as long each time up to two seconds: a driver that sets
+  its devices up anew refuses for a moment.
 - Without any device the ring is emptied at the pace it would play at, so that
   the clock, and the picture with it, goes on.
 - On Linux cpal uses the PulseAudio protocol (PipeWire speaks it too), whose

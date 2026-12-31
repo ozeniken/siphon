@@ -199,7 +199,10 @@ impl App {
         let again = self.chat.set_loads.finish(&key, failed, Instant::now());
         match answer {
             SetAnswer::Stored(set) | SetAnswer::Fetched(set) => {
-                tracing::info!(target: "chat", "emote set {key:?}: {} emotes", set.emotes.len());
+                // One for everybody who writes in a chat, and half have none.
+                if !set.emotes.is_empty() || !matches!(key, SetKey::Personal(_)) {
+                    tracing::info!(target: "chat", "emote set {key:?}: {} emotes", set.emotes.len());
+                }
                 self.adopt_set(&key, set, !stored);
             }
             SetAnswer::Failed => {

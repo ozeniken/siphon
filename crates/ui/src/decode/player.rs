@@ -327,6 +327,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_failed_output_is_opened_again_soon_and_then_less_often() {
+        let waits: Vec<u128> = (0..7).map(|n| reopen_after(n).as_millis()).collect();
+        assert_eq!(waits, [100, 200, 400, 800, 1600, 2000, 2000]);
+        assert_eq!(reopen_after(u32::MAX), OUTPUT_RETRY);
+    }
+
+    #[test]
     fn ring_round_trips_and_wraps() {
         let ring = Ring::with_capacity(4, 2); // 8 samples
         let data: Vec<f32> = (0..10i16).map(f32::from).collect();
@@ -1214,6 +1221,16 @@ enum InMsg {
 /// How long until a device that was missing is looked for again.
 const OUTPUT_RETRY: Duration = Duration::from_secs(2);
 
+/// How long until an output that failed is opened again, after `failures` in a
+/// row before it. A driver that sets its devices up anew refuses for a moment,
+/// and waiting all of [`OUTPUT_RETRY`] for that is a hole in the sound.
+fn reopen_after(failures: u32) -> Duration {
+    const FIRST: Duration = Duration::from_millis(100);
+    FIRST
+        .saturating_mul(2_u32.saturating_pow(failures))
+        .min(OUTPUT_RETRY)
+}
+
 /// The audio output, on the decode thread for the thread's life.
 struct Output {
     /// Where to play; `None` is the system's default device.
@@ -1228,8 +1245,11 @@ struct Output {
     /// Whether it is playing: from the first samples produced until a seek.
     /// An empty ring outside that is waiting, not an underrun.
     started: bool,
-    /// When to look for a device again, while `wanted` is missing.
+    /// When to look for a device again, while `wanted` is missing or nothing
+    /// could be opened.
     retry_at: Option<Instant>,
+    /// Outputs in a row that did not open, or failed as soon as they had.
+    failures: u32,
     /// Up to when the ring was emptied without a stream.
     drained_at: Instant,
     /// Where a stream reports that it is lost.
@@ -1245,9 +1265,16 @@ impl Output {
             opened_at: None,
             started: false,
             retry_at: None,
+            failures: 0,
             drained_at: Instant::now(),
             lost,
         }
+    }
+
+    /// Opens it again soon, and later each time that does not help.
+    fn retry(&mut self) {
+        self.retry_at = Some(Instant::now() + reopen_after(self.failures));
+        self.failures = self.failures.saturating_add(1);
     }
 }
 
@@ -1609,7 +1636,7 @@ impl Runner {
         if output.stream.is_none() {
             let failure = "No sound: there is no output that works".to_owned();
             set_fault(&self.faults, Fault::Output, Some(failure));
-            output.retry_at = Some(Instant::now() + OUTPUT_RETRY);
+            output.retry();
             return;
         }
         set_fault(&self.faults, Fault::Output, None);
@@ -1695,6 +1722,7 @@ impl Runner {
             }
             InMsg::Cmd(PlayerCmd::SetOutput(wanted)) => {
                 output.wanted = wanted;
+                output.failures = 0;
                 self.change_output(output);
             }
             InMsg::Cmd(PlayerCmd::OutputLost(serial)) if serial == output.serial => {
@@ -1706,8 +1734,9 @@ impl Runner {
                 if brief {
                     output.stream = None;
                     output.drained_at = Instant::now();
-                    output.retry_at = Some(Instant::now() + OUTPUT_RETRY);
+                    output.retry();
                 } else {
+                    output.failures = 0;
                     self.change_output(output);
                 }
             }
