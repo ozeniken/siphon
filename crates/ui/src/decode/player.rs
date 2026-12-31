@@ -549,7 +549,7 @@ mod tests {
         let mut runner = dark_runner();
         runner.ring = Arc::new(Ring::with_capacity(RING_SECONDS * 1_000, 1));
         let mut tempo = TempoStretcher::new(1, 1_000, 1_000);
-        tempo.push(0, &[0.5; 20_000]);
+        tempo.push(0, &vec![0.5; 20_000]);
         runner.tempo = Some(tempo);
         runner.stretch_rest();
         if let Some(tempo) = &mut runner.tempo {
