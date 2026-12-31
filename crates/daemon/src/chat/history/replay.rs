@@ -15,6 +15,7 @@ use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
+use siphon_shared::riffle::ChatMessageView;
 use siphon_shared::riffle::ChatRoomSnapshot;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
@@ -120,12 +121,7 @@ pub fn room_at(
     }) else {
         return Ok(None);
     };
-    let mut reader = Reader {
-        db,
-        at,
-        room,
-        mentions: HashMap::new(),
-    };
+    let mut reader = Reader::new(db, at, room);
     let state = reader.state(opened)?;
     reader.restore(pictures, &state)?;
     reader.view(&state, third_party).map(Some)
@@ -138,18 +134,114 @@ enum Entry {
     Redemption(Box<RedemptionView>),
 }
 
-struct Reader<'a> {
+pub struct Reader<'a> {
     db: &'a mut SqliteConnection,
     at: Moment,
     room: u64,
     /// Which messages were for the account that was signed in.
     mentions: HashMap<MessageId, bool>,
+    /// The names of the only emotes, badges and cheermotes that are read, when
+    /// not all are.
+    only: Option<Vec<String>>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    pub fn new(db: &'a mut SqliteConnection, at: Moment, room: u64) -> Self {
+        Self {
+            db,
+            at,
+            room,
+            mentions: HashMap::new(),
+            only: None,
+        }
+    }
+
+    /// One message without the chat around it, as it was drawn at that moment, but
+    /// with what became of it since.
+    pub fn alone(
+        &mut self,
+        row: i64,
+        pictures: Pictures,
+        third_party: bool,
+    ) -> QueryResult<ChatMessageView> {
+        let then = std::mem::replace(&mut self.at, Moment(i64::MAX));
+        let mut msg = self.message(row, row)?;
+        msg.deleted |= self.taken_down(row, &msg)?;
+        self.at = then;
+
+        let mut names: Vec<String> = msg.text.split_whitespace().map(str::to_owned).collect();
+        names.extend(msg.sender.badges.iter().map(|badge| badge.set.clone()));
+        if msg.bits.is_some() {
+            // `Cheer100` is of the cheermote `cheer`.
+            let prefixes = msg.text.split_whitespace().map(|word| {
+                let prefix = word.trim_end_matches(|digit: char| digit.is_ascii_digit());
+                prefix.to_lowercase()
+            });
+            names.extend(prefixes);
+        }
+        names.sort_unstable();
+        names.dedup();
+        self.only = Some(names);
+
+        let id = msg.id.clone();
+        let mut room = Room::new(ChatRoomStatus::Joined);
+        room.insert(msg);
+        let state = self.around(room)?;
+        self.restore(pictures, &state)?;
+        let viewer = Viewer {
+            chat: &state,
+            third_party,
+            rewards: &Rewards::default(),
+        };
+        let room = &state.rooms[&self.room];
+        let mut view = viewer.view_of(self.room, room, &room.messages[&id]);
+        self.complete(&mut view)?;
+        Ok(view)
+    }
+
+    /// Whether a timeout, a ban or a cleared chat took a message down: the first
+    /// one since, while the message was still in the room.
+    fn taken_down(&mut self, row: i64, msg: &ChatMsg) -> QueryResult<bool> {
+        let here = int(self.room);
+        let sender = msg.sender.id.map(|sender| int(sender.get()));
+        let hit: Option<i64> = moderation::table
+            .filter(moderation::room.eq(here))
+            .filter(moderation::id.gt(row))
+            .filter(
+                moderation::chatter
+                    .is_null()
+                    .or(moderation::chatter.is(sender)),
+            )
+            .order(moderation::id)
+            .select(moderation::id)
+            .first(self.db)
+            .optional()?;
+        let Some(hit) = hit else {
+            return Ok(false);
+        };
+        let left: Option<i64> = visit::table
+            .filter(visit::room.eq(here))
+            .filter(visit::closed.between(row, hit))
+            .select(visit::opened)
+            .first(self.db)
+            .optional()?;
+        if left.is_some() {
+            return Ok(false);
+        }
+        let cap = i64::try_from(CHAT_RING_CAP).unwrap_or(i64::MAX);
+        let pushed_out: Option<i64> = message::table
+            .filter(message::room.eq(here))
+            .filter(message::id.gt(row).and(message::id.lt(hit)))
+            .order(message::id)
+            .select(message::id)
+            .offset(cap - 1)
+            .first(self.db)
+            .optional()?;
+        Ok(pushed_out.is_none())
+    }
+
     /// The chat at that moment.
     fn state(&mut self, opened: i64) -> QueryResult<ChatState> {
-        let mut state = ChatState::new(None, None);
         let mut room = self.modes(opened)?;
         for (_, entry) in self.entries(opened)? {
             match entry {
@@ -170,7 +262,12 @@ impl Reader<'_> {
             }
         }
         room.pinned = self.pin()?;
+        self.around(room)
+    }
 
+    /// Puts a room among what its messages are drawn with.
+    fn around(&mut self, mut room: Room) -> QueryResult<ChatState> {
+        let mut state = ChatState::new(None, None);
         room.emotes.sets = self.sets(Scope::Room(self.room))?;
         let icon = room.emotes.twitch.points_icon.take();
         room.emotes.twitch = self.art(Scope::Room(self.room))?;
@@ -611,7 +708,7 @@ impl Reader<'_> {
         let Some(of) = find_scope(self.db, of)? else {
             return Ok(emotes);
         };
-        let held: Vec<Row> = scope_emote::table
+        let mut held = scope_emote::table
             .inner_join(emote::table.inner_join(image::table))
             .filter(scope_emote::scope.eq(of))
             .filter(scope_emote::since.le(self.at.0))
@@ -629,7 +726,11 @@ impl Reader<'_> {
                 emote::zero_width,
                 emote::effects,
             ))
-            .load(self.db)?;
+            .into_boxed();
+        if let Some(only) = &self.only {
+            held = held.filter(emote::code.eq_any(only));
+        }
+        let held: Vec<Row> = held.load(self.db)?;
         for (source, key, name, provider, animated, zero_width, effects) in held {
             let provider = code::read_provider(provider)?;
             emotes[provider as usize].insert(
@@ -668,7 +769,7 @@ impl Reader<'_> {
         let Some(of) = find_scope(self.db, of)? else {
             return Ok(art);
         };
-        let badges: Vec<Drawn> = scope_badge::table
+        let mut badges = scope_badge::table
             .inner_join(
                 badge_art::table
                     .inner_join(badge::table)
@@ -688,13 +789,17 @@ impl Reader<'_> {
                 image::source,
                 image::key,
             ))
-            .load(self.db)?;
+            .into_boxed();
+        if let Some(only) = &self.only {
+            badges = badges.filter(badge::name.eq_any(only));
+        }
+        let badges: Vec<Drawn> = badges.load(self.db)?;
         for (name, version, title, source, key) in badges {
             let image = code::read_image(source, &key)?;
             let versions = art.badges.entry(name).or_default();
             versions.insert(version, Badge { image, title });
         }
-        let cheers: Vec<(String, i64, i64, Vec<u8>)> = scope_cheermote::table
+        let mut cheers = scope_cheermote::table
             .inner_join(cheermote::table.inner_join(image::table))
             .filter(scope_cheermote::scope.eq(of))
             .filter(scope_cheermote::since.le(self.at.0))
@@ -709,7 +814,11 @@ impl Reader<'_> {
                 image::source,
                 image::key,
             ))
-            .load(self.db)?;
+            .into_boxed();
+        if let Some(only) = &self.only {
+            cheers = cheers.filter(cheermote::prefix.eq_any(only));
+        }
+        let cheers: Vec<(String, i64, i64, Vec<u8>)> = cheers.load(self.db)?;
         for (prefix, bits, source, key) in cheers {
             let bits = bits.try_into().map_err(|_| code::unknown("cheermote"))?;
             let tiers = art.cheers.entry(prefix).or_default();
@@ -831,6 +940,20 @@ impl Reader<'_> {
         Ok(())
     }
 
+    /// Fills in what a room does not know of a message.
+    fn complete(&mut self, msg: &mut ChatMessageView) -> QueryResult<()> {
+        msg.mention = self.mentions.get(&msg.id) == Some(&true);
+        if let ChatKind::Redeemed {
+            reward,
+            title,
+            cost,
+        } = &mut msg.kind
+        {
+            (*title, *cost) = self.reward_label(*reward)?;
+        }
+        Ok(())
+    }
+
     fn view(&mut self, state: &ChatState, third_party: bool) -> QueryResult<ChatRoomSnapshot> {
         let viewer = Viewer {
             chat: state,
@@ -850,15 +973,7 @@ impl Reader<'_> {
             ChatRow::Moderation(_) | ChatRow::Redemption(_) => None,
         });
         for msg in messages.chain(pinned.as_mut().map(|pin| &mut pin.message)) {
-            msg.mention = self.mentions.get(&msg.id) == Some(&true);
-            if let ChatKind::Redeemed {
-                reward,
-                title,
-                cost,
-            } = &mut msg.kind
-            {
-                (*title, *cost) = self.reward_label(*reward)?;
-            }
+            self.complete(msg)?;
         }
         let view = ChatRoomView {
             channel: self.room,

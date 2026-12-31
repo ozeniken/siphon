@@ -1021,6 +1021,31 @@ const MOCK_BADGES = Object.fromEntries(
 /** The channels the mock account follows. */
 const mockFollows = new Set<string>([MOCK_PRIMARY.id]);
 
+/** Who somebody in the scripted chat is: one follows and subscribes, one only
+ * follows, and of the others Twitch says nothing but the account. */
+function mockCard(login: string) {
+  const id = { mockfan: "424242", bigfan: "555", mocksub: "777" }[login];
+  const listed = MOCK_USERS.find((c) => c.login === login)?.id;
+  if (!id && !listed) {
+    return null;
+  }
+  const relationship = {
+    mockfan: {
+      cumulativeTenure: { months: 14, daysRemaining: 9 },
+      subscriptionBenefit: { tier: "1000", purchasedWithPrime: true, gift: { isGift: false } },
+    },
+    bigfan: { cumulativeTenure: null, subscriptionBenefit: null },
+  }[login];
+  return {
+    id: id ?? listed,
+    login,
+    displayName: login,
+    profileImageURL: null,
+    createdAt: "2014-09-12T23:50:05.989719Z",
+    relationship: relationship ?? null,
+  };
+}
+
 function mockFollowed(id: string) {
   const channel = MOCK_USERS.find((c) => c.id === id);
   const follower = mockFollows.has(id)
@@ -1336,6 +1361,8 @@ function gqlResponse(operation: string | undefined, variables: any, origin: stri
     case "ChatSettings_DeselectChannelBadge":
       mockLook.channel = null;
       return { data: { deselectChannelBadge: { user: { id: "424242" } } } };
+    case "ViewerCardHeader":
+      return { data: { user: mockCard(String(variables?.targetLogin)) } };
     case "FollowButton_User": {
       const login = String(variables?.login ?? "").toLowerCase();
       const channel = MOCK_USERS.find((c) => c.login === login);

@@ -454,10 +454,13 @@ moderation payloads are known only from Twitch's own script.
   after it was made, or earlier if the streamer says so. A raid already under
   way when the room is joined shows with its next update.
 - Joining a raid is the page's own `JoinRaid`/`LeaveRaid` (`{raidID}`), which
-  only tells Twitch to count the account. Twitch's page joins every viewer by
-  itself; Siphon joins on the card's button. The window remembers what it joined
-  (`app/raid.rs`), and when `raid_go_v2` comes it opens the raided channel and
-  then takes the raiding one off the wall. Signed out it still moves along.
+  only tells Twitch to count the account. Like Twitch's page, the window joins
+  the raids of the streams on its wall by itself, and the card's button stays
+  behind. With "Join raids automatically" off, the button joins instead. The
+  window remembers each choice (`app/raid.rs`), and when `raid_go_v2` comes the
+  raided channel takes the raiding one's place on the wall, whatever page is
+  open. Signed out it still moves along. A channel with only its chat open is
+  never joined by itself.
 - Hype trains (`hype-train-events-v2.<channel>`): start, progression, level up,
   end. The UI hides a train when its time is up, whether or not an end came.
 - Shared chat (`shared-chat-channel-v1.<channel>`): the payloads name channels
@@ -821,6 +824,17 @@ Rendering (Watch dock, `app/chat*.rs` + `css.rs` SHEET additions):
   reply), Pin/Unpin (when allowed). Thread view is an overlay panel in the
   dock listing root + replies (ring-filtered by thread root id), live
   appending while open, composer replies into the thread.
+- **User cards** (`app/user_card.rs`): a click on a name in the chat, or on one
+  that a message mentions, opens a card over the messages. It says when the
+  account was made, for how long they subscribed, and what they said there. The
+  daemon reads the first two with Twitch's own `ViewerCardHeader`
+  (`daemon/src/user_card.rs`), each time a card is opened. Signed out, Twitch
+  refuses the `relationship` in it, which holds the subscription, and answers the
+  rest, so an error in the answer does not count while there is an account.
+  Follow dates are left out: Twitch gives them only to moderators. It
+  has no moderation tools, whispers or ignoring, on purpose.
+  Their messages are the search of the saved chat (`SearchChat`) by their id, in
+  that channel. Somebody who was only mentioned has an id once Twitch answered.
 - **Bar above the chat** (`highlights.rs`, `ChatHighlights`): the pin,
   prediction, poll, raid, hype train and shared chat share one bar and show one
   at a time. A chevron on each side goes through them, and a third hides all

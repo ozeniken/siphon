@@ -60,6 +60,7 @@ mod chat_cards;
 mod chat_items;
 mod chat_list;
 mod chat_rows;
+mod chat_search;
 mod chat_text;
 mod cheer;
 mod colors;
@@ -91,6 +92,7 @@ mod tabs;
 mod tile;
 mod top_bar;
 mod tray;
+mod user_card;
 mod vods;
 mod wall;
 mod watch;
@@ -112,6 +114,8 @@ pub use self::wall::WALL_CAP;
 use self::wall::Wall;
 use self::watch::Playback;
 use self::watch::WatchViewProps;
+use crate::riffle::Jump;
+use crate::riffle::JumpStep;
 use crate::riffle::VodOpening;
 
 /// Which workspace the window shows.
@@ -169,6 +173,9 @@ struct ViewState {
     /// Plays a VOD in place of the wall. [`crate::riffle::Vods::opening`] says how
     /// that goes.
     play_vod: UnsyncCallback<Rc<VodView>>,
+    /// Plays the recording or VOD that has a moment of a channel, from there.
+    /// [`crate::riffle::Vods::jump`] says how far that is.
+    jump_to: UnsyncCallback<(u64, i64)>,
     wall: Wall,
     /// Takes a stream off the wall.
     remove_stream: UnsyncCallback<u64>,
@@ -420,6 +427,10 @@ const TRAY_FIRST_LOOK: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const TRAY_LOOK: Duration = Duration::from_millis(100);
 
+/// Opens the channel of a notification that was clicked.
+#[cfg(windows)]
+type TrayOpen = Box<dyn Fn(TrayAction)>;
+
 /// Ends the app. Quit means quit: the daemon goes down with the UI instead of
 /// outliving it headless.
 fn quit(windows: &Windows) {
@@ -472,6 +483,9 @@ fn App(
     // is the framework's default and the process ends with the window.
     #[cfg(windows)]
     let tray_watch: Rc<OnceCell<Rc<WatchContext>>> = Rc::default();
+    // Opens a notification's channel. Set below, once there is a wall.
+    #[cfg(windows)]
+    let tray_open: Rc<OnceCell<TrayOpen>> = Rc::default();
     #[cfg(not(windows))]
     drop(sleeper);
     #[cfg(windows)]
@@ -479,11 +493,12 @@ fn App(
         let windows = use_windows();
         crate::tray::set_action_handler({
             let tray_watch = Rc::clone(&tray_watch);
+            let tray_open = Rc::clone(&tray_open);
             let sleeper = sleeper.clone();
             let window = window.clone();
             let windows = windows.clone();
             move |action| match action {
-                TrayAction::Show => {
+                TrayAction::Show | TrayAction::Watch(_) | TrayAction::Chat(_) => {
                     IN_TRAY.set(false);
                     TRAY_STAY.store(0, Ordering::Relaxed);
                     // Before the window shows, so that it has a frame sooner.
@@ -493,7 +508,11 @@ fn App(
                     }
                     sleeper.wake();
                     window.set_visible(true);
+                    crate::tray::restore_minimized();
                     window.focus();
+                    if let Some(open) = tray_open.get() {
+                        open(action);
+                    }
                 }
                 TrayAction::Look => {
                     // One that was sent just before the window came back.
@@ -698,7 +717,7 @@ fn App(
     });
     let play_recording = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
-        move |recording: Rc<RecordingView>| watch.play(PastBroadcast::recording(recording))
+        move |recording: Rc<RecordingView>| watch.play(PastBroadcast::recording(recording), None)
     });
     let play_vod = UnsyncCallback::new({
         let vods = state.vods.clone();
@@ -708,14 +727,44 @@ fn App(
     let vod_effect = RenderEffect::new({
         let watch = Rc::clone(&watch);
         let opening = state.vods.opening;
-        move |_previous: Option<()>| {
-            if let Some(VodOpening::Ready(vod, detail)) = opening.get() {
+        let jump = state.vods.jump;
+        move |_previous: Option<()>| match opening.get() {
+            Some(VodOpening::Ready(vod, detail)) => {
                 opening.set(None);
-                watch.play(PastBroadcast::vod(vod, detail));
+                let past = PastBroadcast::vod(vod, detail);
+                let from_ms = vods::opened_for(jump, past.stream_id())
+                    .map(|jump| past.position_ms(jump.at_ms));
+                // Another VOD that was picked meanwhile is wanted more.
+                let opened = |jump: &Jump| matches!(jump.step, JumpStep::Opening(_));
+                if jump.with_untracked(|jump| jump.as_ref().is_some_and(opened)) {
+                    jump.set(None);
+                }
+                watch.play(past, from_ms);
             }
+            Some(VodOpening::Failed(vod, reason)) => {
+                if let Some(wanted) = vods::opened_for(jump, vod.stream_id) {
+                    let step = JumpStep::Failed(reason);
+                    jump.set(Some(Jump { step, ..wanted }));
+                }
+            }
+            Some(VodOpening::Waiting(_)) | None => {}
         }
     });
     let _vod_effect = StoredValue::new_local(vod_effect);
+    let _jump_effect = StoredValue::new_local(vods::follow_jump(&state, &watch, play_vod));
+    let jump_to = UnsyncCallback::new({
+        let vods = state.vods.clone();
+        let intents = Rc::clone(&intents);
+        move |(channel, at_ms): (u64, i64)| {
+            vods.ask(channel, &intents);
+            intents.send(Request::GetRecordings);
+            vods.jump.set(Some(Jump {
+                channel,
+                at_ms,
+                step: JumpStep::Looking,
+            }));
+        }
+    });
     let remove_stream = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
         move |id: u64| watch.remove(id)
@@ -749,13 +798,37 @@ fn App(
             }
         }
     });
+    #[cfg(windows)]
+    let _ = tray_open.set(Box::new({
+        let wall = wall.clone();
+        let window = window.clone();
+        move |action: TrayAction| match action {
+            TrayAction::Watch(id) => open_channel.run(ChannelRef::Id(id)),
+            TrayAction::Chat(id) => {
+                // The mini player has no chat, and full screen hides it.
+                wall.mini.leave(&window);
+                if window.fullscreen().get_untracked().is_some() {
+                    wall.chat_open.set(true);
+                }
+                open_chat.run(ChannelRef::Id(id));
+                mode.set(Mode::Watch);
+            }
+            _ => {}
+        }
+    }));
     let opened_effect = RenderEffect::new({
         let state = state.clone();
         let wall = wall.clone();
         move |_previous: Option<()>| {
             if let Some(Opening::Found(id)) = state.opening.get() {
+                let channels = state.channels.get_untracked();
+                if wall.raids.found(&wall, &channels, id) {
+                    state.visit_opened(id);
+                    state.opening.set(None);
+                    return;
+                }
                 if wall.chat_wanted.take() {
-                    wall.open_chat(&state.channels.get_untracked(), id);
+                    wall.open_chat(&channels, id);
                 } else {
                     start_watch.run(id);
                 }
@@ -817,6 +890,7 @@ fn App(
         play_recording,
         deleting: RwSignal::new_local(None),
         play_vod,
+        jump_to,
         wall: wall.clone(),
         remove_stream,
         seek_live,
@@ -893,7 +967,9 @@ fn App(
                 } else if matches!(ev.key, Key::Named(NamedKey::Escape)) && mini_on.get_untracked() {
                     key_view.wall.mini.leave(&key_window);
                     ev.prevent_default();
-                } else if key_view.mode.get_untracked() == Mode::Watch {
+                } else if key_view.mode.get_untracked() == Mode::Watch
+                    && !watch::search_key(ev, &key_window, &key_view.wall)
+                {
                     watch::player_key(ev, &key_window, &key_state, &key_view, toasts.as_ref());
                 }
             }

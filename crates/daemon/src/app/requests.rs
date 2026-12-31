@@ -223,6 +223,10 @@ impl App {
                 self.get_past_chat(asker, channel, stream_id, position_ms, at_ms)?;
                 return Ok(None);
             }
+            Request::GetUserCard { channel, login } => {
+                self.get_user_card(asker, channel, &login);
+                return Ok(None);
+            }
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetPicture { id } => {
                 self.get_picture(asker, id);
@@ -288,13 +292,12 @@ impl App {
             }
             Request::GetChatAt { channel, at_ms } => {
                 let room = self.chat_at(channel, at_ms)?;
-                self.spawn_job(async move {
-                    JobDone::Answer {
-                        conn: asker.conn,
-                        request: asker.request,
-                        result: room.await,
-                    }
-                });
+                self.answer_later(asker, room);
+                return Ok(None);
+            }
+            Request::SearchChat(query) => {
+                let found = self.search_chat(query)?;
+                self.answer_later(asker, found);
                 return Ok(None);
             }
             Request::SetWatchpointsActive(on) => {

@@ -70,6 +70,10 @@ chunks of each in every quality:
 - So for most VODs older than a day there is nothing left to find, and they stay silent.
 - All qualities have the same times and the same AAC format, muted or not.
 
+**Going to a moment.** `jump_to` takes a channel and a time, and plays the recording
+that has it, or else the VOD (`follow_jump`). A message found in the saved chat uses it,
+five seconds early.
+
 **Going on where it was left.** The window keeps the place in each broadcast
 (`crates/shared/src/places.rs`, `places.json` beside `ui.json`). It counts from the start
 of the broadcast, as a VOD and every recording of it do, so they share one place. It is

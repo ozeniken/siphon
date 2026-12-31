@@ -48,6 +48,7 @@ use super::icons::ICON_POINTS;
 use super::rewards::RewardsPanelProps;
 use super::tabs::TabPill;
 use super::tray;
+use super::user_card::UserCardPanelProps;
 use crate::chat_rooms::ChatRooms;
 use crate::chat_rooms::ChatRows;
 use crate::pictures::Pictures;
@@ -269,6 +270,7 @@ pub(super) fn ChatDockBody(
     let _clock = StoredValue::new_local(clock);
     // A reply, an open thread, a chosen outcome and a poll choice each name something in one
     // room.
+    let user_card = state.user_card;
     let room_effect = RenderEffect::new({
         let wall = wall.clone();
         move |_previous: Option<()>| {
@@ -308,7 +310,9 @@ pub(super) fn ChatDockBody(
     view! {
         column(class = "chat-body", node_ref = dock) {
             ChatHighlights(state = card_state, view = card_view, room = room, account_id = account_id, now = now)
-            if move || wall.open_thread.get().is_some() {
+            UserCardPanel(state = state.clone(), view = view.clone(), channel = active)
+            // The card takes its place while it is open.
+            if move || wall.open_thread.get().is_some() && user_card.whom.with(Option::is_none) {
                 ChatThreadPanel(
                     state = thread_state.clone(),
                     view = thread_view.clone(),

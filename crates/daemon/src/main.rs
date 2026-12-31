@@ -48,6 +48,7 @@ mod testing;
 mod time;
 mod unmute;
 mod update;
+mod user_card;
 mod utils;
 mod variant;
 mod visits;

@@ -165,6 +165,10 @@ pub(super) struct Wall {
     pub(super) tray: TrayUi,
     /// The rewards panel.
     pub(super) rewards: RewardsUi,
+    /// Whether the search in the saved chat is open in the dock.
+    pub(super) searching: RwSignal<bool, LocalStorage>,
+    /// Told when the search is asked for, which may be open already.
+    pub(super) search_again: Trigger,
     /// Whether the chat dock is put away outside full screen.
     pub(super) chat_closed: RwSignal<bool, LocalStorage>,
     /// Whether the chat list stays at its newest message.
@@ -264,6 +268,8 @@ impl Wall {
             poll_pick: RwSignal::new_local(None),
             raids: RaidsUi::new(),
             bet_amount: RwSignal::new_local(String::new()),
+            searching: RwSignal::new_local(false),
+            search_again: Trigger::new(),
             chat_closed: RwSignal::new_local(false),
             chat_following: RwSignal::new_local(true),
             chat_away: RwSignal::new_local(false),
@@ -508,6 +514,55 @@ impl Wall {
         self.order.set(rest);
         self.primary
             .update(|primary| primary.retain(|other| *other != id));
+        self.forget_stream(id);
+    }
+
+    /// Gives the place of `from` to `to`, which is then as large, as silent and as
+    /// much in front as `from` was. With both on the wall, `from` only leaves it.
+    pub(super) fn replace(
+        &self,
+        channels: &[RwSignal<ChannelView, LocalStorage>],
+        from: u64,
+        to: u64,
+    ) {
+        let mut order = self.members(channels);
+        if from == to || !order.contains(&from) {
+            return;
+        }
+        if self.active_chat.get_untracked() == Some(from) {
+            self.active_chat.set(Some(to));
+        }
+        if order.contains(&to) {
+            self.remove(channels, from);
+            return;
+        }
+        let hand_over = |ids: &mut Vec<u64>| {
+            for id in ids {
+                if *id == from {
+                    *id = to;
+                }
+            }
+        };
+        self.forget_chat(to);
+        self.recall_volume(to);
+        for map in [self.muted, self.solo] {
+            if map.with_untracked(|map| map.get(&from).copied().unwrap_or(false)) {
+                map.update(|map| *map.get_or_insert_with(to, || true) = true);
+            }
+        }
+        for shown in [self.filled, self.mini_stream] {
+            if shown.get_untracked() == Some(from) {
+                shown.set(Some(to));
+            }
+        }
+        self.primary.update(hand_over);
+        hand_over(&mut order);
+        self.order.set(order);
+        self.forget_stream(from);
+    }
+
+    /// Drops what was set for a stream that has left the wall.
+    fn forget_stream(&self, id: u64) {
         self.lines.borrow_mut().remove(&id);
         if self.filled.get_untracked() == Some(id) {
             self.filled.set(None);

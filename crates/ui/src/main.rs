@@ -48,6 +48,7 @@ mod shared;
 
 #[cfg(windows)]
 mod tray;
+mod user_card;
 mod window_renderer;
 
 fn main() {
