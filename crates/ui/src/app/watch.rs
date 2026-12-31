@@ -1755,8 +1755,40 @@ fn StreamActions(id: u64, state: UiState, view: ViewState) -> impl IntoView {
     }
 }
 
-/// What is about the whole wall, in the top bar: the page with every channel,
-/// adding a stream or a chat, and full screen for all of them.
+/// The button at the left of the top bar that opens every channel and its VODs, or
+/// goes back to what plays. With nothing playing, the page itself is that list.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+pub(super) fn ChannelsButton(state: UiState, view: ViewState) -> impl IntoView {
+    let no_drag = use_window().no_drag_handler();
+    let members = members_of(state.channels, &view.wall);
+    let past = view.wall.past;
+    let browse = view.wall.browse;
+    let shown =
+        Signal::derive_local(move || past.with(Option::is_some) || !members.get().is_empty());
+    let browsing = Signal::derive_local(move || browse.get().is_some());
+
+    view! {
+        if move || shown.get() {
+            row(class = "wall-actions", on:pointer_down = no_drag) {
+                Button(
+                    variant = ButtonVariant::Outline,
+                    class = "bar-btn",
+                    a11y:label = move || if browsing.get() { "Back to what plays" } else { "All channels and their VODs" },
+                    on:click = move |_| browse.update(|page| {
+                        *page = if page.is_some() { None } else { Some(Browse::Channels) };
+                    })
+                ) {
+                    vector(class = "icon", prop:svg = ICON_CHANNELS)
+                    text(class = "bar-label") {{move || if browsing.get() { "Back" } else { "Channels" }}}
+                }
+            }
+        }
+    }
+}
+
+/// What is about the whole wall, in the top bar: adding a stream, the chat, and
+/// full screen for all of them.
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 pub(super) fn WallActions(state: UiState, view: ViewState) -> impl IntoView {
@@ -1764,63 +1796,43 @@ pub(super) fn WallActions(state: UiState, view: ViewState) -> impl IntoView {
     let no_drag = window.with_value(WindowHandle::no_drag_handler);
     let members = members_of(state.channels, &view.wall);
     let past = view.wall.past;
-    let browse = view.wall.browse;
     let wall = StoredValue::new_local(view.wall.clone());
     let chat_closed = view.wall.chat_closed;
-    let auth = state.auth;
-    let signed_out = Signal::derive_local(move || auth.with(|auth| auth.account.is_none()));
     let list_state = StoredValue::new_local(state);
     let list_view = StoredValue::new_local(view);
     // With nothing to watch, the page itself is the list.
     let live =
         Signal::derive_local(move || past.with(Option::is_none) && !members.get().is_empty());
-    let shown = Signal::derive_local(move || live.get() || past.with(Option::is_some));
-    let browsing = Signal::derive_local(move || browse.get().is_some());
 
     view! {
-        if move || shown.get() {
+        if move || live.get() {
             row(class = "wall-actions", on:pointer_down = no_drag) {
-                row(class = "open-channels", class:signed-out = move || signed_out.get()) {
-                    Button(
-                        variant = ButtonVariant::Outline,
-                        class = "bar-btn",
-                        a11y:label = move || if browsing.get() { "Back to what plays" } else { "All channels and their VODs" },
-                        on:click = move |_| browse.update(|page| {
-                            *page = if page.is_some() { None } else { Some(Browse::Channels) };
-                        })
-                    ) {
-                        vector(class = "icon", prop:svg = ICON_CHANNELS)
-                        text(class = "add-label") {{move || if browsing.get() { "Back" } else { "Channels" }}}
+                Popover {
+                    PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn", a11y:label = "Add stream") {
+                        vector(class = "icon", prop:svg = ICON_PLUS)
+                        text(class = "bar-label") {"Add stream"}
+                    }
+                    PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
+                        AddStreamList(state = list_state.get_value(), view = list_view.get_value(), members = members)
                     }
                 }
-                if move || live.get() {
-                    Popover {
-                        PopoverTrigger(variant = ButtonVariant::Outline, class = "bar-btn", a11y:label = "Add stream") {
-                            vector(class = "icon", prop:svg = ICON_PLUS)
-                            text(class = "add-label") {"Add stream"}
-                        }
-                        PopoverContent(class = "add-pop", placement = Placement::new(Side::Bottom, Align::End)) {
-                            AddStreamList(state = list_state.get_value(), view = list_view.get_value(), members = members)
-                        }
-                    }
-                    control(
-                        class = "icon-btn",
-                        tabindex = Focus::Sequential,
-                        a11y:label = move || if chat_closed.get() { "Show chat" } else { "Hide chat" },
-                        on:click = move |_| chat_closed.update(|closed| *closed = !*closed)
-                    ) {
-                        vector(class = "icon", prop:svg = ICON_CHAT)
-                    }
-                    control(
-                        class = "icon-btn",
-                        tabindex = Focus::Sequential,
-                        a11y:label = "Full screen with every stream",
-                        on:click = move |_| wall.with_value(|wall| {
-                            window.with_value(|window| toggle_wall_fullscreen(window, wall));
-                        })
-                    ) {
-                        vector(class = "icon", prop:svg = ICON_WALL_EXPAND)
-                    }
+                control(
+                    class = "icon-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = move || if chat_closed.get() { "Show chat" } else { "Hide chat" },
+                    on:click = move |_| chat_closed.update(|closed| *closed = !*closed)
+                ) {
+                    vector(class = "icon", prop:svg = ICON_CHAT)
+                }
+                control(
+                    class = "icon-btn",
+                    tabindex = Focus::Sequential,
+                    a11y:label = "Full screen with every stream",
+                    on:click = move |_| wall.with_value(|wall| {
+                        window.with_value(|window| toggle_wall_fullscreen(window, wall));
+                    })
+                ) {
+                    vector(class = "icon", prop:svg = ICON_WALL_EXPAND)
                 }
             }
         }

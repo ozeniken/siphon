@@ -104,18 +104,14 @@ pub const SHEET: &str = css!(
     gap: 12px;
     overflow: hidden;
 }
+/* Never narrower than what is in it: the tabs move to the left first. */
 .topbar-right {
     flex: 1 1 0;
-    min-width: 0;
+    min-width: max-content;
     display: flex;
     align-items: center;
     justify-content: flex-end;
     gap: 12px;
-}
-/* The code to approve must stay readable: in a narrow window the tabs give way
-   to it, and the status on the left is cut. */
-.topbar-right.signing-in {
-    min-width: auto;
 }
 .brand {
     display: flex;
@@ -139,27 +135,46 @@ pub const SHEET: &str = css!(
     font-size: 15px;
     color: var(--ink);
 }
-.brand-divider {
-    width: 1px;
-    height: 20px;
-    background-color: var(--line);
-    flex: none;
-}
-.topbar-status {
-    min-width: 0;
+/* A connection is quick, so it is only told about after a while. */
+.topbar-conn {
     flex: none;
     display: flex;
     align-items: center;
-    justify-content: flex-start;
     gap: 7px;
-    font-size: 12px;
+    font-size: 12.5px;
+    color: var(--ink-2);
+    white-space: nowrap;
+    animation: topbarConn 1ms linear 2s both;
+}
+@keyframes topbarConn {
+    from { opacity: 0; }
+    to { opacity: 1; }
+}
+.topbar-rec {
+    flex: none;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 8px;
+    border: 0;
+    border-radius: 6px;
+    background-color: transparent;
+    font-size: 12.5px;
     color: var(--ink-2);
     white-space: nowrap;
 }
-.topbar-status__strong {
+.topbar-rec:hover {
+    background-color: var(--raised);
     color: var(--ink);
-    font-variation-settings: "wght" 700, "wdth" 92;
-    font-weight: 700;
+}
+.topbar-rec__dot {
+    width: 8px;
+    height: 8px;
+    margin-right: 2px;
+    border-radius: 50%;
+    background-color: oklch(0.62 0.19 300);
+    flex: none;
 }
 .status-dot {
     width: 8px;
@@ -168,17 +183,6 @@ pub const SHEET: &str = css!(
     background-color: var(--amber);
     flex: none;
     opacity: 0.9;
-}
-.status-dot.connected {
-    background-color: oklch(0.689 0.187 148.9);
-    box-shadow: 0 0 0 3px oklch(0.689 0.187 148.9 / 0.16);
-    animation: livePulse 2.2s steps(4, end) infinite;
-}
-.status-sep {
-    width: 1px;
-    height: 13px;
-    background-color: var(--line);
-    flex: none;
 }
 .seg {
     position: relative;
@@ -258,15 +262,12 @@ pub const SHEET: &str = css!(
     gap: 8px;
     flex: none;
 }
-.account-name {
+.account-note {
     font-size: 13px;
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
     white-space: nowrap;
-    max-width: 160px;
-    overflow: hidden;
-    text-overflow: ellipsis;
 }
 .account-avatar,
 .account-row__avatar {
@@ -284,7 +285,6 @@ pub const SHEET: &str = css!(
     font-weight: 800;
     line-height: 1;
 }
-.account-avatar.signed-out,
 .account-row__avatar.signed-out {
     background-color: oklch(0.447 0.019 285.6);
 }
@@ -334,36 +334,18 @@ pub const SHEET: &str = css!(
 .caption-btn.is-maximized .glyph-max {
     display: none;
 }
-/* Beside the buttons for the wall there is no room for it under the tabs. */
-@media (max-width: 1400px) {
-    .account-name {
+/* Below this the buttons in the bar are only their icons. */
+@media (max-width: 1100px) {
+    .bar-label {
         display: none;
     }
 }
-@media (max-width: 1440px) {
-    .add-label {
+@media (max-width: 1000px) {
+    .brand-name {
         display: none;
     }
-}
-@media (max-width: 1150px) {
-    .account-avatar.signed-out {
-        display: none;
-    }
-}
-@media (max-width: 1050px) {
-    /* "Log in" needs its place. They are still there with nothing on the wall. */
-    .open-channels.signed-out {
-        display: none;
-    }
-}
-@media (max-width: 990px) {
-    .account-avatar {
-        display: none;
-    }
-}
-@media (max-width: 900px) {
-    .status-count {
-        display: none;
+    .seg-btn {
+        padding: 6px 14px;
     }
 }
 
@@ -2314,9 +2296,6 @@ pub const SHEET: &str = css!(
     display: flex;
     align-items: center;
     gap: 4px;
-}
-.open-channels {
-    display: flex;
 }
 .bar-btn .icon {
     width: 16px;
