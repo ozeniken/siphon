@@ -1881,6 +1881,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             };
             let fetch = FetchRequest {
                 url: chunk.url.into(),
+                map: chunk.map,
                 writer,
                 span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
                 done: None,

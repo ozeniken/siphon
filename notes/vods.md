@@ -38,8 +38,37 @@ may watch it. If not, the page says so. They are never looked for in the folders
 VOD's own times are not enough: seeking and the chat need the time of each segment, which
 the media playlist has.
 
-A muted piece is listed as `N-unmuted.ts` and refused. The same piece as `N-muted.ts`
-is there, so that one is fetched. The next chunk is fetched while one plays.
+The next chunk is fetched while one plays.
+
+## Muted chunks
+
+After a broadcast Twitch takes the sound out of the chunks with music it may not play.
+The silent chunk is always there as `N-muted`. The playlist of a public VOD names it so;
+`index-dvr.m3u8`, which a private one has, names the same chunk `N-unmuted`.
+
+`unmute.rs` downloads every segment there is: live ones, a rewind, a recording's and a
+VOD's. For a muted name it looks for the sound first, and takes the first of these that
+Twitch gives out:
+
+1. the same quality, as `N-unmuted` and as plain `N`: that is the whole chunk;
+2. `audio_only`, then 360p, 160p, 480p and 720p, under the same two names. Its sound is
+   put into the silent chunk (`media/dub.rs`), so what is played or recorded is one
+   ordinary segment, and nothing after the download knows of it;
+3. the silent chunk.
+
+A live segment is never muted, but would go the same way. Its address names no folder of
+another quality, so only the first step could help.
+
+Measured on 2026-12-31, signed out, 40 VODs with muted chunks of ten channels, three
+chunks of each in every quality:
+
+- Plain `N` answers only as long as the CloudFront edge has it in its cache; Twitch's own
+  storage refuses it. That was so for VODs of the last day or so, for some qualities and
+  not for others, and an edge in another city gave another answer for the same chunk.
+- `N-unmuted` was open in every quality for all five VODs of two channels (fMP4), up to
+  ten days old, and refused for the 35 others.
+- So for most VODs older than a day there is nothing left to find, and they stay silent.
+- All qualities have the same times and the same AAC format, muted or not.
 
 **Going to a moment.** `jump_to` takes a channel and a time, and plays the recording
 that has it, or else the VOD (`follow_jump`). A message found in the saved chat uses it,

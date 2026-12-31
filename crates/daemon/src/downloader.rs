@@ -10,8 +10,11 @@ use tracing::warn;
 use crate::constants::DOWNLOAD_RETRIES;
 use crate::http::Client;
 use crate::http::StatusCode;
+use crate::playlist::InitMap;
 use crate::spool::ArenaFull;
 use crate::spool::Writer;
+use crate::unmute;
+use crate::unmute::Segment;
 
 #[derive(Debug, Error)]
 enum FetchError {
@@ -49,6 +52,9 @@ pub enum FetchOutcome {
 /// One object to stream into a spool.
 pub struct FetchRequest {
     pub url: Rc<str>,
+    /// The init segment of an archive chunk, for the sound of a muted one
+    /// (`unmute.rs`). A live segment has none: its address leads to no other quality.
+    pub map: Option<Rc<InitMap>>,
     pub writer: Writer,
     pub span: Span,
     /// Receives the terminal outcome, for a caller that must know why a spool
@@ -71,6 +77,7 @@ async fn worker(rx: AsyncReceiver<FetchRequest>, client: &Rc<Client>) {
     while let Ok(request) = rx.recv().await {
         let FetchRequest {
             url,
+            map,
             mut writer,
             span,
             done,
@@ -79,7 +86,7 @@ async fn worker(rx: AsyncReceiver<FetchRequest>, client: &Rc<Client>) {
         let mut attempt = 0;
         let mut outcome = FetchOutcome::Complete;
         loop {
-            match fetch(client, &url, &mut writer, &span).await {
+            match fetch(client, &url, map.as_deref(), &mut writer, &span).await {
                 Ok(()) => break,
                 Err(error) => {
                     // Retrying would append to a partially written segment.
@@ -120,10 +127,27 @@ async fn worker(rx: AsyncReceiver<FetchRequest>, client: &Rc<Client>) {
 async fn fetch(
     client: &Rc<Client>,
     url: &str,
+    map: Option<&InitMap>,
     writer: &mut Writer,
     span: &Span,
 ) -> Result<(), FetchError> {
-    let mut response = client.get(url).instrument(span.clone()).await?;
+    let mut response = match unmute::get(client, url, map)
+        .instrument(span.clone())
+        .await?
+    {
+        Segment::Arriving(response) => response,
+        Segment::Whole(bytes) => {
+            let mut rest = bytes.as_slice();
+            while !rest.is_empty() {
+                let dst = writer.tail()?;
+                let count = rest.len().min(dst.len());
+                dst[..count].copy_from_slice(&rest[..count]);
+                writer.commit(count);
+                rest = &rest[count..];
+            }
+            return Ok(());
+        }
+    };
     // Without this, a 404/503 error page would be published as segment bytes.
     if !response.status.is_success() {
         return Err(FetchError::Status(response.status));

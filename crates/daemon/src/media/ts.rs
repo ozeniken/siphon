@@ -21,7 +21,7 @@ pub const PID_PAT: u16 = 0x0000;
 pub const STREAM_TYPE_H264: u8 = 0x1B;
 pub const STREAM_TYPE_AAC: u8 = 0x0F;
 /// PES timestamps are 33 bits: they start over every 26.5 hours.
-const PTS_WRAP: i64 = 1 << 33;
+pub(super) const PTS_WRAP: i64 = 1 << 33;
 
 /// The access unit being assembled: where its bytes start in the store, and
 /// the PES timing that opened it.
@@ -146,6 +146,11 @@ impl TsDemuxer {
         (self.h264.video_config(), self.audio_config.as_ref())
     }
 
+    /// The PID of the sound, once a PMT named it.
+    pub(super) const fn audio_pid(&self) -> Option<u16> {
+        self.audio_pid
+    }
+
     /// Continues a 33-bit timestamp past the wrap: of the values it can stand
     /// for, the one nearest the last.
     fn unwrap(&mut self, timestamp: i64) -> i64 {
@@ -207,26 +212,11 @@ impl TsDemuxer {
 
     fn packet(&mut self, packet: &[u8], store: &mut SampleStore) {
         debug_assert_eq!(packet.len(), TS_PACKET);
-        if packet[0] != TS_SYNC {
+        let Some(payload) = packet_payload(packet) else {
             return;
-        }
-
-        let pid = (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2]);
-        let payload_unit_start = packet[1] & 0x40 != 0;
-        let adaptation = (packet[3] >> 4) & 0x03;
-        let mut offset = 4;
-
-        if adaptation & 0x02 != 0 {
-            let length = usize::from(packet[offset]);
-            offset += 1 + length;
-            if offset >= TS_PACKET {
-                return;
-            }
-        }
-        if adaptation & 0x01 == 0 {
-            return;
-        }
-        let payload = &packet[offset..];
+        };
+        let pid = packet_pid(packet);
+        let payload_unit_start = starts_unit(packet);
 
         if pid == PID_PAT {
             self.parse_pat(payload);
@@ -446,6 +436,37 @@ impl TsDemuxer {
 
         self.audio.recycle(data);
     }
+}
+
+pub(super) fn packet_pid(packet: &[u8]) -> u16 {
+    (u16::from(packet[1] & 0x1F) << 8) | u16::from(packet[2])
+}
+
+/// Whether a PES packet or a section begins in this TS packet.
+pub(super) const fn starts_unit(packet: &[u8]) -> bool {
+    packet[1] & 0x40 != 0
+}
+
+/// What a TS packet carries, `None` when that is nothing.
+fn packet_payload(packet: &[u8]) -> Option<&[u8]> {
+    if packet[0] != TS_SYNC {
+        return None;
+    }
+    let adaptation = (packet[3] >> 4) & 0x03;
+    let mut offset = 4;
+    if adaptation & 0x02 != 0 {
+        offset += 1 + usize::from(packet[offset]);
+    }
+    if adaptation & 0x01 == 0 || offset >= TS_PACKET {
+        return None;
+    }
+    Some(&packet[offset..])
+}
+
+/// The presentation time of the PES packet that begins in this TS packet.
+pub(super) fn packet_pts(packet: &[u8]) -> Option<i64> {
+    let (pts, ..) = parse_pes_header(packet_payload(packet)?)?;
+    Some(pts)
 }
 
 enum Kind {

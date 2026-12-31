@@ -632,6 +632,7 @@ impl StreamScheduler {
             self.downloaders
                 .send(FetchRequest {
                     url: Rc::from(url),
+                    map: None,
                     writer,
                     span: span.clone(),
                     done: None,
@@ -688,6 +689,7 @@ impl StreamScheduler {
         self.downloaders
             .send(FetchRequest {
                 url: url.clone(),
+                map: None,
                 writer,
                 span,
                 done: None,
@@ -722,6 +724,7 @@ impl StreamScheduler {
         self.downloaders
             .send(FetchRequest {
                 url: uri.into(),
+                map: None,
                 writer,
                 span,
                 done: None,
