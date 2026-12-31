@@ -68,9 +68,12 @@ pub(super) fn ChatSearchPanel(
     let findings = state.search.findings;
     let field = NodeRef::new();
     // One opens this to type.
+    let asked_for = view.wall.search_again;
     let focusing = RenderEffect::new(move |_previous: Option<()>| {
+        asked_for.track();
         if field.get().is_some() {
             field.focus();
+            field.select_all();
         }
     });
     let _focusing = StoredValue::new_local(focusing);
@@ -150,10 +153,21 @@ pub(super) fn ChatSearchPanel(
     provide_local_context(hover);
     let dock = NodeRef::new();
     let row_state = StoredValue::new_local(state.clone());
+    let searching = view.wall.searching;
     let row_view = StoredValue::new_local(view);
 
     view! {
-        column(class = "chat-body", node_ref = dock) {
+        column(
+            class = "chat-body",
+            node_ref = dock,
+            on:key_down = move |ev: &mut EventCx<'_, events::KeyDown>| {
+                if matches!(ev.key, Key::Named(NamedKey::Escape)) {
+                    ev.prevent_default();
+                    ev.stop_propagation();
+                    searching.set(false);
+                }
+            }
+        ) {
             column(class = "search-form") {
                 row(class = "search-fields") {
                     Input(

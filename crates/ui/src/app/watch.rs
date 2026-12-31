@@ -455,6 +455,31 @@ pub(super) fn player_key(
     true
 }
 
+/// Ctrl+F opens the search in the saved chat, also while something is typed, and
+/// brings the chat out for it. Tells whether it was that.
+pub(super) fn search_key(
+    ev: &EventCx<'_, events::KeyDown>,
+    window: &WindowHandle,
+    wall: &Wall,
+) -> bool {
+    let modifiers = ev.modifiers;
+    let only_control =
+        modifiers.control() && !(modifiers.shift() || modifiers.alt() || modifiers.meta());
+    let is_f = matches!(&ev.key, Key::Character(key) if key.eq_ignore_ascii_case("f"));
+    if !(only_control && is_f) || wall.mini.on().get_untracked() {
+        return false;
+    }
+    if window.fullscreen().get_untracked().is_some() {
+        wall.chat_open.set(true);
+    } else {
+        wall.chat_closed.set(false);
+    }
+    wall.searching.set(true);
+    wall.search_again.notify();
+    ev.prevent_default();
+    true
+}
+
 /// Gives the auxiliary streams, or all others for `main`, the next preset of the
 /// list, and says which.
 fn next_preset(state: &UiState, main: bool, toasts: Option<&ToastQueue>) {

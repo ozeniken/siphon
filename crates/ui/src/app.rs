@@ -922,7 +922,9 @@ fn App(
                 } else if matches!(ev.key, Key::Named(NamedKey::Escape)) && mini_on.get_untracked() {
                     key_view.wall.mini.leave(&key_window);
                     ev.prevent_default();
-                } else if key_view.mode.get_untracked() == Mode::Watch {
+                } else if key_view.mode.get_untracked() == Mode::Watch
+                    && !watch::search_key(ev, &key_window, &key_view.wall)
+                {
                     watch::player_key(ev, &key_window, &key_state, &key_view, toasts.as_ref());
                 }
             }

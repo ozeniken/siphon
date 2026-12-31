@@ -164,6 +164,8 @@ pub(super) struct Wall {
     pub(super) rewards: RewardsUi,
     /// Whether the search in the saved chat is open in the dock.
     pub(super) searching: RwSignal<bool, LocalStorage>,
+    /// Told when the search is asked for, which may be open already.
+    pub(super) search_again: Trigger,
     /// Whether the chat dock is put away outside full screen.
     pub(super) chat_closed: RwSignal<bool, LocalStorage>,
     /// Whether the chat list stays at its newest message.
@@ -263,6 +265,7 @@ impl Wall {
             raids: RaidsUi::new(),
             bet_amount: RwSignal::new_local(String::new()),
             searching: RwSignal::new_local(false),
+            search_again: Trigger::new(),
             chat_closed: RwSignal::new_local(false),
             chat_following: RwSignal::new_local(true),
             chat_away: RwSignal::new_local(false),
