@@ -60,6 +60,7 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SendAs;
+use siphon_shared::riffle::SilentParts;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -75,6 +76,7 @@ use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::Connection;
 use siphon_shared::wake::CellWake;
 use zgui::reactive::LocalStorage;
+use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::Update as _;
 use zgui::reactive::prelude::*;
@@ -153,6 +155,12 @@ pub enum UiEvent {
     VodOpened {
         stream_id: NonZeroU64,
         result: Result<VodDetail, String>,
+    },
+    /// Where a VOD stays without sound.
+    SilentParts {
+        stream_id: NonZeroU64,
+        from_ms: u64,
+        found: SilentParts,
     },
     /// Who somebody in a chat is, or why that could not be read.
     UserCard {
@@ -653,6 +661,7 @@ impl Worker {
             }
             request @ (Request::GetVods { .. }
             | Request::OpenVod { .. }
+            | Request::GetSilentParts { .. }
             | Request::GetUserCard { .. }
             | Request::GetPastChat { .. }
             | Request::SearchChat(_)) => {
@@ -922,6 +931,7 @@ impl Worker {
                     Intent::Rpc(
                         request @ (Request::GetVods { .. }
                         | Request::OpenVod { .. }
+                        | Request::GetSilentParts { .. }
                         | Request::GetUserCard { .. }
                         | Request::GetPastChat { .. }
                         | Request::SearchChat(_)),
@@ -1529,6 +1539,17 @@ fn query_answer(request: &Request, answer: Result<Response, RpcError>) -> Option
                 other => Err(reason(other)),
             },
         },
+        Request::GetSilentParts {
+            stream_id, from_ms, ..
+        } => match answer {
+            Ok(Response::SilentParts(found)) => UiEvent::SilentParts {
+                stream_id,
+                from_ms,
+                found,
+            },
+            // The bar is only without the rest of its marks then.
+            _ => return None,
+        },
         Request::GetPastChat { stream_id, .. } => UiEvent::PastChat {
             stream_id,
             room: match answer {
@@ -1687,7 +1708,17 @@ pub struct Vods {
     pub opening: RwSignal<Option<VodOpening>, LocalStorage>,
     /// The moment of a channel that somebody wants to see.
     pub jump: RwSignal<Option<Jump>, LocalStorage>,
+    /// Where the VOD that was played last has no sound.
+    pub silent: RwSignal<Option<Silent>, LocalStorage>,
     pub chat: PastChat,
+}
+
+/// Where a VOD has no sound, as far as that is known.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Silent {
+    pub channel: u64,
+    pub stream_id: NonZeroU64,
+    pub found: SilentParts,
 }
 
 /// On the way to a moment of a channel that was on air once.
@@ -1714,6 +1745,7 @@ impl Vods {
             lists: RwSignal::new_local(Rc::default()),
             opening: RwSignal::new_local(None),
             jump: RwSignal::new_local(None),
+            silent: RwSignal::new_local(None),
             chat: PastChat {
                 rooms: ChatRooms::new(),
                 missing: RwSignal::new_local(false),
@@ -1776,6 +1808,56 @@ impl Vods {
             Ok(detail) => VodOpening::Ready(vod, Rc::new(detail)),
             Err(reason) => VodOpening::Failed(vod, reason),
         }));
+    }
+
+    /// Wants to know where a VOD that starts to play has no sound.
+    pub fn find_silent(&self, vod: &VodView) {
+        self.silent.set(Some(Silent {
+            channel: vod.channel,
+            stream_id: vod.stream_id,
+            found: SilentParts {
+                parts: Vec::new(),
+                next_ms: Some(0),
+            },
+        }));
+    }
+
+    /// Asks for the next portion of it whenever there is one.
+    pub fn follow_silent(&self, intents: Rc<IntentSender>) -> RenderEffect<()> {
+        let silent = self.silent;
+        RenderEffect::new(move |_previous: Option<()>| {
+            silent.with(|silent| {
+                if let Some(silent) = silent
+                    && let Some(from_ms) = silent.found.next_ms
+                {
+                    intents.send(Request::GetSilentParts {
+                        channel: silent.channel,
+                        stream_id: silent.stream_id,
+                        from_ms,
+                    });
+                }
+            });
+        })
+    }
+
+    fn silent_answered(&self, stream_id: NonZeroU64, from_ms: u64, found: SilentParts) {
+        let Some(mut silent) = self.silent.get_untracked() else {
+            return;
+        };
+        // Another VOD may play by now, or the same one again.
+        if silent.stream_id != stream_id || silent.found.next_ms != Some(from_ms) {
+            return;
+        }
+        let parts = &mut silent.found.parts;
+        let mut new = found.parts.into_iter().peekable();
+        if let Some(last) = parts.last_mut()
+            && let Some(more) = new.next_if(|more| more.start_ms <= last.end_ms)
+        {
+            last.end_ms = more.end_ms;
+        }
+        parts.extend(new);
+        silent.found.next_ms = found.next_ms;
+        self.silent.set(Some(silent));
     }
 
     /// Whatever was asked is not answered any more.
@@ -2881,6 +2963,11 @@ impl UiState {
             UiEvent::Saving(saving) => self.saving.set(Some(saving)),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
+            UiEvent::SilentParts {
+                stream_id,
+                from_ms,
+                found,
+            } => self.vods.silent_answered(stream_id, from_ms, found),
             UiEvent::UserCard {
                 channel,
                 login,
@@ -2975,6 +3062,7 @@ mod tests {
     use siphon_shared::riffle::DropGoal;
     use siphon_shared::riffle::LaneState;
     use siphon_shared::riffle::MessageId;
+    use siphon_shared::riffle::SilentPart;
     use zgui::reactive::Mounted;
     use zgui::reactive::install;
 
@@ -2997,6 +3085,39 @@ mod tests {
             Rc::new(Library::empty()),
             intents,
         )
+    }
+
+    #[test]
+    fn the_silent_parts_of_a_vod_come_in_portions() {
+        mounted(|| {
+            let state = state();
+            let vods = &state.vods;
+            let stream_id = NonZeroU64::new(7).expect("not zero");
+            let part = |start_ms, end_ms| SilentPart { start_ms, end_ms };
+            let answer = |stream_id, from_ms, parts: &[SilentPart], next_ms| {
+                let parts = parts.to_vec();
+                vods.silent_answered(stream_id, from_ms, SilentParts { parts, next_ms });
+            };
+            vods.silent.set(Some(Silent {
+                channel: 1,
+                stream_id,
+                found: SilentParts {
+                    parts: Vec::new(),
+                    next_ms: Some(0),
+                },
+            }));
+
+            answer(stream_id, 0, &[part(0, 10), part(30, 40)], Some(40));
+            // One stretch goes on over the end of a portion.
+            answer(stream_id, 40, &[part(40, 50), part(70, 80)], None);
+            // Late, or about another VOD.
+            answer(stream_id, 40, &[part(90, 95)], None);
+            answer(NonZeroU64::MIN, 0, &[part(90, 95)], None);
+
+            let found = vods.silent.get_untracked().expect("a VOD plays").found;
+            assert_eq!(found.parts, [part(0, 10), part(30, 50), part(70, 80)]);
+            assert_eq!(found.next_ms, None);
+        });
     }
 
     fn lane(channel: u64, position_ms: u64) -> LaneView {

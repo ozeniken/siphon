@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 63; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 64; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1018,6 +1018,23 @@ pub struct DiskView {
 pub struct SavedSpan {
     pub start_ms: u64,
     pub end_ms: u64,
+}
+
+/// A stretch of a VOD whose sound Twitch took out and nobody can get back, in
+/// milliseconds since the broadcast began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SilentPart {
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+/// One portion of a VOD's [`SilentPart`]s.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SilentParts {
+    /// In order. The first can go on where the last of the portion before ended.
+    pub parts: Vec<SilentPart>,
+    /// Where the next portion starts, if there is one.
+    pub next_ms: Option<u64>,
 }
 
 /// Why a stream event was published.
@@ -2386,6 +2403,14 @@ pub enum Request {
         channel: u64,
         stream_id: NonZeroU64,
     },
+    /// Where one of them stays without sound, for [`Response::SilentParts`]. That
+    /// can take long, so it is answered in portions, and playing does not wait.
+    GetSilentParts {
+        channel: u64,
+        stream_id: NonZeroU64,
+        /// Where to go on: 0, then [`SilentParts::next_ms`].
+        from_ms: u64,
+    },
     /// The chat of a broadcast as it was at one moment of it, for
     /// [`Response::PastChat`]. A VOD's, a recording's and a live stream's are the
     /// same.
@@ -2557,6 +2582,7 @@ pub enum Response {
     /// A channel's VODs, the newest first.
     Vods(Vec<VodView>),
     Vod(VodDetail),
+    SilentParts(SilentParts),
     /// The newest rows at that moment. `None` when neither Siphon nor Twitch has
     /// the chat of that broadcast.
     PastChat(Option<Box<ChatRoomSnapshot>>),

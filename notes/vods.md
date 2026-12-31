@@ -70,6 +70,14 @@ chunks of each in every quality:
 - So for most VODs older than a day there is nothing left to find, and they stay silent.
 - All qualities have the same times and the same AAC format, muted or not.
 
+**On the seek bar.** The parts that stay silent are yellow. Once a VOD plays, the window
+asks for them (`GetSilentParts`), and the daemon looks for each muted chunk in the same
+places as the download. That took about 35 seconds for a VOD of yesterday with 587 muted chunks,
+so every answer holds what was found in about three seconds, and the window asks on from
+there. Three days after the broadcast no cache has the sound any more, so then only
+`N-unmuted` is asked for. A chunk that a cache drops later, or has only in some qualities,
+can be silent without being yellow.
+
 **Going to a moment.** `jump_to` takes a channel and a time, and plays the recording
 that has it, or else the VOD (`follow_jump`). A message found in the saved chat uses it,
 five seconds early.

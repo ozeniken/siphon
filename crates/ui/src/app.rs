@@ -728,9 +728,11 @@ fn App(
         let watch = Rc::clone(&watch);
         let opening = state.vods.opening;
         let jump = state.vods.jump;
+        let vods = state.vods.clone();
         move |_previous: Option<()>| match opening.get() {
             Some(VodOpening::Ready(vod, detail)) => {
                 opening.set(None);
+                vods.find_silent(&vod);
                 let past = PastBroadcast::vod(vod, detail);
                 let from_ms = vods::opened_for(jump, past.stream_id())
                     .map(|jump| past.position_ms(jump.at_ms));
@@ -751,6 +753,7 @@ fn App(
         }
     });
     let _vod_effect = StoredValue::new_local(vod_effect);
+    let _silent_effect = StoredValue::new_local(state.vods.follow_silent(Rc::clone(&intents)));
     let _jump_effect = StoredValue::new_local(vods::follow_jump(&state, &watch, play_vod));
     let jump_to = UnsyncCallback::new({
         let vods = state.vods.clone();

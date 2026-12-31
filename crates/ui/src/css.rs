@@ -61,6 +61,7 @@ pub const SHEET: &str = css!(
     --line-2: oklch(0.271 0.011 285.6);
     --red: oklch(0.576 0.209 29.5);
     --amber: oklch(0.626 0.125 70.4);
+    --yellow: oklch(0.860 0.175 92.0);
     --blue: oklch(0.546 0.215 262.9);
     --error-fg: oklch(0.838 0.090 29.2);
     --ok-fg: oklch(0.716 0.158 153.0);
@@ -2231,6 +2232,14 @@ pub const SHEET: &str = css!(
     bottom: 0;
     border-radius: 2px;
     background-color: var(--red);
+}
+/* A part without sound, played or not. A short one can still be seen. */
+.seek__silent {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    min-width: 2px;
+    background-color: var(--yellow);
 }
 .seek__thumb {
     position: absolute;
