@@ -338,7 +338,7 @@ position. The video clock schema uses the same speed for video-only/muted
 playback. Speeding up makes frames due faster than the display draws them; the
 slot drops the late ones, as it does at 1× (`notes/video-decode.md`).
 
-The speed controller decides with every 16 ms tick. It steers by the **least media
+The speed controller decides with every 50 ms tick. It steers by the **least media
 there was to play in the last 4 s**, and wants that near a floor. Media comes in
 pieces: about 0.1 s at a time where the daemon can fetch prefetch segments as they
 are made, and a whole 2 s segment at once on channels that list none. How much
