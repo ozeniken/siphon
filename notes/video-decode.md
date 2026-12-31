@@ -278,28 +278,45 @@ above:
   of dropping on a full channel (and the client's media queue awaits
   space instead of `try_send`): the lane-open burst overflowed both and
   dropped ~560 packets / ~118k audio samples that now arrive whole.
-- The watch tick runs at display cadence (16 ms) while watching: without
-  it the damage-driven UI draws only on incidental events and held
-  frames never map new video (~4 presented frames/s at the 250 ms tick).
-  An animation-frame registration chain was tried and removed — it
-  engaged the present pacer's hold and lowered presented rate.
-  `present()` must also return `Presented` when the libplacebo chain
-  succeeds: passing the inner wgpu renderer's `Skipped` outcome through
-  asks zgui for an immediate retry frame, doubling draws (~123/s on a
-  16 ms tick) and GPU composite work on the shared iGPU.
-  Two rules keep it at that pace: a tick is timed from when the last one was
+- Video has its own way to the screen. `siphon-present` (`window_renderer.rs`)
+  waits for each refresh of the display (`refresh.rs`), takes from every slot the
+  frame that belongs there, and has libplacebo draw it under the interface texture
+  as ZGUI last left it. ZGUI is not asked, so it only draws when the interface
+  changes, and a window thread that is busy does not hold the video up. Without a
+  new frame nothing is presented. Until 2026-12-31 a 16 ms timer flipped a hidden
+  element to make ZGUI draw: it ran beside the display's refreshes, and could not
+  show more than 62 frames a second.
+  * Both ways to the screen are behind one lock (`Shared`), which also covers
+    ZGUI's uploads: wgpu and libplacebo share one Vulkan queue.
+  * Settings, presets and tile places are the window thread's.
+    `UiRenderer::follow` copies them over, for every frame of ZGUI's and at every
+    watch tick. A tile that moves takes its picture along in the same frame.
+  * While a border is dragged on Windows every frame belongs to a size step, so the
+    window's thread presents, video included.
+  * On Windows the refreshes come from `DCompositionWaitForCompositorClock`. It
+    follows one display (measured with 320 and 144 Hz ones: the 320 Hz one, which
+    is also the main one). On Linux they are worked out from what the compositor
+    last reported.
+- Which frame belongs to a refresh is up to `VideoSlot::take`: the one meant for the
+  time nearest to it. The sound's clock goes in steps of a buffer, so it is
+  smoothed first (`Steady`), and the line between two refreshes keeps away from
+  the frames (`Cadence`), or 60 fps on 60 Hz would double and drop frames around
+  every moment where the two drift past each other. A live 60 fps stream in the
+  cloud, software drawing, 24 s at normal speed each: frames shown 8 ms or more
+  away from their place went from 8.6% to 0.6%.
+- `present()` must return `Presented` when the libplacebo chain succeeds: passing
+  the inner wgpu renderer's `Skipped` outcome through asks zgui for an immediate
+  retry frame, doubling draws and GPU composite work on the shared iGPU.
+- The watch tick (50 ms while a stream plays) opens and closes streams, steers
+  catch-up, and updates the controls. A tick is timed from when the last one was
   due, not from its end, and what all streams need of the wall (`Look`: the live
   members, the main stream, the live edges) is looked up once per tick, never
   once per stream.
-- The slot is a bounded queue (56) the renderer pops one frame per
-  draw, not one-deep latest-wins: bursts absorbed there instead of
-  overwriting unseen frames between draws (presented ≈ puts at 60/s
-  sustained once queued; see the measured paragraph above). Frames more than
-  40 ms behind the clock (`LATE_MS`, plus the output's buffer, since the clock
-  moves by a whole one at a time) make way for newer ones at every speed, except
-  the newest, which shows however late it is. Without that, frames that
-  piled up while the window was held up, or on a display a little slower than
-  the stream (59.94 Hz), kept the picture up to 0.9 s behind the sound.
+- The slot is a bounded queue (56), filled 50 ms before frames are due. The frames
+  in it count towards the 12 held ones. When several are due, the newest is shown,
+  however late it is, and the others make way. Without that, frames that piled up
+  while the window was held up, or on a display a little slower than the stream
+  (59.94 Hz), kept the picture up to 0.9 s behind the sound.
 - One stream is one thread (`siphon-decode`), besides the sound output's own.
   Its feed and its commands are two channels it looks into itself, and a `Bell`
   that both ring wakes it when there is nothing to do. While frames wait on the

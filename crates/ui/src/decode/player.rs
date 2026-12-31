@@ -173,9 +173,14 @@ struct State {
 
 impl State {
     fn now_ms(&mut self, ring: &Ring) -> Option<i64> {
+        self.now(ring).map(|(now_ms, _)| now_ms.round() as i64)
+    }
+
+    /// The playhead in milliseconds, and how fast it moves.
+    fn now(&mut self, ring: &Ring) -> Option<(f64, f32)> {
         if let Some((at, pts_ms)) = self.video {
             let elapsed = at.elapsed().as_secs_f64() * 1000.0 * f64::from(self.speed);
-            return Some(pts_ms.saturating_add(elapsed.round() as i64));
+            return Some((pts_ms as f64 + elapsed, self.speed));
         }
         let popped = ring.popped_total();
         while self.audio.get(1).is_some_and(|next| next.out_pos <= popped) {
@@ -184,7 +189,7 @@ impl State {
         let anchor = self.audio.front()?;
         let consumed = popped as f64 - anchor.out_pos as f64;
         let elapsed = consumed * 1000.0 * f64::from(anchor.speed) / anchor.rate;
-        Some(anchor.pts_ms.saturating_add(elapsed.round() as i64))
+        Some((anchor.pts_ms as f64 + elapsed, anchor.speed))
     }
 }
 
@@ -296,6 +301,24 @@ impl Clock {
     #[must_use]
     pub fn now_ms(&self, ring: &Ring) -> Option<i64> {
         self.lock().now_ms(ring)
+    }
+
+    /// What frames are shown by. `asked` is the largest buffer the output took, in
+    /// samples.
+    fn reading(&self, ring: &Ring, asked: u64) -> Option<Reading> {
+        let mut state = self.lock();
+        let (now_ms, speed) = state.now(ring)?;
+        let anchor = state.audio.front();
+        // The wall clock, without sound, has no steps.
+        let step_ms = anchor.map_or(0.0, |anchor| {
+            asked as f64 * 1000.0 / anchor.rate * f64::from(speed)
+        });
+        drop(state);
+        Some(Reading {
+            now_ms,
+            speed: f64::from(speed),
+            step_ms,
+        })
     }
 
     /// The playhead in broadcast milliseconds, when a seek has anchored
@@ -479,7 +502,7 @@ mod tests {
             },
             lanes: Lanes::default(),
             device: None,
-            slot: Arc::default(),
+            slot: Arc::new(VideoSlot::new(|| None)),
             clock: Arc::new(Clock::new()),
             ring: Arc::new(Ring::with_capacity(20_000, 1)),
             counters: Arc::default(),
@@ -635,6 +658,7 @@ use super::ffmpeg::AudioDecoder;
 use super::lanes::Lanes;
 use super::lanes::Route;
 use super::output;
+use super::slot::Reading;
 use super::slot::SlotFrame;
 use super::slot::VideoSlot;
 use super::tap::AudioTap;
@@ -782,7 +806,6 @@ impl Player {
         let counters = Arc::new(Counters::default());
         counters.audible.store(audible, Ordering::Relaxed);
         let clock = Arc::new(Clock::new());
-        let slot = Arc::new(VideoSlot::new());
         let faults = Arc::new(Faults::default());
 
         // The first device's shape sizes the ring and gives the resampler its
@@ -792,6 +815,12 @@ impl Player {
             usize::try_from(spec.sample_rate).unwrap_or(48_000) * RING_SECONDS,
             usize::from(spec.channels),
         ));
+
+        let slot = Arc::new(VideoSlot::new({
+            let (clock, ring) = (Arc::clone(&clock), Arc::clone(&ring));
+            let counters = Arc::clone(&counters);
+            move || clock.reading(&ring, counters.asked.load(Ordering::Relaxed))
+        }));
 
         let tap = Arc::new(AudioTap::new(spec.sample_rate));
 
@@ -1007,6 +1036,7 @@ impl Player {
     pub fn stats(&self) -> Stats {
         let mut stats = self.counters.snapshot();
         stats.video_presented = self.slot.presented_count();
+        stats.video_dropped_late += self.slot.late_count();
         stats
     }
 
@@ -1423,7 +1453,7 @@ fn ring_ahead(per_second: u64, asked: u64) -> u64 {
     least.max(asked.saturating_mul(2)).min(most)
 }
 
-/// Held decoded frames at which new video packets stop decoding until
+/// Held decoded frames, those in the slot included, at which new video packets stop decoding until
 /// `flush_pending` puts some.
 ///
 /// Every one is video memory, 3 MB at 1080p. Fewer frames are late with more held,
@@ -1476,7 +1506,7 @@ impl Runner {
             // Deferred video goes ahead of what arrives: behind a feed that never
             // runs dry it would starve, and age past the late window. That is one
             // decode ahead of the next audio packet, and only below the bound.
-            if self.pending.len() < DEFER_BOUND
+            if self.frames_held() < DEFER_BOUND
                 && !self.is_dark()
                 && let Some(packet) = self.deferred.pop_front()
             {
@@ -1506,6 +1536,11 @@ impl Runner {
             }
         }
         tracing::debug!(target: "media", channel = self.key.channel, "decode thread stopped");
+    }
+
+    /// Decoded frames that wait to be shown.
+    fn frames_held(&self) -> usize {
+        self.pending.len() + self.slot.len()
     }
 
     /// How far behind the clock a frame of this stream may be.
@@ -1889,7 +1924,7 @@ impl Runner {
                     }
                     self.keep(packet);
                 } else if packet.class == Class::Video
-                    && (self.pending.len() >= DEFER_BOUND
+                    && (self.frames_held() >= DEFER_BOUND
                         || !self.deferred.is_empty()
                         || self.speed > FAST)
                 {
@@ -2368,12 +2403,17 @@ impl Runner {
             return;
         }
         self.newest_frame_ms = self.newest_frame_ms.max(pts_ms);
-        self.pending.push_back(SlotFrame { frame, pts_ms });
+        self.pending.push_back(SlotFrame {
+            frame,
+            pts_ms,
+            at_once: false,
+        });
         self.flush_pending();
     }
 
-    /// Puts every pending frame the clock has reached (50 ms early, for the
-    /// draw that follows) into the slot, oldest first.
+    /// Puts every pending frame the clock has reached into the
+    /// slot, oldest first. They go 50 ms early, and the slot has each one shown at
+    /// its own refresh.
     ///
     /// Without audio the wall clock starts at the first frame, and again
     /// whenever the frames are more than a second away from it: a stall it ran
@@ -2406,7 +2446,7 @@ impl Runner {
             else {
                 break;
             };
-            let frame = self
+            let mut frame = self
                 .pending
                 .pop_front()
                 .expect("the front was just borrowed");
@@ -2420,20 +2460,13 @@ impl Runner {
             // Report in broadcast ms, which frames already carry once a seek
             // has anchored the clock.
             self.note_consumed(frame.pts_ms);
+            frame.at_once = self.flow == Flow::Previewing;
             self.slot.put(frame);
             self.counters.pictured.store(true, Ordering::Relaxed);
             self.counters
                 .heard_origin_ms
                 .store(i64::MIN, Ordering::Relaxed);
             self.counters.video_frames.fetch_add(1, Ordering::Relaxed);
-            // The window may have been held up, or draw slower than frames
-            // become due.
-            let late = self
-                .slot
-                .trim_before(now_ms.saturating_sub(self.late_after_ms()));
-            self.counters
-                .video_dropped_late
-                .fetch_add(late as u64, Ordering::Relaxed);
             if self.flow == Flow::Previewing {
                 self.flow = Flow::Paused;
                 if self.device.is_none() {

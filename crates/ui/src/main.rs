@@ -43,6 +43,7 @@ mod part;
 mod pictures;
 mod placebo;
 mod presets;
+mod refresh;
 mod renderer;
 mod riffle;
 mod service;

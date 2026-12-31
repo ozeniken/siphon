@@ -6,6 +6,8 @@ use std::num::NonZeroU16;
 use std::num::NonZeroU64;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::time::Duration;
 
 use siphon_shared::few::Few as _;
@@ -19,6 +21,9 @@ use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::Speed;
+use zgui::geom::Device;
+use zgui::geom::DevicePx;
+use zgui::geom::Rect;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
@@ -44,6 +49,7 @@ use super::vods::PastBroadcast;
 use super::watch::Playback;
 use super::watch::Readout;
 use crate::decode::AudioTap;
+use crate::renderer::VideoRect;
 
 /// The largest number of streams the wall holds.
 pub const WALL_CAP: usize = 32;
@@ -200,8 +206,8 @@ pub(super) struct Wall {
     pub(super) playback: RwSignal<Rc<FewMap<u64, Playback>>, LocalStorage>,
     /// The numbers in them that change with every frame, by channel id.
     pub(super) readouts: RwSignal<FewMap<u64, Readout>, LocalStorage>,
-    /// Flips for every frame there is to draw (see [`arm_watch`]).
-    pub(super) frame_pulse: RwSignal<bool, LocalStorage>,
+    /// Where the renderer draws each picture on screen, by channel id.
+    pub(super) video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
     /// Whether the graphics card stopped answering, and the videos stand still.
     pub(super) gpu_stuck: RwSignal<bool, LocalStorage>,
     /// Whether leaving full screen should maximize the window again.
@@ -219,8 +225,21 @@ pub(super) struct Wall {
     pub(super) settings: RwSignal<ClientSettings, LocalStorage>,
 }
 
+/// A tile's box as the renderer takes it.
+pub(super) const fn video_rect(bounds: Rect<DevicePx, Device>) -> VideoRect {
+    (
+        bounds.origin.x.0,
+        bounds.origin.y.0,
+        bounds.size.width.0,
+        bounds.size.height.0,
+    )
+}
+
 impl Wall {
-    pub(super) fn new(settings: RwSignal<ClientSettings, LocalStorage>) -> Self {
+    pub(super) fn new(
+        settings: RwSignal<ClientSettings, LocalStorage>,
+        video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
+    ) -> Self {
         let chat_draft = RwSignal::new_local(String::new());
         Self {
             past: RwSignal::new_local(None),
@@ -283,7 +302,7 @@ impl Wall {
             quality: RwSignal::new_local(FewMap::new()),
             playback: RwSignal::new_local(Rc::new(FewMap::new())),
             readouts: RwSignal::new_local(FewMap::new()),
-            frame_pulse: RwSignal::new_local(false),
+            video_rect,
             gpu_stuck: RwSignal::new_local(false),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
@@ -306,6 +325,17 @@ impl Wall {
         let node = NodeRef::new();
         self.tile_surfaces.borrow_mut().insert(id, node);
         node
+    }
+
+    /// Moves the picture of a stream that is on screen.
+    pub(super) fn move_picture(&self, id: u64, bounds: Rect<DevicePx, Device>) {
+        let mut rects = self
+            .video_rect
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(rect) = rects.get_mut(&id) {
+            *rect = video_rect(bounds);
+        }
     }
 
     /// Every created tile surface, for the tick's rect publishing.

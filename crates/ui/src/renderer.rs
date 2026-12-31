@@ -3,6 +3,11 @@
 //! ZGUI composes the interface into an ordinary `Bgra8Unorm` texture and
 //! libplacebo draws it into the frame the chain acquired. What that frame is,
 //! and how it reaches the screen, is the chain's business, not this module's.
+//!
+//! A frame comes about in two ways. ZGUI draws when the interface changes
+//! ([`UiRenderer::draw`]), and [`UiRenderer::present_video`] puts a new video
+//! picture under the interface as it was last drawn, from another thread and
+//! without ZGUI.
 
 use std::any::Any;
 use std::cell::Cell;
@@ -42,6 +47,8 @@ use zgui_render_wgpu::WgpuRenderer;
 use crate::atlas_copy::AtlasCopy;
 use crate::atlas_copy::Shape;
 use crate::chain::Chain;
+use crate::chain::Wait;
+use crate::decode::Refresh;
 use crate::decode::VideoSlot;
 use crate::placebo::Drawn;
 use crate::placebo::LoadedPreset;
@@ -85,6 +92,18 @@ pub struct UiRenderer {
     video: Arc<Mutex<FewMap<StreamKey, Arc<VideoSlot>>>>,
     /// Where each wall tile sits, by channel id, re-read every present.
     video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
+    /// The same as of the interface in `ui`. A picture must not move before the
+    /// hole for it does.
+    rects: FewMap<u64, VideoRect>,
+    /// The channels that do not get the main preset, as of the last [`Self::follow`].
+    auxiliary: Vec<u64>,
+    /// What failed while drawing with the main preset, or the other, until
+    /// [`Self::follow`] passes it on.
+    problems: Vec<(bool, Vec<String>)>,
+    /// The refresh ZGUI's next frame is for.
+    refresh: Refresh,
+    /// Whether a new picture is mapped that has not been on screen.
+    owed: bool,
     /// The frame currently mapped for presenting, per stream.
     mapped: FewMap<StreamKey, MappedVideo>,
     /// The slot each mapped frame came from: a new player brings a new slot,
@@ -144,18 +163,28 @@ impl StreamRenderer {
         target: &pl::pl_frame,
         preset: &LoadedPreset,
         white: Option<f32>,
-        display: &Display,
+        failed: &mut Vec<(bool, Vec<String>)>,
     ) -> Drawn {
         let drawn = self.picture.present(picture, target, preset, white);
         if drawn != Drawn::Reused {
             let problems = self.picture.problems(preset);
             if !problems.is_empty() {
-                let name = display.preset(self.main);
-                display.presets().add_shader_problems(&name, problems);
+                let known = failed
+                    .iter()
+                    .any(|(main, known)| *main == self.main && *known == problems);
+                if !known {
+                    failed.push((self.main, problems));
+                }
             }
         }
         drawn
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How often the tally is logged.
@@ -286,6 +315,14 @@ impl UiRenderer {
             height,
             video,
             video_rect,
+            rects: FewMap::new(),
+            auxiliary: Vec::new(),
+            problems: Vec::new(),
+            refresh: Refresh {
+                shown_at: Instant::now(),
+                interval: Duration::ZERO,
+            },
+            owed: false,
             mapped: FewMap::new(),
             mapped_slots: FewMap::new(),
             mapper: crate::decode::Mapper::new(),
@@ -297,6 +334,11 @@ impl UiRenderer {
             retired: Vec::new(),
             last_import_warn: None,
         })
+    }
+
+    /// Says which refresh ZGUI's next frame is for.
+    pub const fn aim(&mut self, refresh: Refresh) {
+        self.refresh = refresh;
     }
 
     /// The atlas textures named by `shapes`, copied into memory.
@@ -489,13 +531,12 @@ impl UiRenderer {
         self.rebuild(target, width, height);
     }
 
-    /// Prepares every visible tile's mapped video frame for this present:
-    /// maps the next frame queued in each slot, unmapping the
-    /// previous one only after the GPU has finished with it (the map's
-    /// textures alias the frame's surfaces). A failed import retries on
-    /// the next frame (refusals are transient at a low rate; the warning
-    /// is rate-limited instead of latching the picture off).
-    fn update_mapped_all(&mut self) {
+    /// Maps, for every visible tile, the frame that belongs to `refresh`, if that
+    /// is not the one already up. The one before it is unmapped only after the GPU
+    /// has finished with it (the map's textures alias the frame's surfaces). A
+    /// failed import retries at the next refresh (refusals are transient at a low
+    /// rate; the warning is rate-limited instead of latching the picture off).
+    fn update_mapped_all(&mut self, refresh: Refresh) {
         // Frames are only left here by a card that hangs. No others are mapped
         // until it is done with them.
         if !self.unmap_retired(Duration::ZERO) {
@@ -512,16 +553,11 @@ impl UiRenderer {
                 .video
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let rects = self
-                .video_rect
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             on_screen = slots
                 .iter()
-                .filter(|(key, _)| rects.contains_key(&key.channel))
+                .filter(|(key, _)| self.rects.contains_key(&key.channel))
                 .map(|(key, slot)| (key.clone(), Arc::clone(slot)))
                 .collect();
-            drop(rects);
             // Prune mapped frames whose player has gone.
             stale = self
                 .mapped
@@ -531,6 +567,7 @@ impl UiRenderer {
                 .collect();
             drop(slots);
         }
+        self.owed |= !stale.is_empty();
         for key in stale {
             self.retire_key(&key);
             self.mapped_slots.remove(&key);
@@ -545,9 +582,7 @@ impl UiRenderer {
                 self.retire_key(key);
                 self.mapped_slots.insert(key.clone(), Arc::clone(slot));
             }
-            // One queued frame per draw, oldest first: the queue absorbs
-            // put bursts instead of the slot overwriting them unseen.
-            let Some(current) = slot.pop() else {
+            let Some(current) = slot.take(refresh) else {
                 continue;
             };
             match self.mapper.map(&self.placebo, &current.frame) {
@@ -564,6 +599,7 @@ impl UiRenderer {
                         },
                     );
                     slot.note_presented();
+                    self.owed = true;
                 }
                 Err(failure) => {
                     // The picture already mapped stays up until the retry.
@@ -631,9 +667,19 @@ impl UiRenderer {
         }
     }
 
-    /// Follows the preset settings, the files behind them and which stream is
-    /// the main one, and gives every mapped stream a renderer.
-    fn update_presets(&mut self) {
+    /// Follows what the app says: where the tiles are, the preset settings, the
+    /// files behind them and which stream is the main one. Tells it what became of
+    /// the presets. Only for the app's thread, whose the settings are.
+    pub fn follow(&mut self) {
+        self.rects = lock(&self.video_rect).clone();
+        let presets = self.display.presets();
+        if let Some(chain) = &self.chain {
+            presets.set_hdr(chain.hdr());
+        }
+        for (main, problems) in self.problems.drain(..) {
+            presets.add_shader_problems(&self.display.preset(main), problems);
+        }
+        self.auxiliary = presets.auxiliary();
         for main in [true, false] {
             let name = self.display.preset(main);
             let preset = self.display.presets().get(&name);
@@ -644,7 +690,7 @@ impl UiRenderer {
             };
             if loaded
                 .as_ref()
-                .is_some_and(|loaded| Rc::ptr_eq(&loaded.preset, &preset))
+                .is_some_and(|loaded| Arc::ptr_eq(&loaded.preset, &preset))
             {
                 continue;
             }
@@ -658,8 +704,12 @@ impl UiRenderer {
                 }
             }
         }
+    }
+
+    /// Gives every mapped stream a renderer for the preset it gets.
+    fn update_renderers(&mut self) {
         for key in self.mapped.keys() {
-            let main = self.display.presets().is_main(key.channel);
+            let main = !self.auxiliary.contains(&key.channel);
             if let Some(renderer) = self.renderers.get_mut(key) {
                 if renderer.main != main {
                     renderer.main = main;
@@ -677,20 +727,43 @@ impl UiRenderer {
         }
     }
 
+    /// Whether the size of the window is being dragged.
+    pub fn is_resizing(&self) -> bool {
+        self.chain.as_ref().is_some_and(Chain::is_resizing)
+    }
+
+    /// Puts the frames that belong to `refresh` on screen, under the interface as
+    /// it was last drawn. Does nothing when there are no new ones.
+    ///
+    /// `own_thread` says whether this is the window's thread.
+    pub fn present_video(&mut self, refresh: Refresh, own_thread: bool) {
+        // Every frame then belongs to a size step, which that thread answers.
+        if self.is_resizing() && !own_thread {
+            return;
+        }
+        self.update_mapped_all(refresh);
+        if self.owed {
+            self.update_renderers();
+            self.compose(if own_thread {
+                Wait::Compositor
+            } else {
+                Wait::No
+            });
+        }
+    }
+
+    /// Draws the mapped pictures and the interface into the next frame of the
+    /// chain and shows it. Returns whether that worked.
     #[allow(
         clippy::cast_precision_loss,
         reason = "window and video sizes are well inside f32's exact integer range"
     )]
-    fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
-        // Before the chain borrow below: this needs `&mut self`.
-        self.update_mapped_all();
-        self.update_presets();
+    fn compose(&mut self, wait: Wait) -> bool {
         let Some(chain) = self.chain.as_ref() else {
-            return outcome;
+            return false;
         };
-        self.display.presets().set_hdr(chain.hdr());
-        let Some(acquired) = chain.begin() else {
-            return outcome;
+        let Some(acquired) = chain.begin(wait) else {
+            return false;
         };
         let (width, height) = (acquired.width, acquired.height);
 
@@ -710,10 +783,6 @@ impl UiRenderer {
         // Per-tile video passes: each mapped frame letterboxed into its
         // tile's rect.
         let (passes, pass_count) = {
-            let rects = self
-                .video_rect
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             let zero = pl::pl_rect2df {
                 x0: 0.0,
                 y0: 0.0,
@@ -726,7 +795,7 @@ impl UiRenderer {
                 if n >= passes.len() {
                     break;
                 }
-                if let Some(rect) = rects.get(&key.channel) {
+                if let Some(rect) = self.rects.get(&key.channel) {
                     passes[n] = (
                         fit_rect(*rect, mapped.frame.width(), mapped.frame.height()),
                         Some((key, mapped)),
@@ -786,7 +855,7 @@ impl UiRenderer {
                         frame: &mapped.pl_frame,
                         serial: mapped.serial,
                     };
-                    Some(renderer.present(&picture, &target, preset?, white, &self.display))
+                    Some(renderer.present(&picture, &target, preset?, white, &mut self.problems))
                 });
                 let drawn = drawn.unwrap_or(Drawn::Failed);
                 self.tally.count(drawn);
@@ -823,7 +892,17 @@ impl UiRenderer {
             .inner
             .target()
             .map_or(1.0, |target| f64::from(target.scale.get()));
-        if !chain.end(width, height, scale) {
+        let shown = chain.end(width, height, scale, wait);
+        self.owed &= !shown;
+        shown
+    }
+
+    /// What became of a frame of ZGUI's.
+    fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
+        self.follow();
+        self.update_mapped_all(self.refresh);
+        self.update_renderers();
+        if !self.compose(Wait::Compositor) {
             return outcome;
         }
         // The frame reached the screen through this chain, whatever the

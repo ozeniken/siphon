@@ -50,8 +50,8 @@ use crate::settings::Display;
 #[cfg(windows)]
 use crate::tray::TrayAction;
 use crate::window_renderer::Graphics;
-use crate::window_renderer::Sleeper;
 use crate::window_renderer::Sources;
+use crate::window_renderer::Stage;
 use crate::window_renderer::WindowRenderer;
 mod catch_up;
 mod channels;
@@ -276,7 +276,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
     let watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>> =
         Rc::new(RefCell::new(None));
 
-    let sleeper = Sleeper::default();
+    let screen = Stage::default();
     let window = {
         // The first window's device, opened here so that a machine without one
         // is told so.
@@ -286,14 +286,14 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
             video: Arc::clone(&video_slot),
             video_rect: Arc::clone(&video_rect),
         };
-        let sleeper = sleeper.clone();
+        let screen = screen.clone();
         window.with_renderer(Box::new(move |surface, target| {
             let graphics = match first.take() {
                 Some(graphics) => graphics,
                 None => Graphics::open()
                     .map_err(|error| crate::chain::gpu_error(format!("{error:?}")))?,
             };
-            WindowRenderer::new(&graphics, surface, target, sources.clone(), &sleeper)
+            WindowRenderer::new(&graphics, surface, target, sources.clone(), &screen)
                 .map(|renderer| Box::new(renderer) as Box<dyn zgui::render::Renderer>)
         }))
     };
@@ -309,7 +309,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
             let video_rect = Arc::clone(&video_rect);
             let watch = Rc::clone(&watch);
             let watch_device = Rc::clone(&watch_device);
-            let sleeper = sleeper.clone();
+            let screen = screen.clone();
             let dark = dark;
             view! {
                 TooltipProvider(delay = Duration::from_millis(400)) {
@@ -327,7 +327,7 @@ pub fn run(events: kanal::Receiver<UiEvent>, intents: IntentSender) -> eros::Res
                                 video_rect = Arc::clone(&video_rect),
                                 watch = Rc::clone(&watch),
                                 watch_device = Rc::clone(&watch_device),
-                                sleeper = sleeper.clone(),
+                                screen = screen.clone(),
                             )
                         }
                     }
@@ -471,7 +471,7 @@ fn App(
     video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>>,
     watch: Rc<RefCell<Option<WatchState>>>,
     watch_device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
-    sleeper: Sleeper,
+    screen: Stage,
 ) -> impl IntoView {
     let intents = Rc::new(intents);
     let error_sig = state.error;
@@ -486,15 +486,13 @@ fn App(
     // Opens a notification's channel. Set below, once there is a wall.
     #[cfg(windows)]
     let tray_open: Rc<OnceCell<TrayOpen>> = Rc::default();
-    #[cfg(not(windows))]
-    drop(sleeper);
     #[cfg(windows)]
     {
         let windows = use_windows();
         crate::tray::set_action_handler({
             let tray_watch = Rc::clone(&tray_watch);
             let tray_open = Rc::clone(&tray_open);
-            let sleeper = sleeper.clone();
+            let screen = screen.clone();
             let window = window.clone();
             let windows = windows.clone();
             move |action| match action {
@@ -506,7 +504,7 @@ fn App(
                     if let Some(watch) = tray_watch.get() {
                         watch.open_pictures();
                     }
-                    sleeper.wake();
+                    screen.wake();
                     window.set_visible(true);
                     crate::tray::restore_minimized();
                     window.focus();
@@ -525,9 +523,9 @@ fn App(
                     if !watch.tick_in_tray() {
                         TRAY_STAY.store(0, Ordering::Relaxed);
                     }
-                    if !sleeper.is_asleep() {
+                    if !screen.is_asleep() {
                         watch.close_pictures();
-                        sleeper.sleep();
+                        screen.sleep();
                         release_hidden_memory();
                     }
                 }
@@ -632,7 +630,7 @@ fn App(
     });
     let _restore_effect = StoredValue::new_local(restore_effect);
     let record_dir_draft = RwSignal::new_local(String::new());
-    let wall = Wall::new(state.settings);
+    let wall = Wall::new(state.settings, video_rect);
     let gpu_stuck = wall.gpu_stuck;
 
     // Watching.
@@ -696,10 +694,11 @@ fn App(
         intents: Rc::clone(&intents),
         watch,
         video_slot,
-        video_rect,
         mode,
         wall: wall.clone(),
         device: watch_device,
+        screen,
+        drawn: Cell::new(0),
     });
     #[cfg(windows)]
     let _ = tray_watch.set(Rc::clone(&watch));

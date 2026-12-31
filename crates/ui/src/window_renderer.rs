@@ -1,7 +1,14 @@
-//! The window's renderer, which can let go of the graphics device.
+//! The window's renderer, which two threads draw with, and which can let go of
+//! the graphics device.
+//!
+//! ZGUI draws the interface on the window's thread when something in it changes.
+//! Video needs a new picture at the display's pace, whatever that thread is busy
+//! with, so a thread of its own waits for each refresh and puts the frame that
+//! belongs there under the interface as it was last drawn. One lock covers all of
+//! it: the device's one queue, the swapchain and the interface's texture.
 //!
 //! A window in the tray has nothing to draw, but its device,
-//! swapchain, textures and shaders would still hold video memory. [`Sleeper`]
+//! swapchain, textures and shaders would still hold video memory. [`Stage`]
 //! drops all of it and builds it again when the window comes back. ZGUI keeps
 //! its renderer for as long as the window lives, so what it is given is
 //! [`WindowRenderer`], a stand-in that outlives the device.
@@ -10,8 +17,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Condvar;
 use std::sync::Mutex;
+use std::sync::MutexGuard;
 use std::sync::PoisonError;
+use std::sync::TryLockError;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -44,7 +55,10 @@ use zgui_render_wgpu::SharedGraphics;
 
 use crate::atlas_copy::AtlasCopy;
 use crate::atlas_copy::Shape;
+use crate::decode::Refresh;
 use crate::decode::VideoSlot;
+use crate::refresh;
+use crate::refresh::LastTick;
 use crate::renderer::UiRenderer;
 use crate::renderer::VideoRect;
 use crate::settings::Display;
@@ -104,7 +118,31 @@ struct Shared {
     wanted: bool,
 }
 
+#[allow(
+    clippy::non_send_fields_in_send_ty,
+    reason = "each kind of them is argued above"
+)]
+// SAFETY: what is in here that cannot be sent is reference counts and cells, of
+// four kinds. The renderer's own (libplacebo's) have every one of their references
+// in here, so the lock around this covers them. The settings are only read by
+// `UiRenderer::follow` and `Chain::apply_display`, and the drag's state by what
+// draws with `Wait::Compositor`: all on the window's thread. ZGUI's renderer and
+// atlas are only used by ZGUI, there too. The video thread calls nothing but
+// `present_video`, which stays away from the last three, and it never drops this:
+// `WindowRenderer` ends it before it lets go.
+unsafe impl Send for Shared {}
+
 impl Shared {
+    /// Puts the video frames that belong to a refresh on screen.
+    fn present_video(&mut self, refresh: Refresh, own_thread: bool) {
+        // A new device first gets the whole interface.
+        if !self.fresh
+            && let Some(renderer) = self.awake_mut()
+        {
+            renderer.present_video(refresh, own_thread);
+        }
+    }
+
     fn build(&self, graphics: &Graphics) -> Result<Box<UiRenderer>, AppError> {
         crate::chain::renderer(graphics, &self.surface, self.target, &self.sources).map(Box::new)
     }
@@ -175,7 +213,7 @@ impl Shared {
         }
     }
 
-    fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
+    fn draw(&mut self, scene: &Scene, damage: &DamageSet, refresh: Refresh) -> FrameOutcome {
         if self.wanted && self.awake().is_none() {
             self.wake();
         }
@@ -189,40 +227,133 @@ impl Shared {
             });
         };
         if std::mem::take(&mut self.fresh) {
-            // Frames came in while the device opened.
-            let slots = self.sources.video.lock();
-            for slot in slots.unwrap_or_else(PoisonError::into_inner).values() {
-                slot.keep_newest();
-            }
             return FrameOutcome::Recovered;
         }
+        renderer.aim(refresh);
         renderer.draw(scene, damage)
     }
 }
 
-/// Closes and opens the window's graphics device. Empty until the window has a
-/// renderer.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the video thread is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Task {
+    /// Nothing, until this changes.
+    Rest,
+    Present,
+    End,
+}
+
+/// The [`Task`], and what rings when it changes.
+struct Orders {
+    task: Mutex<Task>,
+    changed: Condvar,
+}
+
+impl Orders {
+    fn give(&self, task: Task) {
+        let mut current = lock(&self.task);
+        // One that has ended does not start again.
+        if *current != Task::End {
+            *current = task;
+        }
+        drop(current);
+        self.changed.notify_all();
+    }
+
+    /// Waits while there is nothing to do. Returns whether to go on.
+    fn wait(&self) -> bool {
+        let task = self
+            .changed
+            .wait_while(lock(&self.task), |task| *task == Task::Rest)
+            .unwrap_or_else(PoisonError::into_inner);
+        *task == Task::Present
+    }
+}
+
+/// Puts video on screen at each refresh of the display, while it is told to.
+fn present_video(
+    shared: &Mutex<Shared>,
+    orders: &Orders,
+    ticks: &LastTick,
+    mut display: refresh::Display,
+) {
+    while orders.wait() {
+        let tick = display.wait();
+        ticks.set(tick);
+        // After a long wait for the lock, the refresh that comes next.
+        lock(shared).present_video(tick.next_after(Instant::now()), false);
+    }
+}
+
+/// What the app has to say to the window's renderer.
+#[derive(Clone)]
+struct Handle {
+    shared: Arc<Mutex<Shared>>,
+    orders: Arc<Orders>,
+    ticks: LastTick,
+}
+
+/// The app's side of the window's renderer. Empty until the window has one.
 #[derive(Clone, Default)]
-pub struct Sleeper(Rc<RefCell<Option<Rc<RefCell<Shared>>>>>);
+pub struct Stage(Rc<RefCell<Option<Handle>>>);
+
+impl Stage {
+    /// Whether there is video to show. Without any, nothing wakes at the display's
+    /// refreshes.
+    pub fn play(&self, playing: bool) {
+        if let Some(handle) = &*self.0.borrow() {
+            handle
+                .orders
+                .give(if playing { Task::Present } else { Task::Rest });
+        }
+    }
+
+    /// Has the video follow the settings and the wall, which ZGUI's frames do on
+    /// their own. While a border is held it also shows the video: that is up to
+    /// this thread then.
+    pub fn follow(&self) {
+        let handle = self.0.borrow();
+        let Some(handle) = &*handle else {
+            return;
+        };
+        let mut shared = match handle.shared.try_lock() {
+            Ok(shared) => shared,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            // A picture is being shown. There is another tick soon.
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some(renderer) = shared.awake_mut() {
+            renderer.follow();
+        }
+        if shared.awake().is_some_and(UiRenderer::is_resizing) {
+            shared.present_video(handle.ticks.next(), true);
+        }
+    }
+}
 
 #[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has a tray"))]
-impl Sleeper {
+impl Stage {
     fn with(&self, act: impl FnOnce(&mut Shared)) {
-        if let Some(shared) = &*self.0.borrow() {
-            act(&mut shared.borrow_mut());
+        if let Some(handle) = &*self.0.borrow() {
+            act(&mut lock(&handle.shared));
         }
     }
 
     pub fn is_asleep(&self) -> bool {
-        let shared = self.0.borrow();
-        shared
+        let handle = self.0.borrow();
+        handle
             .as_ref()
-            .is_some_and(|shared| shared.borrow().awake().is_none())
+            .is_some_and(|handle| lock(&handle.shared).awake().is_none())
     }
 
     /// Gives the device and everything on it back. Nothing is drawn until
     /// [`Self::wake`].
     pub fn sleep(&self) {
+        self.play(false);
         self.with(Shared::sleep);
     }
 
@@ -234,8 +365,18 @@ impl Sleeper {
 
 /// The renderer ZGUI holds. Its frames and uploads go to whatever is there now.
 pub struct WindowRenderer {
-    shared: Rc<RefCell<Shared>>,
+    handle: Handle,
+    video: Option<JoinHandle<()>>,
     capabilities: RenderCapabilities,
+}
+
+impl Drop for WindowRenderer {
+    fn drop(&mut self) {
+        self.handle.orders.give(Task::End);
+        if let Some(video) = self.video.take() {
+            let _ = video.join();
+        }
+    }
 }
 
 impl WindowRenderer {
@@ -244,32 +385,55 @@ impl WindowRenderer {
         surface: &Arc<dyn Surface>,
         target: RenderTarget,
         sources: Sources,
-        sleeper: &Sleeper,
+        stage: &Stage,
     ) -> Result<Self, AppError> {
         let renderer = crate::chain::renderer(graphics, surface, target, &sources)?;
         let capabilities = renderer.capabilities();
-        let shared = Rc::new(RefCell::new(Shared {
-            state: State::Awake(Box::new(renderer)),
-            surface: Arc::clone(surface),
-            sources,
-            target,
-            shapes: BTreeMap::new(),
-            fresh: false,
-            wanted: true,
-        }));
-        *sleeper.0.borrow_mut() = Some(Rc::clone(&shared));
+        let handle = Handle {
+            shared: Arc::new(Mutex::new(Shared {
+                state: State::Awake(Box::new(renderer)),
+                surface: Arc::clone(surface),
+                sources,
+                target,
+                shapes: BTreeMap::new(),
+                fresh: false,
+                wanted: true,
+            })),
+            orders: Arc::new(Orders {
+                task: Mutex::new(Task::Rest),
+                changed: Condvar::new(),
+            }),
+            ticks: LastTick::new(),
+        };
+        let video = std::thread::Builder::new()
+            .name("siphon-present".to_owned())
+            .spawn({
+                let handle = handle.clone();
+                let surface = Arc::clone(surface);
+                move || {
+                    let display = refresh::Display::new(&surface);
+                    present_video(&handle.shared, &handle.orders, &handle.ticks, display);
+                }
+            })
+            .map_err(|error| crate::chain::gpu_error(format!("the video thread: {error}")))?;
+        *stage.0.borrow_mut() = Some(handle.clone());
         Ok(Self {
-            shared,
+            handle,
+            video: Some(video),
             capabilities,
         })
     }
 
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        lock(&self.handle.shared)
+    }
+
     fn ask<T>(&self, asleep: T, ask: impl FnOnce(&UiRenderer) -> T) -> T {
-        self.shared.borrow().awake().map_or(asleep, ask)
+        self.shared().awake().map_or(asleep, ask)
     }
 
     fn act<T>(&self, asleep: T, act: impl FnOnce(&mut UiRenderer) -> T) -> T {
-        self.shared.borrow_mut().awake_mut().map_or(asleep, act)
+        self.shared().awake_mut().map_or(asleep, act)
     }
 }
 
@@ -279,7 +443,7 @@ impl Renderer for WindowRenderer {
     }
 
     fn configure(&mut self, target: RenderTarget) {
-        let shared = &mut *self.shared.borrow_mut();
+        let shared = &mut *self.shared();
         // A minimized window is nothing to build a renderer for.
         if target.size.width > 0 && target.size.height > 0 {
             shared.target = target;
@@ -290,15 +454,12 @@ impl Renderer for WindowRenderer {
     }
 
     fn target(&self) -> Option<RenderTarget> {
-        let shared = self.shared.borrow();
-        match shared.awake() {
-            Some(renderer) => renderer.target(),
-            None => Some(shared.target),
-        }
+        let shared = self.shared();
+        shared.awake().map_or(Some(shared.target), Renderer::target)
     }
 
     fn draw(&mut self, scene: &Scene, damage: &DamageSet) -> FrameOutcome {
-        self.shared.borrow_mut().draw(scene, damage)
+        self.shared().draw(scene, damage, self.handle.ticks.next())
     }
 
     fn shifts_composed_pixels(&self) -> bool {
@@ -378,7 +539,7 @@ impl TextureSink for WindowRenderer {
         format: TextureFormat,
         mip_levels: u32,
     ) -> Result<(), SinkError> {
-        let shared = &mut *self.shared.borrow_mut();
+        let shared = &mut *self.shared();
         shared
             .sink()
             .create_texture_with_mips(texture, size, format, mip_levels)?;
@@ -394,7 +555,7 @@ impl TextureSink for WindowRenderer {
     }
 
     fn begin_uploads(&mut self) -> Result<(), SinkError> {
-        self.shared.borrow_mut().sink().begin_uploads()
+        self.shared().sink().begin_uploads()
     }
 
     fn write_texture(
@@ -404,7 +565,7 @@ impl TextureSink for WindowRenderer {
         format: TextureFormat,
         bytes: &[u8],
     ) -> Result<(), SinkError> {
-        let mut shared = self.shared.borrow_mut();
+        let mut shared = self.shared();
         shared.sink().write_texture(texture, bounds, format, bytes)
     }
 
@@ -416,18 +577,18 @@ impl TextureSink for WindowRenderer {
         format: TextureFormat,
         bytes: &[u8],
     ) -> Result<(), SinkError> {
-        let mut shared = self.shared.borrow_mut();
+        let mut shared = self.shared();
         shared
             .sink()
             .write_texture_mip(texture, mip, bounds, format, bytes)
     }
 
     fn finish_uploads(&mut self) {
-        self.shared.borrow_mut().sink().finish_uploads();
+        self.shared().sink().finish_uploads();
     }
 
     fn destroy_texture(&mut self, texture: TextureId) {
-        let shared = &mut *self.shared.borrow_mut();
+        let shared = &mut *self.shared();
         shared.sink().destroy_texture(texture);
         shared.shapes.remove(&texture);
     }

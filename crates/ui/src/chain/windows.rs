@@ -15,6 +15,7 @@ use zgui::platform::Surface;
 use zgui_render_wgpu::Gpu;
 
 use super::Acquired;
+use super::Wait;
 use super::composition::Composition;
 use super::corners::Corners;
 use super::display::Watch;
@@ -146,18 +147,27 @@ impl Chain {
         self.size
     }
 
-    pub fn begin(&self) -> Option<Acquired> {
+    /// Whether the size of the window is being dragged.
+    pub fn is_resizing(&self) -> bool {
         match &self.backend {
-            Backend::Composition(chain) => chain.begin(),
-            Backend::Vulkan(chain) => chain.begin(),
+            Backend::Composition(chain) => chain.is_resizing(),
+            Backend::Vulkan(chain) => chain.is_resizing(),
+            Backend::None => false,
+        }
+    }
+
+    pub fn begin(&self, wait: Wait) -> Option<Acquired> {
+        match &self.backend {
+            Backend::Composition(chain) => chain.begin(wait),
+            Backend::Vulkan(chain) => chain.begin(wait),
             Backend::None => None,
         }
     }
 
-    pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
+    pub fn end(&self, width: u32, height: u32, scale: f64, wait: Wait) -> bool {
         match &self.backend {
-            Backend::Composition(chain) => chain.end(width, height, scale),
-            Backend::Vulkan(chain) => chain.end(width, height, scale),
+            Backend::Composition(chain) => chain.end(width, height, scale, wait),
+            Backend::Vulkan(chain) => chain.end(width, height, scale, wait),
             Backend::None => false,
         }
     }
