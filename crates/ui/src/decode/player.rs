@@ -1425,7 +1425,10 @@ fn ring_ahead(per_second: u64, asked: u64) -> u64 {
 
 /// Held decoded frames at which new video packets stop decoding until
 /// `flush_pending` puts some.
-pub const DEFER_BOUND: usize = 24;
+///
+/// Every one is video memory, 3 MB at 1080p. Fewer frames are late with more held,
+/// but only once decoding is too slow for half a second or so.
+pub const DEFER_BOUND: usize = 12;
 
 /// How far behind the clock a frame may be, in milliseconds, before it makes way
 /// for a newer one (see [`late_after_ms`]).

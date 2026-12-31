@@ -129,8 +129,11 @@ So there is one path for every vendor: one GPU copy per frame. A side effect is
 that decoder surfaces return to `FFmpeg` at once, so queued frames pin pool
 textures (grown on demand, at most 96) and not the decoder's.
 
-A pair of textures is 3.1 MB at 1080p, and a playing 60 fps stream uses about 28
+A pair of textures is 3.1 MB at 1080p, and a playing 60 fps stream uses about 16
 of them (`DEFER_BOUND` waiting for the clock, a few in the slot, one mapped).
+Holding 24 instead took 37 MB more per stream on an RTX 3060 Ti. In normal playback
+neither skipped a frame, with one stream or four. With decoding slowed down in six
+spells of 0.5 to 3 s, 12 skipped 72 of 2,000 frames and 24 skipped 39.
 A stream that is not drawn (Settings is open, the window is hidden) used to fill
 the slot, which more than doubled that for good. The slot now keeps only the
 newest frame once nothing was drawn for 250 ms, and the pool lets go of a pair
@@ -259,7 +262,7 @@ above:
   reaches them: putting frames as decoded presents each producer batch
   seconds early, then freezes — measured as slot pts frozen for seconds,
   then jumping ~10 s. The throttle is now at packet admission, not a
-  sleep: past `DEFER_BOUND` (16) held frames the loop defers compressed
+  sleep: past `DEFER_BOUND` held frames the loop defers compressed
   video packets (no surfaces pinned) and decodes audio first — FIFO on
   one thread starved the ring whenever a burst arrived video-first —
   draining deferred packets FIFO before what arrives, below the bound
