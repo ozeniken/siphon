@@ -3062,6 +3062,7 @@ mod tests {
     use siphon_shared::riffle::DropGoal;
     use siphon_shared::riffle::LaneState;
     use siphon_shared::riffle::MessageId;
+    use siphon_shared::riffle::SilentPart;
     use zgui::reactive::Mounted;
     use zgui::reactive::install;
 
@@ -3084,6 +3085,39 @@ mod tests {
             Rc::new(Library::empty()),
             intents,
         )
+    }
+
+    #[test]
+    fn the_silent_parts_of_a_vod_come_in_portions() {
+        mounted(|| {
+            let state = state();
+            let vods = &state.vods;
+            let stream_id = NonZeroU64::new(7).expect("not zero");
+            let part = |start_ms, end_ms| SilentPart { start_ms, end_ms };
+            let answer = |stream_id, from_ms, parts: &[SilentPart], next_ms| {
+                let parts = parts.to_vec();
+                vods.silent_answered(stream_id, from_ms, SilentParts { parts, next_ms });
+            };
+            vods.silent.set(Some(Silent {
+                channel: 1,
+                stream_id,
+                found: SilentParts {
+                    parts: Vec::new(),
+                    next_ms: Some(0),
+                },
+            }));
+
+            answer(stream_id, 0, &[part(0, 10), part(30, 40)], Some(40));
+            // One stretch goes on over the end of a portion.
+            answer(stream_id, 40, &[part(40, 50), part(70, 80)], None);
+            // Late, or about another VOD.
+            answer(stream_id, 40, &[part(90, 95)], None);
+            answer(NonZeroU64::MIN, 0, &[part(90, 95)], None);
+
+            let found = vods.silent.get_untracked().expect("a VOD plays").found;
+            assert_eq!(found.parts, [part(0, 10), part(30, 50), part(70, 80)]);
+            assert_eq!(found.next_ms, None);
+        });
     }
 
     fn lane(channel: u64, position_ms: u64) -> LaneView {
