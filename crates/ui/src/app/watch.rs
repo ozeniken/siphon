@@ -350,19 +350,47 @@ fn toggle_mini(window: &WindowHandle, wall: &Wall, id: u64) {
     }
 }
 
+/// Whether the keyboard is in a control inside `part` because that was clicked.
+fn clicked_control(part: NodeRef, wall: &Wall) -> bool {
+    !wall.tabbed.get()
+        && focused_node()
+            .get_untracked()
+            .is_some_and(|node| part.contains(node))
+}
+
+/// Whether a key is the player's before the control that has the keyboard sees it.
+///
+/// A click leaves the keyboard in what was clicked, and Space would press that again
+/// and the arrows move a clicked slider. Somebody who got there with Tab means the
+/// control, and an open menu keeps its keys.
+pub(super) fn clicked_control_key(key: &Key, wall: &Wall) -> bool {
+    match key {
+        Key::Named(NamedKey::Space) => clicked_control(wall.page, wall) && !focus_is_text_entry(),
+        Key::Named(
+            NamedKey::ArrowLeft
+            | NamedKey::ArrowRight
+            | NamedKey::ArrowUp
+            | NamedKey::ArrowDown
+            | NamedKey::End,
+        ) => clicked_control(wall.area, wall),
+        _ => false,
+    }
+}
+
 /// The player's keys, for the stream under the pointer or else the first primary
 /// one. A control that uses a key itself,
-/// such as a slider, does not let it get here.
+/// such as a slider, does not let it get here, unless it was clicked: see
+/// [`clicked_control_key`]. Tells whether the key did something.
 pub(super) fn player_key(
     ev: &EventCx<'_, events::KeyDown>,
     window: &WindowHandle,
     state: &UiState,
     view: &ViewState,
     toasts: Option<&ToastQueue>,
-) {
+) -> bool {
     let modifiers = ev.modifiers;
     if focus_is_text_entry() || modifiers.control() || modifiers.alt() || modifiers.meta() {
-        return;
+        return false;
     }
     let wall = &view.wall;
     let channels = state.channels.get_untracked();
@@ -372,7 +400,7 @@ pub(super) fn player_key(
         .map(|id| (id, is_live(&channels, id)))
         .collect();
     if wall.browse.with_untracked(Option::is_some) {
-        return;
+        return false;
     }
     let shown = wall.past.with_untracked(|past| {
         past.as_ref().map_or_else(
@@ -386,12 +414,14 @@ pub(super) fn player_key(
         .primary
         .with_untracked(|primary| subject(&shown, pointed, primary))
     else {
-        return;
+        return false;
     };
     let volume = |by: f32| wall.set_volume(id, (wall.gain_for(id) + by).clamp(0.0, 1.0));
     match &ev.key {
-        // Space on a button presses it.
-        Key::Named(NamedKey::Space) if focused_node().get_untracked().is_none() => {
+        // Space on a button reached with Tab presses it.
+        Key::Named(NamedKey::Space)
+            if clicked_control(wall.page, wall) || focused_node().get_untracked().is_none() =>
+        {
             if !ev.repeat {
                 wall.toggle_paused(id);
             }
@@ -409,7 +439,7 @@ pub(super) fn player_key(
             "m" => wall.toggle_mute(id),
             "f" => toggle_fill(window, wall, id),
             "i" => toggle_mini(window, wall, id),
-            _ => return,
+            _ => return false,
         },
         Key::Character(key) if key.eq_ignore_ascii_case("p") => {
             next_preset(state, !wall.auxiliary(&shown).contains(&id), toasts);
@@ -417,11 +447,12 @@ pub(super) fn player_key(
         Key::Character(key) if key.eq_ignore_ascii_case("f") => {
             toggle_wall_fullscreen(window, wall);
         }
-        _ => return,
+        _ => return false,
     }
     wall.keys_used.set(true);
     wall.controls_idle.set(false);
     ev.prevent_default();
+    true
 }
 
 /// Gives the auxiliary streams, or all others for `main`, the next preset of the
@@ -545,7 +576,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         primary_sig.with(|primary| subject(&tiles.get(), pointed.get(), primary))
     });
 
-    let wall_ref = NodeRef::new();
+    let wall_ref = wall.area;
     let wall_size = wall_ref.observe_border_size();
     let window_size = {
         let window = window.clone();
