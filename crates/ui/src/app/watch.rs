@@ -1672,11 +1672,14 @@ fn SeekBar(
     let percent = |share: f64| Some(format!("{:.3}%", share * 100.0));
     // Only a VOD has them, and its bar starts with the broadcast.
     let of_bar = move |ms: u64| {
-        let end_ms = playback
-            .with(Playback::bar_ms)
-            .map_or(0, |(_, end_ms)| end_ms);
+        let (_, end_ms) = playback.with(Playback::bar_ms)?;
         percent(ms as f64 / end_ms.max(1) as f64)
     };
+    // They have no place before the length is known.
+    let marked = Signal::derive_local(move || {
+        let known = playback.with(|playback| playback.bar_ms().is_some());
+        if known { silent.get() } else { Vec::new() }
+    });
 
     view! {
         box(
@@ -1713,7 +1716,7 @@ fn SeekBar(
         ) {
             box(class = "seek__track", node_ref = track) {
                 box(class = "seek__played", style:width = move || percent(shown.get())) {}
-                for part in move || silent.get(), key = |part: &SilentPart| *part {
+                for part in move || marked.get(), key = |part: &SilentPart| *part {
                     box(
                         class = "seek__silent",
                         style:left = move || of_bar(part.start_ms),
