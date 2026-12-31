@@ -434,6 +434,13 @@ type TrayOpen = Box<dyn Fn(TrayAction)>;
 /// Ends the app. Quit means quit: the daemon goes down with the UI instead of
 /// outliving it headless.
 fn quit(windows: &Windows) {
+    // A look or a click that is still on its way would find the window's signals
+    // gone.
+    #[cfg(windows)]
+    {
+        TRAY_STAY.store(0, Ordering::Relaxed);
+        crate::tray::drop_action_handler();
+    }
     crate::service::stop();
     windows.quit();
 }
