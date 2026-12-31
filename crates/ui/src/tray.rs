@@ -63,6 +63,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::HICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::HMENU;
 use windows_sys::Win32::UI::WindowsAndMessaging::ICON_BIG;
 use windows_sys::Win32::UI::WindowsAndMessaging::ICON_SMALL;
+use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
 use windows_sys::Win32::UI::WindowsAndMessaging::KillTimer;
 use windows_sys::Win32::UI::WindowsAndMessaging::LR_DEFAULTCOLOR;
 use windows_sys::Win32::UI::WindowsAndMessaging::MF_STRING;
@@ -75,9 +76,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SM_CXSMICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYICON;
 use windows_sys::Win32::UI::WindowsAndMessaging::SM_CYSMICON;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_RESTORE;
 use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::SetTimer;
+use windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_BOTTOMALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_LEFTALIGN;
 use windows_sys::Win32::UI::WindowsAndMessaging::TPM_RETURNCMD;
@@ -101,6 +104,10 @@ use crate::notify::wide;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum TrayAction {
     Show,
+    /// A click on a notification: shows the window, with this channel's stream.
+    Watch(u64),
+    /// The same for a chat message, with this channel's chat.
+    Chat(u64),
     /// Not a click: time to look what a window in the tray still needs.
     Look,
     Restart,
@@ -336,11 +343,11 @@ unsafe extern "system" fn event_target_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// Tray-thread side of a click: post the action to the UI thread, where
+/// Posts a click's action from the thread it came in on to the UI thread, where
 /// the handles it needs live. The post's wake flushes there even while
 /// the window is hidden in the tray, so showing it from here does not
 /// wait for a frame.
-fn dispatch(action: TrayAction) {
+pub fn dispatch(action: TrayAction) {
     if let Some(ui) = UI_HANDLE.get() {
         ui.post(move || dispatch_local(action));
     }
@@ -365,6 +372,24 @@ pub fn look_while(
     if let Err(error) = started {
         tracing::warn!(target: "tray", "could not start the tray's timer: {error}");
     }
+}
+
+/// Brings the window back from the taskbar, on the UI thread. winit focuses no
+/// minimized window, and ZGUI has no call to undo its `minimize`.
+pub fn restore_minimized() {
+    // SAFETY: only reads the calling thread's id.
+    let thread = unsafe { GetCurrentThreadId() };
+    // SAFETY: the callback has the signature the call wants and takes no data.
+    unsafe { EnumThreadWindows(thread, Some(restore_window), 0) };
+}
+
+unsafe extern "system" fn restore_window(hwnd: HWND, _: LPARAM) -> BOOL {
+    // SAFETY: a window of the calling thread.
+    if unsafe { IsIconic(hwnd) } != 0 {
+        // SAFETY: as above. One that was maximized is maximized again.
+        unsafe { ShowWindow(hwnd, SW_RESTORE) };
+    }
+    1
 }
 
 /// Runs the installed handler, if there is one, on the UI thread. Cloned

@@ -19,6 +19,7 @@ use siphon_shared::riffle::Request;
 use siphon_shared::settings::ChannelPrefs;
 use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::HdrMode;
+use siphon_shared::settings::OpenIn;
 use siphon_shared::settings::PreferredQuality;
 use siphon_shared::settings::PresetRef;
 use siphon_shared::settings::Speed;
@@ -1005,6 +1006,18 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
         |settings| !settings.notifications.sound,
         |settings, on| settings.notifications.sound = !on,
     );
+    let open_in = Binding::controlled(
+        Signal::derive_local(move || {
+            settings.with(|settings| settings.notifications.open_in.label().to_owned())
+        }),
+        move |label: String| {
+            if let Some(open_in) = OpenIn::from_label(&label) {
+                crate::settings::update(settings, |settings| {
+                    settings.notifications.open_in = open_in;
+                });
+            }
+        },
+    );
     let mute_secs = Signal::derive_local(move || {
         settings.with(|settings| settings.notifications.mute_after_stream_down_secs)
     });
@@ -1047,6 +1060,15 @@ fn NotificationSettings(state: UiState, view: ViewState) -> impl IntoView {
             name = "Mentions in chat",
             sub = "When someone names you, answers you, or writes in a thread you follow. Shows a toast only while you are in another window.",
             checked = mentions,
+            last = false
+        )
+        SettingSelect(
+            name = "Open notifications in",
+            sub = "Where a click on a notification takes you.",
+            value = open_in,
+            options = Signal::derive_local(|| {
+                OpenIn::OPTIONS.iter().map(|(_, label)| (*label).to_owned()).collect()
+            }),
             last = false
         )
         SettingSwitch(

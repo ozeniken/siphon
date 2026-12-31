@@ -227,6 +227,41 @@ pub struct RenderSettings {
     pub tearing: bool,
 }
 
+/// Where a click on a notification opens the channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OpenIn {
+    /// Its page on twitch.tv, in the default browser.
+    #[default]
+    Twitch,
+    /// This program's window.
+    Siphon,
+}
+
+impl OpenIn {
+    /// Every choice with the label the settings select shows, in display order.
+    pub const OPTIONS: [(Self, &'static str); 2] =
+        [(Self::Twitch, "Twitch"), (Self::Siphon, "Siphon")];
+
+    /// The label the settings select shows.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Twitch => "Twitch",
+            Self::Siphon => "Siphon",
+        }
+    }
+
+    /// The choice a select label names.
+    #[must_use]
+    pub fn from_label(label: &str) -> Option<Self> {
+        Self::OPTIONS
+            .iter()
+            .find(|(_, text)| *text == label)
+            .map(|(choice, _)| *choice)
+    }
+}
+
 /// Notification policy: the global switches, the word filter and the mute.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -237,6 +272,8 @@ pub struct Notifications {
     pub title_changes: bool,
     /// Notify when somebody in chat names the account or answers it.
     pub mentions: bool,
+    /// Where a click on a notification goes.
+    pub open_in: OpenIn,
     /// A title containing one of these is not notified.
     pub filtered_words: Vec<String>,
     /// How long after a stream ends its title/game notices stay muted: the
@@ -250,6 +287,7 @@ impl Default for Notifications {
             sound: true,
             title_changes: true,
             mentions: true,
+            open_in: OpenIn::default(),
             filtered_words: vec!["offline".to_owned()],
             mute_after_stream_down_secs: 600,
         }
@@ -803,6 +841,7 @@ mod tests {
         assert_eq!(settings.tile_preset, PresetRef::Fast);
         assert!(settings.tearing);
         assert!(settings.notifications.sound);
+        assert_eq!(settings.notifications.open_in, OpenIn::Twitch);
         assert_eq!(settings.connections.len(), 1);
         assert!(settings.active().is_local());
     }
@@ -833,6 +872,7 @@ mod tests {
             ..ClientSettings::default()
         };
         written.chat.bar_collapsed = true;
+        written.notifications.open_in = OpenIn::Siphon;
         written.notifications.filtered_words = vec!["offline".to_owned(), "brb".to_owned()];
         written.set_channel(
             42,
