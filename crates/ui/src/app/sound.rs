@@ -120,9 +120,10 @@ fn options(
         .collect()
 }
 
-/// A device's place in a select, which has only texts. Empty is the default.
+/// A device's place in a select, which has only texts. The default has one too:
+/// a select takes an empty text for no choice, and then shows another option.
 fn value_of(output: Option<&SoundOutput>) -> String {
-    output.map_or_else(String::new, |output| output.id.clone())
+    output.map_or_else(|| "system-default".to_owned(), |output| output.id.clone())
 }
 
 fn chosen_in(
@@ -230,6 +231,11 @@ mod tests {
             id: id.to_owned(),
             name: name.to_owned(),
         }
+    }
+
+    #[test]
+    fn the_default_is_a_choice_of_its_own() {
+        assert!(!value_of(None).is_empty());
     }
 
     #[test]
