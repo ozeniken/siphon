@@ -31,8 +31,6 @@ mod decode;
 mod emote;
 mod format;
 mod gpu;
-#[cfg(windows)]
-mod heap_census;
 mod highlights;
 #[cfg(windows)]
 mod interop;
