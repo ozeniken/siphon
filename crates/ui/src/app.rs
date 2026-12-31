@@ -664,7 +664,7 @@ fn App(
     });
     let _shape_effect = StoredValue::new_local(shape_effect);
 
-    let app_ref = NodeRef::new();
+    let app_ref = wall.page;
     let shortcut = RenderEffect::new(move |previous: Option<Option<WindowShortcut>>| {
         drop(previous);
         app_ref.get();
@@ -684,10 +684,13 @@ fn App(
     });
     #[cfg(windows)]
     let _ = tray_watch.set(Rc::clone(&watch));
-    // A volume set just before the window closes.
+    // A volume set just before the window closes, and where a VOD is then.
     on_cleanup_local({
         let wall = wall.clone();
-        move || wall.save_volumes()
+        move || {
+            wall.save_volumes();
+            wall.note_place();
+        }
     });
     let start_watch = UnsyncCallback::new({
         let watch = Rc::clone(&watch);
@@ -829,6 +832,10 @@ fn App(
     let key_window = window.clone();
     let key_state = state.clone();
     let key_view = view_state.clone();
+    let first_window = window.clone();
+    let first_state = state.clone();
+    let first_view = view_state.clone();
+    let clicked = Rc::clone(&view_state.wall.tabbed);
     // Whether any video shows: the page behind it paints nothing then, so the
     // picture under the interface comes through.
     let over_video = Signal::derive_local({
@@ -840,6 +847,7 @@ fn App(
         }
     });
     let toasts = use_toaster();
+    let first_toasts = toasts;
     let dismiss = Rc::clone(&intents);
     let update = Rc::clone(&intents);
     let home_state = state.clone();
@@ -864,6 +872,18 @@ fn App(
             class:controls-idle = move || view_state.wall.controls_idle.get(),
             class:over-video = move || over_video.get(),
             node_ref = app_ref,
+            on:pointer_down:capture = move |_| clicked.set(false),
+            on:key_down:capture = move |ev: &mut EventCx<'_, events::KeyDown>| {
+                if matches!(ev.key, Key::Named(NamedKey::Tab)) {
+                    first_view.wall.tabbed.set(true);
+                } else if first_view.mode.get_untracked() == Mode::Watch
+                    && watch::clicked_control_key(&ev.key, &first_view.wall)
+                    && watch::player_key(ev, &first_window, &first_state, &first_view, first_toasts.as_ref())
+                {
+                    // The handler below is on the same element.
+                    ev.stop_immediate_propagation();
+                }
+            },
             on:key_down = move |ev: &mut EventCx<'_, events::KeyDown>| {
                 if matches!(ev.key, Key::Named(NamedKey::Escape))
                     && key_window.fullscreen().get_untracked().is_some()

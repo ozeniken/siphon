@@ -211,8 +211,8 @@ impl WatchContext {
         }
     }
 
-    /// Plays a past broadcast from its start, in place of the wall. The tick opens
-    /// it.
+    /// Plays a past broadcast from where it was left, or from its start, in place of
+    /// the wall. The tick opens it.
     pub(super) fn play(&self, past: PastBroadcast) {
         let key = self.wall.past_key(&past);
         let playing = self.wall.past.with_untracked(|playing| {
@@ -222,7 +222,6 @@ impl WatchContext {
         let refused = self.state.unplayable.borrow_mut().remove(&key).is_some();
         if !playing || refused {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
-            self.wall.past_at.set(past.start_ms);
             self.wall.past_chat.set(true);
             self.wall.set_past(Some(past));
         }
@@ -1028,6 +1027,7 @@ impl WatchContext {
                 && let Some(position) = position
             {
                 self.wall.past_at.set(position);
+                self.wall.keep_place();
                 self.follow_past_chat(position);
             }
             let live = edge

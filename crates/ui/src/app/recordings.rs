@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use siphon_shared::places::Watched;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::RecordingView;
@@ -62,11 +63,6 @@ pub(super) fn quality_label(variant: &str) -> &str {
         "chunked" => "source",
         quality => quality,
     }
-}
-
-/// Whether it stays for good, when that is not how it goes anyway.
-fn kept_note(recording: &RecordingView) -> Option<&'static str> {
-    (recording.kept == Some(true)).then_some("kept")
 }
 
 /// When it was on air, how long it is, its size and its quality.
@@ -242,10 +238,22 @@ fn PastRecording(
     let title = StoredValue::new_local(title);
     let row = StoredValue::new_local(Rc::clone(&recording));
     let name = Signal::derive_local(move || recording_name(channels, &row.get_value()));
+    let places = view.wall.places;
     let facts = Signal::derive_local(move || {
         let recording = row.get_value();
-        let facts = recording_facts(&recording, now.get());
-        kept_note(&recording).map_or_else(|| facts.clone(), |note| format!("{facts} · {note}"))
+        let mut facts = recording_facts(&recording, now.get());
+        let (start_ms, end_ms) = (recording.start_ms, recording.end_ms);
+        match places.with(|places| places.watched(recording.stream_id, start_ms, end_ms)) {
+            Some(Watched::Part(after_ms)) => {
+                facts = format!("{facts} · stopped at {}", format_duration_ms(after_ms));
+            }
+            Some(Watched::All) => facts.push_str(" · watched"),
+            None => {}
+        }
+        if recording.kept == Some(true) {
+            facts.push_str(" · kept");
+        }
+        facts
     });
     let key = recording.key();
     let playing = Signal::derive_local(move || {

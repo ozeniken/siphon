@@ -5,6 +5,8 @@
 use std::num::NonZeroU64;
 use std::rc::Rc;
 
+use siphon_shared::places::Places;
+use siphon_shared::places::Watched;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::QualityRef;
@@ -112,6 +114,14 @@ impl PastBroadcast {
         }
     }
 
+    /// Where it starts to play: where it was left, unless that was the end.
+    pub(super) fn resumes_at(&self, places: &Places) -> u64 {
+        match places.watched(self.stream_id(), self.start_ms, self.end_ms) {
+            Some(Watched::Part(after_ms)) => self.start_ms + after_ms,
+            Some(Watched::All) | None => self.start_ms,
+        }
+    }
+
     /// When a moment of it was on air, in milliseconds since the Unix epoch.
     pub(super) const fn on_air_ms(&self, position_ms: u64) -> i64 {
         self.began_at_ms.saturating_add_unsigned(position_ms)
@@ -215,6 +225,14 @@ impl Card {
         }
     }
 
+    fn watched(&self, places: &Places) -> Option<Watched> {
+        let (start_ms, end_ms) = match self {
+            Self::Vod(vod) => (0, vod.length_ms.unwrap_or(u64::MAX)),
+            Self::Recording(recording) => (recording.start_ms, recording.end_ms),
+        };
+        places.watched(self.stream_id(), start_ms, end_ms)
+    }
+
     /// What sets it apart from a VOD everybody can watch.
     fn mark(&self) -> Option<&'static str> {
         match self {
@@ -225,6 +243,28 @@ impl Card {
             },
             Self::Recording(_) => Some("Recorded"),
         }
+    }
+}
+
+/// How long a broadcast is, and how much of that was watched.
+fn length_label(length_ms: Option<u64>, watched: Option<Watched>) -> Option<String> {
+    let length = length_ms.map(format_duration_ms);
+    let (watched, between) = match watched {
+        Some(Watched::Part(after_ms)) => (format_duration_ms(after_ms), " / "),
+        Some(Watched::All) => ("Watched".to_owned(), " · "),
+        None => return length,
+    };
+    Some(match length {
+        Some(length) => [&watched, between, &length].concat(),
+        None => watched,
+    })
+}
+
+/// How much of a broadcast was watched, in percent.
+fn percent_watched(length_ms: Option<u64>, watched: Option<Watched>) -> Option<f64> {
+    match watched? {
+        Watched::Part(after_ms) => Some(after_ms as f64 * 100.0 / length_ms? as f64),
+        Watched::All => Some(100.0),
     }
 }
 
@@ -375,9 +415,24 @@ fn VodCard(state: UiState, view: ViewState, card: Card) -> impl IntoView {
     };
     let is_vod = matches!(card, Card::Vod(_));
     let title = card.title();
-    let label = format!("Play {title}");
+    let places = view.wall.places;
+    let watched = {
+        let card = card.clone();
+        Signal::derive_local(move || places.with(|places| card.watched(places)))
+    };
+    let label = {
+        let title = title.clone();
+        move || match watched.get() {
+            Some(Watched::Part(after_ms)) => {
+                format!("Play {title} from {}", format_duration_ms(after_ms))
+            }
+            Some(Watched::All) | None => format!("Play {title}"),
+        }
+    };
     let mark = card.mark();
-    let length = StoredValue::new_local(card.length_ms().map(format_duration_ms));
+    let length_ms = card.length_ms();
+    let length = Signal::derive_local(move || length_label(length_ms, watched.get()));
+    let percent = Signal::derive_local(move || percent_watched(length_ms, watched.get()));
     let pictures = state.pictures;
     let picture = match &card {
         Card::Vod(vod) => vod.picture,
@@ -408,8 +463,16 @@ fn VodCard(state: UiState, view: ViewState, card: Card) -> impl IntoView {
                 if move || picture.get().is_some() {
                     image(class = "pick-preview", src = move || picture.get())
                 }
-                if move || length.with_value(Option::is_some) {
-                    text(class = "pick-viewers") {{length.get_value().unwrap_or_default()}}
+                if move || length.get().is_some() {
+                    text(class = "pick-viewers") {{move || length.get().unwrap_or_default()}}
+                }
+                if move || percent.get().is_some() {
+                    box(class = "vod-watched") {
+                        box(
+                            class = "vod-watched__part",
+                            style:width = move || percent.get().map(|percent| format!("{percent:.1}%"))
+                        ) {}
+                    }
                 }
                 if move || mark.is_some() {
                     text(class = "vod-mark") {{mark.unwrap_or_default()}}
@@ -629,6 +692,35 @@ mod tests {
         };
         let vod = PastBroadcast::vod(vod(3, 4_000), Rc::new(detail));
         assert_eq!(vod.on_air_ms(1_000), 6_000);
+    }
+
+    #[test]
+    fn a_past_broadcast_goes_on_where_it_was_left() {
+        let recorded = recording(7, 1_060_000);
+        let past = PastBroadcast::recording(Rc::new(recorded.clone()));
+        let mut places = Places::default();
+        assert_eq!(past.resumes_at(&places), 60_000);
+        places.note(past.stream_id(), 60_000, 80_000);
+        assert_eq!(past.resumes_at(&places), 80_000);
+        let watched = Card::Recording(Rc::new(recorded)).watched(&places);
+        assert_eq!(watched, Some(Watched::Part(20_000)));
+        places.note(past.stream_id(), 60_000, 119_000);
+        assert_eq!(past.resumes_at(&places), 60_000, "it was at its end");
+    }
+
+    #[test]
+    fn a_card_says_how_much_was_watched() {
+        let part = Some(Watched::Part(900_000));
+        let hour = Some(3_600_000);
+        assert_eq!(length_label(hour, None).as_deref(), Some("1:00:00"));
+        assert_eq!(length_label(hour, part).as_deref(), Some("15:00 / 1:00:00"));
+        assert_eq!(length_label(None, part).as_deref(), Some("15:00"));
+        assert_eq!(length_label(None, None), None);
+        let all = length_label(hour, Some(Watched::All));
+        assert_eq!(all.as_deref(), Some("Watched · 1:00:00"));
+        assert_eq!(percent_watched(hour, part), Some(25.0));
+        assert_eq!(percent_watched(None, part), None);
+        assert_eq!(percent_watched(hour, Some(Watched::All)), Some(100.0));
     }
 
     #[test]

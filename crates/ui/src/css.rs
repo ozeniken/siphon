@@ -2644,6 +2644,20 @@ pub const SHEET: &str = css!(
     font-size: 12px;
     background-color: oklch(0 0 0 / 0.6);
 }
+.vod-watched {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 2px;
+    height: 3px;
+    border-radius: 2px;
+    background-color: oklch(1 0 0 / 0.3);
+}
+.vod-watched__part {
+    height: 100%;
+    border-radius: 2px;
+    background-color: var(--red);
+}
 .vod-opening {
     position: relative;
     padding: 4px 10px;
