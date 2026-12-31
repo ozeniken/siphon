@@ -37,6 +37,7 @@ use super::channels::tile_gradient;
 use super::chat::ChatDockBodyProps;
 use super::chat::ChatPillProps;
 use super::chat::unread_since;
+use super::chat_search::ChatSearchPanelProps;
 use super::click;
 use super::colors::chat_hue;
 use super::engine::seek_target;
@@ -49,6 +50,7 @@ use super::icons::ICON_FS_COMPRESS;
 use super::icons::ICON_FS_EXPAND;
 use super::icons::ICON_PAUSE;
 use super::icons::ICON_PLAY;
+use super::icons::ICON_SEARCH;
 use super::icons::ICON_SPEAKER;
 use super::icons::ICON_SPEAKER_MUTED;
 use super::layout::Place;
@@ -453,6 +455,31 @@ pub(super) fn player_key(
     true
 }
 
+/// Ctrl+F opens the search in the saved chat, also while something is typed, and
+/// brings the chat out for it. Tells whether it was that.
+pub(super) fn search_key(
+    ev: &EventCx<'_, events::KeyDown>,
+    window: &WindowHandle,
+    wall: &Wall,
+) -> bool {
+    let modifiers = ev.modifiers;
+    let only_control =
+        modifiers.control() && !(modifiers.shift() || modifiers.alt() || modifiers.meta());
+    let is_f = matches!(&ev.key, Key::Character(key) if key.eq_ignore_ascii_case("f"));
+    if !(only_control && is_f) || wall.mini.on().get_untracked() {
+        return false;
+    }
+    if window.fullscreen().get_untracked().is_some() {
+        wall.chat_open.set(true);
+    } else {
+        wall.chat_closed.set(false);
+    }
+    wall.searching.set(true);
+    wall.search_again.notify();
+    ev.prevent_default();
+    true
+}
+
 /// Gives the auxiliary streams, or all others for `main`, the next preset of the
 /// list, and says which.
 fn next_preset(state: &UiState, main: bool, toasts: Option<&ToastQueue>) {
@@ -777,6 +804,12 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     let pill_view = StoredValue::new_local(view.clone());
     let dock_state = StoredValue::new_local(state.clone());
     let dock_view = StoredValue::new_local(view.clone());
+    let searching = wall.searching;
+    let search_channel = Signal::derive_local(move || {
+        let past = past.with(|past| past.as_ref().map(PastBroadcast::channel));
+        past.filter(|_| past_chat.get())
+            .or_else(|| active_chat.get())
+    });
     let chat_closed = wall.chat_closed;
     let chat_open = wall.chat_open;
     let immersive = Signal::derive_local({
@@ -912,6 +945,15 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                             }
                         }
                     }
+                    control(
+                        class = "icon-btn chat-search-btn",
+                        class:on = move || searching.get(),
+                        tabindex = Focus::Sequential,
+                        a11y:label = move || if searching.get() { "Close the search" } else { "Search saved chat" },
+                        on:click = move |_| searching.update(|open| *open = !*open)
+                    ) {
+                        vector(class = "icon", prop:svg = ICON_SEARCH)
+                    }
                     if move || immersive.get() {
                         AddStream(state = pick_state.get_value(), view = pick_view.get_value(), members = members, open = adding, side = Side::Bottom, class = "strip-add")
                         control(
@@ -940,7 +982,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         vector(class = "icon", prop:svg = ICON_CHAT_HIDE)
                     }
                 }
-                if move || rewound.get() {
+                if move || rewound.get() && !searching.get() {
                     row(class = "chat-moment") {
                         text {{move || if keep_live_chat.get() { "Live chat" } else { "Chat at this moment" }}}
                         control(
@@ -952,14 +994,18 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                         }
                     }
                 }
-                if move || past_chat.get() || rewound_chat.get() {
-                    PastChatBody(state = dock_state.get_value(), view = dock_view.get_value())
+                if move || searching.get() {
+                    ChatSearchPanel(state = dock_state.get_value(), view = dock_view.get_value(), channel = search_channel)
                 } else {
-                    ChatDockBody(
-                        state = dock_state.get_value(),
-                        view = dock_view.get_value(),
-                        active = active_chat
-                    )
+                    if move || past_chat.get() || rewound_chat.get() {
+                        PastChatBody(state = dock_state.get_value(), view = dock_view.get_value())
+                    } else {
+                        ChatDockBody(
+                            state = dock_state.get_value(),
+                            view = dock_view.get_value(),
+                            active = active_chat
+                        )
+                    }
                 }
             }
         }

@@ -23,6 +23,7 @@ use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
+use zgui::reactive::UnsyncCallback;
 use zgui_ui::prelude::*;
 
 use super::HoverCardProps;
@@ -36,6 +37,7 @@ use super::chat::ActiveRoom;
 use super::chat_items::ChatItem;
 use super::chat_items::ChatItemViewProps;
 use super::chat_list::ChatListProps;
+use super::engine::WatchContext;
 use super::hover::Hover;
 use super::icons::ICON_CHEVRON_LEFT;
 use super::recordings::keep_recordings_listed;
@@ -46,6 +48,8 @@ use crate::format::format_ago;
 use crate::format::format_bytes;
 use crate::format::format_count;
 use crate::format::format_duration_ms;
+use crate::riffle::Jump;
+use crate::riffle::JumpStep;
 use crate::riffle::UiState;
 use crate::riffle::VodList;
 use crate::riffle::VodOpening;
@@ -127,6 +131,13 @@ impl PastBroadcast {
         self.began_at_ms.saturating_add_unsigned(position_ms)
     }
 
+    /// Where a moment that was on air is in it, or the start of it when it was
+    /// earlier.
+    pub(super) fn position_ms(&self, at_ms: i64) -> u64 {
+        let position_ms = at_ms.saturating_sub(self.began_at_ms);
+        u64::try_from(position_ms).map_or(self.start_ms, |position| position.max(self.start_ms))
+    }
+
     /// The qualities to pick between, best first.
     pub(super) fn qualities(&self) -> Vec<QualityView> {
         match &self.what {
@@ -142,6 +153,88 @@ impl PastBroadcast {
     pub(super) const fn is_vod(&self) -> bool {
         matches!(self.what, What::Vod(..))
     }
+}
+
+/// How far apart Twitch's start and length of a VOD can be from what was on air.
+const VOD_SLACK_MS: i64 = 60_000;
+
+/// The recording that has a moment of a channel.
+fn recording_with(recordings: &[RecordingView], channel: u64, at_ms: i64) -> Option<PastBroadcast> {
+    recordings
+        .iter()
+        .filter(|recording| recording.key().channel == channel)
+        .map(|recording| PastBroadcast::recording(Rc::new(recording.clone())))
+        .find(|past| (past.on_air_ms(past.start_ms)..=past.on_air_ms(past.end_ms)).contains(&at_ms))
+}
+
+/// The VOD that has a moment of its channel.
+fn vod_with(vods: &[Rc<VodView>], at_ms: i64) -> Option<Rc<VodView>> {
+    let vod = vods
+        .iter()
+        .filter(|vod| vod.started_at_ms <= at_ms.saturating_add(VOD_SLACK_MS))
+        .max_by_key(|vod| vod.started_at_ms)?;
+    let end_ms = vod
+        .length_ms
+        .map(|length| vod.started_at_ms.saturating_add_unsigned(length));
+    end_ms
+        .is_none_or(|end| at_ms <= end.saturating_add(VOD_SLACK_MS))
+        .then(|| Rc::clone(vod))
+}
+
+/// The jump that this broadcast's VOD was opened for.
+pub(super) fn opened_for(
+    jump: RwSignal<Option<Jump>, LocalStorage>,
+    stream_id: NonZeroU64,
+) -> Option<Jump> {
+    jump.get_untracked()
+        .filter(|jump| jump.step == JumpStep::Opening(stream_id))
+}
+
+/// Finds what has the moment somebody wants to see, once the lists are here, and
+/// plays it: a recording, or else a VOD.
+pub(super) fn follow_jump(
+    state: &UiState,
+    watch: &Rc<WatchContext>,
+    play_vod: UnsyncCallback<Rc<VodView>>,
+) -> RenderEffect<()> {
+    let watch = Rc::clone(watch);
+    let recordings = state.recordings;
+    let lists = state.vods.lists;
+    let jump = state.vods.jump;
+    RenderEffect::new(move |_previous: Option<()>| {
+        let Some(wanted) = jump.get().filter(|jump| jump.step == JumpStep::Looking) else {
+            return;
+        };
+        let Jump { channel, at_ms, .. } = wanted;
+        let known = recordings.get();
+        let recorded = known
+            .as_ref()
+            .and_then(|list| recording_with(list, channel, at_ms));
+        if let Some(past) = recorded {
+            jump.set(None);
+            let from_ms = past.position_ms(at_ms);
+            watch.play(past, Some(from_ms));
+            return;
+        }
+        let Some(list) = lists.with(|lists| lists.get(&channel).cloned()) else {
+            return;
+        };
+        if known.is_none() || list.loading {
+            return;
+        }
+        let vod = vod_with(list.vods.as_ref().map_or(&[][..], |vods| vods), at_ms);
+        let step = vod.as_ref().map_or_else(
+            || {
+                let nothing = || "No recording or VOD has this moment.".to_owned();
+                JumpStep::Failed(list.failure.unwrap_or_else(nothing))
+            },
+            |vod| JumpStep::Opening(vod.stream_id),
+        );
+        jump.set(Some(Jump { step, ..wanted }));
+        if let Some(vod) = vod {
+            play_vod.run(vod);
+        }
+    })
 }
 
 /// When a VOD was on air, how long it is, how often it was watched and its game.
@@ -691,6 +784,30 @@ mod tests {
         };
         let vod = PastBroadcast::vod(vod(3, 4_000), Rc::new(detail));
         assert_eq!(vod.on_air_ms(1_000), 6_000);
+        assert_eq!(vod.position_ms(6_000), 1_000);
+        assert_eq!(vod.position_ms(4_000), 0, "before it began");
+        assert_eq!(recorded.position_ms(1_000_000), 60_000);
+    }
+
+    #[test]
+    fn a_moment_is_found_in_what_was_on_air_then() {
+        const HOUR: i64 = 3_600_000;
+        // An hour each.
+        let vods = [vod(3, 10 * HOUR), vod(2, 5 * HOUR)];
+        let at = |at_ms| vod_with(&vods, at_ms).map(|vod| vod.stream_id.get());
+        assert_eq!(at(5 * HOUR + 1), Some(2));
+        assert_eq!(at(10 * HOUR + 1), Some(3));
+        assert_eq!(at(10 * HOUR - 1_000), Some(3), "Twitch says it began later");
+        assert_eq!(at(6 * HOUR + 1_000), Some(2), "or ended earlier");
+        assert_eq!(at(8 * HOUR), None);
+        assert_eq!(at(HOUR), None);
+
+        let recordings = [recording(8, 260_000), recording(7, 260_000)];
+        let recorded = |at_ms| recording_with(&recordings, 7, at_ms).map(|past| past.channel());
+        assert_eq!(recorded(260_000), Some(7));
+        assert_eq!(recorded(319_000), Some(7));
+        assert_eq!(recorded(321_000), None);
+        assert_eq!(recorded(259_000), None);
     }
 
     #[test]

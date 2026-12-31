@@ -2678,6 +2678,51 @@ pub const SHEET: &str = css!(
 .past-chat .chat-msg-actions {
     display: none;
 }
+.chat-head .chat-search-btn.on {
+    color: var(--ink);
+    background-color: oklch(1 0 0 / 0.12);
+}
+.search-form {
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+}
+.search-fields {
+    display: flex;
+    gap: 6px;
+}
+.app .search-input {
+    flex: 3;
+    min-width: 0;
+    height: 32px;
+    font-size: 13px;
+}
+.app .search-from {
+    flex: 2;
+}
+.found-scroll {
+    flex: 1;
+    min-height: 0;
+}
+.found-list {
+    display: flex;
+    flex-direction: column;
+    padding: 4px 0 10px;
+}
+.found-day {
+    padding: 6px 12px 2px;
+    font-size: 11.5px;
+    color: var(--ink-3);
+}
+.found-step {
+    display: block;
+    padding: 0 12px 3px;
+    font-size: 12px;
+    color: var(--ink-2);
+}
 .pick-name,
 .pick-line {
     display: block;

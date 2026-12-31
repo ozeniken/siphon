@@ -253,13 +253,12 @@ impl App {
             }
             Request::GetChatAt { channel, at_ms } => {
                 let room = self.chat_at(channel, at_ms)?;
-                self.spawn_job(async move {
-                    JobDone::Answer {
-                        conn: asker.conn,
-                        request: asker.request,
-                        result: room.await,
-                    }
-                });
+                self.answer_later(asker, room);
+                return Ok(None);
+            }
+            Request::SearchChat(query) => {
+                let found = self.search_chat(query)?;
+                self.answer_later(asker, found);
                 return Ok(None);
             }
             Request::SetWatchpointsActive(on) => {

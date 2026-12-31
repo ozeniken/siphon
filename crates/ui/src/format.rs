@@ -102,16 +102,26 @@ pub fn format_ago(at_ms: i64, now_ms: i64) -> String {
     format_date_ms(at_ms)
 }
 
-/// The time of day of a ms-epoch timestamp, without seconds, in the system's
-/// time zone and clock format (12 or 24 hour). Empty if the system cannot
-/// convert it.
-#[cfg(windows)]
+/// The day of a ms-epoch timestamp in the system's time zone: `Today`,
+/// `Yesterday`, or a `YYYY-MM-DD` date.
 #[must_use]
-pub fn clock(ms: i64) -> String {
+pub fn format_day(at_ms: i64, now_ms: i64) -> String {
+    const DAY_MS: i64 = 86_400_000;
+    let day = local_date(at_ms);
+    if day == local_date(now_ms) {
+        "Today".to_owned()
+    } else if day == local_date(now_ms - DAY_MS) {
+        "Yesterday".to_owned()
+    } else {
+        day
+    }
+}
+
+/// A ms-epoch timestamp in the system's time zone.
+#[cfg(windows)]
+fn local(ms: i64) -> Option<windows_sys::Win32::Foundation::SYSTEMTIME> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::Foundation::SYSTEMTIME;
-    use windows_sys::Win32::Globalization::GetTimeFormatEx;
-    use windows_sys::Win32::Globalization::TIME_NOSECONDS;
     use windows_sys::Win32::System::Time::FileTimeToSystemTime;
     use windows_sys::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
@@ -119,25 +129,60 @@ pub fn clock(ms: i64) -> String {
     const EPOCH_TICKS: i64 = 116_444_736_000_000_000;
 
     let ticks = ms.saturating_mul(10_000).saturating_add(EPOCH_TICKS);
-    let Ok(ticks) = u64::try_from(ticks) else {
-        return String::new();
-    };
+    let ticks = u64::try_from(ticks).ok()?;
     let file = FILETIME {
         dwLowDateTime: (ticks & u64::from(u32::MAX)) as u32,
         dwHighDateTime: (ticks >> 32) as u32,
     };
     let mut utc = SYSTEMTIME::default();
     let mut local = SYSTEMTIME::default();
+    // SAFETY: every pointer is to a live local; a null zone names the user's own.
+    let known = unsafe {
+        FileTimeToSystemTime(&raw const file, &raw mut utc) != 0
+            && SystemTimeToTzSpecificLocalTime(core::ptr::null(), &raw const utc, &raw mut local)
+                != 0
+    };
+    known.then_some(local)
+}
+
+/// As above.
+#[cfg(not(windows))]
+fn local(ms: i64) -> Option<libc::tm> {
+    let seconds = ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `tm` is plain data that `localtime_r` fills.
+    let mut local: libc::tm = unsafe { core::mem::zeroed() };
+    // SAFETY: both pointers are to live locals.
+    let known = unsafe { !libc::localtime_r(&raw const seconds, &raw mut local).is_null() };
+    known.then_some(local)
+}
+
+/// The `YYYY-MM-DD` date there. Empty if the system cannot convert it.
+fn local_date(ms: i64) -> String {
+    #[cfg(windows)]
+    let date = local(ms).map(|at| (i32::from(at.wYear), at.wMonth.into(), at.wDay.into()));
+    #[cfg(not(windows))]
+    let date = local(ms).map(|at| (at.tm_year + 1900, at.tm_mon + 1, at.tm_mday));
+    date.map_or_else(String::new, |(year, month, day): (i32, i32, i32)| {
+        format!("{year:04}-{month:02}-{day:02}")
+    })
+}
+
+/// The time of day of a ms-epoch timestamp, without seconds, in the system's
+/// time zone and clock format (12 or 24 hour). Empty if the system cannot
+/// convert it.
+#[cfg(windows)]
+#[must_use]
+pub fn clock(ms: i64) -> String {
+    use windows_sys::Win32::Globalization::GetTimeFormatEx;
+    use windows_sys::Win32::Globalization::TIME_NOSECONDS;
+
+    let Some(local) = local(ms) else {
+        return String::new();
+    };
     let mut text = [0u16; 32];
-    // SAFETY: every pointer is to a live local; a null zone and locale name
-    // the user's own.
+    // SAFETY: every pointer is to a live local; a null locale name is the user's
+    // own.
     let written = unsafe {
-        if FileTimeToSystemTime(&raw const file, &raw mut utc) == 0
-            || SystemTimeToTzSpecificLocalTime(core::ptr::null(), &raw const utc, &raw mut local)
-                == 0
-        {
-            return String::new();
-        }
         GetTimeFormatEx(
             core::ptr::null(),
             TIME_NOSECONDS,
@@ -170,13 +215,9 @@ pub fn clock(ms: i64) -> String {
             .any(|code| format.windows(2).any(|pair| pair == code.as_slice()))
     });
 
-    let seconds = ms.div_euclid(1000) as libc::time_t;
-    // SAFETY: `tm` is plain data that `localtime_r` fills.
-    let mut local: libc::tm = unsafe { core::mem::zeroed() };
-    // SAFETY: both pointers are to live locals.
-    if unsafe { libc::localtime_r(&raw const seconds, &raw mut local) }.is_null() {
+    let Some(local) = local(ms) else {
         return String::new();
-    }
+    };
     if *TWELVE_HOUR {
         let hour = (local.tm_hour + 11) % 12 + 1;
         let half = if local.tm_hour < 12 { "AM" } else { "PM" };
@@ -192,6 +233,15 @@ mod tests {
     fn the_clock_reads_in_the_systems_format() {
         let text = clock(1_797_954_858_000);
         assert!(text.contains(':'), "{text}");
+    }
+
+    #[test]
+    fn a_day_is_told_from_today() {
+        let now = 1_700_000_000_000;
+        assert_eq!(format_day(now, now), "Today");
+        assert_eq!(format_day(now - DAY, now), "Yesterday");
+        let old = format_day(now - 40 * DAY, now);
+        assert!(old.starts_with("2023-10-0"), "{old}");
     }
 
     use super::*;
