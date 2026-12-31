@@ -153,7 +153,7 @@ pub fn parse_asc(asc: &[u8]) -> Option<AudioConfig> {
 /// A 7-byte ADTS header without CRC, for a frame of `total_len` bytes.
 #[cfg(test)]
 #[allow(clippy::cast_possible_truncation)] // each field keeps its low bits
-pub(super) const fn adts_header(
+pub const fn adts_header(
     profile: u8,
     frequency_index: u8,
     channels: u8,
