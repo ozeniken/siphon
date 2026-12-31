@@ -112,6 +112,11 @@ pub const SHEET: &str = css!(
     justify-content: flex-end;
     gap: 12px;
 }
+/* The code to approve must stay readable: in a narrow window the tabs give way
+   to it, and the status on the left is cut. */
+.topbar-right.signing-in {
+    min-width: auto;
+}
 .brand {
     display: flex;
     align-items: center;
@@ -451,6 +456,54 @@ pub const SHEET: &str = css!(
 }
 .btn-dark:hover {
     background-color: var(--ink-2);
+}
+/* The code to approve on Twitch. Its mark turns into a check once the code is
+   copied, in the same place, so the button keeps its width. */
+.login-code {
+    gap: 8px;
+    flex: none;
+    white-space: nowrap;
+    transition-property: border-color;
+    transition-duration: 150ms;
+}
+.login-code.copied {
+    border-color: var(--ok-fg);
+}
+.login-code__text {
+    letter-spacing: 0.08em;
+}
+.login-code__mark {
+    position: relative;
+    flex: none;
+    width: 14px;
+    height: 14px;
+}
+.login-code__mark .icon {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transition-property: opacity, transform;
+    transition-duration: 220ms;
+    transition-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.login-code__copy {
+    color: var(--ink-3);
+}
+.login-code:hover .login-code__copy {
+    color: var(--ink);
+}
+.login-code__check {
+    color: var(--ok-fg);
+    opacity: 0;
+    transform: scale(0.4);
+}
+.login-code.copied .login-code__copy {
+    opacity: 0;
+    transform: scale(0.4);
+}
+.login-code.copied .login-code__check {
+    opacity: 1;
+    transform: scale(1);
 }
 .btn.disabled {
     opacity: 0.5;

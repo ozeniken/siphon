@@ -49,6 +49,7 @@ use super::sound::SoundSelectProps;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
 use super::top_bar::AccountSignals;
+use super::top_bar::login_code;
 use crate::presets::Library;
 use crate::riffle::IntentSender;
 use crate::riffle::PairPhase;
@@ -1409,7 +1410,7 @@ fn AccountSettings(state: UiState, view: ViewState) -> impl IntoView {
         _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
     });
     let account_sub = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Pending { user_code, .. } => user_code,
+        LoginPhase::Pending { .. } => "Approve this code on Twitch.".to_owned(),
         LoginPhase::Failed(message) => message,
         LoginPhase::Authorizing | LoginPhase::Idle => {
             if login_again.get() {
@@ -1445,6 +1446,7 @@ fn AccountSettings(state: UiState, view: ViewState) -> impl IntoView {
                 }
             }
             if move || pending.get() {
+                {login_code(login_phase)}
                 control(
                     class = "btn",
                     tabindex = Focus::Sequential,
