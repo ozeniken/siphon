@@ -88,9 +88,10 @@ const LOOKED_FOR_AT_ONCE: usize = 4;
 /// cache. It was about a day (`notes/vods.md`, "Muted chunks").
 const CACHED_MS: i64 = 3 * 24 * 60 * 60 * 1_000;
 /// How many muted chunks are looked for at once: each in up to four places while a
-/// cache can have it, and in one when it is old.
-const LISTENED_TO_AT_ONCE: usize = 8;
-const OLD_LISTENED_TO_AT_ONCE: usize = 32;
+/// cache can have it, and in one when it is old. With more, Twitch's servers
+/// answer slower and some places run out of time.
+const LISTENED_TO_AT_ONCE: usize = 4;
+const OLD_LISTENED_TO_AT_ONCE: usize = 8;
 /// How long one question looks for them: the window gives up on an answer after ten
 /// seconds.
 const LISTENING: Duration = Duration::from_secs(3);
@@ -562,7 +563,9 @@ impl Vods {
             .segments
             .partition_point(|chunk| chunk.meta.start_ms.get() < from_ms);
         let rest = timeline.segments.get(first..).unwrap_or_default();
-        let checked = futures_util::stream::iter(rest)
+        // Those that are asked for when the time is up are waited for.
+        let in_time = rest.iter().take_while(|_| Instant::now() < until);
+        let checked = futures_util::stream::iter(in_time)
             .map(async |chunk| {
                 let sound = unmute::has_sound(&self.client, &chunk.url, old).await;
                 (chunk, sound)
@@ -579,9 +582,6 @@ impl Vods {
                     chunk.meta.start_ms.get(),
                     chunk.meta.end_ms().get(),
                 );
-            }
-            if Instant::now() >= until {
-                break;
             }
         }
         found.next_ms = rest.get(done).map(|chunk| chunk.meta.start_ms.get());
