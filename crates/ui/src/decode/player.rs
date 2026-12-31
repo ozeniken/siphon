@@ -250,8 +250,9 @@ impl Clock {
 
     /// Anchors the broadcast offset from a seek's `StreamStarted`: the
     /// keyframe it named, at `keyframe_ms` in the container, is at
-    /// `start_pts_ms`. Audio that arrived before that keyframe moves along.
-    pub fn anchor_offset(&self, keyframe_ms: i64, start_pts_ms: i64) {
+    /// `start_pts_ms`. Audio that arrived before that keyframe moves along, by
+    /// the milliseconds returned.
+    pub fn anchor_offset(&self, keyframe_ms: i64, start_pts_ms: i64) -> i64 {
         let mut state = self.lock();
         let offset_ms = start_pts_ms.saturating_sub(keyframe_ms);
         let moved = offset_ms.saturating_sub(state.offset_ms.unwrap_or(0));
@@ -262,6 +263,8 @@ impl Clock {
         if let Some((_, pts_ms)) = &mut state.video {
             *pts_ms = pts_ms.saturating_add(moved);
         }
+        drop(state);
+        moved
     }
 
     /// Moves an anchored offset by `delta_ms`, for media pushed from now on:
@@ -489,7 +492,7 @@ mod tests {
             shown_ms: i64::MIN,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
-            deferred_audio: VecDeque::new(),
+            stretched: VecDeque::new(),
             held: VecDeque::new(),
             holding: None,
             rejoining: false,
@@ -539,6 +542,32 @@ mod tests {
 
     fn kept(runner: &Runner) -> Vec<i64> {
         runner.deferred.iter().map(|packet| packet.pts).collect()
+    }
+
+    #[test]
+    fn the_end_of_a_timeline_plays_whole_before_the_next_one() {
+        let mut runner = dark_runner();
+        runner.ring = Arc::new(Ring::with_capacity(RING_SECONDS * 1_000, 1));
+        let mut tempo = TempoStretcher::new(1, 1_000, 1_000);
+        tempo.push(0, &[0.5; 20_000]);
+        runner.tempo = Some(tempo);
+        runner.stretch_rest();
+        if let Some(tempo) = &mut runner.tempo {
+            tempo.push(60_000, &[0.5; 1_000]);
+        }
+        let mut heard = Vec::new();
+        while runner.has_audio_to_come() {
+            runner.fill_ring();
+            runner.ring.skip(100);
+            heard.extend(runner.clock.now_ms(&runner.ring));
+        }
+        let old = heard.iter().take_while(|&&ms| ms < 60_000).count();
+        let expected: Vec<i64> = (1..=old as i64).map(|step| step * 100).collect();
+        assert_eq!(heard[..old], expected);
+        assert!(old >= 199, "{old} steps of 100 ms out of 20 s");
+        assert!(heard[old..].is_sorted() && heard.len() > old + 5);
+        let dropped = &runner.counters.audio_samples_dropped;
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -750,13 +779,10 @@ impl Player {
         let faults = Arc::new(Faults::default());
 
         // The first device's shape sizes the ring and gives the resampler its
-        // target, and it stays when another device takes over. Only
-        // `RING_AHEAD` of the ring is used, except where the rest of a timeline
-        // has to go in at once: sixteen seconds cover the buffer (10 s) the
-        // daemon may burst.
+        // target, and it stays when another device takes over.
         let spec = AudioSpec::of(output.as_ref());
         let ring = Arc::new(Ring::with_capacity(
-            usize::try_from(spec.sample_rate).unwrap_or(48_000) * 16,
+            usize::try_from(spec.sample_rate).unwrap_or(48_000) * RING_SECONDS,
             usize::from(spec.channels),
         ));
 
@@ -796,7 +822,7 @@ impl Player {
             shown_ms: i64::MIN,
             pending: VecDeque::new(),
             deferred: VecDeque::new(),
-            deferred_audio: VecDeque::new(),
+            stretched: VecDeque::new(),
             held: VecDeque::new(),
             holding: None,
             rejoining: false,
@@ -1319,10 +1345,9 @@ struct Runner {
     /// audio packets behind it decode first. Without a picture, all of them since
     /// the last keyframe the clock has passed.
     deferred: VecDeque<Packet>,
-    /// Audio packets held back because the ring has [`AUDIO_AHEAD`] in it. The
-    /// daemon sends what it has at once, and that can be more than the ring
-    /// holds: half a minute, after a seek or a pause.
-    deferred_audio: VecDeque<Packet>,
+    /// What was left of a timeline when it ended, already stretched. It goes into
+    /// the ring before anything the stretcher makes of the next one.
+    stretched: VecDeque<Stretched>,
     /// The feed since a seek was sent, while its answer is out, or since a
     /// pause.
     held: VecDeque<FeedMsg>,
@@ -1345,6 +1370,17 @@ struct Runner {
     overrun_at: Option<f32>,
 }
 
+/// Sound on its way into the ring.
+struct Stretched {
+    pts_ms: i64,
+    speed: f32,
+    samples: Vec<f32>,
+}
+
+/// How long the ring is, at least. Its memory is all in use once it has gone round,
+/// for every stream, so only what an output may ask for at once goes in.
+const RING_SECONDS: usize = 5;
+
 /// How much stretched audio waits in the ring, at least. The rest of a backlog waits
 /// before the stretcher, so that a new speed is heard this soon and not once the
 /// whole backlog has played at the old one.
@@ -1355,7 +1391,9 @@ const RING_AHEAD: Duration = Duration::from_millis(300);
 /// get silence for what is not there.
 fn ring_ahead(per_second: u64, asked: u64) -> u64 {
     let least = per_second * RING_AHEAD.as_millis() as u64 / 1000;
-    least.max(asked.saturating_mul(2))
+    // The ring has room for this and a chunk more.
+    let most = per_second * (RING_SECONDS as u64 - 1);
+    least.max(asked.saturating_mul(2)).min(most)
 }
 
 /// Held decoded frames at which new video packets stop decoding until
@@ -1385,9 +1423,6 @@ const FAST_SOUND: f64 = 0.5;
 
 /// How long one AAC packet sounds: 1024 samples, at 48 kHz.
 const AUDIO_PACKET_MS: i64 = 21;
-
-/// How much decoded sound is enough, in seconds. The ring holds sixteen.
-const AUDIO_AHEAD: u64 = 10;
 
 /// How often a failing video decoder is replaced before giving up on it,
 /// until the next configuration or seek.
@@ -1423,19 +1458,11 @@ impl Runner {
                 }
                 continue;
             }
-            if !self.audio_is_ahead()
-                && let Some(packet) = self.deferred_audio.pop_front()
-            {
-                self.on_packet(&packet, &mut output);
-                continue;
-            }
             let Some(message) = self.next_message() else {
                 // Frames wait on the clock and audio on the ring, which nothing
                 // announces.
                 if self.flow == Flow::Playing
-                    && (!self.pending.is_empty()
-                        || !self.deferred_audio.is_empty()
-                        || self.has_audio_to_come())
+                    && (!self.pending.is_empty() || self.has_audio_to_come())
                 {
                     std::thread::sleep(Duration::from_millis(4));
                     self.flush_pending();
@@ -1529,50 +1556,64 @@ impl Runner {
     }
 
     fn has_audio_to_come(&self) -> bool {
-        self.tempo.as_ref().is_some_and(TempoStretcher::is_ready)
+        !self.stretched.is_empty() || self.tempo.as_ref().is_some_and(TempoStretcher::is_ready)
     }
 
-    /// Stretches decoded audio into the ring, up to [`ring_ahead`].
+    /// Stretches decoded audio into the ring, up to [`ring_ahead`]. `true` when
+    /// there was some.
     fn fill_ring(&mut self) -> bool {
         let spec = self.audio_spec;
         let per_second = u64::from(spec.sample_rate) * u64::from(spec.channels);
-        let asked = self.counters.asked.load(Ordering::Relaxed);
-        self.stretch(ring_ahead(per_second, asked))
-    }
-
-    /// Stretches decoded audio at the current speed until the ring holds
-    /// `ahead` samples. `true` when there was some.
-    fn stretch(&mut self, ahead: u64) -> bool {
-        let spec = self.audio_spec;
-        let Some(tempo) = self.tempo.as_mut() else {
-            return false;
-        };
         let rate = f64::from(spec.sample_rate) * f64::from(spec.channels);
-        let offset_ms = self.clock.offset_ms().unwrap_or(0);
+        let asked = self.counters.asked.load(Ordering::Relaxed);
+        let ahead = ring_ahead(per_second, asked);
         let mut produced = false;
         loop {
             let before = self.ring.pushed_total();
             if before.saturating_sub(self.ring.popped_total()) >= ahead {
                 break;
             }
-            let Some(chunk_pts) = tempo.next_chunk(self.speed, &mut self.tempo_out) else {
+            let Some(chunk) = self.stretched.pop_front().or_else(|| self.next_stretched()) else {
                 break;
             };
-            let written = self.ring.push(&self.tempo_out);
-            if written < self.tempo_out.len() {
+            let written = self.ring.push(&chunk.samples);
+            if written < chunk.samples.len() {
                 self.counters.audio_samples_dropped.fetch_add(
-                    u64::try_from(self.tempo_out.len() - written).unwrap_or(0),
+                    u64::try_from(chunk.samples.len() - written).unwrap_or(0),
                     Ordering::Relaxed,
                 );
             }
             if written > 0 {
                 produced = true;
-                let pts_ms = ticks_to_ms(chunk_pts, tempo.timescale()).saturating_add(offset_ms);
                 self.clock
-                    .push_audio_anchor(pts_ms, before, rate, self.speed);
+                    .push_audio_anchor(chunk.pts_ms, before, rate, chunk.speed);
             }
+            self.tempo_out = chunk.samples;
         }
         produced
+    }
+
+    /// The next of the decoded audio, at the current speed.
+    fn next_stretched(&mut self) -> Option<Stretched> {
+        let tempo = self.tempo.as_mut()?;
+        let mut samples = std::mem::take(&mut self.tempo_out);
+        let Some(pts) = tempo.next_chunk(self.speed, &mut samples) else {
+            self.tempo_out = samples;
+            return None;
+        };
+        let offset_ms = self.clock.offset_ms().unwrap_or(0);
+        Some(Stretched {
+            pts_ms: ticks_to_ms(pts, tempo.timescale()).saturating_add(offset_ms),
+            speed: self.speed,
+            samples,
+        })
+    }
+
+    /// Stretches all that is left of the decoded audio, whose timeline is over.
+    fn stretch_rest(&mut self) {
+        while let Some(chunk) = self.next_stretched() {
+            self.stretched.push_back(chunk);
+        }
     }
 
     /// Opens the output on the device that is wanted, or on the system's default
@@ -1790,12 +1831,6 @@ impl Runner {
         self.clock.set_speed(speed, &self.ring);
     }
 
-    fn audio_is_ahead(&self) -> bool {
-        let spec = self.audio_spec;
-        let second = u64::from(spec.sample_rate) * u64::from(spec.channels);
-        self.ring.pushed_total() - self.ring.popped_total() >= second * AUDIO_AHEAD
-    }
-
     fn on_feed(&mut self, message: FeedMsg, output: &mut Output) {
         match message {
             FeedMsg::Config {
@@ -1829,10 +1864,6 @@ impl Runner {
                     // Behind the packets already held: a later one decoded
                     // first loses its references.
                     self.deferred.push_back(packet);
-                } else if packet.class == Class::Audio
-                    && (self.audio_is_ahead() || !self.deferred_audio.is_empty())
-                {
-                    self.deferred_audio.push_back(packet);
                 } else {
                     self.on_packet(&packet, output);
                 }
@@ -1879,7 +1910,7 @@ impl Runner {
                             self.deferred.clear();
                         }
                         // What is left of the old timeline goes by its origin.
-                        self.stretch(u64::MAX);
+                        self.stretch_rest();
                     }
                     self.clock.shift_offset(new.saturating_sub(old));
                 }
@@ -1898,7 +1929,7 @@ impl Runner {
         self.slot.clear();
         self.pending.clear();
         self.deferred.clear();
-        self.deferred_audio.clear();
+        self.stretched.clear();
         self.video_reopens = 0;
         self.open_video();
         self.open_audio();
@@ -1924,7 +1955,7 @@ impl Runner {
                 if let Some(config) = &mut self.config {
                     config.audio = new.audio;
                 }
-                self.stretch(u64::MAX);
+                self.stretch_rest();
                 self.open_audio();
             }
             return;
@@ -2073,7 +2104,10 @@ impl Runner {
             let at_ms = self
                 .origin_ms
                 .map_or(start_ms, |origin_ms| container_ms.saturating_add(origin_ms));
-            self.clock.anchor_offset(container_ms, at_ms);
+            let moved = self.clock.anchor_offset(container_ms, at_ms);
+            for chunk in &mut self.stretched {
+                chunk.pts_ms = chunk.pts_ms.saturating_add(moved);
+            }
         }
     }
 
@@ -2170,7 +2204,7 @@ impl Runner {
         self.slot.clear();
         self.pending.clear();
         self.deferred.clear();
-        self.deferred_audio.clear();
+        self.stretched.clear();
         self.held.clear();
         self.awaiting_config = false;
         self.lanes.forget_next();
@@ -2422,12 +2456,7 @@ impl Runner {
             return true;
         };
         let container_ms = ticks_to_ms(packet.pts, audio.timescale);
-        if let Some(start_ms) = self.pending_anchor_ms.take() {
-            let at_ms = self
-                .origin_ms
-                .map_or(start_ms, |origin_ms| container_ms.saturating_add(origin_ms));
-            self.clock.anchor_offset(container_ms, at_ms);
-        }
+        self.anchor(container_ms);
         let pts_ms = container_ms.saturating_add(self.clock.offset_ms().unwrap_or(0));
         // The one before the target holds it.
         if pts_ms.saturating_add(AUDIO_PACKET_MS) <= self.discard_before_ms {
@@ -2453,7 +2482,7 @@ impl Runner {
             }
             if self.tempo.as_ref().is_some_and(|tempo| !tempo.follows(pts)) {
                 // The stretcher forgets what is before a gap: play it first.
-                self.stretch(u64::MAX);
+                self.stretch_rest();
             }
             if let Some(tempo) = &mut self.tempo {
                 tempo.push(pts, samples);

@@ -214,6 +214,11 @@ draws one icon, and the patch sizes those buffers by the scene (25 MiB for
 Siphon's). Only Nix builds have it, so a plain `cargo build` holds 140 MiB more.
 When Vello moves, check that the patch still applies and still makes sense.
 
+`nix/patches/zgui-small-pictures.patch` is applied to the ZGUI checkout the same
+way. ZGUI decodes a picture at the next size up from a short list, whose smallest
+size was 64 pixels, and the patch adds smaller ones. It belongs in the fork; drop
+it here when the pin moves to a commit that has it.
+
 For editing code, use the dev shell: it has the same toolchain, CRT/SDK and
 libplacebo, and `cargo build` is an ordinary incremental build against
 `./target`. The shipped profile knobs (`CARGO_PROFILE_RELEASE_LTO=fat`,

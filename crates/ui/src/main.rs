@@ -35,6 +35,7 @@ mod highlights;
 #[cfg(windows)]
 mod interop;
 mod media;
+mod memory_log;
 mod notify;
 mod part;
 mod pictures;
@@ -50,6 +51,9 @@ mod shared;
 mod tray;
 mod user_card;
 mod window_renderer;
+
+#[global_allocator]
+static GLOBAL: memory_log::Counted = memory_log::Counted;
 
 fn main() {
     use crate::riffle::EVENT_QUEUE_CAP;
@@ -89,6 +93,9 @@ fn main() {
         // window to show itself, on the GUI thread that owns it.
         (tray, app_single_instance::start_primary(APP_ID, tray::show))
     };
+
+    #[cfg(windows)]
+    memory_log::start();
 
     // The UI owns the daemon: it starts one that is not listening, and stops it
     // below.

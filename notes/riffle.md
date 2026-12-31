@@ -326,6 +326,11 @@ asked for: ALSA's null device takes 2 s at once. With the whole backlog stretche
 arrival, a new speed was heard only once all of it had played at the old one:
 12 s later when 12 s behind.
 
+When a timeline ends with more waiting than that (a gap, a new origin, another
+decoder), the rest is stretched at once, since the stretcher forgets it, and waits
+in `Runner::stretched` for the ring. The ring itself holds five seconds: once it has
+gone round, all of its memory is in use for each stream.
+
 The ring can hold chunks stretched at different speeds during a catch-up, so
 the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
 sample rate, channels, speed) and picks the anchor covering the consumed sample

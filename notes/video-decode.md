@@ -274,8 +274,7 @@ above:
 - The feed into the decoder queues and drains with backpressure instead
   of dropping on a full channel (and the client's media queue awaits
   space instead of `try_send`): the lane-open burst overflowed both and
-  dropped ~560 packets / ~118k audio samples that now arrive whole. The
-  ring is sized for the daemon's full buffer-ahead (16 s), not 2 s.
+  dropped ~560 packets / ~118k audio samples that now arrive whole.
 - The watch tick runs at display cadence (16 ms) while watching: without
   it the damage-driven UI draws only on incidental events and held
   frames never map new video (~4 presented frames/s at the 250 ms tick).
