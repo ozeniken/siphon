@@ -266,6 +266,9 @@ in `app/wall.rs` and `app/chat*.rs`.
   returns to it. Live channels come first, as cards that watch when clicked, then the
   offline ones, then the recordings of every channel (`crates/ui/src/app/recordings.rs`).
   Each channel has `Chat` and `VODs`.
+- A recording's row has a pin, which keeps it when its keep time is over, and a bin, which
+  asks first. While one plays, `Save a part` in its settings menu takes the start and the
+  end from where it is, and saves an MP4 on this PC.
 - `VODs` opens a page of its own (`crates/ui/src/app/vods.rs`): what Twitch lists, the
   private VODs and Siphon's recordings together, newest first, 50 at a time. A mark in
   the corner of the picture tells what is not public. Closing a VOD comes back here.

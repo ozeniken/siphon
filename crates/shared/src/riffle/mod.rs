@@ -104,6 +104,7 @@ pub use protocol::LoginPhase;
 pub use protocol::MAGIC;
 pub use protocol::MAX_CHEERMOTE;
 pub use protocol::MAX_FRAME;
+pub use protocol::MAX_PART;
 pub use protocol::MAX_PICTURE;
 pub use protocol::MAX_PREVIEW;
 pub use protocol::MessageEffect;

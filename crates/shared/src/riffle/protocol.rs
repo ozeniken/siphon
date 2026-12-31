@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 60; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 61; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -42,6 +42,10 @@ pub type PictureId = u128;
 /// Largest stream preview [`Request::GetPreview`] will return. They are tens of
 /// kilobytes.
 pub const MAX_PREVIEW: usize = 512 * 1024;
+
+/// The most bytes of one [`Response::Part`]. They share the connection with
+/// everything else, which waits behind them.
+pub const MAX_PART: usize = 256 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///
@@ -159,6 +163,9 @@ pub struct RecordingView {
     pub start_ms: u64,
     pub end_ms: u64,
     pub bytes: u64,
+    /// Whether it stays when its keep time is over. `None` for a recording that
+    /// names no channel: Siphon never cleans those up.
+    pub kept: Option<bool>,
 }
 
 /// The channel of a recording, as it was then.
@@ -2093,6 +2100,8 @@ pub enum Update {
     Lane(LaneView),
     /// The lane was closed. Sent only to the connection that owned it.
     LaneRemove(StreamKey),
+    /// A recording was deleted, or is kept or not: the list is another one now.
+    RecordingsChanged,
     /// The codec configuration of one lane, sent once per (re)configuration
     /// before any access unit under it is offered: a live open sends it with
     /// the first segment, a discontinuity or a new init segment re-sends it
@@ -2374,6 +2383,29 @@ pub enum Request {
     },
     /// Asks for [`Response::Recordings`].
     GetRecordings,
+    /// Deletes a recording from the daemon's disk for good. One that is still
+    /// written is refused.
+    DeleteRecording {
+        key: StreamKey,
+    },
+    /// Keeps a recording when its keep time is over, or no longer does. It counts
+    /// for the whole broadcast, in every quality it was recorded in.
+    KeepRecording {
+        key: StreamKey,
+        keep: bool,
+    },
+    /// Begins to cut a part out of a recording, between two moments in broadcast
+    /// milliseconds. Its file, an MP4, is then read with [`Self::ReadPart`]. A
+    /// connection has one part at a time: this ends the one before.
+    CutPart {
+        key: StreamKey,
+        from_ms: u64,
+        to_ms: u64,
+    },
+    /// Asks for [`Response::Part`], the next bytes of the part.
+    ReadPart,
+    /// Gives the part up.
+    DropPart,
     /// The past broadcasts of a channel that Twitch still has, for
     /// [`Response::Vods`].
     GetVods {
@@ -2496,6 +2528,13 @@ pub enum Response {
     Snapshot(Box<Snapshot>),
     /// The recordings that can be played, the newest first.
     Recordings(Vec<RecordingView>),
+    /// The next bytes of the file with a part, at most [`MAX_PART`]. The file is
+    /// whole when there are none.
+    Part {
+        bytes: Vec<u8>,
+        /// How far in the broadcast the file is, in milliseconds.
+        at_ms: u64,
+    },
     /// A channel's VODs, the newest first.
     Vods(Vec<VodView>),
     Vod(VodDetail),

@@ -105,16 +105,23 @@ impl Past {
         }
     }
 
-    /// Where playing from `target_ms` begins: the last keyframe before it, or
-    /// what follows when there is nothing there.
-    pub async fn seek_point(&self, target_ms: u64) -> io::Result<StreamStarted> {
+    /// The piece to begin with for `target_ms`: the one it is in, or what follows
+    /// when there is nothing there.
+    #[must_use]
+    pub fn piece_at(&self, target_ms: u64) -> usize {
         let after = self
             .pieces
             .partition_point(|piece| piece.start_ms <= target_ms);
         let within = after
             .checked_sub(1)
             .filter(|at| target_ms < self.pieces[*at].end_ms || after == self.pieces.len());
-        let at = within.unwrap_or(after);
+        within.unwrap_or(after)
+    }
+
+    /// Where playing from `target_ms` begins: the last keyframe before it, or
+    /// what follows when there is nothing there.
+    pub async fn seek_point(&self, target_ms: u64) -> io::Result<StreamStarted> {
+        let at = self.piece_at(target_ms);
         let piece = &self.pieces[at];
         let media = self.read_media(at).await?;
         let init = match piece.init {

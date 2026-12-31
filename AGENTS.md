@@ -176,6 +176,7 @@ detail: `notes/architecture.md`.
 - `media/` — the TS demuxer, the codec configs, the DVR timeline
   (`notes/ts-demux.md`) and the Riffle media lane: `media/lane.rs` is one producer
   per lane (demux → pack → offer) plus the one datagram sender per connection.
+  `media/part.rs` and `media/mp4.rs` save a part of a recording as a file.
 - `disk/` — complete-broadcast recording: live runs, DVR holes, v4 index (`notes/disk-complete-recording.md`).
 - `crates/shared` (`siphon-shared`) — what both sides agree on: `riffle/` (the
   typed protocol, postcard framing, the object header, the UI-side client, and

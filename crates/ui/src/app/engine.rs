@@ -215,10 +215,10 @@ impl WatchContext {
     /// it.
     pub(super) fn play(&self, past: PastBroadcast) {
         let key = self.wall.past_key(&past);
-        let playing = self
-            .wall
-            .past
-            .with_untracked(|playing| playing.as_ref() == Some(&past));
+        let playing = self.wall.past.with_untracked(|playing| {
+            let playing = playing.as_ref();
+            playing.is_some_and(|playing| playing.key(None) == past.key(None))
+        });
         let refused = self.state.unplayable.borrow_mut().remove(&key).is_some();
         if !playing || refused {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
@@ -1235,6 +1235,7 @@ mod tests {
             start_ms: 60_000,
             end_ms: 600_000,
             bytes: 0,
+            kept: None,
         }));
         assert!(has_ended(&recording, 600_100, false), "past it");
         assert!(has_ended(&recording, 599_200, true), "short of it");

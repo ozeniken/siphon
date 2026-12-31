@@ -345,7 +345,8 @@ variant rather than grow a second path.
   days after its files last changed (`storage.rs`).  It looks ten minutes after
   a start or a changed rule, then every hour.  Only a folder with a
   `recording.json` is ever deleted, and only the files a recorder names, so
-  recordings from before that file existed stay.
+  recordings from before that file existed stay.  So does one with `keep` in its
+  `recording.json`, in every quality.
 - `recording.minFreeGb` stops the recordings of a folder whose disk has less
   than that free, looked at every 20 s, and shows an error.  The channel's next
   broadcast is tried again.
@@ -382,6 +383,35 @@ may be on another machine.
   broadcast time, so the seek bar shows the jump.
 - A segment that can't be read or demuxed is skipped with a warning. A recording
   whose files are gone is an error the Watch page shows.
+
+## Managing recordings
+
+The window asks (`KeepRecording`, `DeleteRecording`) and the daemon changes the disk,
+one change after another (`Schedule.changes`). `Update::RecordingsChanged` then has every
+window ask for the list again; the sweep sends it too.
+
+- Keeping writes `keep` into `recording.json`. Without that file there is nothing to
+  write, and the recording is never cleaned up anyway. No longer keeping starts the
+  sweep's ten minutes again, so a recording whose time is long over doesn't go at once.
+- Deleting takes one quality, and the broadcast's folder with the last one. Only the
+  files a recorder names go, the indexes last, so what a crash leaves is still listed. A
+  broadcast that is still recorded is refused.
+
+## Saving a part
+
+`media/part.rs` cuts a part of a recording into an MP4 without encoding anything again,
+and `media/mp4.rs` writes the file. The daemon has the recording and the window's PC gets
+the file, so it goes over the connection: `CutPart` opens it, each `ReadPart` answers with
+the next 256 KiB at most, and none is the end. `crates/ui/src/part.rs` writes them to
+`Videos/Siphon`, as `.mp4.part` until it is whole.
+
+- The file is made front to back: a `mdat` for about each second, the `moov` last. Neither
+  side holds the media in memory, only the tables.
+- It begins at the keyframe before the start. An edit list hides what comes before the
+  start and after the end, so players show the exact part.
+- Picture and sound share one offset from the container clock to the file's. The audio
+  track's clock is its sample rate: with 90 kHz, FFmpeg cut the sound in the wrong place.
+- A hole takes no time in the file: what follows it comes right after what was before.
 
 ## Testing
 

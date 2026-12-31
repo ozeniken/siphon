@@ -1286,6 +1286,7 @@ impl Registry {
                     channel: runtime.key.channel,
                     login: runtime.data.login.clone(),
                     title: runtime.data.title.clone(),
+                    keep: false,
                 }),
                 variant: runtime.variant.clone(),
                 keep_runs: self.keep_runs,

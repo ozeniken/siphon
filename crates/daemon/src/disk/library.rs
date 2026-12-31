@@ -34,6 +34,7 @@ use super::resume::run_numbers;
 use super::resume::run_paths;
 use crate::media::past::Past;
 use crate::media::past::Piece;
+use crate::storage;
 use crate::storage::About;
 use crate::storage::Broadcast;
 use crate::storage::broadcasts;
@@ -201,6 +202,7 @@ impl Layout {
         stream_id: NonZeroU64,
         variant: &str,
         source: Option<RecordedChannel>,
+        kept: Option<bool>,
     ) -> Option<RecordingView> {
         let (first, last) = (self.pieces.first()?, self.pieces.last()?);
         let recorded_at_ms = self.recorded_at_ms.or_else(|| {
@@ -215,6 +217,7 @@ impl Layout {
             start_ms: first.start_ms,
             end_ms: last.end_ms,
             bytes: self.media.iter().map(|media| u64::from(media.len)).sum(),
+            kept,
         })
     }
 }
@@ -229,7 +232,9 @@ pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
                 continue;
             }
             // Its folder says whose it is, also when nothing else does.
-            let source = About::read(&path).map(|about| about.channel()).or_else(|| {
+            let about = About::read(&path);
+            let kept = about.as_ref().map(|about| about.keep);
+            let source = about.map(|about| about.channel()).or_else(|| {
                 channel.map(|id| RecordedChannel {
                     id,
                     login: String::new(),
@@ -241,7 +246,7 @@ pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
                     .iter()
                     .any(|view| view.stream_id == id && *view.variant == *variant);
                 if !listed {
-                    views.extend(Layout::read(&dir).view(id, &variant, source.clone()));
+                    views.extend(Layout::read(&dir).view(id, &variant, source.clone(), kept));
                 }
             }
         }
@@ -251,11 +256,12 @@ pub fn list(folders: &[PathBuf], writing: &[u64]) -> Vec<RecordingView> {
     views
 }
 
-/// The layout of the recording `key` names. Blocks on the disk.
+/// The recording `key` names: its broadcast's folder, its own, and what it holds.
+/// Blocks on the disk.
 ///
 /// The names of the folders are compared with what the client sent, which is
 /// never made into a path.
-fn find(folders: &[PathBuf], key: &StreamKey) -> Option<Layout> {
+fn find(folders: &[PathBuf], key: &StreamKey) -> Option<(PathBuf, PathBuf, Layout)> {
     let Some(QualityRef::Exact(wanted)) = &key.quality else {
         return None;
     };
@@ -263,15 +269,33 @@ fn find(folders: &[PathBuf], key: &StreamKey) -> Option<Layout> {
         .iter()
         .flat_map(|folder| broadcasts(folder))
         .filter(|broadcast| Some(broadcast.id) == key.stream_id)
-        .flat_map(|broadcast| subfolders(&broadcast.path))
-        .filter(|(name, _)| **name == **wanted)
-        .map(|(_, dir)| Layout::read(&dir))
-        .find(|layout| !layout.pieces.is_empty())
+        .flat_map(|Broadcast { path, .. }| {
+            subfolders(&path).map(move |(name, dir)| (path.clone(), name, dir))
+        })
+        .filter(|(_, name, _)| **name == **wanted)
+        .map(|(broadcast, _, dir)| {
+            let layout = Layout::read(&dir);
+            (broadcast, dir, layout)
+        })
+        .find(|(.., layout)| !layout.pieces.is_empty())
+}
+
+/// Deletes the recording `key` names. Blocks on the disk.
+pub fn delete(folders: &[PathBuf], key: &StreamKey) -> io::Result<()> {
+    let (broadcast, dir, _) = find(folders, key).ok_or(io::ErrorKind::NotFound)?;
+    storage::delete_variant(&broadcast, &dir)
+}
+
+/// Keeps the broadcast of the recording `key` names when its time is over, or no
+/// longer does. Blocks on the disk.
+pub fn keep(folders: &[PathBuf], key: &StreamKey, keep: bool) -> io::Result<()> {
+    let (broadcast, ..) = find(folders, key).ok_or(io::ErrorKind::NotFound)?;
+    About::set_keep(&broadcast, keep)
 }
 
 /// Opens the recording `key` names in one of `folders`, to be played.
 pub async fn open(folders: Vec<PathBuf>, key: StreamKey) -> io::Result<Past> {
-    let layout = compio::runtime::spawn_blocking(move || find(&folders, &key))
+    let (.., layout) = compio::runtime::spawn_blocking(move || find(&folders, &key))
         .await
         .ok()
         .flatten()
@@ -352,7 +376,7 @@ pub mod tests {
         fs::write(&paths.segs, segs).expect("segs");
     }
 
-    fn key(broadcast: u64, variant: &str) -> StreamKey {
+    pub fn key(broadcast: u64, variant: &str) -> StreamKey {
         StreamKey {
             stream_id: NonZeroU64::new(broadcast),
             origin: Origin::Recording,

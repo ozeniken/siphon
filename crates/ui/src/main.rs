@@ -36,6 +36,7 @@ mod highlights;
 mod interop;
 mod media;
 mod notify;
+mod part;
 mod pictures;
 mod placebo;
 mod presets;

@@ -32,6 +32,7 @@ use super::layout;
 use super::mini;
 use super::raid::RaidsUi;
 use super::rewards::RewardsUi;
+use super::save_part::Picked;
 use super::sound::Outputs;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncGroup;
@@ -75,6 +76,8 @@ pub(super) struct Wall {
     /// Where it is, in broadcast milliseconds: a new connection plays on from
     /// there.
     pub(super) past_at: Rc<Cell<u64>>,
+    /// The part of it to save as a file.
+    pub(super) part: Picked,
     /// The chat from then is on top, and not one of the channels'.
     pub(super) past_chat: RwSignal<bool, LocalStorage>,
     /// The channel whose chat is in the dock.
@@ -204,6 +207,7 @@ impl Wall {
         Self {
             past: RwSignal::new_local(None),
             past_at: Rc::default(),
+            part: Picked::new(),
             past_chat: RwSignal::new_local(true),
             dock_chat: RwSignal::new_local(None),
             rewound: RwSignal::new_local(None),

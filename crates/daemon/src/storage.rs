@@ -23,8 +23,12 @@ use siphon_shared::riffle::Keep;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::RecordedChannel;
+use siphon_shared::riffle::Update;
+use siphon_shared::store;
 
 use crate::app::App;
+use crate::app::Asker;
+use crate::app::InOrder;
 use crate::app::JobDone;
 
 const ABOUT: &str = "recording.json";
@@ -44,6 +48,9 @@ pub struct About {
     pub channel: u64,
     pub login: String,
     pub title: String,
+    /// The user wants it to stay when its time is over.
+    #[serde(default)]
+    pub keep: bool,
 }
 
 impl About {
@@ -59,6 +66,12 @@ impl About {
 
     pub fn read(broadcast: &Path) -> Option<Self> {
         sonic_rs::from_slice(&fs::read(broadcast.join(ABOUT)).ok()?).ok()
+    }
+
+    /// Notes in `broadcast`'s folder whether it stays. Blocks on the disk.
+    pub fn set_keep(broadcast: &Path, keep: bool) -> io::Result<()> {
+        let about = Self::read(broadcast).ok_or(io::ErrorKind::NotFound)?;
+        store::write(&broadcast.join(ABOUT), &Self { keep, ..about }).map_err(io::Error::other)
     }
 
     pub fn channel(&self) -> RecordedChannel {
@@ -186,7 +199,7 @@ impl Sweep {
             return None;
         }
         let dir = &broadcast.path;
-        let about = About::read(dir)?;
+        let about = About::read(dir).filter(|about| !about.keep)?;
         let keep = self.channels.get(&about.channel).unwrap_or(&self.keep);
         let days = u32::try_from(keep.days()?).ok()?;
         let files = media(dir);
@@ -211,13 +224,23 @@ fn media(broadcast: &Path) -> Vec<PathBuf> {
         .into_iter()
         .flat_map(Iterator::flatten)
         .filter(|variant| variant.file_type().is_ok_and(|kind| kind.is_dir()))
-        .filter_map(|variant| fs::read_dir(variant.path()).ok())
+        .flat_map(|variant| variant_media(&variant.path()))
+        .collect()
+}
+
+/// The files recorders wrote for one variant of a broadcast. The indexes are last:
+/// while one is there, a recording that could not be deleted whole is still listed.
+fn variant_media(variant: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(variant)
+        .into_iter()
         .flat_map(Iterator::flatten)
         .filter(|file| {
             file.file_type().is_ok_and(|kind| kind.is_file()) && is_media(&file.file_name())
         })
         .map(|file| file.path())
-        .collect()
+        .collect();
+    files.sort_by_key(|file| file.file_stem().is_some_and(|name| name == "index"));
+    files
 }
 
 /// Whether a recorder gives a file this name: `segs`, `index`, either one set
@@ -251,11 +274,21 @@ fn delete(broadcast: &Path, files: &[PathBuf]) -> io::Result<()> {
             let _ = fs::remove_dir(variant.path());
         }
     }
-    if fs::read_dir(broadcast)?.count() == 1 {
-        fs::remove_file(broadcast.join(ABOUT))?;
+    let about = broadcast.join(ABOUT);
+    let left = fs::read_dir(broadcast)?.count();
+    if left == usize::from(about.exists()) {
+        if left == 1 {
+            fs::remove_file(about)?;
+        }
         fs::remove_dir(broadcast)?;
     }
     Ok(())
+}
+
+/// Deletes one variant of a broadcast, whose folder is `variant`, and with the
+/// last one the broadcast.
+pub fn delete_variant(broadcast: &Path, variant: &Path) -> io::Result<()> {
+    delete(broadcast, &variant_media(variant))
 }
 
 /// Which of `folders` have less than `min_gb` free. One whose disk does not
@@ -300,6 +333,9 @@ fn free_bytes(folder: &Path) -> io::Result<u64> {
 
 /// When the app loop looks at the recordings again.
 pub struct Schedule {
+    /// What changes finished recordings, one thing after the other: one that is to
+    /// be kept from now on must not go meanwhile.
+    changes: InOrder,
     sweep_at: Instant,
     space_at: Instant,
 }
@@ -308,6 +344,7 @@ impl Default for Schedule {
     fn default() -> Self {
         let now = Instant::now();
         Self {
+            changes: InOrder::default(),
             sweep_at: now + SWEEP_AFTER_CHANGE,
             space_at: now,
         }
@@ -345,7 +382,7 @@ impl App {
             let output = self.registry.default_output();
             let writing = self.registry.written_broadcasts();
             if let Some(sweep) = Sweep::new(&self.config, output, writing) {
-                self.spawn_job(async move {
+                self.storage.changes.spawn(&self.jobs_tx, async move {
                     let deleted = blocking(move || sweep.run(SystemTime::now())).await;
                     JobDone::Swept(deleted)
                 });
@@ -361,7 +398,24 @@ impl App {
         }
     }
 
+    /// Deletes a recording, or keeps it or not, and then answers `asker`. `change`
+    /// blocks on the disk.
+    pub(crate) fn change_recording(
+        &mut self,
+        asker: Asker,
+        change: impl FnOnce() -> io::Result<()> + Send + 'static,
+    ) {
+        self.storage.changes.spawn(&self.jobs_tx, async move {
+            let changed = compio::runtime::spawn_blocking(change).await;
+            let changed = changed.unwrap_or_else(|_| Err(io::Error::other("it panicked")));
+            JobDone::RecordingChanged(asker, changed)
+        });
+    }
+
     pub(crate) fn on_swept(&self, deleted: Vec<About>) {
+        if !deleted.is_empty() {
+            self.bus.publish(Update::RecordingsChanged);
+        }
         for about in deleted {
             self.bus.log(
                 LogLevel::Info,
@@ -424,6 +478,7 @@ mod tests {
                     channel,
                     login: "alice".to_owned(),
                     title: "a title".to_owned(),
+                    keep: false,
                 };
                 fs::write(dir.join(ABOUT), sonic_rs::to_vec(&about).unwrap()).expect("about");
             }
@@ -476,6 +531,40 @@ mod tests {
         assert_eq!(sweep.run(in_days(31)).len(), 1);
         assert!(!other.exists());
         assert!(forever.exists() && writing.exists());
+    }
+
+    #[test]
+    fn a_recording_that_is_kept_outlives_its_time() {
+        let folder = Folder::new("kept");
+        let kept = folder.recording("100", Some(1));
+        About::set_keep(&kept, true).expect("a recording");
+        let sweep = Sweep::new(&config(Keep::Week, &[]), Some(folder.0.clone()), Vec::new())
+            .expect("sweep");
+        assert_eq!(sweep.run(in_days(99)).len(), 0);
+        About::set_keep(&kept, false).expect("a recording");
+        assert_eq!(sweep.run(in_days(99)).len(), 1);
+        assert!(!kept.exists());
+
+        let unmarked = folder.recording("200", None);
+        assert!(About::set_keep(&unmarked, true).is_err());
+    }
+
+    #[test]
+    fn a_broadcast_goes_with_its_last_variant() {
+        let folder = Folder::new("variant");
+        for channel in [None, Some(1)] {
+            let dir = folder.recording("7/100", channel);
+            let (source, other) = (dir.join("chunked"), dir.join("chunked-portrait"));
+            fs::create_dir_all(&other).expect("variant");
+            fs::write(other.join("segs"), "media").expect("media");
+            let last = &variant_media(&source)[2..];
+            assert!(last.iter().all(|file| file.file_stem().unwrap() == "index"));
+            delete_variant(&dir, &source).expect("deleted");
+            assert!(!source.exists() && other.join("segs").exists());
+            assert_eq!(dir.join(ABOUT).exists(), channel.is_some());
+            delete_variant(&dir, &other).expect("deleted");
+            assert!(!dir.exists() && folder.0.join("7").exists());
+        }
     }
 
     #[test]

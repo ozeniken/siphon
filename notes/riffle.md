@@ -603,6 +603,11 @@ its producer reads segments from disk or from Twitch into the same demuxer, pack
   is paced over the media there is (`Past::paced_ms`), or it would wait out the
   length of the hole.
 - The channel is 0 when the recording names none.
+
+`KeepRecording`, `DeleteRecording` and the three requests that save a part (`CutPart`,
+`ReadPart`, `DropPart`) are in `disk-complete-recording.md`. A connection has one part at
+a time, and its bytes go as answers on the control stream, one at a time, so they never
+hold up more than one 256 KiB answer.
 - A lane that reached the end stays open. The client knows the end from the list, and
   a seek plays on.
 

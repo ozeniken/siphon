@@ -1110,13 +1110,35 @@ pub const SHEET: &str = css!(
     flex: none;
     display: flex;
     align-items: center;
+    width: 400px;
+    padding-right: 6px;
+    border-radius: 8px;
+}
+.past-open {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
     gap: 9px;
-    width: 380px;
     padding: 8px 10px;
     border: 0;
-    border-radius: 8px;
     background-color: transparent;
     text-align: left;
+}
+.past-actions {
+    flex: none;
+    display: flex;
+}
+.past-actions .icon-btn {
+    color: var(--ink-3);
+}
+.past-actions .icon-btn:hover,
+.past-actions .icon-btn.on {
+    color: var(--ink);
+}
+.past-actions .icon {
+    width: 16px;
+    height: 16px;
 }
 .add-list .past {
     width: 100%;
@@ -2370,6 +2392,26 @@ pub const SHEET: &str = css!(
     font-size: 12.5px;
     line-height: 1.4;
     color: var(--ink-3);
+}
+.part-moment,
+.part-save {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 10px;
+    height: 42px;
+    padding: 0 10px;
+    font-size: 13.5px;
+}
+.part-moment .menu-label {
+    width: 40px;
+}
+.app .part-time,
+.part-time.part-time {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto;
+    height: 30px;
 }
 .menu-note.s-problem {
     color: var(--warn-fg);
