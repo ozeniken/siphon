@@ -1379,6 +1379,11 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
         |settings| settings.chat.emote_changes,
         |settings, on| settings.chat.emote_changes = on,
     );
+    let join_raids = settings_switch(
+        settings,
+        |settings| settings.join_raids,
+        |settings, on| settings.join_raids = on,
+    );
     view! {
         Subhead(name = "Emotes", place = Place::Daemon)
         SettingSwitch(
@@ -1436,6 +1441,13 @@ fn ChatSettings(state: UiState, view: ViewState) -> impl IntoView {
             name = "Say when emotes change",
             sub = "A line in chat when the channel adds or removes a 7TV or BTTV emote.",
             checked = emote_changes,
+            last = true
+        )
+        Subhead(name = "Raids", place = Place::ThisPc)
+        SettingSwitch(
+            name = "Join raids automatically",
+            sub = "When a stream you watch raids another channel, that channel takes its place.",
+            checked = join_raids,
             last = true
         )
     }

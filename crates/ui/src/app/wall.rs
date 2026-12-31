@@ -510,6 +510,55 @@ impl Wall {
         self.order.set(rest);
         self.primary
             .update(|primary| primary.retain(|other| *other != id));
+        self.forget_stream(id);
+    }
+
+    /// Gives the place of `from` to `to`, which is then as large, as silent and as
+    /// much in front as `from` was. With both on the wall, `from` only leaves it.
+    pub(super) fn replace(
+        &self,
+        channels: &[RwSignal<ChannelView, LocalStorage>],
+        from: u64,
+        to: u64,
+    ) {
+        let mut order = self.members(channels);
+        if from == to || !order.contains(&from) {
+            return;
+        }
+        if self.active_chat.get_untracked() == Some(from) {
+            self.active_chat.set(Some(to));
+        }
+        if order.contains(&to) {
+            self.remove(channels, from);
+            return;
+        }
+        let hand_over = |ids: &mut Vec<u64>| {
+            for id in ids {
+                if *id == from {
+                    *id = to;
+                }
+            }
+        };
+        self.forget_chat(to);
+        self.recall_volume(to);
+        for map in [self.muted, self.solo] {
+            if map.with_untracked(|map| map.get(&from).copied().unwrap_or(false)) {
+                map.update(|map| *map.get_or_insert_with(to, || true) = true);
+            }
+        }
+        for shown in [self.filled, self.mini_stream] {
+            if shown.get_untracked() == Some(from) {
+                shown.set(Some(to));
+            }
+        }
+        self.primary.update(hand_over);
+        hand_over(&mut order);
+        self.order.set(order);
+        self.forget_stream(from);
+    }
+
+    /// Drops what was set for a stream that has left the wall.
+    fn forget_stream(&self, id: u64) {
         self.lines.borrow_mut().remove(&id);
         if self.filled.get_untracked() == Some(id) {
             self.filled.set(None);

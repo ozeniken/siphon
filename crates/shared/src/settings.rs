@@ -558,6 +558,8 @@ pub struct ClientSettings {
     pub sound_output: Option<SoundOutput>,
     /// The fastest a stream far behind live plays by itself to catch up.
     pub catch_up_speed: Speed,
+    /// Go along with the raids of the streams being watched.
+    pub join_raids: bool,
     /// How a stream is drawn that is not an auxiliary one.
     pub video_preset: PresetRef,
     /// How the streams beside a primary one are drawn. A cheap one by default:
@@ -728,6 +730,7 @@ impl Default for ClientSettings {
             volume: 100,
             sound_output: None,
             catch_up_speed: Speed(150),
+            join_raids: true,
             video_preset: PresetRef::Default,
             tile_preset: PresetRef::Fast,
             notifications: Notifications::default(),
@@ -837,6 +840,7 @@ mod tests {
         assert_eq!(settings.preferred_quality.height(), None);
         assert_eq!(settings.watch_quality, PreferredQuality::Source);
         assert!(!settings.chat.bar_collapsed);
+        assert!(settings.join_raids);
         assert_eq!(settings.video_preset, PresetRef::Default);
         assert_eq!(settings.tile_preset, PresetRef::Fast);
         assert!(settings.tearing);
@@ -869,6 +873,7 @@ mod tests {
                 name: "Headphones (USB)".to_owned(),
             }),
             catch_up_speed: Speed::of(3.2),
+            join_raids: false,
             ..ClientSettings::default()
         };
         written.chat.bar_collapsed = true;
