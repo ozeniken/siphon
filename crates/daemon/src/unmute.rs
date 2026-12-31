@@ -252,7 +252,11 @@ mod tests {
             for stream in listener.incoming() {
                 let mut stream = stream.expect("a connection");
                 let mut lines = std::io::BufReader::new(&stream).lines();
-                let request = lines.next().expect("a line").expect("a request");
+                // The client asks four places at once and hangs up on the rest when
+                // one has the chunk.
+                let Some(Ok(request)) = lines.next() else {
+                    continue;
+                };
                 while lines
                     .next()
                     .is_some_and(|line| line.is_ok_and(|line| !line.is_empty()))
