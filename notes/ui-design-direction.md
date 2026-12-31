@@ -70,7 +70,8 @@ plain tool labels, no explanatory narration.
     close caption buttons. Signed in, the account is only its picture, with the
     name in a tooltip, and a click opens it in Settings. Signed out it is only
     `Log in`. While a login waits, its code and `Cancel` are there.
-  - At 1100px and below, the buttons drop their words and keep their icons.
+  - At 1100px and below, the buttons and marks drop their words and keep their
+    icons. At 1000px and below the wordmark goes too.
 - The logo/window icon source stays in `crates/ui/icons/`. `icon-small.png` and the
   16 to 48px images in `icon.ico` are a simplified drawing; the larger ones are
   detailed.

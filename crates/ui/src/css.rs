@@ -340,6 +340,14 @@ pub const SHEET: &str = css!(
         display: none;
     }
 }
+@media (max-width: 1000px) {
+    .brand-name {
+        display: none;
+    }
+    .seg-btn {
+        padding: 6px 14px;
+    }
+}
 
 /* ============ Error strip and update banner ============ */
 .error {

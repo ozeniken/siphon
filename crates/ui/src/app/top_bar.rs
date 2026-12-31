@@ -13,6 +13,7 @@ use zgui::reactive::RenderEffect;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::runtime::use_window;
+use zgui_ui::prelude::*;
 
 use super::Mode;
 use super::RailTab;
@@ -199,7 +200,7 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
                 if move || connecting.get() {
                     row(class = "topbar-conn", a11y:label = "Connecting to the daemon or to Twitch") {
                         box(class = "status-dot") {}
-                        text {"Connecting…"}
+                        text(class = "bar-label") {"Connecting…"}
                     }
                 }
                 if move || { recordings.get() > 0 } {
