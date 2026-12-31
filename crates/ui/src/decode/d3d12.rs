@@ -502,11 +502,6 @@ impl VideoDecoder {
         })
     }
 
-    /// How many pictures there are textures for.
-    pub const fn textures(&self) -> usize {
-        self.copier.pool.len()
-    }
-
     /// See [`Decoder::skip_unreferenced`].
     pub fn skip_unreferenced(&mut self, skip: bool) {
         self.context.skip_unreferenced(skip);
