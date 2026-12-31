@@ -276,7 +276,9 @@ in `app/wall.rs` and `app/chat*.rs`.
   starts over.
 - The chat beside it is the one from then, and follows the seek bar. There is no box to
   write in.
-- Keys, for the stream under the pointer or else the first primary one: Space or K pause (Space on a button presses it), Left and Right 5 s, J and L 10 s, Up and Down
+- Keys, for the stream under the pointer or else the first primary one: Space or K pause (Space on a button reached with Tab presses it; after a click on a
+  button Space still belongs to the player, and after one on a control of a video so do
+  End and the arrows), Left and Right 5 s, J and L 10 s, Up and Down
   volume, End live, M mute, F full screen, Shift+F full screen with every stream, I the mini player, Shift+P
   the next video preset, Escape out of full screen and the mini player. Text fields keep
   their keys. Other letters with Shift are left free.
