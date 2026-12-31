@@ -2774,6 +2774,24 @@ pub const SHEET: &str = css!(
         display: none;
     }
 }
+@media (max-width: 330px) {
+    .player-menu.player-menu {
+        width: calc(100vw - 12px);
+    }
+}
+/* The settings menu would not fit any more. */
+@media (max-width: 240px) {
+    .app.mini .wall-tile .tile-top {
+        justify-content: flex-end;
+    }
+    .app.mini .wall-tile .tile-top .avatar,
+    .app.mini .wall-tile .stream-info,
+    .app.mini .wall-tile .tile-actions,
+    .app.mini .wall-tile .tile-skip,
+    .app.mini .wall-tile .tile-menu-btn.tile-menu-btn {
+        display: none;
+    }
+}
 /* The settings menu stays inside a window this low, and scrolls. */
 @media (max-height: 400px) {
     .player-menu.player-menu {

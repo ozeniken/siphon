@@ -18,8 +18,9 @@ use zgui::view::TimeoutHandle;
 /// The smallest the main window gets, in CSS pixels.
 pub(super) const WINDOW_MIN: (f32, f32) = (840.0, 560.0);
 
-/// The smallest the mini player gets: its controls still fit in one row.
-const MINI_MIN: (f32, f32) = (320.0, 180.0);
+/// The smallest the mini player gets. The narrower it is, the fewer controls it
+/// shows.
+const MINI_MIN: (f32, f32) = (160.0, 90.0);
 
 /// How wide it opens the first time.
 const MINI_WIDTH: u16 = 480;
@@ -29,8 +30,9 @@ const MINI_WIDTH: u16 = 480;
 const MARGIN: (f32, f32) = (24.0, 72.0);
 
 /// How long a window takes to have its normal size back after it was maximized,
-/// full screen or the mini player.
-pub(super) const RESTORE: Duration = Duration::from_millis(100);
+/// full screen or the mini player. A Wayland compositor may answer late, and its
+/// answer replaces a size that was asked for before it.
+const RESTORE: Duration = Duration::from_millis(if cfg!(windows) { 100 } else { 300 });
 
 /// How long a resize rests before the window gets the shape of the video, where
 /// it did not keep it on the way.
@@ -147,6 +149,9 @@ pub(super) struct MiniPlayer {
     shape: Rc<Cell<(f32, f32)>>,
     settle: Rc<RefCell<Option<TimeoutHandle>>>,
     monitors: Option<Signal<Vec<MonitorInfo>>>,
+    /// The window's own clock. A timer that a button starts by itself is dropped
+    /// with the button, and the mini player has no button for itself.
+    timers: Option<Timers>,
     settings: RwSignal<ClientSettings, LocalStorage>,
 }
 
@@ -159,6 +164,7 @@ impl MiniPlayer {
             shape: Rc::new(Cell::new(MINI_MIN)),
             settle: Rc::new(RefCell::new(None)),
             monitors: try_use_monitors(),
+            timers: Timers::current(),
             settings,
         }
     }
@@ -188,12 +194,18 @@ impl MiniPlayer {
             window.set_maximized(false);
         }
         // The size to go back to is only known once it has it.
-        let handle = set_timeout(RESTORE, {
+        self.once_restored({
             let mini = self.clone();
             let window = window.clone();
             move || mini.shrink(&window, maximized)
         });
-        std::mem::forget(handle);
+    }
+
+    /// Runs `callback` once the window has had time to take its normal size.
+    pub(super) fn once_restored(&self, callback: impl FnOnce() + 'static) {
+        if let Some(timers) = &self.timers {
+            std::mem::forget(timers.set_timeout(RESTORE, callback));
+        }
     }
 
     fn shrink(&self, window: &WindowHandle, maximized: bool) {
@@ -295,12 +307,14 @@ impl MiniPlayer {
         };
         let on = self.on;
         let window = window.clone();
-        let handle = set_timeout(SETTLE, move || {
+        let correct = move || {
             if on.get_untracked() {
                 window.request_size(width, height);
             }
-        });
-        self.settle.replace(Some(handle));
+        };
+        let timers = self.timers.as_ref();
+        self.settle
+            .replace(timers.map(|timers| timers.set_timeout(SETTLE, correct)));
     }
 
     /// Notes a press on the picture, which may become a drag.
