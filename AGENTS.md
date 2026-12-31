@@ -173,6 +173,7 @@ detail: `notes/architecture.md`.
 - `registry.rs` — the stream registry and monitors behind `daemon` mode (`notes/daemon-mode.md`).
 - `vods.rs`, `media/past.rs`, `chat/past.rs` — a channel's VODs, the private ones too, playing what is over, and its chat (`notes/vods.md`).
 - `downloader.rs` — bounded fetch workers streaming into spools.
+- `unmute.rs` — where every segment is downloaded, a muted one with its sound if that is still there (`notes/vods.md`).
 - `media/` — the TS demuxer, the codec configs, the DVR timeline
   (`notes/ts-demux.md`) and the Riffle media lane: `media/lane.rs` is one producer
   per lane (demux → pack → offer) plus the one datagram sender per connection.

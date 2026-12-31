@@ -473,6 +473,7 @@ impl StreamRuntime {
             Spool::open_with_cap(&self.vod_arena, &self.wakes, DVR_SLOTS_MAX).ok()?;
         let fetch = FetchRequest {
             url: chunk.url.into(),
+            map: chunk.map,
             writer,
             span: debug_span!("vod seek", sequence = chunk.meta.sequence),
             done: None,

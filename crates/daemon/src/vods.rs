@@ -61,6 +61,8 @@ use crate::query::GqlError;
 use crate::query::Operation;
 use crate::time::now_ms;
 use crate::time::parse_iso_ms;
+use crate::unmute;
+use crate::unmute::Segment;
 use crate::variant;
 use crate::variant::Variant;
 
@@ -81,10 +83,10 @@ const SETTLED_MS: i64 = 60 * 60 * 1_000;
 const LOOKED_FOR_AT_ONCE: usize = 4;
 
 /// One chunk is at most 12 s of the best quality.
-const MAX_CHUNK: usize = 64 * 1024 * 1024;
+pub const MAX_CHUNK: usize = 64 * 1024 * 1024;
 /// When the list is read again for the chat of a broadcast that was not in it.
 const UNLISTED_AGAIN: Duration = Duration::from_secs(60);
-const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
+pub const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const CHUNK_TRIES: u32 = 3;
 /// Enough of a chunk to hold its first picture's size.
 const HEAD_BYTES: usize = 512 * 1024;
@@ -720,7 +722,7 @@ async fn source_size(client: &Client, playlist: &str) -> Option<(NonZeroU16, Non
         } else {
             let range = format!("bytes=0-{}", HEAD_BYTES - 1);
             let mut answer = client
-                .get_with(&chunk_url(&chunk.url), &[("Range", &range)])
+                .get_with(&unmute::silent(&chunk.url), &[("Range", &range)])
                 .await
                 .ok()?;
             if answer.status != StatusCode::PARTIAL_CONTENT {
@@ -740,12 +742,6 @@ async fn source_size(client: &Client, playlist: &str) -> Option<(NonZeroU16, Non
     // It is there and plays, whatever its size.
     let usual = NonZeroU16::new(1920).zip(NonZeroU16::new(1080));
     size.await.or(usual)
-}
-
-/// Twitch takes the sound out of a chunk with music it may not play. The
-/// playlist goes on naming the one with the sound, which nobody gets.
-fn chunk_url(url: &str) -> String {
-    url.replace("-unmuted.", "-muted.")
 }
 
 /// The chunks of a playlist, as what a lane plays.
@@ -797,9 +793,9 @@ impl Chunks {
         if let Some((_, fetch)) = held.iter().find(|(held, _)| *held == at) {
             return Some(fetch.clone());
         }
-        let url = chunk_url(&self.media.get(at)?.url);
+        let chunk = self.media.get(at)?.clone();
         let client = Rc::clone(&self.client);
-        let fetch: Fetch = async move { fetch_chunk(&client, &url).await }
+        let fetch: Fetch = async move { fetch_chunk(&client, &chunk).await }
             .boxed_local()
             .shared();
         held.push((at, fetch.clone()));
@@ -827,13 +823,17 @@ impl Chunks {
     }
 }
 
-async fn fetch_chunk(client: &Client, url: &str) -> Result<Rc<Vec<u8>>, Rc<str>> {
+async fn fetch_chunk(client: &Client, chunk: &DvrChunk) -> Result<Rc<Vec<u8>>, Rc<str>> {
     let mut wait = Duration::from_millis(500);
     let mut tries = 0;
     loop {
         tries += 1;
         let answer = timeout(CHUNK_TIMEOUT, async {
-            let mut response = client.get(url).await.map_err(|error| error.to_string())?;
+            let segment = unmute::get(client, &chunk.url, chunk.map.as_deref()).await;
+            let mut response = match segment.map_err(|error| error.to_string())? {
+                Segment::Whole(bytes) => return Ok(bytes),
+                Segment::Arriving(response) => response,
+            };
             if !response.status.is_success() {
                 return Err(format!("Twitch answered {}", response.status));
             }
@@ -893,15 +893,6 @@ mod tests {
                 "https://static-cdn.jtvnw.net/cf_vods/d3fi1amfgojobc/1a_someone_3_4//thumb/thumb0-320x180.jpg"
             ))
         );
-    }
-
-    #[test]
-    fn a_muted_chunk_is_asked_for_by_the_name_it_has() {
-        assert_eq!(
-            chunk_url("https://a/18-unmuted.ts"),
-            "https://a/18-muted.ts"
-        );
-        assert_eq!(chunk_url("https://a/18.ts"), "https://a/18.ts");
     }
 
     #[test]

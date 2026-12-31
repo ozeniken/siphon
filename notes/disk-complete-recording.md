@@ -300,19 +300,10 @@ DVR playlists only become muted **after the broadcast ends**: a segment such as
 only follows live broadcasts today, so non-live (VOD/ended) recording is a
 prerequisite for ever reaching this state.
 
-The index reserves `flags` bit 0 for muted, but the bit is clear until detection
-exists. Detection runs at DVR fetch time and tries, in order:
-
-1. strip the `-muted` suffix from the segment URL (`384-muted.ts` → `384.ts`)
-   and fetch that;
-2. if that fails, try the `audio_only` playlist;
-3. if that fails, try the 360p variant, then 160p, and extract the audio from
-   those segments — lower quality, but it keeps an audio track in the archive.
-
-The `ertmpaudio1` rendition parsed from `com.amazon.ivs.unavailable-media` is
-always withheld in the *live* master; a VOD/ended master is the likely place for
-it to become reachable, so the `audio_only` rung should reuse that parsed
-variant rather than grow a second path.
+Every DVR chunk is downloaded through `unmute.rs`, which finds the sound of a muted one
+if it is still anywhere (`notes/vods.md`, "Muted chunks"), so the archive gets it too.
+The index reserves `flags` bit 0 for muted, but nothing sets it yet: a chunk whose sound
+is gone is recorded silent and unmarked.
 
 ## Twitch quirks the format has to absorb
 
@@ -451,8 +442,7 @@ next 256 KiB at most, and none is the end. `crates/ui/src/part.rs` writes them t
 - **Non-live (VOD/ended) recording**: the recorder follows live broadcasts only;
   this is the prerequisite for the muted-segment path above, since DVR
   playlists only go muted once the broadcast has ended.
-- **Muted-segment detection**: set `flags` bit 0 via the unmute ladder in
-  "Muted segments" above.  After the current round of work.
+- **Marking muted segments**: set `flags` bit 0 for a chunk that stayed silent.
 - DVR → live automatic fallback (deliberately manual).
 
 ## Rejected alternatives
