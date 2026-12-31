@@ -1097,6 +1097,11 @@ backend remains authoritative.
   owns a thread (its window, pump and modal menu), posting actions to the UI
   thread; the fork's reactive wake flushes even a tray-hidden window, so
   posted work there does not wait for a paint.
+- A click on a toast goes where `notifications.openIn` says at that moment: the
+  channel's page on Twitch, or this window. The click arrives on a WinRT thread,
+  which posts to the UI thread like the tray does (`TrayAction::Watch`, or `Chat`
+  for a mention), so it also works from the tray: the window is shown first,
+  because its graphics device has to be open before a stream is.
 
 ### Record state and pipelines
 

@@ -468,6 +468,9 @@ fn App(
     // is the framework's default and the process ends with the window.
     #[cfg(windows)]
     let tray_watch: Rc<OnceCell<Rc<WatchContext>>> = Rc::default();
+    // Opens a notification's channel. Set below, once there is a wall.
+    #[cfg(windows)]
+    let tray_open: Rc<OnceCell<Box<dyn Fn(TrayAction)>>> = Rc::default();
     #[cfg(not(windows))]
     drop(sleeper);
     #[cfg(windows)]
@@ -475,11 +478,12 @@ fn App(
         let windows = use_windows();
         crate::tray::set_action_handler({
             let tray_watch = Rc::clone(&tray_watch);
+            let tray_open = Rc::clone(&tray_open);
             let sleeper = sleeper.clone();
             let window = window.clone();
             let windows = windows.clone();
             move |action| match action {
-                TrayAction::Show => {
+                TrayAction::Show | TrayAction::Watch(_) | TrayAction::Chat(_) => {
                     IN_TRAY.set(false);
                     TRAY_STAY.store(0, Ordering::Relaxed);
                     // Before the window shows, so that it has a frame sooner.
@@ -489,7 +493,11 @@ fn App(
                     }
                     sleeper.wake();
                     window.set_visible(true);
+                    crate::tray::restore_minimized();
                     window.focus();
+                    if let Some(open) = tray_open.get() {
+                        open(action);
+                    }
                 }
                 TrayAction::Look => {
                     // One that was sent just before the window came back.
@@ -742,6 +750,24 @@ fn App(
             }
         }
     });
+    #[cfg(windows)]
+    let _ = tray_open.set(Box::new({
+        let wall = wall.clone();
+        let window = window.clone();
+        move |action: TrayAction| match action {
+            TrayAction::Watch(id) => open_channel.run(ChannelRef::Id(id)),
+            TrayAction::Chat(id) => {
+                // The mini player has no chat, and full screen hides it.
+                wall.mini.leave(&window);
+                if window.fullscreen().get_untracked().is_some() {
+                    wall.chat_open.set(true);
+                }
+                open_chat.run(ChannelRef::Id(id));
+                mode.set(Mode::Watch);
+            }
+            _ => {}
+        }
+    }));
     let opened_effect = RenderEffect::new({
         let state = state.clone();
         let wall = wall.clone();
