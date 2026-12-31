@@ -603,6 +603,11 @@ its producer reads segments from disk or from Twitch into the same demuxer, pack
   is paced over the media there is (`Past::paced_ms`), or it would wait out the
   length of the hole.
 - The channel is 0 when the recording names none.
+
+`DeleteRecording` and the three requests that save a clip (`CutPart`,
+`ReadPart`, `DropPart`) are in `disk-complete-recording.md`. A connection has one part at
+a time, and its bytes go as answers on the control stream, one at a time, so they never
+hold up more than one 256 KiB answer.
 - A lane that reached the end stays open. The client knows the end from the list, and
   a seek plays on.
 
@@ -1097,6 +1102,11 @@ backend remains authoritative.
   owns a thread (its window, pump and modal menu), posting actions to the UI
   thread; the fork's reactive wake flushes even a tray-hidden window, so
   posted work there does not wait for a paint.
+- A click on a toast goes where `notifications.openIn` says at that moment: the
+  channel's page on Twitch, or this window. The click arrives on a WinRT thread,
+  which posts to the UI thread like the tray does (`TrayAction::Watch`, or `Chat`
+  for a mention), so it also works from the tray: the window is shown first,
+  because its graphics device has to be open before a stream is.
 
 ### Record state and pipelines
 

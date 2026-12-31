@@ -778,7 +778,7 @@ pub struct Chunks {
 }
 
 impl Chunks {
-    fn new(client: Rc<Client>, timeline: &DvrTimeline) -> Self {
+    pub fn new(client: Rc<Client>, timeline: &DvrTimeline) -> Self {
         Self {
             client,
             media: timeline.segments.clone(),

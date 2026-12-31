@@ -83,6 +83,9 @@ use zgui::runtime::image::ImageBytes;
 use crate::chat_rooms::ChatRooms;
 use crate::media::Feed;
 use crate::media::LaneConfig;
+use crate::part;
+use crate::part::Cut;
+use crate::part::Saving;
 use crate::pictures::Picture;
 use crate::pictures::Pictures;
 use crate::presets::Library;
@@ -139,6 +142,8 @@ pub enum UiEvent {
     },
     /// The recordings on the daemon's disk that can be played, newest first.
     Recordings(Vec<RecordingView>),
+    /// How saving a part of a recording goes.
+    Saving(Saving),
     /// A channel's VODs, newest first, or why there is no list.
     Vods {
         channel: u64,
@@ -231,6 +236,10 @@ pub enum Intent {
     Rpc(Request),
     /// Has a picture in this machine's folder.
     Picture(PictureId),
+    /// Saves a part of a recording on this machine.
+    SavePart(Cut),
+    /// Gives that up.
+    StopSaving,
     /// Stays with the worker, which owns the connection.
     Daemon(DaemonStep),
 }
@@ -305,6 +314,16 @@ impl IntentSender {
     /// [`UiEvent::Picture`].
     pub fn fetch_picture(&self, id: PictureId) -> bool {
         self.queue(Intent::Picture(id))
+    }
+
+    /// Saves a part of a recording as a file here. [`UiState::saving`] says how it
+    /// goes.
+    pub fn save_part(&self, cut: Cut) -> bool {
+        self.queue(Intent::SavePart(cut))
+    }
+
+    pub fn stop_saving(&self) {
+        self.queue(Intent::StopSaving);
     }
 }
 
@@ -586,8 +605,14 @@ impl Worker {
             while let Ok(Some(intent)) = self.intents.try_recv() {
                 match intent {
                     Intent::Rpc(request) => self.refuse(&request),
-                    // Asked for again once there is a connection.
-                    Intent::Picture(_) => {}
+                    // A picture is asked for again once there is a connection, and
+                    // saving a part ended with it.
+                    Intent::Picture(_) | Intent::StopSaving => {}
+                    Intent::SavePart(_) => {
+                        let reason = Some("There is no connection to the daemon.".to_owned());
+                        let saving = Saving::Failed(reason);
+                        let _ = self.events.try_send(UiEvent::Saving(saving));
+                    }
                     Intent::Daemon(step) => {
                         if let Some(next) = self.choose_daemon(step).await {
                             return Err(next);
@@ -746,6 +771,8 @@ impl Worker {
         let lost = Rc::new(Cell::new(false));
 
         let mut mentions = Mentions::default();
+        // Set to give up the part that is being saved.
+        let mut stop_saving = Rc::new(Cell::new(false));
 
         // The forwarder owns the async receive; the worker drains its queue. A
         // select between the two receivers would drop a completed receive.
@@ -788,6 +815,39 @@ impl Worker {
                         compio::runtime::spawn(async move {
                             let picture = crate::pictures::fetch(&client, id).await;
                             send_event(&events, UiEvent::Picture { id, picture }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::SavePart(cut) => {
+                        // The daemon has one part at a time for a connection.
+                        stop_saving.set(true);
+                        stop_saving = Rc::new(Cell::new(false));
+                        let stop = Rc::clone(&stop_saving);
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let progress = |percent| {
+                                let saving = Saving::Percent(percent);
+                                let _ = events.try_send(UiEvent::Saving(saving));
+                            };
+                            let saving = match part::save(&client, &cut, &stop, progress).await {
+                                Ok(Some(path)) => Saving::Saved(path),
+                                Ok(None) => Saving::Failed(None),
+                                Err(reason) => Saving::Failed(Some(reason)),
+                            };
+                            send_event(&events, UiEvent::Saving(saving)).await;
+                        })
+                        .detach();
+                    }
+                    Intent::StopSaving => stop_saving.set(true),
+                    Intent::Rpc(request @ Request::DeleteRecording { .. }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            if let Err(error) = client.request(request).await {
+                                let update = Update::Error(Some(error.to_string()));
+                                send_event(&events, UiEvent::Update(Box::new(update))).await;
+                            }
                         })
                         .detach();
                     }
@@ -1248,6 +1308,11 @@ pub struct UiState {
     /// The recordings that can be played, newest first; `None` until the daemon
     /// has said.
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
+    /// Counts how often the daemon said that the list is another one now.
+    pub recordings_changed: RwSignal<u64, LocalStorage>,
+    /// The part of a recording that is being saved, until somebody was told how it
+    /// ended.
+    pub saving: RwSignal<Option<Saving>, LocalStorage>,
     /// The VODs of the channels whose page was opened, and what is asked of them.
     pub vods: Vods,
     /// The card about somebody in a chat.
@@ -2020,6 +2085,8 @@ impl UiState {
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
+            recordings_changed: RwSignal::new_local(0),
+            saving: RwSignal::new_local(None),
             vods: Vods::new(),
             user_card: UserCard::new(intents.clone()),
             search: ChatSearch::new(),
@@ -2647,6 +2714,7 @@ impl UiState {
             Update::LaneRemove(key) => {
                 retain_rows(self.lanes, |lane| lane.key != key);
             }
+            Update::RecordingsChanged => self.recordings_changed.update(|count| *count += 1),
             Update::StreamEvent(event) => self.on_stream_event(&event),
             Update::Log(entry) => {
                 // A reconnect replays the snapshot and then the updates that
@@ -2810,6 +2878,7 @@ impl UiState {
                 self.started.borrow_mut().insert(key, started);
             }
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::Saving(saving) => self.saving.set(Some(saving)),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
             UiEvent::UserCard {

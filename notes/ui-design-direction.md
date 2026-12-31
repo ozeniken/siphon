@@ -69,7 +69,7 @@ plain tool labels, no explanatory narration.
     is in the same place on every page; then 46px minimize / maximize-restore /
     close caption buttons. Signed in, the account is only its picture, with the
     name in a tooltip, and a click opens it in Settings. Signed out it is only
-    `Log in`. While a login waits, its code and `Cancel` are there.
+    `Log in`. While a login waits, its code (a click copies it) and `Cancel` are there.
   - At 1100px and below, the buttons and marks drop their words and keep their
     icons. At 1000px and below the wordmark goes too.
 - The logo/window icon source stays in `crates/ui/icons/`. `icon-small.png` and the
@@ -154,13 +154,13 @@ plain tool labels, no explanatory narration.
   the bottom of the section list says what the two mean.
 - **Channels**: a filterable channel list with what differs from a new channel
   under each name, and that channel's settings beside it: record when live,
-  quality, vertical copy, keep, folder (`SetChannelRules`), notifications and
+  quality, vertical copy, folder (`SetChannelRules`), notifications and
   their sound, claiming chests. A select follows the setting for all channels
   as `Default (…)`; Vertical copy set to the same as all channels follows it
   too. `Use defaults` undoes all of it. Undo after removing a channel brings
   its rules back.
 - **Recording**: recording directory with inline edit + Save/Disable
-  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality, keep and
+  (`SetRecordDir`), vertical copy (`SetRecordDualFormat`), quality and
   the free space to stop at (`SetRecordingRules`), and the Record button's own
   quality. **Notifications**: title and game changes, mentions in chat, silent (inverse of the
   sound switch), how long title changes are ignored after a stream, hidden
@@ -277,6 +277,11 @@ in `app/wall.rs` and `app/chat*.rs`.
   returns to it. Live channels come first, as cards that watch when clicked, then the
   offline ones, then the recordings of every channel (`crates/ui/src/app/recordings.rs`).
   Each channel has `Chat` and `VODs`.
+- A recording's row has a bin, which asks first. Recordings are never cleaned up by
+  themselves (Ozen, 2026-12-31), so there is nothing to pin.
+- `Save a clip` in the settings menu of any stream, live or past, saves an MP4 on this PC.
+  It starts with the last 30 seconds; buttons take more, and `Now` takes the moment on
+  screen as the start or the end.
 - `VODs` opens a page of its own (`crates/ui/src/app/vods.rs`): what Twitch lists, the
   private VODs and Siphon's recordings together, newest first, 50 at a time. A mark in
   the corner of the picture tells what is not public. Closing a VOD comes back here.
@@ -347,8 +352,9 @@ plays on without a break.
   (`WM_SIZING`), and a window snapped to an edge gets the shape 200 ms later. Wayland
   has no way to ask for a shape. Asking for a size after a resize made the window jump
   between the two for good (sway), so there the video gets black bars instead.
-- Below 400 px the volume slider is only in the settings menu, which stays inside
-  the window and scrolls.
+- It goes down to 160 by 90. Below 400 px the volume slider is only in the settings
+  menu, which stays inside the window and scrolls. Below 240 px the menu, the title and
+  "Skip to live" go too.
 - `ui.json` remembers its size and place. The place is in physical pixels, because a
   CSS position means something else on a screen with another scale. A place on a
   screen that is gone is not used. The first time it opens at the bottom right.

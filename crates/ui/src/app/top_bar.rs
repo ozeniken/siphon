@@ -2,17 +2,22 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use siphon_shared::riffle::APP_NAME;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::LoginPhase;
 use siphon_shared::riffle::Request;
+use zgui::platform::ClipboardKind;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RenderEffect;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
+use zgui::runtime::use_clipboard;
 use zgui::runtime::use_window;
+use zgui::view::TimeoutHandle;
+use zgui::view::set_timeout;
 use zgui_ui::prelude::*;
 
 use super::Mode;
@@ -20,7 +25,9 @@ use super::RailTab;
 use super::ViewState;
 #[cfg(windows)]
 use super::hide_to_tray;
+use super::icons::ICON_CHECK;
 use super::icons::ICON_CLOSE;
+use super::icons::ICON_COPY;
 use super::icons::ICON_MAXIMIZE;
 use super::icons::ICON_MINIMIZE;
 use super::icons::ICON_RESTORE;
@@ -99,6 +106,41 @@ impl AccountSignals {
     }
 }
 
+/// How long the check mark stays on the code after it was copied.
+const COPIED_REST: Duration = Duration::from_millis(1500);
+
+/// The code to approve on Twitch. A click anywhere on it copies it.
+pub(super) fn login_code(phase: Signal<LoginPhase, LocalStorage>) -> impl IntoView {
+    let window = use_window();
+    let clipboard = use_clipboard();
+    let code = Signal::derive_local(move || match phase.get() {
+        LoginPhase::Pending { user_code, .. } => user_code,
+        _ => String::new(),
+    });
+    let copied = RwSignal::new_local(false);
+    let rest = StoredValue::new_local(None::<TimeoutHandle>);
+    view! {
+        control(
+            class = "btn login-code",
+            class:copied = move || copied.get(),
+            tabindex = Focus::Sequential,
+            a11y:label = move || if copied.get() { "Code copied" } else { "Copy code" },
+            on:pointer_down = window.no_drag_handler(),
+            on:click = move |_| {
+                clipboard.set_text(ClipboardKind::Standard, code.get_untracked());
+                copied.set(true);
+                rest.set_value(Some(set_timeout(COPIED_REST, move || copied.set(false))));
+            }
+        ) {
+            text(class = "login-code__text") {{move || code.get()}}
+            box(class = "login-code__mark") {
+                vector(class = "icon login-code__copy", prop:svg = ICON_COPY)
+                vector(class = "icon login-code__check", prop:svg = ICON_CHECK)
+            }
+        }
+    }
+}
+
 #[component]
 #[allow(
     clippy::needless_pass_by_value,
@@ -135,12 +177,6 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
         initial: account_initial,
         ..
     } = AccountSignals::new(&state);
-    // How a login goes. Without one the picture or the button says it all.
-    let login_note = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Pending { user_code, .. } => Some(user_code),
-        LoginPhase::Authorizing => Some("Signing in…".to_owned()),
-        _ => None,
-    });
     let account_label = Signal::derive_local(move || account.get().unwrap_or_default());
     // Open the verification page once per pending code, whichever surface
     // the user is looking at; the panels' "Open browser again" covers a
@@ -237,8 +273,11 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
                     WallActions(state = wall_state.clone(), view = wall_view.clone())
                 }
                 row(class = "account-group") {
-                    if move || login_note.get().is_some() {
-                        text(class = "account-note") {{move || login_note.get().unwrap_or_default()}}
+                    if move || pending.get() {
+                        {login_code(login_phase)}
+                    }
+                    if move || authorizing.get() {
+                        text(class = "account-note") {"Signing in…"}
                     }
                     if move || signed_in.get() {
                         Tooltip {

@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 62; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 63; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -42,6 +42,10 @@ pub type PictureId = u128;
 /// Largest stream preview [`Request::GetPreview`] will return. They are tens of
 /// kilobytes.
 pub const MAX_PREVIEW: usize = 512 * 1024;
+
+/// The most bytes of one [`Response::Part`]. They share the connection with
+/// everything else, which waits behind them.
+pub const MAX_PART: usize = 256 * 1024;
 
 /// What quality a request asks for: an exact variant id, or a height cap.
 ///
@@ -408,7 +412,6 @@ pub struct ChannelRules {
     pub quality: Option<PreferredQuality>,
     /// Also record the other orientation of a dual-format broadcast.
     pub vertical_copy: Option<bool>,
-    pub keep: Option<Keep>,
     /// Where this channel's recordings go instead of [`Config::record_dir`].
     pub folder: Option<String>,
     pub claim_chests: bool,
@@ -419,54 +422,8 @@ impl Default for ChannelRules {
         Self {
             quality: None,
             vertical_copy: None,
-            keep: None,
             folder: None,
             claim_chests: true,
-        }
-    }
-}
-
-/// How long a finished recording stays on disk.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Keep {
-    #[default]
-    Forever,
-    Week,
-    TwoWeeks,
-    Month,
-    ThreeMonths,
-}
-
-impl Keep {
-    pub const ALL: [Self; 5] = [
-        Self::Forever,
-        Self::Week,
-        Self::TwoWeeks,
-        Self::Month,
-        Self::ThreeMonths,
-    ];
-
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Forever => "Forever",
-            Self::Week => "7 days",
-            Self::TwoWeeks => "14 days",
-            Self::Month => "30 days",
-            Self::ThreeMonths => "90 days",
-        }
-    }
-
-    /// `None` keeps it for good.
-    #[must_use]
-    pub const fn days(self) -> Option<u64> {
-        match self {
-            Self::Forever => None,
-            Self::Week => Some(7),
-            Self::TwoWeeks => Some(14),
-            Self::Month => Some(30),
-            Self::ThreeMonths => Some(90),
         }
     }
 }
@@ -477,7 +434,6 @@ impl Keep {
 pub struct RecordingRules {
     /// The quality "record when live" records. "Record once" names its own.
     pub quality: PreferredQuality,
-    pub keep: Keep,
     /// Recording stops while its disk has less than this free; `0` never does.
     pub min_free_gb: u32,
 }
@@ -2119,6 +2075,8 @@ pub enum Update {
     Lane(LaneView),
     /// The lane was closed. Sent only to the connection that owned it.
     LaneRemove(StreamKey),
+    /// A recording was deleted: the list is another one now.
+    RecordingsChanged,
     /// The codec configuration of one lane, sent once per (re)configuration
     /// before any access unit under it is offered: a live open sends it with
     /// the first segment, a discontinuity or a new init segment re-sends it
@@ -2400,6 +2358,24 @@ pub enum Request {
     },
     /// Asks for [`Response::Recordings`].
     GetRecordings,
+    /// Deletes a recording from the daemon's disk for good. One that is still
+    /// written is refused.
+    DeleteRecording {
+        key: StreamKey,
+    },
+    /// Begins to cut a part out of a past broadcast, or of what a live stream aired
+    /// that the connection has a lane for, between two moments in broadcast
+    /// milliseconds. Its file, an MP4, is then read with [`Self::ReadPart`]. A
+    /// connection has one part at a time: this ends the one before.
+    CutPart {
+        key: StreamKey,
+        from_ms: u64,
+        to_ms: u64,
+    },
+    /// Asks for [`Response::Part`], the next bytes of the part.
+    ReadPart,
+    /// Gives the part up.
+    DropPart,
     /// The past broadcasts of a channel that Twitch still has, for
     /// [`Response::Vods`].
     GetVods {
@@ -2571,6 +2547,13 @@ pub enum Response {
     Snapshot(Box<Snapshot>),
     /// The recordings that can be played, the newest first.
     Recordings(Vec<RecordingView>),
+    /// The next bytes of the file with a part, at most [`MAX_PART`]. The file is
+    /// whole when there are none.
+    Part {
+        bytes: Vec<u8>,
+        /// How far in the broadcast the file is, in milliseconds.
+        at_ms: u64,
+    },
     /// A channel's VODs, the newest first.
     Vods(Vec<VodView>),
     Vod(VodDetail),

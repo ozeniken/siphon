@@ -27,6 +27,11 @@ use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
 use siphon_shared::settings::ClientSettings;
+#[cfg(windows)]
+use siphon_shared::settings::OpenIn;
+
+#[cfg(windows)]
+use crate::tray::TrayAction;
 
 /// How many undecided transitions the worker may hold. Live edges are rare
 /// and a burst is a channel flapping, so a full queue drops the newest rather
@@ -215,7 +220,10 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                             &body,
                             settings.notifications.sound && settings.channel(event.view.id).sound,
                             image.as_deref(),
-                            Some(&event.view.login),
+                            Some(Click {
+                                login: event.view.login,
+                                action: TrayAction::Watch(event.view.id),
+                            }),
                         );
                     }
                     NotifyEvent::Mention { message, room } => {
@@ -231,7 +239,10 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                                 settings.notifications.sound
                                     && settings.channel(message.channel).sound,
                                 None,
-                                Some(&room.login),
+                                Some(Click {
+                                    login: room.login,
+                                    action: TrayAction::Chat(message.channel),
+                                }),
                             );
                         }
                     }
@@ -324,9 +335,30 @@ pub fn register_aumid() {
     }
 }
 
-/// Shows one toast. `image` is a local path, `login` opens the channel.
+/// What a click on a toast opens.
 #[cfg(windows)]
-fn show(summary: &str, body: &str, sound: bool, image: Option<&str>, login: Option<&str>) {
+struct Click {
+    /// The channel's page, when it opens on Twitch.
+    login: String,
+    /// What the window does, when it opens in Siphon.
+    action: TrayAction,
+}
+
+#[cfg(windows)]
+impl Click {
+    /// Goes where the settings say now: a toast can wait for its click.
+    fn open(&self) {
+        let settings = siphon_shared::settings::load(crate::service::APP_ID);
+        match settings.notifications.open_in {
+            OpenIn::Twitch => open_url(&format!("https://www.twitch.tv/{}", self.login)),
+            OpenIn::Siphon => crate::tray::dispatch(self.action),
+        }
+    }
+}
+
+/// Shows one toast. `image` is a local path.
+#[cfg(windows)]
+fn show(summary: &str, body: &str, sound: bool, image: Option<&str>, click: Option<Click>) {
     use tauri_winrt_notification::Duration;
     use tauri_winrt_notification::Sound;
     use tauri_winrt_notification::Toast;
@@ -340,9 +372,9 @@ fn show(summary: &str, body: &str, sound: bool, image: Option<&str>, login: Opti
     if let Some(image) = image {
         toast = toast.image(std::path::Path::new(image), "");
     }
-    if let Some(login) = login.map(str::to_owned) {
-        toast = toast.add_button("Watch", "open").on_activated(move |_| {
-            open_url(&format!("https://www.twitch.tv/{login}"));
+    if let Some(click) = click {
+        toast = toast.add_button("Open", "open").on_activated(move |_| {
+            click.open();
             Ok(())
         });
     }

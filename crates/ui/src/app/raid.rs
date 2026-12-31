@@ -1,9 +1,8 @@
-//! Going along with a raid: the button on its card, and the move to the raided
-//! channel once the raid leaves.
-
-use std::rc::Rc;
+//! Going along with raids: joining them, the button on their card, and the move to
+//! the raided channel once a raid leaves.
 
 use siphon_shared::riffle::ChannelRef;
+use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::RaidView;
 use siphon_shared::riffle::Request;
 use zgui::prelude::*;
@@ -14,103 +13,203 @@ use zgui::reactive::Signal;
 
 use super::ViewState;
 use super::chat::ActiveRoom;
+use super::wall::Wall;
 use crate::riffle::Opening;
 use crate::riffle::UiState;
 
-/// The raids this window goes along with.
+/// The raids this window has settled on, and the moves they lead to.
 #[derive(Clone, Copy)]
 pub(super) struct RaidsUi {
-    /// Their ids, until they leave or are called off.
-    joined: RwSignal<Vec<String>, LocalStorage>,
-    /// The raided channel being opened, and the one it takes the place of.
-    moving: RwSignal<Option<(u64, u64)>, LocalStorage>,
+    /// Each raid's id, and whether the window goes along. One that left or was
+    /// followed stays in here, so nothing is joined twice.
+    chosen: RwSignal<Vec<(String, bool)>, LocalStorage>,
+    /// The moves still to make, first come first.
+    moves: RwSignal<Vec<Move>, LocalStorage>,
+}
+
+/// A raided channel that takes the raiding one's place on the wall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Move {
+    from: u64,
+    target: u64,
+    /// Its channel is being looked up.
+    asked: bool,
 }
 
 impl RaidsUi {
     pub(super) fn new() -> Self {
         Self {
-            joined: RwSignal::new_local(Vec::new()),
-            moving: RwSignal::new_local(None),
+            chosen: RwSignal::new_local(Vec::new()),
+            moves: RwSignal::new_local(Vec::new()),
         }
+    }
+
+    /// Gives a raided channel that was looked up its place on the wall. Returns
+    /// whether it was looked up for that.
+    pub(super) fn found(
+        self,
+        wall: &Wall,
+        channels: &[RwSignal<ChannelView, LocalStorage>],
+        id: u64,
+    ) -> bool {
+        let next = self.moves.with_untracked(|moves| moves.first().copied());
+        let Some(next) = next.filter(|next| next.asked && next.target == id) else {
+            return false;
+        };
+        wall.replace(channels, next.from, id);
+        self.moves.update(|moves| {
+            moves.remove(0);
+        });
+        true
     }
 }
 
-/// Opens the raided channel. The raiding one stays until that is on the wall,
-/// so the wall is never empty.
-fn follow(view: &ViewState, from: u64, target: u64) {
-    view.open_channel.run(ChannelRef::Id(target));
-    view.wall.raids.moving.set(Some((target, from)));
+fn goes_along(chosen: &[(String, bool)], id: &str) -> Option<bool> {
+    let known = chosen.iter().find(|(raid, _)| raid == id);
+    known.map(|(_, going)| *going)
 }
 
-/// Sorts the joined raids by the raids there are: the ids still to wait for,
-/// and the raid that has just left with where it came from.
-fn sort_joined(joined: &[String], raids: &[(u64, RaidView)]) -> (Vec<String>, Option<(u64, u64)>) {
-    let mine = |raid: &RaidView| joined.contains(&raid.id);
-    let waiting = raids
-        .iter()
-        .filter(|(_, raid)| mine(raid) && !raid.gone)
-        .map(|(_, raid)| raid.id.clone())
-        .collect();
-    let left = raids
-        .iter()
-        .find(|(_, raid)| mine(raid) && raid.gone)
-        .map(|(from, raid)| (*from, raid.target));
-    (waiting, left)
+fn choose(chosen: &mut Vec<(String, bool)>, id: &str, going: bool) {
+    chosen.retain(|(raid, _)| raid != id);
+    chosen.push((id.to_owned(), going));
 }
 
-/// Moves the window along when a joined raid leaves, whichever page or chat it
-/// shows by then.
+/// What the window does about the raids there are.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Settled {
+    /// The ones to join now: the raiding channel and the raid's id.
+    join: Vec<(u64, String)>,
+    /// The joined ones that have just left: from where to where.
+    left: Vec<(u64, u64)>,
+}
+
+/// Settles the raids there are. `auto` says whose raids are joined without asking.
+fn settle(
+    chosen: &mut Vec<(String, bool)>,
+    raids: &[(u64, RaidView)],
+    auto: impl Fn(u64) -> bool,
+) -> Settled {
+    let mut settled = Settled::default();
+    for (from, raid) in raids {
+        match (goes_along(chosen, &raid.id), raid.gone) {
+            (None, false) if auto(*from) => {
+                choose(chosen, &raid.id, true);
+                settled.join.push((*from, raid.id.clone()));
+            }
+            (Some(true), true) => {
+                choose(chosen, &raid.id, false);
+                settled.left.push((*from, raid.target));
+            }
+            _ => {}
+        }
+    }
+    settled
+}
+
+/// Has Twitch count the account in a raid, or out of it. The window moves along
+/// without an account too.
+fn tell_twitch(state: &UiState, view: &ViewState, channel: u64, raid_id: String, join: bool) {
+    if state.auth.with_untracked(|auth| auth.account.is_some()) {
+        view.intents.send(Request::RaidJoin {
+            channel,
+            raid_id,
+            join,
+        });
+    }
+}
+
+/// Moves the window to the raided channel.
+fn follow(state: &UiState, view: &ViewState, from: u64, target: u64) {
+    let members = view.wall.members(&state.channels.get_untracked());
+    if members.contains(&from) {
+        view.wall.raids.moves.update(|moves| {
+            moves.push(Move {
+                from,
+                target,
+                asked: false,
+            });
+        });
+    } else {
+        // Only its chat is open, which has no place to give.
+        view.open_channel.run(ChannelRef::Id(target));
+    }
+}
+
+/// Joins the raids of the wall's streams, and moves the window along when a
+/// joined one leaves, whichever page or chat it shows by then.
 pub(super) fn follow_joined(state: &UiState, view: &ViewState) -> [RenderEffect<()>; 2] {
-    let RaidsUi { joined, moving } = view.wall.raids;
-    let leave = RenderEffect::new({
-        let rooms = state.chat_rooms;
+    let RaidsUi { chosen, moves } = view.wall.raids;
+    let settled = RenderEffect::new({
+        let state = state.clone();
         let view = view.clone();
         move |_previous: Option<()>| {
-            let raids: Vec<(u64, RaidView)> = rooms
+            let raids: Vec<(u64, RaidView)> = state
+                .chat_rooms
                 .all()
                 .iter()
                 .filter_map(|room| Some((room.channel, room.view.with(|view| view.raid.clone())?)))
                 .collect();
-            let known = joined.get_untracked();
-            let (waiting, left) = sort_joined(&known, &raids);
-            if waiting != known {
-                joined.set(waiting);
+            let auto = state.settings.with(|settings| settings.join_raids);
+            let order = view.wall.order.get();
+            let mut now = chosen.get_untracked();
+            let Settled { join, left } =
+                settle(&mut now, &raids, |from| auto && order.contains(&from));
+            if !join.is_empty() || !left.is_empty() {
+                chosen.set(now);
             }
-            if let Some((from, target)) = left {
-                follow(&view, from, target);
+            for (from, id) in join {
+                tell_twitch(&state, &view, from, id, true);
+            }
+            for (from, target) in left {
+                follow(&state, &view, from, target);
             }
         }
     });
-    let arrive = RenderEffect::new({
-        let channels = state.channels;
+    let moved = RenderEffect::new({
+        let state = state.clone();
         let wall = view.wall.clone();
-        let remove_stream = view.remove_stream;
-        let opening = state.opening;
         move |_previous: Option<()>| {
-            if matches!(opening.get(), Some(Opening::Failed(_))) {
-                moving.set(None);
-            }
-            if let Some((target, from)) = moving.get()
-                && wall.members(&channels.get()).contains(&target)
-            {
-                moving.set(None);
-                remove_stream.run(from);
+            let opening = state.opening.get();
+            let Some(next) = moves.with(|moves| moves.first().copied()) else {
+                return;
+            };
+            match opening {
+                // One channel is looked up at a time.
+                Some(Opening::Waiting(_) | Opening::Found(_)) => {}
+                Some(Opening::Failed(_)) if next.asked => {
+                    moves.update(|moves| {
+                        moves.remove(0);
+                    });
+                }
+                _ => {
+                    let target = ChannelRef::Id(next.target);
+                    if let Some(id) = state.open_already(&target) {
+                        wall.replace(&state.channels.get_untracked(), next.from, id);
+                        moves.update(|moves| {
+                            moves.remove(0);
+                        });
+                    } else {
+                        moves.update(|moves| moves[0].asked = true);
+                        wall.chat_wanted.set(false);
+                        state.visit(target);
+                    }
+                }
             }
         }
     });
-    [leave, arrive]
+    [settled, moved]
 }
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn ChatRaid(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
-    let joined = view.wall.raids.joined;
-    let auth = state.auth;
+    let chosen = view.wall.raids.chosen;
     let opening = state.opening;
     let raid = Signal::derive_local(move || room.with(|room| room.raid.clone()).flatten());
     let going = Signal::derive_local(move || {
         raid.get()
-            .is_some_and(|raid| joined.with(|joined| joined.contains(&raid.id)))
+            .and_then(|raid| chosen.with(|chosen| goes_along(chosen, &raid.id)))
+            .unwrap_or(false)
     });
     let can_stay =
         Signal::derive_local(move || going.get() && raid.get().is_some_and(|raid| !raid.gone));
@@ -125,7 +224,7 @@ pub(super) fn ChatRaid(state: UiState, view: ViewState, room: ActiveRoom) -> imp
     });
     let press = {
         let view = view.clone();
-        let intents = Rc::clone(&view.intents);
+        let state = state.clone();
         move |_: &mut EventCx<'_, events::Click>| {
             let (Some(channel), Some(raid)) = (
                 room.with_untracked(|room| room.channel),
@@ -134,24 +233,12 @@ pub(super) fn ChatRaid(state: UiState, view: ViewState, room: ActiveRoom) -> imp
                 return;
             };
             if raid.gone {
-                follow(&view, channel, raid.target);
+                follow(&state, &view, channel, raid.target);
                 return;
             }
             let join = !going.get_untracked();
-            joined.update(|joined| {
-                joined.retain(|id| *id != raid.id);
-                if join {
-                    joined.push(raid.id.clone());
-                }
-            });
-            // Twitch counts accounts, and the window moves along without one too.
-            if auth.with_untracked(|auth| auth.account.is_some()) {
-                intents.send(Request::RaidJoin {
-                    channel,
-                    raid_id: raid.id,
-                    join,
-                });
-            }
+            chosen.update(|chosen| choose(chosen, &raid.id, join));
+            tell_twitch(&state, &view, channel, raid.id, join);
         }
     };
     let stay = press.clone();
@@ -205,14 +292,33 @@ mod tests {
     }
 
     #[test]
-    fn a_joined_raid_is_followed_once_when_it_leaves() {
-        let joined = ["a".to_owned()];
-        let at = |gone| [(7, raid("a", gone)), (8, raid("b", true))];
-        assert_eq!(sort_joined(&joined, &at(false)), (joined.to_vec(), None));
-        let (waiting, left) = sort_joined(&joined, &at(true));
-        assert_eq!(left, Some((7, 9)));
-        assert_eq!(sort_joined(&waiting, &at(true)), (Vec::new(), None));
-        // Called off.
-        assert_eq!(sort_joined(&joined, &[]), (Vec::new(), None));
+    fn a_raid_is_joined_and_followed_once() {
+        let mut chosen = Vec::new();
+        let at = |gone| [(7, raid("a", gone)), (8, raid("b", false))];
+        let first = settle(&mut chosen, &at(false), |from| from == 7);
+        assert_eq!(first.join, [(7, "a".to_owned())]);
+        let again = settle(&mut chosen, &at(false), |from| from == 7);
+        assert_eq!(again, Settled::default());
+        let gone = settle(&mut chosen, &at(true), |_| false);
+        assert_eq!((gone.join, gone.left), (vec![], vec![(7, 9)]));
+        let after = settle(&mut chosen, &at(true), |from| from == 7);
+        assert_eq!(after, Settled::default());
+    }
+
+    #[test]
+    fn staying_here_lasts_until_the_raid_has_left() {
+        let mut chosen = Vec::new();
+        settle(&mut chosen, &[(7, raid("a", false))], |_| true);
+        choose(&mut chosen, "a", false);
+        // Its next update, a lost connection, and its departure.
+        for raids in [&[(7, raid("a", false))][..], &[], &[(7, raid("a", true))]] {
+            assert_eq!(settle(&mut chosen, raids, |_| true), Settled::default());
+        }
+    }
+
+    #[test]
+    fn a_raid_that_had_already_left_is_not_followed() {
+        let gone = [(7, raid("a", true))];
+        assert_eq!(settle(&mut Vec::new(), &gone, |_| true), Settled::default());
     }
 }

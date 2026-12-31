@@ -84,6 +84,7 @@ mod rail;
 mod recording;
 mod recordings;
 mod rewards;
+mod save_part;
 mod settings_page;
 mod sound;
 mod sync;
@@ -103,6 +104,7 @@ use self::engine::arm_watch;
 use self::home::HomeViewProps;
 use self::home::Restore;
 use self::hover::HoverCardProps;
+use self::recordings::DeleteRecordingProps;
 use self::settings_page::SettingsDeskProps;
 use self::settings_page::SettingsView;
 use self::tile::WatchState;
@@ -166,6 +168,8 @@ struct ViewState {
     open_draft: RwSignal<String, LocalStorage>,
     /// Plays a recording in place of the wall.
     play_recording: UnsyncCallback<Rc<RecordingView>>,
+    /// The recording that is deleted once the person says yes to it.
+    deleting: RwSignal<Option<Rc<RecordingView>>, LocalStorage>,
     /// Plays a VOD in place of the wall. [`crate::riffle::Vods::opening`] says how
     /// that goes.
     play_vod: UnsyncCallback<Rc<VodView>>,
@@ -423,6 +427,10 @@ const TRAY_FIRST_LOOK: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const TRAY_LOOK: Duration = Duration::from_millis(100);
 
+/// Opens the channel of a notification that was clicked.
+#[cfg(windows)]
+type TrayOpen = Box<dyn Fn(TrayAction)>;
+
 /// Ends the app. Quit means quit: the daemon goes down with the UI instead of
 /// outliving it headless.
 fn quit(windows: &Windows) {
@@ -475,6 +483,9 @@ fn App(
     // is the framework's default and the process ends with the window.
     #[cfg(windows)]
     let tray_watch: Rc<OnceCell<Rc<WatchContext>>> = Rc::default();
+    // Opens a notification's channel. Set below, once there is a wall.
+    #[cfg(windows)]
+    let tray_open: Rc<OnceCell<TrayOpen>> = Rc::default();
     #[cfg(not(windows))]
     drop(sleeper);
     #[cfg(windows)]
@@ -482,11 +493,12 @@ fn App(
         let windows = use_windows();
         crate::tray::set_action_handler({
             let tray_watch = Rc::clone(&tray_watch);
+            let tray_open = Rc::clone(&tray_open);
             let sleeper = sleeper.clone();
             let window = window.clone();
             let windows = windows.clone();
             move |action| match action {
-                TrayAction::Show => {
+                TrayAction::Show | TrayAction::Watch(_) | TrayAction::Chat(_) => {
                     IN_TRAY.set(false);
                     TRAY_STAY.store(0, Ordering::Relaxed);
                     // Before the window shows, so that it has a frame sooner.
@@ -496,7 +508,11 @@ fn App(
                     }
                     sleeper.wake();
                     window.set_visible(true);
+                    crate::tray::restore_minimized();
                     window.focus();
+                    if let Some(open) = tray_open.get() {
+                        open(action);
+                    }
                 }
                 TrayAction::Look => {
                     // One that was sent just before the window came back.
@@ -782,13 +798,37 @@ fn App(
             }
         }
     });
+    #[cfg(windows)]
+    let _ = tray_open.set(Box::new({
+        let wall = wall.clone();
+        let window = window.clone();
+        move |action: TrayAction| match action {
+            TrayAction::Watch(id) => open_channel.run(ChannelRef::Id(id)),
+            TrayAction::Chat(id) => {
+                // The mini player has no chat, and full screen hides it.
+                wall.mini.leave(&window);
+                if window.fullscreen().get_untracked().is_some() {
+                    wall.chat_open.set(true);
+                }
+                open_chat.run(ChannelRef::Id(id));
+                mode.set(Mode::Watch);
+            }
+            _ => {}
+        }
+    }));
     let opened_effect = RenderEffect::new({
         let state = state.clone();
         let wall = wall.clone();
         move |_previous: Option<()>| {
             if let Some(Opening::Found(id)) = state.opening.get() {
+                let channels = state.channels.get_untracked();
+                if wall.raids.found(&wall, &channels, id) {
+                    state.visit_opened(id);
+                    state.opening.set(None);
+                    return;
+                }
                 if wall.chat_wanted.take() {
-                    wall.open_chat(&state.channels.get_untracked(), id);
+                    wall.open_chat(&channels, id);
                 } else {
                     start_watch.run(id);
                 }
@@ -848,6 +888,7 @@ fn App(
         open_channel,
         open_draft,
         play_recording,
+        deleting: RwSignal::new_local(None),
         play_vod,
         jump_to,
         wall: wall.clone(),
@@ -857,6 +898,7 @@ fn App(
         seek_to,
     };
 
+    let _saved = StoredValue::new_local(save_part::tell_when_saved(&state));
     let _raids = StoredValue::new_local(raid::follow_joined(&state, &view_state));
 
     let maximized = window.maximized();
@@ -888,6 +930,8 @@ fn App(
     let watch_view = view_state.clone();
     let home_mode = view_state.mode;
     let watch_mode = view_state.mode;
+    let delete_state = state.clone();
+    let delete_view = view_state.clone();
     let settings_state = state.clone();
     let settings_view = view_state.clone();
     let settings_mode = view_state.mode;
@@ -996,6 +1040,8 @@ fn App(
             if move || settings_mode.get() == Mode::Settings {
                 SettingsDesk(state = settings_state.clone(), view = settings_view.clone())
             }
+
+            DeleteRecording(state = delete_state, view = delete_view)
 
             Show(when = move || !maximized.get() && fullscreen.get().is_none()) {
                 Grip(edge = ResizeEdge::North, class = "grip grip--n")

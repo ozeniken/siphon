@@ -159,7 +159,6 @@ mod tests {
     use siphon_shared::riffle::Account;
     use siphon_shared::riffle::Channel;
     use siphon_shared::riffle::ChannelRules;
-    use siphon_shared::riffle::Keep;
     use siphon_shared::riffle::Priorities;
     use siphon_shared::riffle::RecordingRules;
     use siphon_shared::settings::PreferredQuality;
@@ -348,13 +347,11 @@ mod tests {
         let path = scratch_path("roundtrip");
         let rules = ChannelRules {
             quality: Some(PreferredQuality::P720),
-            keep: Some(Keep::Week),
             folder: Some("/data/alice".to_owned()),
             claim_chests: false,
             ..ChannelRules::default()
         };
         let recording = RecordingRules {
-            keep: Keep::Month,
             min_free_gb: 50,
             ..RecordingRules::default()
         };
