@@ -15,6 +15,44 @@ use siphon_shared::riffle::DEBUG_ID;
 /// The bytes our own code holds. Zero in a normal build.
 static HELD: AtomicUsize = AtomicUsize::new(0);
 
+/// How many classes of block sizes are told apart: every sixteen bytes, and one
+/// for all that is larger.
+pub const CLASSES: usize = 65;
+
+/// The blocks our own code holds of each class, and the most it ever held.
+static BLOCKS: [(AtomicUsize, AtomicUsize); CLASSES] =
+    [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; CLASSES];
+
+/// The class of an allocation: what the heap uses for it, sixteen bytes at a time.
+pub const fn class_of(size: usize) -> usize {
+    let class = (size + 8).div_ceil(16);
+    if class < 2 {
+        2
+    } else if class < CLASSES {
+        class
+    } else {
+        CLASSES - 1
+    }
+}
+
+/// How many blocks of `class` our own code holds, and the most it ever held.
+#[cfg(windows)]
+pub fn ours(class: usize) -> (usize, usize) {
+    let (now, most) = &BLOCKS[class];
+    (now.load(Ordering::Relaxed), most.load(Ordering::Relaxed))
+}
+
+fn took(size: usize) {
+    HELD.fetch_add(size, Ordering::Relaxed);
+    let (now, most) = &BLOCKS[class_of(size)];
+    most.fetch_max(now.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+}
+
+fn gave(size: usize) {
+    HELD.fetch_sub(size, Ordering::Relaxed);
+    BLOCKS[class_of(size)].0.fetch_sub(1, Ordering::Relaxed);
+}
+
 /// The system's allocator, which counts what it gives out in a test build.
 pub struct Counted;
 
@@ -25,7 +63,7 @@ unsafe impl GlobalAlloc for Counted {
         // SAFETY: the caller keeps the contract of `alloc`.
         let block = unsafe { System.alloc(layout) };
         if DEBUG_ID && !block.is_null() {
-            HELD.fetch_add(layout.size(), Ordering::Relaxed);
+            took(layout.size());
         }
         block
     }
@@ -34,14 +72,14 @@ unsafe impl GlobalAlloc for Counted {
         // SAFETY: the caller keeps the contract of `alloc_zeroed`.
         let block = unsafe { System.alloc_zeroed(layout) };
         if DEBUG_ID && !block.is_null() {
-            HELD.fetch_add(layout.size(), Ordering::Relaxed);
+            took(layout.size());
         }
         block
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
         if DEBUG_ID {
-            HELD.fetch_sub(layout.size(), Ordering::Relaxed);
+            gave(layout.size());
         }
         // SAFETY: the caller keeps the contract of `dealloc`.
         unsafe { System.dealloc(block, layout) }
@@ -51,14 +89,14 @@ unsafe impl GlobalAlloc for Counted {
         // SAFETY: the caller keeps the contract of `realloc`.
         let moved = unsafe { System.realloc(block, layout, new_size) };
         if DEBUG_ID && !moved.is_null() {
-            HELD.fetch_add(new_size, Ordering::Relaxed);
-            HELD.fetch_sub(layout.size(), Ordering::Relaxed);
+            took(new_size);
+            gave(layout.size());
         }
         moved
     }
 }
 
-/// Writes the line every ten minutes, and once a minute after the start.
+/// Writes the line every five minutes, and once a minute after the start.
 #[cfg(windows)]
 pub fn start() {
     use std::time::Duration;
@@ -69,7 +107,7 @@ pub fn start() {
             std::thread::sleep(Duration::from_mins(1));
             loop {
                 write();
-                std::thread::sleep(Duration::from_mins(10));
+                std::thread::sleep(Duration::from_mins(5));
             }
         });
     if let Err(error) = spawned {
@@ -118,6 +156,9 @@ fn write() {
         ours,
         "memory in MiB"
     );
+    if DEBUG_ID {
+        crate::heap_census::write(this, default_heap);
+    }
 }
 
 #[cfg(test)]
