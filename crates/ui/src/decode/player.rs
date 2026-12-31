@@ -18,6 +18,7 @@
 //! wall time from the frame it was last anchored at.
 
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
@@ -509,6 +510,7 @@ mod tests {
             tempo_out: Vec::new(),
             speed: 1.0,
             overrun_at: None,
+            trial: Trial::new(Stats::default()),
         };
         runner.lanes.bind(1);
         runner.config = Some(video_config(1080));
@@ -840,6 +842,7 @@ impl Player {
             tempo_out: Vec::with_capacity(8192),
             speed: 1.0,
             overrun_at: None,
+            trial: Trial::new(Stats::default()),
         };
         let thread = {
             let sound = Output::new(output.clone(), sender.clone());
@@ -1395,6 +1398,7 @@ struct Runner {
     /// The speed at which the video decoder last could not keep up. Near it, the
     /// frames that no other needs are left out.
     overrun_at: Option<f32>,
+    trial: Trial,
 }
 
 /// Sound on its way into the ring.
@@ -1426,6 +1430,59 @@ fn ring_ahead(per_second: u64, asked: u64) -> u64 {
 /// Held decoded frames at which new video packets stop decoding until
 /// `flush_pending` puts some.
 pub const DEFER_BOUND: usize = 24;
+
+/// How long a test build stays with one bound.
+const TRIAL: Duration = Duration::from_mins(3);
+
+/// How long after a change of bound nothing is counted, so that the frames held
+/// before it are gone.
+const TRIAL_SETTLES: Duration = Duration::from_secs(5);
+
+/// [`DEFER_BOUND`]. A test build takes turns with half of it, or stays with
+/// `SIPHON_HELD_FRAMES`, and logs how each does. The number is which turn it is.
+fn defer_bound() -> (usize, u64) {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    static FIXED: LazyLock<Option<usize>> =
+        LazyLock::new(|| std::env::var("SIPHON_HELD_FRAMES").ok()?.parse().ok());
+    if !siphon_shared::riffle::DEBUG_ID {
+        return (DEFER_BOUND, 0);
+    }
+    let turn = START.elapsed().as_secs() / TRIAL.as_secs();
+    let half = !turn.is_multiple_of(2);
+    let bound = FIXED.unwrap_or(if half { DEFER_BOUND / 2 } else { DEFER_BOUND });
+    (bound, turn)
+}
+
+/// How the picture did with one bound.
+struct Trial {
+    bound: usize,
+    turn: u64,
+    since: Instant,
+    frames: u64,
+    /// Frames that were decoded too late to be shown on time.
+    tardy: u64,
+    worst_ms: i64,
+    /// The fewest frames that were left to wait for the clock.
+    least: usize,
+    /// What the player's counters were at the start.
+    before: Stats,
+}
+
+impl Trial {
+    fn new(before: Stats) -> Self {
+        let (bound, turn) = defer_bound();
+        Self {
+            bound,
+            turn,
+            since: Instant::now(),
+            frames: 0,
+            tardy: 0,
+            worst_ms: 0,
+            least: usize::MAX,
+            before,
+        }
+    }
+}
 
 /// How far behind the clock a frame may be, in milliseconds, before it makes way
 /// for a newer one (see [`late_after_ms`]).
@@ -1473,7 +1530,7 @@ impl Runner {
             // Deferred video goes ahead of what arrives: behind a feed that never
             // runs dry it would starve, and age past the late window. That is one
             // decode ahead of the next audio packet, and only below the bound.
-            if self.pending.len() < DEFER_BOUND
+            if self.pending.len() < self.trial.bound
                 && !self.is_dark()
                 && let Some(packet) = self.deferred.pop_front()
             {
@@ -1886,7 +1943,7 @@ impl Runner {
                     }
                     self.keep(packet);
                 } else if packet.class == Class::Video
-                    && (self.pending.len() >= DEFER_BOUND
+                    && (self.pending.len() >= self.trial.bound
                         || !self.deferred.is_empty()
                         || self.speed > FAST)
                 {
@@ -2369,6 +2426,57 @@ impl Runner {
         self.flush_pending();
     }
 
+    /// Counts a frame that goes to the renderer `behind_ms` after its time.
+    fn note_trial(&mut self, behind_ms: i64) {
+        if !siphon_shared::riffle::DEBUG_ID || self.flow != Flow::Playing {
+            return;
+        }
+        if defer_bound().1 != self.trial.turn {
+            self.end_trial();
+        }
+        if self.trial.since.elapsed() < TRIAL_SETTLES {
+            self.trial.before = self.stats();
+            return;
+        }
+        let late_ms = self.late_after_ms();
+        let trial = &mut self.trial;
+        trial.frames += 1;
+        trial.tardy += u64::from(behind_ms > late_ms);
+        trial.worst_ms = trial.worst_ms.max(behind_ms);
+        trial.least = trial.least.min(self.pending.len());
+    }
+
+    fn stats(&self) -> Stats {
+        let mut stats = self.counters.snapshot();
+        stats.video_presented = self.slot.presented_count();
+        stats
+    }
+
+    /// Logs how the bound did, and goes on with the next.
+    fn end_trial(&mut self) {
+        let now = self.stats();
+        let trial = std::mem::replace(&mut self.trial, Trial::new(now));
+        let before = &trial.before;
+        #[cfg(windows)]
+        let textures = self.video.as_ref().map(VideoDecoder::textures);
+        #[cfg(not(windows))]
+        let textures = None::<usize>;
+        tracing::info!(
+            target: "media",
+            channel = self.key.channel,
+            held = trial.bound,
+            frames = trial.frames,
+            tardy = trial.tardy,
+            worst_ms = trial.worst_ms,
+            least = trial.least,
+            presented = now.video_presented.saturating_sub(before.video_presented),
+            dropped = now.video_dropped_late.saturating_sub(before.video_dropped_late),
+            underruns = now.underruns.saturating_sub(before.underruns),
+            textures,
+            "held frames"
+        );
+    }
+
     /// Puts every pending frame the clock has reached (50 ms early, for the
     /// draw that follows) into the slot, oldest first.
     ///
@@ -2417,6 +2525,7 @@ impl Runner {
             // Report in broadcast ms, which frames already carry once a seek
             // has anchored the clock.
             self.note_consumed(frame.pts_ms);
+            self.note_trial(now_ms.saturating_sub(frame.pts_ms));
             self.slot.put(frame);
             self.counters.pictured.store(true, Ordering::Relaxed);
             self.counters
