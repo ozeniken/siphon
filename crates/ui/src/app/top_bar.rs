@@ -18,8 +18,10 @@ use zgui::runtime::use_clipboard;
 use zgui::runtime::use_window;
 use zgui::view::TimeoutHandle;
 use zgui::view::set_timeout;
+use zgui_ui::prelude::*;
 
 use super::Mode;
+use super::RailTab;
 use super::ViewState;
 #[cfg(windows)]
 use super::hide_to_tray;
@@ -33,6 +35,7 @@ use super::rail::recording_count;
 use super::send;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
+use super::watch::ChannelsButtonProps;
 use super::watch::WallActionsProps;
 use crate::riffle::UiState;
 
@@ -154,15 +157,14 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
     let maximized = window.maximized();
     let wall_state = state.clone();
     let wall_view = view.clone();
+    let page_state = state.clone();
+    let page_view = view.clone();
 
-    let pipeline_count = Signal::derive_local(move || pipelines.get().len());
-    let rec_count = Signal::derive_local(move || recording_count(&pipelines.get()));
-    let status_label = Signal::derive_local(move || match conn.get() {
-        ConnHealth::Connecting => "Daemon connecting",
-        ConnHealth::Connected | ConnHealth::NoChannels => "Daemon connected",
-    });
-    let status_connected =
-        Signal::derive_local(move || !matches!(conn.get(), ConnHealth::Connecting));
+    // The connection is shown only while there is none.
+    let connecting = Signal::derive_local(move || matches!(conn.get(), ConnHealth::Connecting));
+    let recordings = Signal::derive_local(move || recording_count(&pipelines.get()));
+    let rail_tab = view.rail_tab;
+    let settings = view.settings;
     let auth = state.auth;
     let AccountSignals {
         login: account,
@@ -175,10 +177,7 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
         initial: account_initial,
         ..
     } = AccountSignals::new(&state);
-    let account_name = Signal::derive_local(move || match login_phase.get() {
-        LoginPhase::Authorizing => "Signing in…".to_owned(),
-        _ => account.get().unwrap_or_else(|| "Not signed in".to_owned()),
-    });
+    let account_label = Signal::derive_local(move || account.get().unwrap_or_default());
     // Open the verification page once per pending code, whichever surface
     // the user is looking at; the panels' "Open browser again" covers a
     // closed tab.
@@ -231,23 +230,29 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
                     image(class = "logo-img", src = Some(logo_url))
                     text(class = "brand-name") {{APP_NAME}}
                 }
-                box(class = "brand-divider") {}
-                row(class = "topbar-status", a11y:label = "Daemon status") {
-                    box(class = "status-dot", class:connected = move || status_connected.get()) {}
-                    text(class = "topbar-status__strong") {{move || status_label.get()}}
-                    box(class = "status-sep status-count") {}
-                    text(class = "status-count") {
-                        {move || {
-                            let count = pipeline_count.get();
-                            format!("{count} pipeline{}", if count == 1 { "" } else { "s" })
-                        }}
+                if move || mode.get() == Mode::Watch {
+                    ChannelsButton(state = page_state.clone(), view = page_view.clone())
+                }
+                if move || connecting.get() {
+                    row(class = "topbar-conn", a11y:label = "Connecting to the daemon or to Twitch") {
+                        box(class = "status-dot") {}
+                        text(class = "bar-label") {"Connecting…"}
                     }
-                    box(class = "status-sep status-count") {}
-                    text(class = "status-count") {
-                        {move || {
-                            let count = rec_count.get();
-                            format!("{count} recording{}", if count == 1 { "" } else { "s" })
-                        }}
+                }
+                if move || { recordings.get() > 0 } {
+                    control(
+                        class = "topbar-rec",
+                        tabindex = Focus::Sequential,
+                        a11y:label = "Show the recordings",
+                        on:pointer_down = no_drag,
+                        on:click = move |_| {
+                            rail_tab.set(RailTab::Recordings);
+                            mode.set(Mode::Home);
+                        }
+                    ) {
+                        box(class = "topbar-rec__dot") {}
+                        text {{move || recordings.get().to_string()}}
+                        text(class = "bar-label") {"recording"}
                     }
                 }
             }
@@ -263,23 +268,38 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
                 ]
             )
 
-            row(class = "topbar-right", class:signing-in = move || pending.get()) {
+            row(class = "topbar-right") {
+                if move || mode.get() == Mode::Watch {
+                    WallActions(state = wall_state.clone(), view = wall_view.clone())
+                }
                 row(class = "account-group") {
                     if move || pending.get() {
                         {login_code(login_phase)}
-                    } else {
-                        text(class = "account-name") {
-                            {move || account_name.get()}
-                        }
                     }
-                    box(
-                        class = "account-avatar",
-                        class:signed-out = move || !signed_in.get()
-                    ) {
-                        if move || account_avatar_path.get().is_some() {
-                            image(class = "avatar-img", src = move || account_avatar_path.get())
-                        } else {
-                            text {{move || account_initial.get()}}
+                    if move || authorizing.get() {
+                        text(class = "account-note") {"Signing in…"}
+                    }
+                    if move || signed_in.get() {
+                        Tooltip {
+                            TooltipTrigger {
+                                control(
+                                    class = "account-avatar",
+                                    tabindex = Focus::Sequential,
+                                    a11y:label = move || format!("Signed in as {}", account_label.get()),
+                                    on:pointer_down = no_drag,
+                                    on:click = move |_| {
+                                        settings.open_account();
+                                        mode.set(Mode::Settings);
+                                    }
+                                ) {
+                                    if move || account_avatar_path.get().is_some() {
+                                        image(class = "avatar-img", src = move || account_avatar_path.get())
+                                    } else {
+                                        text {{move || account_initial.get()}}
+                                    }
+                                }
+                            }
+                            TooltipContent {{move || account_label.get()}}
                         }
                     }
                     if move || pending.get() {
@@ -298,10 +318,6 @@ pub(super) fn TopBar(logo_url: String, state: UiState, view: ViewState) -> impl 
                             on:click = send(&login_intents, Request::LoginStart)
                         ) {{move || login_label.get()}}
                     }
-
-                }
-                if move || mode.get() == Mode::Watch {
-                    WallActions(state = wall_state.clone(), view = wall_view.clone())
                 }
                 row(class = "caption-btns") {
                     control(
