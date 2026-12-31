@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use raw_window_handle::HasWindowHandle as _;
 use raw_window_handle::RawWindowHandle;
 use tracing::info;
 use windows::Win32::Foundation::HWND;
