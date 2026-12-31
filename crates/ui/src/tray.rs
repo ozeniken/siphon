@@ -295,9 +295,9 @@ pub fn set_action_handler(handler: impl Fn(TrayAction) + 'static) {
     guard_event_target();
 }
 
-/// Lets go of the handler once the window is gone. It holds the streams that play,
-/// and a thread's own values are only dropped as the program ends, which is too
-/// late to end their threads.
+/// Lets go of the handler once the window is gone. It holds the streams that play
+/// and the graphics device. A thread's own values are only dropped as the process
+/// ends, and closing the device then crashes in NVIDIA's driver.
 pub fn drop_action_handler() {
     // Out of the slot first, as dropping it runs a lot of code.
     let handler = HANDLER.with(|slot| slot.borrow_mut().take());

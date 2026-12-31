@@ -302,6 +302,8 @@ above:
     card has the monitor. A thread is sometimes woken late, so `Rhythm` smooths the
     times. On Linux they are worked out from what the compositor last reported,
     which is about the window's own display.
+  * Full screen on the 144 Hz monitor still went through Windows' compositor for
+    every frame (2026-12-31), so when a frame really lights up there is not known.
 - Which frame belongs to a refresh is up to `VideoSlot::take`: the one meant for the
   time nearest to it. The sound's clock goes in steps of a buffer, so it is
   smoothed first (`Steady`), and the line between two refreshes keeps away from
@@ -329,7 +331,8 @@ above:
   Windows, a timed wait there takes up to 16 ms.
 - Closing a player does not wait for its thread, which can be in the middle of a
   frame. `join_closed` waits for them all when the program ends. On
-  Windows the tray's handler holds the players, so it is dropped first.
+  Windows the tray's handler holds the players and the graphics device, so it is
+  dropped first: left to the end of the process, closing the device crashed.
 - A replaced frame is unmapped once the GPU is done with it, which the window
   waits up to 2 s for (`GPU_WAIT`). A card that takes longer hangs: the videos
   then stand still, the window says so and goes on, and every draw looks again.
