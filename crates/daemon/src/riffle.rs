@@ -49,6 +49,7 @@ use crate::media::lane::ProducerHandle;
 use crate::media::lane::Sink;
 use crate::media::lane::SwitchOrder;
 use crate::media::lane::SwitchState;
+use crate::media::part::Part;
 use crate::media::past::Past;
 
 /// The pairing-trust subsystem's state on `App`: the allowlist and
@@ -278,6 +279,9 @@ pub struct Conn {
     pub lane_work: FewMap<StreamKey, LaneWork>,
     /// What the lanes play that no pipeline feeds.
     pub past: FewMap<StreamKey, Rc<Past>>,
+    /// The part of a recording that this connection saves as a file. It is away
+    /// while it is read from.
+    pub part: Option<Box<Part>>,
     carrier: Carrier,
     /// The one task that sends this connection's media, created with the first
     /// lane. Dropping it (with the connection) ends the sender.
@@ -336,6 +340,7 @@ impl Conn {
             lanes: Lanes::default(),
             lane_work: FewMap::new(),
             past: FewMap::new(),
+            part: None,
             carrier: stream.carrier,
             media: None,
             producers: FewMap::new(),

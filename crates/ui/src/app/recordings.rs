@@ -15,12 +15,14 @@ use zgui::reactive::RwSignal;
 use zgui::reactive::Signal;
 use zgui::reactive::StoredValue;
 use zgui::reactive::UnsyncCallback;
+use zgui_ui::prelude::*;
 
 use super::ViewState;
 use super::channels::AvatarOfProps;
 use super::channels::channel_display_name;
 use super::channels::find_channel;
 use super::icons::ICON_PLAY;
+use super::icons::ICON_TRASH;
 use super::rail::recording_count;
 use super::vods::What;
 use crate::format::format_ago;
@@ -72,19 +74,21 @@ pub(super) fn recording_facts(recording: &RecordingView, now_ms: i64) -> String 
     .join(" · ")
 }
 
-/// Asks for the recordings on connecting and whenever one starts or stops, which
-/// is what changes the list. Lives as long as what it returns.
+/// Asks for the recordings on connecting, whenever one starts or stops, and when
+/// the daemon says that the list changed. Lives as long as what it returns.
 pub(super) fn keep_recordings_listed(
     state: &UiState,
     view: &ViewState,
-) -> RenderEffect<(bool, usize)> {
+) -> RenderEffect<(bool, usize, u64)> {
     let intents = Rc::clone(&view.intents);
     let conn = state.conn;
     let pipelines = state.pipelines;
-    RenderEffect::new(move |previous: Option<(bool, usize)>| {
+    let changed = state.recordings_changed;
+    RenderEffect::new(move |previous: Option<(bool, usize, u64)>| {
         let now = (
             conn.with(|conn| *conn == ConnHealth::Connected),
             recording_count(&pipelines.get()),
+            changed.get(),
         );
         if now.0 && previous != Some(now) {
             intents.send(Request::GetRecordings);
@@ -233,42 +237,112 @@ fn PastRecording(
     let row = StoredValue::new_local(Rc::clone(&recording));
     let name = Signal::derive_local(move || recording_name(channels, &row.get_value()));
     let places = view.wall.places;
+    let deleting = view.deleting;
     let facts = Signal::derive_local(move || {
         let recording = row.get_value();
-        let facts = recording_facts(&recording, now.get());
+        let mut facts = recording_facts(&recording, now.get());
         let (start_ms, end_ms) = (recording.start_ms, recording.end_ms);
         match places.with(|places| places.watched(recording.stream_id, start_ms, end_ms)) {
             Some(Watched::Part(after_ms)) => {
-                format!("{facts} · stopped at {}", format_duration_ms(after_ms))
+                facts = format!("{facts} · stopped at {}", format_duration_ms(after_ms));
             }
-            Some(Watched::All) => format!("{facts} · watched"),
-            None => facts,
+            Some(Watched::All) => facts.push_str(" · watched"),
+            None => {}
         }
+        facts
     });
+    let key = recording.key();
     let playing = Signal::derive_local(move || {
         playing_sig.with(|playing| {
             let what = playing.as_ref().map(|playing| &playing.what);
-            matches!(what, Some(What::Recording(playing)) if *playing == row.get_value())
+            matches!(what, Some(What::Recording(playing)) if playing.key() == key)
         })
     });
 
     view! {
-        control(
-            class = "past",
-            class:playing = move || playing.get(),
-            tabindex = Focus::Sequential,
-            a11y:label = move || format!("Play {}, {}", name.get(), facts.get()),
-            on:click = move |_| play.run(row.get_value())
-        ) {
-            AvatarOf(state = state, id = recording.key().channel, name = name)
-            column(class = "rec-main") {
-                text(class = "rec-title") {{move || name.get()}}
-                if move || title.with_value(|title| !title.is_empty()) {
-                    text(class = "rec-meta") {{title.get_value()}}
+        row(class = "past", class:playing = move || playing.get()) {
+            control(
+                class = "past-open",
+                tabindex = Focus::Sequential,
+                a11y:label = move || format!("Play {}, {}", name.get(), facts.get()),
+                on:click = move |_| play.run(row.get_value())
+            ) {
+                AvatarOf(state = state, id = recording.key().channel, name = name)
+                column(class = "rec-main") {
+                    text(class = "rec-title") {{move || name.get()}}
+                    if move || title.with_value(|title| !title.is_empty()) {
+                        text(class = "rec-meta") {{title.get_value()}}
+                    }
+                    text(class = "rec-meta") {{move || facts.get()}}
                 }
-                text(class = "rec-meta") {{move || facts.get()}}
+                vector(class = "icon past-play", prop:svg = ICON_PLAY)
             }
-            vector(class = "icon past-play", prop:svg = ICON_PLAY)
+            control(
+                class = "icon-btn past-delete",
+                tabindex = Focus::Sequential,
+                a11y:label = "Delete this recording",
+                on:click = move |_| deleting.set(Some(row.get_value()))
+            ) {
+                vector(class = "icon", prop:svg = ICON_TRASH)
+            }
+        }
+    }
+}
+
+/// Asks before a recording is deleted. There is one for the window.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+pub(super) fn DeleteRecording(state: UiState, view: ViewState) -> impl IntoView {
+    let channels = state.channels;
+    let now = view.now;
+    let deleting = view.deleting;
+    let asking = Binding::controlled(
+        Signal::derive_local(move || deleting.with(Option::is_some)),
+        move |open: bool| {
+            if !open {
+                deleting.set(None);
+            }
+        },
+    );
+    let past = view.wall.past;
+    let close = view.remove_stream;
+    let intents = Rc::clone(&view.intents);
+    let delete = UnsyncCallback::new(move |()| {
+        let Some(recording) = deleting.get_untracked() else {
+            return;
+        };
+        let key = recording.key();
+        let plays =
+            past.with_untracked(|past| past.as_ref().is_some_and(|past| past.key(None) == key));
+        if plays {
+            close.run(key.channel);
+        }
+        intents.send(Request::DeleteRecording { key });
+    });
+    let what = move || {
+        deleting.get().map_or_else(String::new, |recording| {
+            let source = recording.source.as_ref();
+            let title = source.map_or("", |source| source.title.trim());
+            let mark = if title.is_empty() { "" } else { ", " };
+            format!(
+                "{}{mark}{title}, {}. The files are gone for good.",
+                recording_name(channels, &recording),
+                recording_facts(&recording, now.get())
+            )
+        })
+    };
+    view! {
+        AlertDialog(open = asking) {
+            AlertDialogContent {
+                AlertDialogHeader {
+                    AlertDialogTitle {"Delete this recording?"}
+                    AlertDialogDescription {{what}}
+                }
+                AlertDialogFooter {
+                    AlertDialogCancel {"Don't delete"}
+                    AlertDialogAction(variant = ButtonVariant::Destructive, on:click = move |_| delete.run(())) {"Delete"}
+                }
+            }
         }
     }
 }

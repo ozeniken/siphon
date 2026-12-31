@@ -166,7 +166,7 @@ function handleSubscribe(
     const source = topic.split(".")[1];
     if (source === RAID_ID) return;
     const raid = {
-      id: `mock-raid-${source}`,
+      id: `mock-raid-${source}-${Date.now()}`,
       source_id: source,
       target_id: RAID_ID,
       target_login: RAID_LOGIN,

@@ -50,8 +50,7 @@ impl RecordDir {
     fn resolve(self) -> Option<String> {
         match self {
             // Builds with the debug id used to record into Siphon's own folder.
-            // Two daemons in one folder write to the same recordings, and each
-            // deletes what is past its own keep time.
+            // Two daemons in one folder write to the same recordings.
             Self::Path(dir) if DEBUG_ID && record_dir_named("Siphon").as_ref() == Some(&dir) => {
                 default_record_dir()
             }

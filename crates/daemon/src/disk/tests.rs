@@ -13,7 +13,7 @@ use crate::spool::Reader;
 use crate::spool::Spool;
 use crate::variant::debug_variant;
 
-pub fn segment(
+pub(super) fn segment(
     source: u8,
     pdt: u64,
     elapsed: u64,

@@ -60,7 +60,6 @@ use super::layout::lines;
 use super::mini::ICON_MINI;
 use super::mini::ICON_MINI_LEAVE;
 use super::mini::MiniPlayer;
-use super::mini::RESTORE;
 use super::player_menu::PlayerMenuProps;
 use super::recordings::RecordingListProps;
 use super::recordings::any_recorded;
@@ -196,8 +195,8 @@ pub(super) struct Readout {
     /// How far behind live it is, to a hundredth of a second.
     lag_ms: Option<u64>,
     speed: f32,
-    position_ms: Option<u64>,
-    edge_ms: Option<u64>,
+    pub(super) position_ms: Option<u64>,
+    pub(super) edge_ms: Option<u64>,
     /// When it is live again if it catches up, in whole minutes since the Unix
     /// epoch, and the seconds until then. `None` when that is soon.
     caught_up: Option<(i64, u64)>,
@@ -286,11 +285,10 @@ pub(super) fn toggle_fullscreen(window: &WindowHandle, wall: &Wall) {
         wall.restore_maximized.set(wall.mini.restore(window));
         // Leaving full screen goes back to the size the window has now, so it
         // needs its normal one first.
-        let handle = set_timeout(RESTORE, {
+        wall.mini.once_restored({
             let window = window.clone();
             move || window.set_fullscreen(Some(FullscreenMode::Borderless))
         });
-        std::mem::forget(handle);
         return;
     }
     if window.fullscreen().get_untracked().is_some() {
@@ -1072,8 +1070,8 @@ fn WallTile(
         });
         known_silent
             .get()
-            .filter(|(stream_id, _)| Some(*stream_id) == vod)
-            .map_or_else(Vec::new, |(_, parts)| parts)
+            .filter(|silent| Some(silent.stream_id) == vod)
+            .map_or_else(Vec::new, |silent| silent.found.parts)
     });
     let live_name = name_signal(channels, id);
     let display_name = Signal::derive_local(move || {

@@ -187,7 +187,7 @@ mod plan;
 mod resume;
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 #[derive(Debug, thiserror::Error)]
 #[allow(variant_size_differences)]

@@ -60,7 +60,7 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SendAs;
-use siphon_shared::riffle::SilentPart;
+use siphon_shared::riffle::SilentParts;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
@@ -76,6 +76,7 @@ use siphon_shared::settings::ClientSettings;
 use siphon_shared::settings::Connection;
 use siphon_shared::wake::CellWake;
 use zgui::reactive::LocalStorage;
+use zgui::reactive::RenderEffect;
 use zgui::reactive::RwSignal;
 use zgui::reactive::prelude::Update as _;
 use zgui::reactive::prelude::*;
@@ -84,6 +85,9 @@ use zgui::runtime::image::ImageBytes;
 use crate::chat_rooms::ChatRooms;
 use crate::media::Feed;
 use crate::media::LaneConfig;
+use crate::part;
+use crate::part::Cut;
+use crate::part::Saving;
 use crate::pictures::Picture;
 use crate::pictures::Pictures;
 use crate::presets::Library;
@@ -140,6 +144,8 @@ pub enum UiEvent {
     },
     /// The recordings on the daemon's disk that can be played, newest first.
     Recordings(Vec<RecordingView>),
+    /// How saving a part of a recording goes.
+    Saving(Saving),
     /// A channel's VODs, newest first, or why there is no list.
     Vods {
         channel: u64,
@@ -153,7 +159,8 @@ pub enum UiEvent {
     /// Where a VOD stays without sound.
     SilentParts {
         stream_id: NonZeroU64,
-        parts: Vec<SilentPart>,
+        from_ms: u64,
+        found: SilentParts,
     },
     /// Who somebody in a chat is, or why that could not be read.
     UserCard {
@@ -237,6 +244,10 @@ pub enum Intent {
     Rpc(Request),
     /// Has a picture in this machine's folder.
     Picture(PictureId),
+    /// Saves a part of a recording on this machine.
+    SavePart(Cut),
+    /// Gives that up.
+    StopSaving,
     /// Stays with the worker, which owns the connection.
     Daemon(DaemonStep),
 }
@@ -311,6 +322,16 @@ impl IntentSender {
     /// [`UiEvent::Picture`].
     pub fn fetch_picture(&self, id: PictureId) -> bool {
         self.queue(Intent::Picture(id))
+    }
+
+    /// Saves a part of a recording as a file here. [`UiState::saving`] says how it
+    /// goes.
+    pub fn save_part(&self, cut: Cut) -> bool {
+        self.queue(Intent::SavePart(cut))
+    }
+
+    pub fn stop_saving(&self) {
+        self.queue(Intent::StopSaving);
     }
 }
 
@@ -592,8 +613,14 @@ impl Worker {
             while let Ok(Some(intent)) = self.intents.try_recv() {
                 match intent {
                     Intent::Rpc(request) => self.refuse(&request),
-                    // Asked for again once there is a connection.
-                    Intent::Picture(_) => {}
+                    // A picture is asked for again once there is a connection, and
+                    // saving a part ended with it.
+                    Intent::Picture(_) | Intent::StopSaving => {}
+                    Intent::SavePart(_) => {
+                        let reason = Some("There is no connection to the daemon.".to_owned());
+                        let saving = Saving::Failed(reason);
+                        let _ = self.events.try_send(UiEvent::Saving(saving));
+                    }
                     Intent::Daemon(step) => {
                         if let Some(next) = self.choose_daemon(step).await {
                             return Err(next);
@@ -753,6 +780,8 @@ impl Worker {
         let lost = Rc::new(Cell::new(false));
 
         let mut mentions = Mentions::default();
+        // Set to give up the part that is being saved.
+        let mut stop_saving = Rc::new(Cell::new(false));
 
         // The forwarder owns the async receive; the worker drains its queue. A
         // select between the two receivers would drop a completed receive.
@@ -795,6 +824,39 @@ impl Worker {
                         compio::runtime::spawn(async move {
                             let picture = crate::pictures::fetch(&client, id).await;
                             send_event(&events, UiEvent::Picture { id, picture }).await;
+                        })
+                        .detach();
+                    }
+                    Intent::SavePart(cut) => {
+                        // The daemon has one part at a time for a connection.
+                        stop_saving.set(true);
+                        stop_saving = Rc::new(Cell::new(false));
+                        let stop = Rc::clone(&stop_saving);
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            let progress = |percent| {
+                                let saving = Saving::Percent(percent);
+                                let _ = events.try_send(UiEvent::Saving(saving));
+                            };
+                            let saving = match part::save(&client, &cut, &stop, progress).await {
+                                Ok(Some(path)) => Saving::Saved(path),
+                                Ok(None) => Saving::Failed(None),
+                                Err(reason) => Saving::Failed(Some(reason)),
+                            };
+                            send_event(&events, UiEvent::Saving(saving)).await;
+                        })
+                        .detach();
+                    }
+                    Intent::StopSaving => stop_saving.set(true),
+                    Intent::Rpc(request @ Request::DeleteRecording { .. }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            if let Err(error) = client.request(request).await {
+                                let update = Update::Error(Some(error.to_string()));
+                                send_event(&events, UiEvent::Update(Box::new(update))).await;
+                            }
                         })
                         .detach();
                     }
@@ -1256,6 +1318,11 @@ pub struct UiState {
     /// The recordings that can be played, newest first; `None` until the daemon
     /// has said.
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
+    /// Counts how often the daemon said that the list is another one now.
+    pub recordings_changed: RwSignal<u64, LocalStorage>,
+    /// The part of a recording that is being saved, until somebody was told how it
+    /// ended.
+    pub saving: RwSignal<Option<Saving>, LocalStorage>,
     /// The VODs of the channels whose page was opened, and what is asked of them.
     pub vods: Vods,
     /// The card about somebody in a chat.
@@ -1472,9 +1539,15 @@ fn query_answer(request: &Request, answer: Result<Response, RpcError>) -> Option
                 other => Err(reason(other)),
             },
         },
-        Request::GetSilentParts { stream_id, .. } => match answer {
-            Ok(Response::SilentParts(parts)) => UiEvent::SilentParts { stream_id, parts },
-            // The bar is only without its marks then.
+        Request::GetSilentParts {
+            stream_id, from_ms, ..
+        } => match answer {
+            Ok(Response::SilentParts(found)) => UiEvent::SilentParts {
+                stream_id,
+                from_ms,
+                found,
+            },
+            // The bar is only without the rest of its marks then.
             _ => return None,
         },
         Request::GetPastChat { stream_id, .. } => UiEvent::PastChat {
@@ -1635,9 +1708,17 @@ pub struct Vods {
     pub opening: RwSignal<Option<VodOpening>, LocalStorage>,
     /// The moment of a channel that somebody wants to see.
     pub jump: RwSignal<Option<Jump>, LocalStorage>,
-    /// The VOD that was played last, and where it has no sound.
-    pub silent: RwSignal<Option<(NonZeroU64, Vec<SilentPart>)>, LocalStorage>,
+    /// Where the VOD that was played last has no sound.
+    pub silent: RwSignal<Option<Silent>, LocalStorage>,
     pub chat: PastChat,
+}
+
+/// Where a VOD has no sound, as far as that is known.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Silent {
+    pub channel: u64,
+    pub stream_id: NonZeroU64,
+    pub found: SilentParts,
 }
 
 /// On the way to a moment of a channel that was on air once.
@@ -1729,25 +1810,54 @@ impl Vods {
         }));
     }
 
-    /// Asks where a VOD that starts to play has no sound.
-    pub fn ask_silent(&self, vod: &VodView, intents: &IntentSender) {
-        self.silent.set(Some((vod.stream_id, Vec::new())));
-        intents.send(Request::GetSilentParts {
+    /// Wants to know where a VOD that starts to play has no sound.
+    pub fn find_silent(&self, vod: &VodView) {
+        self.silent.set(Some(Silent {
             channel: vod.channel,
             stream_id: vod.stream_id,
-        });
+            found: SilentParts {
+                parts: Vec::new(),
+                next_ms: Some(0),
+            },
+        }));
     }
 
-    fn silent_answered(&self, stream_id: NonZeroU64, parts: Vec<SilentPart>) {
-        // Another one may play by now.
-        let asked = |silent: &Option<(NonZeroU64, _)>| {
-            silent
-                .as_ref()
-                .is_some_and(|(asked, _)| *asked == stream_id)
+    /// Asks for the next portion of it whenever there is one.
+    pub fn follow_silent(&self, intents: Rc<IntentSender>) -> RenderEffect<()> {
+        let silent = self.silent;
+        RenderEffect::new(move |_previous: Option<()>| {
+            silent.with(|silent| {
+                if let Some(silent) = silent
+                    && let Some(from_ms) = silent.found.next_ms
+                {
+                    intents.send(Request::GetSilentParts {
+                        channel: silent.channel,
+                        stream_id: silent.stream_id,
+                        from_ms,
+                    });
+                }
+            });
+        })
+    }
+
+    fn silent_answered(&self, stream_id: NonZeroU64, from_ms: u64, found: SilentParts) {
+        let Some(mut silent) = self.silent.get_untracked() else {
+            return;
         };
-        if self.silent.with_untracked(asked) {
-            self.silent.set(Some((stream_id, parts)));
+        // Another VOD may play by now, or the same one again.
+        if silent.stream_id != stream_id || silent.found.next_ms != Some(from_ms) {
+            return;
         }
+        let parts = &mut silent.found.parts;
+        let mut new = found.parts.into_iter().peekable();
+        if let Some(last) = parts.last_mut()
+            && let Some(more) = new.next_if(|more| more.start_ms <= last.end_ms)
+        {
+            last.end_ms = more.end_ms;
+        }
+        parts.extend(new);
+        silent.found.next_ms = found.next_ms;
+        self.silent.set(Some(silent));
     }
 
     /// Whatever was asked is not answered any more.
@@ -2057,6 +2167,8 @@ impl UiState {
             lanes: RwSignal::new_local(Rc::new(Vec::new())),
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
+            recordings_changed: RwSignal::new_local(0),
+            saving: RwSignal::new_local(None),
             vods: Vods::new(),
             user_card: UserCard::new(intents.clone()),
             search: ChatSearch::new(),
@@ -2684,6 +2796,7 @@ impl UiState {
             Update::LaneRemove(key) => {
                 retain_rows(self.lanes, |lane| lane.key != key);
             }
+            Update::RecordingsChanged => self.recordings_changed.update(|count| *count += 1),
             Update::StreamEvent(event) => self.on_stream_event(&event),
             Update::Log(entry) => {
                 // A reconnect replays the snapshot and then the updates that
@@ -2847,11 +2960,14 @@ impl UiState {
                 self.started.borrow_mut().insert(key, started);
             }
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::Saving(saving) => self.saving.set(Some(saving)),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
-            UiEvent::SilentParts { stream_id, parts } => {
-                self.vods.silent_answered(stream_id, parts);
-            }
+            UiEvent::SilentParts {
+                stream_id,
+                from_ms,
+                found,
+            } => self.vods.silent_answered(stream_id, from_ms, found),
             UiEvent::UserCard {
                 channel,
                 login,

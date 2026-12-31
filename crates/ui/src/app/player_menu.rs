@@ -22,12 +22,14 @@ use super::channels::display_name_for;
 use super::preset_menu::PresetPageProps;
 use super::preset_menu::PresetRowProps;
 use super::rail::recording_keys;
+use super::save_part::SavePageProps;
 use super::sound::SoundPageProps;
 use super::sound::SoundRowProps;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncStatus;
 use super::sync::sync_color_of;
 use super::vods::PastBroadcast;
+use crate::part::Saving;
 use crate::riffle::UiState;
 
 /// What the menu shows.
@@ -39,6 +41,7 @@ enum Page {
     Sync,
     Preset,
     Sound,
+    Part,
 }
 
 /// The gear button of one stream and the menu it opens. `open` is held by the
@@ -86,6 +89,12 @@ fn MenuPages(
     let has_qualities = Signal::derive_local(move || {
         past.with(|past| past.as_ref().is_none_or(PastBroadcast::is_vod))
     });
+    let part_view = StoredValue::new_local(view.clone());
+    let saving = state.saving;
+    let saving_value = move || match saving.get() {
+        Some(Saving::Percent(percent)) => format!("{percent}%"),
+        _ => String::new(),
+    };
     let channels = state.channels;
     let pipelines = state.pipelines;
     let lanes = state.lanes;
@@ -307,6 +316,11 @@ fn MenuPages(
                     settings = settings,
                     open = UnsyncCallback::new(move |()| page.set(Page::Sound))
                 )
+                MenuRow(
+                    label = "Save a clip",
+                    value = Signal::derive_local(saving_value),
+                    open = UnsyncCallback::new(move |()| page.set(Page::Part))
+                )
                 row(class = "menu-slider") {
                     text(class = "menu-label") {"Volume"}
                     Slider(value = set_volume, min = 0.0, max = 1.5, step = 0.05, label = "Volume", class = "menu-fader")
@@ -400,6 +414,14 @@ fn MenuPages(
             SoundPage(
                 settings = settings,
                 outputs = outputs.get_value(),
+                back = UnsyncCallback::new(move |()| page.set(Page::Main))
+            )
+        }
+        if move || page.get() == Page::Part {
+            SavePage(
+                id = id,
+                state = preset_state.get_value(),
+                view = part_view.get_value(),
                 back = UnsyncCallback::new(move |()| page.set(Page::Main))
             )
         }

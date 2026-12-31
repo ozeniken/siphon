@@ -13,12 +13,15 @@ pub use segment::SegmentMeta;
 pub use segment::WallMs;
 
 pub mod aac;
+pub mod aired;
 pub mod codec;
 pub mod dub;
 pub mod dvr;
 pub mod fmp4;
 pub mod h264;
 pub mod lane;
+pub mod mp4;
+pub mod part;
 pub mod past;
 mod sample;
 mod segment;

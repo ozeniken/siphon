@@ -25,6 +25,7 @@ use serde::Serialize;
 use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AUDIO_ONLY;
 use siphon_shared::riffle::SilentPart;
+use siphon_shared::riffle::SilentParts;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::VodAccess;
 use siphon_shared::riffle::VodDetail;
@@ -90,6 +91,9 @@ const CACHED_MS: i64 = 3 * 24 * 60 * 60 * 1_000;
 /// cache can have it, and in one when it is old.
 const LISTENED_TO_AT_ONCE: usize = 8;
 const OLD_LISTENED_TO_AT_ONCE: usize = 32;
+/// How long one question looks for them: the window gives up on an answer after ten
+/// seconds.
+const LISTENING: Duration = Duration::from_secs(3);
 
 /// One chunk is at most 12 s of the best quality.
 pub const MAX_CHUNK: usize = 64 * 1024 * 1024;
@@ -532,14 +536,16 @@ impl Vods {
     }
 
     /// Where a VOD stays without sound: its muted chunks, except those whose sound
-    /// is still somewhere.
+    /// is still somewhere. It looks from `from_ms` on for a few seconds.
     pub async fn silent_parts(
         &self,
         channel: u64,
         login: &str,
         auth: Option<&Auth>,
         stream_id: NonZeroU64,
-    ) -> Result<Vec<SilentPart>, VodError> {
+        from_ms: u64,
+    ) -> Result<SilentParts, VodError> {
+        let until = Instant::now() + LISTENING;
         let opened = self.opened(channel, login, auth, stream_id).await?;
         let best = opened.variants.first().ok_or(VodError::Gone)?;
         let timeline = self.timeline(&opened, best).await.ok_or(VodError::Gone)?;
@@ -552,16 +558,34 @@ impl Vods {
         } else {
             LISTENED_TO_AT_ONCE
         };
-        let silent = futures_util::stream::iter(&timeline.segments)
+        let first = timeline
+            .segments
+            .partition_point(|chunk| chunk.meta.start_ms.get() < from_ms);
+        let rest = timeline.segments.get(first..).unwrap_or_default();
+        let checked = futures_util::stream::iter(rest)
             .map(async |chunk| {
                 let sound = unmute::has_sound(&self.client, &chunk.url, old).await;
-                (!sound).then(|| (chunk.meta.start_ms.get(), chunk.meta.end_ms().get()))
+                (chunk, sound)
             })
-            .buffered(at_once)
-            .filter_map(std::future::ready)
-            .collect::<Vec<_>>()
-            .await;
-        Ok(joined(silent))
+            .buffered(at_once);
+        let mut checked = std::pin::pin!(checked);
+        let mut found = SilentParts::default();
+        let mut done = 0;
+        while let Some((chunk, sound)) = checked.next().await {
+            done += 1;
+            if !sound {
+                add_silent(
+                    &mut found.parts,
+                    chunk.meta.start_ms.get(),
+                    chunk.meta.end_ms().get(),
+                );
+            }
+            if Instant::now() >= until {
+                break;
+            }
+        }
+        found.next_ms = rest.get(done).map(|chunk| chunk.meta.start_ms.get());
+        Ok(found)
     }
 
     /// Opens the VOD `key` names, to be played.
@@ -794,16 +818,12 @@ async fn source_size(client: &Client, playlist: &str) -> Option<(NonZeroU16, Non
     size.await.or(usual)
 }
 
-/// Chunks without sound, in order, as the stretches they make.
-fn joined(chunks: Vec<(u64, u64)>) -> Vec<SilentPart> {
-    let mut parts: Vec<SilentPart> = Vec::new();
-    for (start_ms, end_ms) in chunks {
-        match parts.last_mut() {
-            Some(last) if last.end_ms >= start_ms => last.end_ms = end_ms,
-            _ => parts.push(SilentPart { start_ms, end_ms }),
-        }
+/// Adds a chunk without sound to the stretches that those before it make.
+fn add_silent(parts: &mut Vec<SilentPart>, start_ms: u64, end_ms: u64) {
+    match parts.last_mut() {
+        Some(last) if last.end_ms >= start_ms => last.end_ms = end_ms,
+        _ => parts.push(SilentPart { start_ms, end_ms }),
     }
-    parts
 }
 
 /// The chunks of a playlist, as what a lane plays.
@@ -840,7 +860,7 @@ pub struct Chunks {
 }
 
 impl Chunks {
-    fn new(client: Rc<Client>, timeline: &DvrTimeline) -> Self {
+    pub fn new(client: Rc<Client>, timeline: &DvrTimeline) -> Self {
         Self {
             client,
             media: timeline.segments.clone(),
@@ -939,9 +959,11 @@ mod tests {
     #[test]
     fn silent_chunks_in_a_row_are_one_part() {
         let part = |start_ms, end_ms| SilentPart { start_ms, end_ms };
-        let chunks = vec![(0, 10), (10, 20), (40, 50), (60, 70), (70, 75)];
-        assert_eq!(joined(chunks), [part(0, 20), part(40, 50), part(60, 75)]);
-        assert_eq!(joined(Vec::new()), []);
+        let mut parts = Vec::new();
+        for (start_ms, end_ms) in [(0, 10), (10, 20), (40, 50), (60, 70), (70, 75)] {
+            add_silent(&mut parts, start_ms, end_ms);
+        }
+        assert_eq!(parts, [part(0, 20), part(40, 50), part(60, 75)]);
     }
 
     #[test]

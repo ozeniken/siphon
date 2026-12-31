@@ -141,7 +141,7 @@ pub struct App {
     telemetry: Telemetry,
     /// When the lanes' qualities are looked at next.
     adapt_at: Instant,
-    pub(crate) storage: crate::storage::Schedule,
+    pub(crate) storage: crate::storage::Storage,
     pub(crate) client_id: Option<String>,
 
     /// The channel-tracking state (resolved details, pending logins and
@@ -269,7 +269,7 @@ impl App {
             serving: Serving::default(),
             telemetry: Telemetry::new(),
             adapt_at: Instant::now(),
-            storage: crate::storage::Schedule::default(),
+            storage: crate::storage::Storage::default(),
             client_id,
             // Due at startup: the first tick fetches the baseline before the
             // socket has anything to subscribe to.
@@ -469,7 +469,9 @@ impl App {
             at = at.min(due);
         }
         at = at.min(self.updates.check_at);
-        at = at.min(self.storage_deadline());
+        if let Some(due) = self.storage_deadline() {
+            at = at.min(due);
+        }
         if conns.values().any(riffle::Conn::is_ready) {
             at = at.min(self.telemetry.at);
         }

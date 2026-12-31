@@ -113,6 +113,11 @@ pub const SHEET: &str = css!(
     justify-content: flex-end;
     gap: 12px;
 }
+/* The code to approve must stay readable: in a narrow window the tabs give way
+   to it, and the status on the left is cut. */
+.topbar-right.signing-in {
+    min-width: auto;
+}
 .brand {
     display: flex;
     align-items: center;
@@ -452,6 +457,54 @@ pub const SHEET: &str = css!(
 }
 .btn-dark:hover {
     background-color: var(--ink-2);
+}
+/* The code to approve on Twitch. Its mark turns into a check once the code is
+   copied, in the same place, so the button keeps its width. */
+.login-code {
+    gap: 8px;
+    flex: none;
+    white-space: nowrap;
+    transition-property: border-color;
+    transition-duration: 150ms;
+}
+.login-code.copied {
+    border-color: var(--ok-fg);
+}
+.login-code__text {
+    letter-spacing: 0.08em;
+}
+.login-code__mark {
+    position: relative;
+    flex: none;
+    width: 14px;
+    height: 14px;
+}
+.login-code__mark .icon {
+    position: absolute;
+    left: 0;
+    top: 0;
+    transition-property: opacity, transform;
+    transition-duration: 220ms;
+    transition-timing-function: cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.login-code__copy {
+    color: var(--ink-3);
+}
+.login-code:hover .login-code__copy {
+    color: var(--ink);
+}
+.login-code__check {
+    color: var(--ok-fg);
+    opacity: 0;
+    transform: scale(0.4);
+}
+.login-code.copied .login-code__copy {
+    opacity: 0;
+    transform: scale(0.4);
+}
+.login-code.copied .login-code__check {
+    opacity: 1;
+    transform: scale(1);
 }
 .btn.disabled {
     opacity: 0.5;
@@ -1111,13 +1164,30 @@ pub const SHEET: &str = css!(
     flex: none;
     display: flex;
     align-items: center;
+    width: 400px;
+    padding-right: 6px;
+    border-radius: 8px;
+}
+.past-open {
+    flex: 1 1 0;
+    min-width: 0;
+    display: flex;
+    align-items: center;
     gap: 9px;
-    width: 380px;
     padding: 8px 10px;
     border: 0;
-    border-radius: 8px;
     background-color: transparent;
     text-align: left;
+}
+.past .past-delete {
+    color: var(--ink-3);
+}
+.past .past-delete:hover {
+    color: var(--ink);
+}
+.past .past-delete .icon {
+    width: 16px;
+    height: 16px;
 }
 .add-list .past {
     width: 100%;
@@ -2380,6 +2450,38 @@ pub const SHEET: &str = css!(
     line-height: 1.4;
     color: var(--ink-3);
 }
+.part-back,
+.part-moment,
+.part-save {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 10px;
+    height: 42px;
+    padding: 0 10px;
+    font-size: 13.5px;
+}
+.part-back .menu-label,
+.part-moment .menu-label {
+    width: 40px;
+    flex: none;
+}
+.part-back {
+    gap: 6px;
+}
+.part-back .btn {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 0;
+    font-size: 12.5px;
+}
+.app .part-time,
+.part-time.part-time {
+    flex: 1 1 0;
+    min-width: 0;
+    width: auto;
+    height: 30px;
+}
 .menu-note.s-problem {
     color: var(--warn-fg);
 }
@@ -2780,6 +2882,24 @@ pub const SHEET: &str = css!(
 /* The settings menu has the volume too. */
 @media (max-width: 400px) {
     .app.mini .wall-tile .tile-volume.tile-volume {
+        display: none;
+    }
+}
+@media (max-width: 330px) {
+    .player-menu.player-menu {
+        width: calc(100vw - 12px);
+    }
+}
+/* The settings menu would not fit any more. */
+@media (max-width: 240px) {
+    .app.mini .wall-tile .tile-top {
+        justify-content: flex-end;
+    }
+    .app.mini .wall-tile .tile-top .avatar,
+    .app.mini .wall-tile .stream-info,
+    .app.mini .wall-tile .tile-actions,
+    .app.mini .wall-tile .tile-skip,
+    .app.mini .wall-tile .tile-menu-btn.tile-menu-btn {
         display: none;
     }
 }
