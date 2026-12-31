@@ -43,6 +43,7 @@ use super::icons::ICON_CHEVRON_LEFT;
 use super::recordings::keep_recordings_listed;
 use super::recordings::quality_label;
 use super::recordings::recording_facts;
+use super::user_card::UserCardPanelProps;
 use super::wall::Browse;
 use crate::format::format_ago;
 use crate::format::format_bytes;
@@ -683,6 +684,7 @@ pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
 
     view! {
         column(class = "chat-body past-chat", node_ref = dock) {
+            UserCardPanel(state = state.clone(), view = view.clone(), channel = room.active)
             box(class = "chat-scroll") {
                 ChatList(
                     items = items,

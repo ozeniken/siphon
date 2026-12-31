@@ -168,6 +168,8 @@ pub use protocol::StreamStarted;
 pub use protocol::TopPredictor;
 pub use protocol::Update;
 pub use protocol::UpdateView;
+pub use protocol::UserCardView;
+pub use protocol::UserSubscription;
 pub use protocol::Uuid;
 pub use protocol::VideoCodec;
 pub use protocol::VideoConfig;

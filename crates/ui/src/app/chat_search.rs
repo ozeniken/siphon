@@ -27,6 +27,7 @@ use super::hover::Hover;
 use super::hover::HoverCardProps;
 use super::recordings::Channels;
 use super::recordings::channel_name;
+use super::user_card::UserCardPanelProps;
 use crate::format::format_day;
 use crate::riffle::ChatSearch;
 use crate::riffle::Findings;
@@ -154,6 +155,7 @@ pub(super) fn ChatSearchPanel(
     let dock = NodeRef::new();
     let row_state = StoredValue::new_local(state.clone());
     let searching = view.wall.searching;
+    let card = state.user_card;
     let row_view = StoredValue::new_local(view);
 
     view! {
@@ -164,10 +166,15 @@ pub(super) fn ChatSearchPanel(
                 if matches!(ev.key, Key::Named(NamedKey::Escape)) {
                     ev.prevent_default();
                     ev.stop_propagation();
-                    searching.set(false);
+                    if card.whom.with_untracked(Option::is_some) {
+                        card.close();
+                    } else {
+                        searching.set(false);
+                    }
                 }
             }
         ) {
+            UserCardPanel(state = state.clone(), view = row_view.get_value(), channel = channel)
             column(class = "search-form") {
                 row(class = "search-fields") {
                     Input(

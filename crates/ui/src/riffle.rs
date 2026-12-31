@@ -67,6 +67,7 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
 use siphon_shared::riffle::Update;
 use siphon_shared::riffle::UpdateView;
+use siphon_shared::riffle::UserCardView;
 use siphon_shared::riffle::VodDetail;
 use siphon_shared::riffle::VodView;
 use siphon_shared::settings::ChannelPrefs;
@@ -86,6 +87,7 @@ use crate::pictures::Picture;
 use crate::pictures::Pictures;
 use crate::presets::Library;
 use crate::shared::Shared;
+use crate::user_card::UserCard;
 
 /// One snapshot, entity update, or fetched picture for the UI thread.
 ///
@@ -146,6 +148,12 @@ pub enum UiEvent {
     VodOpened {
         stream_id: NonZeroU64,
         result: Result<VodDetail, String>,
+    },
+    /// Who somebody in a chat is, or why that could not be read.
+    UserCard {
+        channel: u64,
+        login: String,
+        result: Result<Box<UserCardView>, String>,
     },
     /// The chat of a past broadcast at the moment asked for. `None` when nobody
     /// has it.
@@ -620,10 +628,11 @@ impl Worker {
             }
             request @ (Request::GetVods { .. }
             | Request::OpenVod { .. }
+            | Request::GetUserCard { .. }
             | Request::GetPastChat { .. }
             | Request::SearchChat(_)) => {
                 let refused = Err(RpcError::Failed(OFFLINE.to_owned()));
-                if let Some(event) = past_answer(request, refused) {
+                if let Some(event) = query_answer(request, refused) {
                     let _ = self.events.try_send(event);
                 }
             }
@@ -853,6 +862,7 @@ impl Worker {
                     Intent::Rpc(
                         request @ (Request::GetVods { .. }
                         | Request::OpenVod { .. }
+                        | Request::GetUserCard { .. }
                         | Request::GetPastChat { .. }
                         | Request::SearchChat(_)),
                     ) => {
@@ -860,7 +870,7 @@ impl Worker {
                         let events = events.clone();
                         compio::runtime::spawn(async move {
                             let answer = client.request(request.clone()).await;
-                            if let Some(event) = past_answer(&request, answer) {
+                            if let Some(event) = query_answer(&request, answer) {
                                 send_event(&events, event).await;
                             }
                         })
@@ -1240,6 +1250,8 @@ pub struct UiState {
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
     /// The VODs of the channels whose page was opened, and what is asked of them.
     pub vods: Vods,
+    /// The card about somebody in a chat.
+    pub user_card: UserCard,
     /// The search in the saved chat.
     pub search: ChatSearch,
     /// The past broadcasts that could not be opened, and why.
@@ -1421,15 +1433,23 @@ impl Previews {
     }
 }
 
-/// What the answer to a request about past broadcasts or saved chat is to the
-/// window.
-fn past_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<UiEvent> {
+/// What the answer to a request that asks for something to read is to the window.
+fn query_answer(request: &Request, answer: Result<Response, RpcError>) -> Option<UiEvent> {
     let reason = |answer: Result<Response, RpcError>| match answer {
         Ok(_) => "the daemon gave another answer".to_owned(),
         Err(RpcError::Failed(reason)) => reason,
         Err(error) => error.to_string(),
     };
     Some(match *request {
+        Request::GetUserCard { channel, ref login } => UiEvent::UserCard {
+            channel,
+            login: login.clone(),
+            result: match answer {
+                Ok(Response::UserCard(card)) => Ok(card),
+                Err(RpcError::NotFound) => Err("Twitch has nobody by this name".to_owned()),
+                other => Err(reason(other)),
+            },
+        },
         Request::GetVods { channel } => UiEvent::Vods {
             channel,
             result: match answer {
@@ -2001,6 +2021,7 @@ impl UiState {
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
             vods: Vods::new(),
+            user_card: UserCard::new(intents.clone()),
             search: ChatSearch::new(),
             unplayable: Rc::default(),
             feed_sinks: Rc::new(RefCell::new(None)),
@@ -2037,6 +2058,7 @@ impl UiState {
         self.unplayable.borrow_mut().clear();
         self.vods.forget();
         self.search.forget();
+        self.user_card.said.with_value(ChatSearch::forget);
         // Lane numbers start again too, so nothing may reach a player that was
         // opened on the old connection. The window opens its players again when
         // it sees that their lanes are gone.
@@ -2790,10 +2812,20 @@ impl UiState {
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),
+            UiEvent::UserCard {
+                channel,
+                login,
+                result,
+            } => self.user_card.answer(channel, &login, result),
             UiEvent::PastChat { stream_id, room } => {
                 self.vods.chat.answer(stream_id, room.map(|room| *room));
             }
-            UiEvent::ChatFound { query, result } => self.search.answer(&query, result),
+            UiEvent::ChatFound { query, result } => {
+                self.search.answer(&query, result.clone());
+                self.user_card
+                    .said
+                    .with_value(|said| said.answer(&query, result));
+            }
             UiEvent::Unplayable { key, reason } => {
                 self.unplayable.borrow_mut().insert(key, reason);
             }

@@ -163,6 +163,8 @@ pub enum JobDone {
         Option<Box<ChatRoomSnapshot>>,
         Option<Vec<crate::chat::ChatMsg>>,
     ),
+    /// Who somebody in a chat is, for the window that asked.
+    UserCardRead(Asker, Result<crate::user_card::Card, RpcError>),
     /// A channel's VODs were listed, and the pictures they name.
     VodsListed(Asker, Result<(Vec<VodView>, Vec<ImageKey>), GqlError>),
     /// Old recordings were deleted: which.
@@ -311,6 +313,10 @@ impl App {
                 request,
                 result,
             } => self.answer(conns, Asker { conn, request }, result),
+            JobDone::UserCardRead(asker, card) => {
+                let result = self.user_card_answer(card);
+                self.answer(conns, asker, result);
+            }
             JobDone::VodsListed(asker, listed) => {
                 let result = listed.map(|(vods, pictures)| {
                     for picture in &pictures {

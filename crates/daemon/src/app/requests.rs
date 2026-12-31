@@ -188,6 +188,10 @@ impl App {
                 self.get_past_chat(asker, channel, stream_id, position_ms, at_ms)?;
                 return Ok(None);
             }
+            Request::GetUserCard { channel, login } => {
+                self.get_user_card(asker, channel, &login);
+                return Ok(None);
+            }
             Request::GetSnapshot => Ok(Response::Snapshot(Box::new(self.snapshot(&conn.lanes)))),
             Request::GetPicture { id } => {
                 self.get_picture(asker, id);

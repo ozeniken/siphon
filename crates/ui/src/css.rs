@@ -3931,6 +3931,15 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
+/* A name that opens the card about whose it is. */
+.chat-sender.opens,
+.chat-mention.opens {
+    cursor: pointer;
+}
+.chat-sender.opens:hover,
+.chat-mention.opens:hover {
+    text-decoration: underline;
+}
 .chat-colon {
     color: var(--ink);
     margin-right: 5px;
@@ -4585,6 +4594,72 @@ pub const SHEET: &str = css!(
     gap: 5px;
     flex: none;
     max-height: 46%;
+}
+.user-card {
+    margin: 8px 12px 0;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 9px 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex: none;
+    max-height: 52%;
+}
+.user-card .found-scroll {
+    flex: 0 1 auto;
+    min-height: 0;
+    border-top: 1px solid var(--line);
+}
+.user-card-nothing {
+    padding: 0 10px;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--ink-3);
+}
+.user-card > :last-child:not(.found-scroll) {
+    margin-bottom: 9px;
+}
+.user-card-head {
+    padding: 0 7px 0 10px;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+}
+.user-card-picture {
+    width: 40px;
+    height: 40px;
+    margin-right: 8px;
+    background-color: var(--line);
+}
+.user-card-names {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+.user-card-name {
+    font-size: 15px;
+    line-height: 20px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+.user-card-login {
+    font-size: 12px;
+    color: var(--ink-2);
+}
+.user-card-close .icon {
+    width: 14px;
+    height: 14px;
+}
+.user-card-facts {
+    padding: 0 10px;
+    display: flex;
+    flex-direction: column;
+    flex: none;
+    font-size: 12.5px;
+    line-height: 18px;
+    color: var(--ink-2);
 }
 .thread-scroll {
     overflow-y: auto;
