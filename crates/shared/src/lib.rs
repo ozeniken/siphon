@@ -15,6 +15,7 @@ pub mod build;
 pub mod few;
 pub mod logging;
 pub mod picture;
+pub mod places;
 pub mod riffle;
 pub mod settings;
 pub mod store;
