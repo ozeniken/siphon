@@ -1072,7 +1072,7 @@ fn WallTile(
         known_silent
             .get()
             .filter(|silent| Some(silent.stream_id) == vod)
-            .map_or_else(Vec::new, |silent| silent.found.parts)
+            .map_or_else(Vec::new, |silent| silent.parts)
     });
     let live_name = name_signal(channels, id);
     let display_name = Signal::derive_local(move || {

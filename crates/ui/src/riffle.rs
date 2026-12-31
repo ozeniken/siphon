@@ -60,6 +60,7 @@ use siphon_shared::riffle::RewardId;
 use siphon_shared::riffle::RewardsView;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SendAs;
+use siphon_shared::riffle::SilentPart;
 use siphon_shared::riffle::SilentParts;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::StreamEvent;
@@ -1710,15 +1711,49 @@ pub struct Vods {
     pub jump: RwSignal<Option<Jump>, LocalStorage>,
     /// Where the VOD that was played last has no sound.
     pub silent: RwSignal<Option<Silent>, LocalStorage>,
+    /// From where that is asked right now.
+    silent_from: Rc<Cell<Option<u64>>>,
     pub chat: PastChat,
 }
 
 /// Where a VOD has no sound, as far as that is known.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Silent {
-    pub channel: u64,
+    channel: u64,
     pub stream_id: NonZeroU64,
-    pub found: SilentParts,
+    end_ms: u64,
+    pub parts: Vec<SilentPart>,
+    /// The stretches that were looked through, whatever was found there.
+    looked: Vec<SilentPart>,
+}
+
+impl Silent {
+    /// What to look through next: from `at_ms` to the end, then what is before.
+    fn next(&self, at_ms: u64) -> Option<SilentPart> {
+        let from = |mut start_ms: u64| {
+            for looked in &self.looked {
+                if looked.start_ms > start_ms {
+                    let end_ms = looked.start_ms;
+                    return Some(SilentPart { start_ms, end_ms });
+                }
+                start_ms = start_ms.max(looked.end_ms);
+            }
+            let end_ms = self.end_ms;
+            (start_ms < end_ms).then_some(SilentPart { start_ms, end_ms })
+        };
+        from(at_ms).or_else(|| from(0))
+    }
+}
+
+/// Adds a stretch to others that are in order, and joins those that meet.
+fn add_stretch(all: &mut Vec<SilentPart>, mut new: SilentPart) {
+    let first = all.partition_point(|part| part.end_ms < new.start_ms);
+    let end = all.partition_point(|part| part.start_ms <= new.end_ms);
+    for part in &all[first..end] {
+        new.start_ms = new.start_ms.min(part.start_ms);
+        new.end_ms = new.end_ms.max(part.end_ms);
+    }
+    all.splice(first..end, [new]);
 }
 
 /// On the way to a moment of a channel that was on air once.
@@ -1746,6 +1781,7 @@ impl Vods {
             opening: RwSignal::new_local(None),
             jump: RwSignal::new_local(None),
             silent: RwSignal::new_local(None),
+            silent_from: Rc::default(),
             chat: PastChat {
                 rooms: ChatRooms::new(),
                 missing: RwSignal::new_local(false),
@@ -1811,29 +1847,35 @@ impl Vods {
     }
 
     /// Wants to know where a VOD that starts to play has no sound.
-    pub fn find_silent(&self, vod: &VodView) {
+    pub fn find_silent(&self, vod: &VodView, end_ms: u64) {
         self.silent.set(Some(Silent {
             channel: vod.channel,
             stream_id: vod.stream_id,
-            found: SilentParts {
-                parts: Vec::new(),
-                next_ms: Some(0),
-            },
+            end_ms,
+            parts: Vec::new(),
+            looked: Vec::new(),
         }));
     }
 
-    /// Asks for the next portion of it whenever there is one.
-    pub fn follow_silent(&self, intents: Rc<IntentSender>) -> RenderEffect<()> {
+    /// Asks for one portion of it after the other, each from where the VOD plays
+    /// then. `at_ms` tells that.
+    pub fn follow_silent(
+        &self,
+        intents: Rc<IntentSender>,
+        at_ms: impl Fn() -> u64 + 'static,
+    ) -> RenderEffect<()> {
         let silent = self.silent;
+        let silent_from = Rc::clone(&self.silent_from);
         RenderEffect::new(move |_previous: Option<()>| {
             silent.with(|silent| {
-                if let Some(silent) = silent
-                    && let Some(from_ms) = silent.found.next_ms
-                {
+                let next = silent.as_ref().and_then(|silent| silent.next(at_ms()));
+                silent_from.set(next.map(|next| next.start_ms));
+                if let Some((silent, next)) = silent.as_ref().zip(next) {
                     intents.send(Request::GetSilentParts {
                         channel: silent.channel,
                         stream_id: silent.stream_id,
-                        from_ms,
+                        from_ms: next.start_ms,
+                        to_ms: next.end_ms,
                     });
                 }
             });
@@ -1845,18 +1887,17 @@ impl Vods {
             return;
         };
         // Another VOD may play by now, or the same one again.
-        if silent.stream_id != stream_id || silent.found.next_ms != Some(from_ms) {
+        if silent.stream_id != stream_id || self.silent_from.get() != Some(from_ms) {
             return;
         }
-        let parts = &mut silent.found.parts;
-        let mut new = found.parts.into_iter().peekable();
-        if let Some(last) = parts.last_mut()
-            && let Some(more) = new.next_if(|more| more.start_ms <= last.end_ms)
-        {
-            last.end_ms = more.end_ms;
+        for part in found.parts {
+            add_stretch(&mut silent.parts, part);
         }
-        parts.extend(new);
-        silent.found.next_ms = found.next_ms;
+        let looked = SilentPart {
+            start_ms: from_ms,
+            end_ms: found.looked_to_ms,
+        };
+        add_stretch(&mut silent.looked, looked);
         self.silent.set(Some(silent));
     }
 
@@ -3062,7 +3103,6 @@ mod tests {
     use siphon_shared::riffle::DropGoal;
     use siphon_shared::riffle::LaneState;
     use siphon_shared::riffle::MessageId;
-    use siphon_shared::riffle::SilentPart;
     use zgui::reactive::Mounted;
     use zgui::reactive::install;
 
@@ -3088,35 +3128,57 @@ mod tests {
     }
 
     #[test]
-    fn the_silent_parts_of_a_vod_come_in_portions() {
+    fn silent_parts_are_looked_for_from_where_the_vod_plays() {
         mounted(|| {
             let state = state();
             let vods = &state.vods;
             let stream_id = NonZeroU64::new(7).expect("not zero");
             let part = |start_ms, end_ms| SilentPart { start_ms, end_ms };
-            let answer = |stream_id, from_ms, parts: &[SilentPart], next_ms| {
+            let answer = |stream_id, from_ms, parts: &[SilentPart], looked_to_ms| {
                 let parts = parts.to_vec();
-                vods.silent_answered(stream_id, from_ms, SilentParts { parts, next_ms });
+                let found = SilentParts {
+                    parts,
+                    looked_to_ms,
+                };
+                vods.silent_answered(stream_id, from_ms, found);
+            };
+            let next = |at_ms| {
+                let next = vods
+                    .silent
+                    .get_untracked()
+                    .expect("a VOD plays")
+                    .next(at_ms);
+                vods.silent_from.set(next.map(|next| next.start_ms));
+                next
             };
             vods.silent.set(Some(Silent {
                 channel: 1,
                 stream_id,
-                found: SilentParts {
-                    parts: Vec::new(),
-                    next_ms: Some(0),
-                },
+                end_ms: 100,
+                parts: Vec::new(),
+                looked: Vec::new(),
             }));
 
-            answer(stream_id, 0, &[part(0, 10), part(30, 40)], Some(40));
-            // One stretch goes on over the end of a portion.
-            answer(stream_id, 40, &[part(40, 50), part(70, 80)], None);
+            // In the middle of a chunk.
+            assert_eq!(next(45), Some(part(45, 100)));
+            answer(stream_id, 45, &[part(40, 60)], 60);
+            // Somebody went on to 80, and then back.
+            assert_eq!(next(80), Some(part(80, 100)));
+            answer(stream_id, 80, &[part(90, 100)], 100);
+            assert_eq!(next(20), Some(part(20, 45)));
+            answer(stream_id, 20, &[part(30, 50)], 45);
+            assert_eq!(next(50), Some(part(60, 80)));
             // Late, or about another VOD.
-            answer(stream_id, 40, &[part(90, 95)], None);
-            answer(NonZeroU64::MIN, 0, &[part(90, 95)], None);
+            answer(stream_id, 20, &[part(0, 5)], 45);
+            answer(NonZeroU64::MIN, 60, &[part(0, 5)], 80);
+            answer(stream_id, 60, &[], 80);
+            // What was skipped comes last.
+            assert_eq!(next(50), Some(part(0, 20)));
+            answer(stream_id, 0, &[part(0, 10)], 20);
+            assert_eq!(next(50), None);
 
-            let found = vods.silent.get_untracked().expect("a VOD plays").found;
-            assert_eq!(found.parts, [part(0, 10), part(30, 50), part(70, 80)]);
-            assert_eq!(found.next_ms, None);
+            let parts = vods.silent.get_untracked().expect("a VOD plays").parts;
+            assert_eq!(parts, [part(0, 10), part(30, 60), part(90, 100)]);
         });
     }
 

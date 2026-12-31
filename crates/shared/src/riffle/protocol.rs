@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 64; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 65; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1031,10 +1031,10 @@ pub struct SilentPart {
 /// One portion of a VOD's [`SilentPart`]s.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SilentParts {
-    /// In order. The first can go on where the last of the portion before ended.
+    /// In order. They can reach over both ends of the stretch that was asked for.
     pub parts: Vec<SilentPart>,
-    /// Where the next portion starts, if there is one.
-    pub next_ms: Option<u64>,
+    /// How far it was looked through, always further than its start.
+    pub looked_to_ms: u64,
 }
 
 /// Why a stream event was published.
@@ -2408,8 +2408,9 @@ pub enum Request {
     GetSilentParts {
         channel: u64,
         stream_id: NonZeroU64,
-        /// Where to go on: 0, then [`SilentParts::next_ms`].
+        /// The stretch to look through, which can end inside of a chunk.
         from_ms: u64,
+        to_ms: u64,
     },
     /// The chat of a broadcast as it was at one moment of it, for
     /// [`Response::PastChat`]. A VOD's, a recording's and a live stream's are the

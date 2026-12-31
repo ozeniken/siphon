@@ -537,14 +537,14 @@ impl Vods {
     }
 
     /// Where a VOD stays without sound: its muted chunks, except those whose sound
-    /// is still somewhere. It looks from `from_ms` on for a few seconds.
+    /// is still somewhere. It looks through this stretch for a few seconds.
     pub async fn silent_parts(
         &self,
         channel: u64,
         login: &str,
         auth: Option<&Auth>,
         stream_id: NonZeroU64,
-        from_ms: u64,
+        (from_ms, to_ms): (u64, u64),
     ) -> Result<SilentParts, VodError> {
         let until = Instant::now() + LISTENING;
         let opened = self.opened(channel, login, auth, stream_id).await?;
@@ -561,10 +561,13 @@ impl Vods {
         };
         let first = timeline
             .segments
-            .partition_point(|chunk| chunk.meta.start_ms.get() < from_ms);
-        let rest = timeline.segments.get(first..).unwrap_or_default();
+            .partition_point(|chunk| chunk.meta.end_ms().get() <= from_ms);
+        let end = timeline
+            .segments
+            .partition_point(|chunk| chunk.meta.start_ms.get() < to_ms);
+        let wanted = timeline.segments.get(first..end).unwrap_or_default();
         // Those that are asked for when the time is up are waited for.
-        let in_time = rest.iter().take_while(|_| Instant::now() < until);
+        let in_time = wanted.iter().take_while(|_| Instant::now() < until);
         let checked = futures_util::stream::iter(in_time)
             .map(async |chunk| {
                 let sound = unmute::has_sound(&self.client, &chunk.url, old).await;
@@ -572,7 +575,10 @@ impl Vods {
             })
             .buffered(at_once);
         let mut checked = std::pin::pin!(checked);
-        let mut found = SilentParts::default();
+        let mut found = SilentParts {
+            parts: Vec::new(),
+            looked_to_ms: to_ms,
+        };
         let mut done = 0;
         while let Some((chunk, sound)) = checked.next().await {
             done += 1;
@@ -584,7 +590,11 @@ impl Vods {
                 );
             }
         }
-        found.next_ms = rest.get(done).map(|chunk| chunk.meta.start_ms.get());
+        if done < wanted.len()
+            && let Some(last) = wanted[..done].last()
+        {
+            found.looked_to_ms = last.meta.end_ms().get();
+        }
         Ok(found)
     }
 

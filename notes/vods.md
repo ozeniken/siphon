@@ -73,8 +73,8 @@ chunks of each in every quality:
 **On the seek bar.** The parts that stay silent are yellow. Once a VOD plays, the window
 asks for them (`GetSilentParts`), and the daemon looks for each muted chunk in the same
 places as the download. That took about 35 seconds for a VOD of yesterday with 587 muted chunks,
-so every answer holds what was found in about three seconds, and the window asks on from
-there. Three days after the broadcast no cache has the sound any more, so then only
+so every answer holds what was found in about three seconds. The window then asks on from
+where the VOD plays, also after a seek, to the end, and for what is before that last. Three days after the broadcast no cache has the sound any more, so then only
 `N-unmuted` is asked for. A chunk that a cache drops later, or has only in some qualities,
 can be silent without being yellow.
 
