@@ -32,17 +32,28 @@ use crate::emote::Piece;
 use crate::emote::compose;
 use crate::pictures::Pictures;
 use crate::pictures::Size;
+use crate::user_card::UserCard;
+use crate::user_card::Whom;
+
+/// What a click on somebody's name in a message opens.
+#[derive(Clone, Copy)]
+pub(super) struct Names {
+    /// Whose chat the message is in.
+    pub(super) channel: u64,
+    pub(super) card: UserCard,
+}
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn ChatSegments(
     segments: Signal<Vec<ChatSegment>, LocalStorage>,
     images: Pictures,
+    names: Option<Names>,
 ) -> impl IntoView {
     view! {
         box(class = "chat-segments") {
             for item in move || compose(segments.get()).into_iter().enumerate().collect::<Vec<_>>(), key = |item: &(usize, Piece)| item.0 {
-                ChatPieceView(piece = item.1.clone(), images = images)
+                ChatPieceView(piece = item.1.clone(), images = images, names = names)
             }
         }
     }
@@ -227,7 +238,7 @@ fn stack_width(
 
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
-fn ChatPieceView(piece: Piece, images: Pictures) -> impl IntoView {
+fn ChatPieceView(piece: Piece, images: Pictures, names: Option<Names>) -> impl IntoView {
     view! {
         { match piece {
             Piece::Plain(ChatSegment::Link { address }) => {
@@ -251,6 +262,24 @@ fn ChatPieceView(piece: Piece, images: Pictures) -> impl IntoView {
                         } else {
                             text(class = "chat-emote-fallback") {{code.clone()}}
                         }
+                    }
+                }
+            }
+            Piece::Plain(ChatSegment::Mention { login, display_name }) if names.is_some() => {
+                let label = format!("@{display_name}");
+                view! {
+                    box(class = "chat-seg") {
+                        text(
+                            class = "chat-mention opens",
+                            on:click = move |_| if let Some(Names { channel, card }) = names {
+                                card.open(Whom {
+                                    channel,
+                                    login: login.clone(),
+                                    display_name: display_name.clone(),
+                                    look: None,
+                                });
+                            }
+                        ) {{label}}
                     }
                 }
             }

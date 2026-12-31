@@ -821,6 +821,17 @@ Rendering (Watch dock, `app/chat*.rs` + `css.rs` SHEET additions):
   reply), Pin/Unpin (when allowed). Thread view is an overlay panel in the
   dock listing root + replies (ring-filtered by thread root id), live
   appending while open, composer replies into the thread.
+- **User cards** (`app/user_card.rs`): a click on a name in the chat, or on one
+  that a message mentions, opens a card over the messages. It says when the
+  account was made, for how long they subscribed, and what they said there. The
+  daemon reads the first two with Twitch's own `ViewerCardHeader`
+  (`daemon/src/user_card.rs`), each time a card is opened. Signed out, Twitch
+  refuses the `relationship` in it, which holds the subscription, and answers the
+  rest, so an error in the answer does not count while there is an account.
+  Follow dates are left out: Twitch gives them only to moderators. It
+  has no moderation tools, whispers or ignoring, on purpose.
+  Their messages are the search of the saved chat (`SearchChat`) by their id, in
+  that channel. Somebody who was only mentioned has an id once Twitch answered.
 - **Bar above the chat** (`highlights.rs`, `ChatHighlights`): the pin,
   prediction, poll, raid, hype train and shared chat share one bar and show one
   at a time. A chevron on each side goes through them, and a third hides all

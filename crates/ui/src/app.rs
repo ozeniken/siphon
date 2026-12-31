@@ -91,6 +91,7 @@ mod tabs;
 mod tile;
 mod top_bar;
 mod tray;
+mod user_card;
 mod vods;
 mod wall;
 mod watch;
