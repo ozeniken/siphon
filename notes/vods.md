@@ -72,7 +72,7 @@ chunks of each in every quality:
 
 **On the seek bar.** The parts that stay silent are yellow. The window asks for them once
 a VOD plays (`GetSilentParts`), and the daemon asks for each muted chunk in the same
-places as the download, eight chunks at once. Three days after the broadcast no cache has
+places as the download. That took 28 s for a VOD of yesterday with 587 muted chunks. Three days after the broadcast no cache has
 the sound any more, so then only `N-unmuted` is asked for. A chunk that an edge's cache
 drops later, or has only in some qualities, can be silent without being yellow.
 

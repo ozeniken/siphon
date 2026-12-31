@@ -86,8 +86,10 @@ const LOOKED_FOR_AT_ONCE: usize = 4;
 /// How long after a broadcast an edge can still have a chunk with its sound in its
 /// cache. It was about a day (`notes/vods.md`, "Muted chunks").
 const CACHED_MS: i64 = 3 * 24 * 60 * 60 * 1_000;
-/// How many muted chunks are looked for at once, each in up to four places.
+/// How many muted chunks are looked for at once: each in up to four places while a
+/// cache can have it, and in one when it is old.
 const LISTENED_TO_AT_ONCE: usize = 8;
+const OLD_LISTENED_TO_AT_ONCE: usize = 32;
 
 /// One chunk is at most 12 s of the best quality.
 pub const MAX_CHUNK: usize = 64 * 1024 * 1024;
@@ -545,12 +547,17 @@ impl Vods {
             .origin_ms(0)
             .and_then(|began| began.checked_add_unsigned(timeline.end_ms))
             .is_some_and(|ended| ended < now_ms() - CACHED_MS);
+        let at_once = if old {
+            OLD_LISTENED_TO_AT_ONCE
+        } else {
+            LISTENED_TO_AT_ONCE
+        };
         let silent = futures_util::stream::iter(&timeline.segments)
             .map(async |chunk| {
                 let sound = unmute::has_sound(&self.client, &chunk.url, old).await;
                 (!sound).then(|| (chunk.meta.start_ms.get(), chunk.meta.end_ms().get()))
             })
-            .buffered(LISTENED_TO_AT_ONCE)
+            .buffered(at_once)
             .filter_map(std::future::ready)
             .collect::<Vec<_>>()
             .await;
