@@ -680,10 +680,13 @@ fn App(
     });
     #[cfg(windows)]
     let _ = tray_watch.set(Rc::clone(&watch));
-    // A volume set just before the window closes.
+    // A volume set just before the window closes, and where a VOD is then.
     on_cleanup_local({
         let wall = wall.clone();
-        move || wall.save_volumes()
+        move || {
+            wall.save_volumes();
+            wall.note_place();
+        }
     });
     let start_watch = UnsyncCallback::new({
         let watch = Rc::clone(&watch);

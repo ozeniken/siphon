@@ -3,6 +3,7 @@
 
 use std::rc::Rc;
 
+use siphon_shared::places::Watched;
 use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ConnHealth;
 use siphon_shared::riffle::RecordingView;
@@ -231,7 +232,19 @@ fn PastRecording(
     let title = StoredValue::new_local(title);
     let row = StoredValue::new_local(Rc::clone(&recording));
     let name = Signal::derive_local(move || recording_name(channels, &row.get_value()));
-    let facts = Signal::derive_local(move || recording_facts(&row.get_value(), now.get()));
+    let places = view.wall.places;
+    let facts = Signal::derive_local(move || {
+        let recording = row.get_value();
+        let facts = recording_facts(&recording, now.get());
+        let (start_ms, end_ms) = (recording.start_ms, recording.end_ms);
+        match places.with(|places| places.watched(recording.stream_id, start_ms, end_ms)) {
+            Some(Watched::Part(after_ms)) => {
+                format!("{facts} · stopped at {}", format_duration_ms(after_ms))
+            }
+            Some(Watched::All) => format!("{facts} · watched"),
+            None => facts,
+        }
+    });
     let playing = Signal::derive_local(move || {
         playing_sig.with(|playing| {
             let what = playing.as_ref().map(|playing| &playing.what);
