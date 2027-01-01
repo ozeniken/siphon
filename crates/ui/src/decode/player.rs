@@ -1551,7 +1551,7 @@ impl Runner {
 
     /// Decoded frames that wait to be shown.
     fn frames_held(&self) -> usize {
-        self.pending.len() + self.slot.len()
+        self.pending.len() + self.slot.waiting()
     }
 
     /// How far behind the clock a frame of this stream may be.
