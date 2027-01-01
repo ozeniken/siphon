@@ -218,8 +218,8 @@ pub(super) fn ChatComposer(
     let disabled = Signal::derive_local(move || {
         status.get() != Some(ChatRoomStatus::Joined) || !chat_edit.get() || own_ban.get().is_some()
     });
-    let tray = wall.tray;
-    let wall_reply = wall.reply_draft;
+    let tray = wall.room.tray;
+    let wall_reply = wall.room.reply;
     let trays = TraySignals::new(tray, &state, room, now);
     let send_chat: Rc<dyn Fn(bool)> = {
         let wall = wall.clone();
@@ -231,10 +231,10 @@ pub(super) fn ChatComposer(
             if disabled.get_untracked() {
                 return;
             }
-            let draft = wall.chat_draft.get_untracked();
+            let draft = wall.room.draft.get_untracked();
             let text = draft.trim();
             let used_for = tray.tray.get_untracked();
-            let reply = wall.reply_draft.get_untracked();
+            let reply = wall.room.reply.get_untracked();
             let how = if used_for.is_some() {
                 match trays.send_as.get_untracked() {
                     Some(Ok(how)) => how,
@@ -252,16 +252,16 @@ pub(super) fn ChatComposer(
             state.clear_chat_notice(channel);
             let nonce = rand::random();
             state.show_sent(channel, nonce, text, &how);
-            wall.chat_following.set(true);
+            wall.chat.following.set(true);
             let queued = intents.send(Request::ChatSend {
                 channel,
                 nonce,
                 text: text.to_owned(),
                 how,
             });
-            wall.sent_history.borrow_mut().push(text);
+            wall.room.history.borrow_mut().push(text);
             if !keep {
-                *wall.sent_chat.borrow_mut() = Some(SentChat {
+                *wall.room.sent.borrow_mut() = Some(SentChat {
                     channel,
                     nonce,
                     text: text.to_owned(),
@@ -269,8 +269,8 @@ pub(super) fn ChatComposer(
                     reply,
                     at: std::time::Instant::now(),
                 });
-                wall.chat_draft.set(String::new());
-                wall.reply_draft.set(None);
+                wall.room.draft.set(String::new());
+                wall.room.reply.set(None);
                 tray.tray.set(None);
             }
             // Last, so that the text goes back into the empty box.
@@ -316,7 +316,7 @@ pub(super) fn ChatComposer(
                 })
                 .unwrap_or_default()
             };
-            let mut sent = wall.sent_chat.borrow_mut();
+            let mut sent = wall.room.sent.borrow_mut();
             let back = sent.as_ref().is_some_and(|sent| {
                 // A pin has no row to mark.
                 (complaint && sent.text.starts_with("/pin ")) || refused(sent.nonce)
@@ -325,11 +325,11 @@ pub(super) fn ChatComposer(
                 && let Some(sent) = sent.take()
                 && sent.at.elapsed() < CHAT_ANSWER
                 && active.get_untracked() == Some(sent.channel)
-                && wall.chat_draft.with_untracked(String::is_empty)
+                && wall.room.draft.with_untracked(String::is_empty)
                 && tray.tray.with_untracked(Option::is_none)
             {
-                wall.chat_draft.set(sent.text);
-                wall.reply_draft.set(sent.reply);
+                wall.room.draft.set(sent.text);
+                wall.room.reply.set(sent.reply);
                 tray.tray.set(sent.tray);
             }
         }
@@ -360,9 +360,9 @@ pub(super) fn ChatComposer(
             notices.get().get(&id).cloned()
         }
     });
-    let reply_draft = wall.reply_draft;
-    let draft = wall.chat_draft;
-    let history = Rc::clone(&wall.sent_history);
+    let reply_draft = wall.room.reply;
+    let draft = wall.room.draft;
+    let history = Rc::clone(&wall.room.history);
     let key_send = Rc::clone(&send_chat);
     // The emotes of the room, asked for before anybody types one.
     let lists = state.chat_emotes;
@@ -420,8 +420,8 @@ pub(super) fn ChatComposer(
             insert(field, draft, query.range, &entry.text);
         }
     };
-    let picker = wall.emote_picker;
-    let rewards = wall.rewards;
+    let picker = wall.room.emote_picker;
+    let rewards = wall.room.rewards;
     let pick = UnsyncCallback::new(move |code: String| {
         let caret = field.selection().map_or_else(
             || draft.with_untracked(String::len),

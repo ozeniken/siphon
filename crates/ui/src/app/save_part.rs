@@ -128,11 +128,11 @@ pub(super) fn SavePage(
     view: ViewState,
     back: UnsyncCallback<()>,
 ) -> impl IntoView {
-    let picked = view.wall.part;
+    let picked = view.wall.past.part;
     let saving = state.saving;
     let channels = state.channels;
-    let readouts = view.wall.readouts;
-    let past: Option<PastBroadcast> = view.wall.past.get_untracked();
+    let readouts = view.wall.tiles.readouts;
+    let past: Option<PastBroadcast> = view.wall.past.playing.get_untracked();
     let size = past.as_ref().and_then(|past| match &past.what {
         What::Recording(recording) => Some(recording.bytes),
         What::Vod(..) => None,

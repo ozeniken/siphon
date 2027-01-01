@@ -122,6 +122,7 @@ impl WatchContext {
             })?;
         lock(&self.video_slot).insert(key.clone(), Arc::clone(player.slot()));
         self.wall
+            .sync
             .taps
             .borrow_mut()
             .insert(key.channel, player.tap());
@@ -129,7 +130,7 @@ impl WatchContext {
         let wish = self.wish(key.channel, main);
         let mut tile = Tile::new(player, key.quality.clone(), wish);
         let position = if key.is_past() {
-            let pts_ms = self.wall.past_at.get();
+            let pts_ms = self.wall.past.at.get();
             // Its open is answered as a seek is.
             self.state.started.borrow_mut().remove(key);
             tile.pending_seek = Some(PendingSeek::Precise(pts_ms));
@@ -147,14 +148,14 @@ impl WatchContext {
 
     fn wish(&self, id: u64, main: Option<u64>) -> Wish {
         Wish {
-            adaptive: self.wall.past.with_untracked(Option::is_none)
+            adaptive: self.wall.past.playing.with_untracked(Option::is_none)
                 && self
                     .wall
                     .quality
                     .with_untracked(|picked| !picked.contains_key(&id)),
             focused: main == Some(id),
             transcodes: self.wall.takes_transcodes(id),
-            height: self.wall.height_of(id),
+            height: self.wall.tiles.height_of(id),
             less: self
                 .wall
                 .strained
@@ -171,6 +172,7 @@ impl WatchContext {
         // The same channel in another quality may have put its own there.
         let tap = tile.player.tap();
         self.wall
+            .sync
             .taps
             .borrow_mut()
             .retain(|_, current| !Arc::ptr_eq(current, &tap));
@@ -184,7 +186,7 @@ impl WatchContext {
     /// its stream once there is one. Audio routing stays with each stream's Mute
     /// and Solo toggles.
     pub(super) fn start(&self, id: u64) {
-        if self.wall.past.with_untracked(Option::is_some) {
+        if self.wall.past.playing.with_untracked(Option::is_some) {
             self.wall.set_past(None);
             self.wall.set_paused(id, false);
         }
@@ -192,10 +194,10 @@ impl WatchContext {
         let channels = self.state.channels.get_untracked();
         self.wall.promote(&channels, id);
         // A video that fills the screen makes way for the one asked for.
-        if self.wall.filled.with_untracked(Option::is_some) {
-            self.wall.filled.set(Some(id));
+        if self.wall.screen.filled.with_untracked(Option::is_some) {
+            self.wall.screen.filled.set(Some(id));
         }
-        self.wall.mini_stream.set(Some(id));
+        self.wall.screen.mini_stream.set(Some(id));
         self.mode.set(Mode::Watch);
         let key = self.wall.stream_key(id);
         tracing::info!(target: "media", channel = key.channel, "watch start requested");
@@ -232,7 +234,7 @@ impl WatchContext {
     /// goes to that moment.
     pub(super) fn play(&self, past: PastBroadcast, from_ms: Option<u64>) {
         let key = self.wall.past_key(&past);
-        let playing = self.wall.past.with_untracked(|playing| {
+        let playing = self.wall.past.playing.with_untracked(|playing| {
             let playing = playing.as_ref().map(|playing| self.wall.past_key(playing));
             playing.as_ref() == Some(&key)
         });
@@ -240,14 +242,14 @@ impl WatchContext {
         if !playing || refused {
             tracing::info!(target: "media", broadcast = past.stream_id(), "play a past broadcast");
             let from_ms = from_ms.map(|from_ms| within(&past, from_ms));
-            self.wall.past_chat.set(true);
+            self.wall.chat.past.set(true);
             self.wall.set_past(Some(past));
             if let Some(from_ms) = from_ms {
-                self.wall.past_at.set(from_ms);
+                self.wall.past.at.set(from_ms);
             }
         } else if let Some(from_ms) = from_ms {
             // For a player that is not there yet, and for one that is.
-            self.wall.past_at.set(within(&past, from_ms));
+            self.wall.past.at.set(within(&past, from_ms));
             self.seek_to(key.channel, from_ms);
         }
         self.wall.browse.set(None);
@@ -272,19 +274,20 @@ impl WatchContext {
         }
         *self.device.borrow_mut() = None;
         self.wall.paused.set(Vec::new());
-        self.wall.playback.set(Rc::new(FewMap::new()));
+        self.wall.tiles.playback.set(Rc::new(FewMap::new()));
     }
 
     /// Takes a stream off the wall, or closes the recording that plays in its
     /// place. Watching stops with the last one.
     pub(super) fn remove(&self, id: u64) {
         let channels = self.state.channels.get_untracked();
-        if self.wall.past.with_untracked(Option::is_some) {
+        if self.wall.past.playing.with_untracked(Option::is_some) {
             self.wall.set_paused(id, false);
             // Back to where it was picked.
             if self
                 .wall
                 .past
+                .playing
                 .with_untracked(|past| past.as_ref().is_some_and(PastBroadcast::is_vod))
             {
                 self.wall.browse.set(Some(Browse::Vods(id)));
@@ -302,14 +305,14 @@ impl WatchContext {
     /// end.
     pub(super) fn seek_live(&self, id: u64) {
         self.want_seek(id, |_, _| Some(PendingSeek::LiveEdge));
-        if self.wall.past.with_untracked(Option::is_none) {
+        if self.wall.past.playing.with_untracked(Option::is_none) {
             self.wall.set_paused(id, false);
         }
     }
 
     /// Pauses a recording that has played to its end.
     fn finish(&self, key: &StreamKey, tile: &mut Tile) {
-        let Some(recording) = self.wall.past.get_untracked() else {
+        let Some(recording) = self.wall.past.playing.get_untracked() else {
             return;
         };
         let position = tile.player.position().and_then(|ms| u64::try_from(ms).ok());
@@ -355,7 +358,7 @@ impl WatchContext {
             }
             Some(pause) if !paused => {
                 if std::mem::take(&mut tile.finished)
-                    && let Some(recording) = self.wall.past.get_untracked()
+                    && let Some(recording) = self.wall.past.playing.get_untracked()
                 {
                     tile.wanted_seek = Some(WantedSeek {
                         target: PendingSeek::Precise(recording.start_ms),
@@ -427,7 +430,12 @@ impl WatchContext {
             Some(PendingSeek::LiveEdge) => edge,
             None => tile.position_ms(),
         };
-        let recording = self.wall.past.get_untracked().filter(|_| key.is_past());
+        let recording = self
+            .wall
+            .past
+            .playing
+            .get_untracked()
+            .filter(|_| key.is_past());
         if let Some(target) = target(position, edge.filter(|_| recording.is_none())) {
             // After the end there is something to play again.
             if std::mem::take(&mut tile.finished) {
@@ -470,7 +478,7 @@ impl WatchContext {
     /// [`Self::listed_edges`]). A recording has an end instead.
     fn live_edge(&self, key: &StreamKey, tile: &Tile, edges: &FewMap<u64, u64>) -> Option<u64> {
         if key.is_past() {
-            let recording = self.wall.past.get_untracked()?;
+            let recording = self.wall.past.playing.get_untracked()?;
             return Some(recording.end_ms);
         }
         let listed = edges.get(&key.channel).copied();
@@ -536,18 +544,18 @@ impl WatchContext {
         let look = self.look();
         let shown = &look.shown;
         for id in shown {
-            self.wall.recall_volume(*id);
+            self.wall.sound.recall_volume(*id);
         }
-        self.wall.save_rested_volumes();
-        self.wall.outputs.refresh();
+        self.wall.sound.save_rested_volumes();
+        self.wall.sound.outputs.refresh();
         self.publish_rects(shown);
         let gpu_stuck = crate::renderer::gpu_is_stuck();
-        if self.wall.gpu_stuck.get_untracked() != gpu_stuck {
-            self.wall.gpu_stuck.set(gpu_stuck);
+        if self.wall.tiles.gpu_stuck.get_untracked() != gpu_stuck {
+            self.wall.tiles.gpu_stuck.set(gpu_stuck);
         }
         let stand_in = crate::chain::stand_in();
-        if self.wall.stand_in.get_untracked() != stand_in {
-            self.wall.stand_in.set(stand_in);
+        if self.wall.tiles.stand_in.get_untracked() != stand_in {
+            self.wall.tiles.stand_in.set(stand_in);
         }
         self.state.presets.refresh();
         self.state
@@ -572,6 +580,7 @@ impl WatchContext {
             .run_sync(&self.state.channels.get_untracked(), |id| {
                 let shared = self
                     .wall
+                    .sync
                     .groups
                     .with_untracked(|groups| aligned_group(groups, id).is_some());
                 let mut tiles = current.tiles.iter();
@@ -635,7 +644,7 @@ impl WatchContext {
     fn publish_rects(&self, live: &[u64]) {
         let mut rects = FewMap::new();
         if self.mode.get_untracked() == Mode::Watch {
-            for (id, node) in self.wall.tile_surfaces() {
+            for (id, node) in self.wall.tiles.surfaces() {
                 if live.contains(&id)
                     && let Some(bounds) = node.window_bounds()
                 {
@@ -643,7 +652,7 @@ impl WatchContext {
                 }
             }
         }
-        *lock(&self.wall.video_rect) = rects;
+        *lock(&self.wall.tiles.rects) = rects;
     }
 
     /// Matches the players to the wall: every live member gets one, and one whose
@@ -758,8 +767,8 @@ impl WatchContext {
                     tile.player.set_output(settings.sound_output.as_ref());
                 });
                 tile.player.set_audible(audible && !tile.arriving);
-                tile.player.set_gain(self.wall.gain_for(key.channel));
-                tile.player.set_pan(self.wall.pan_for(key.channel));
+                tile.player.set_gain(self.wall.sound.gain_for(key.channel));
+                tile.player.set_pan(self.wall.sound.pan_for(key.channel));
             }
         }
 
@@ -892,6 +901,7 @@ impl WatchContext {
         let waits = wish == CatchUpWish::Auto
             && self
                 .wall
+                .sync
                 .groups
                 .with_untracked(|groups| awaits_pass(groups, key.channel));
         if !key.is_past() && wish.runs() && !waits {
@@ -948,7 +958,7 @@ impl WatchContext {
     /// group lined up stay together: they play at the lowest of theirs, so that the
     /// group gets as close to live as its latest stream can.
     fn share_speeds(&self, current: &mut WatchState) {
-        let groups: Vec<(Vec<u64>, bool)> = self.wall.groups.with_untracked(|groups| {
+        let groups: Vec<(Vec<u64>, bool)> = self.wall.sync.groups.with_untracked(|groups| {
             groups
                 .iter()
                 .filter(|group| !group.aligned().is_empty())
@@ -988,6 +998,7 @@ impl WatchContext {
         for (key, tile) in &mut current.tiles {
             let alone = self
                 .wall
+                .sync
                 .groups
                 .with_untracked(|groups| aligned_group(groups, key.channel).is_none());
             let speed = tile.catch_up.current_speed;
@@ -1059,11 +1070,11 @@ impl WatchContext {
 
     /// Asks for the chat at where the past broadcast is, while the chat is shown.
     fn follow_past_chat(&self, position_ms: u64) {
-        let hidden = self.wall.chat_closed.get_untracked() && !self.wall.chat_open.get_untracked();
+        let hidden = self.wall.chat.closed.get_untracked() && !self.wall.chat.open.get_untracked();
         if hidden {
             return;
         }
-        let asked = self.wall.past.with_untracked(|past| {
+        let asked = self.wall.past.playing.with_untracked(|past| {
             let past = past.as_ref()?;
             let broadcast = (past.channel(), past.stream_id());
             Some((broadcast, past.on_air_ms(position_ms)))
@@ -1077,10 +1088,11 @@ impl WatchContext {
     /// Takes the chat of a live stream that is behind to the moment on screen.
     /// `behind` has every one of them, with how far that is.
     fn follow_rewound_chat(&self, behind: &FewMap<u64, u64>) {
-        let hidden = self.wall.chat_closed.get_untracked() && !self.wall.chat_open.get_untracked();
+        let hidden = self.wall.chat.closed.get_untracked() && !self.wall.chat.open.get_untracked();
         let of = self
             .wall
-            .dock_chat
+            .chat
+            .shown
             .get_untracked()
             .filter(|_| !hidden)
             .and_then(|id| Some((id, *behind.get(&id)?)))
@@ -1090,9 +1102,9 @@ impl WatchContext {
                 Some(((id, stream_id), lag_ms))
             });
         let broadcast = of.map(|(broadcast, _)| broadcast);
-        if self.wall.rewound.get_untracked() != broadcast {
-            self.wall.rewound.set(broadcast);
-            self.wall.keep_live_chat.set(false);
+        if self.wall.chat.rewound.get_untracked() != broadcast {
+            self.wall.chat.rewound.set(broadcast);
+            self.wall.chat.keep_live.set(false);
         }
         let chat = &self.state.vods.chat;
         match of {
@@ -1111,7 +1123,7 @@ impl WatchContext {
         let mut playback = FewMap::new();
         let mut readouts = FewMap::new();
         let mut behind = FewMap::new();
-        let mut shapes = self.wall.shapes.get_untracked();
+        let mut shapes = self.wall.tiles.shapes.get_untracked();
         let mut refresh = drawing;
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
@@ -1130,12 +1142,17 @@ impl WatchContext {
                 Some(PendingSeek::LiveEdge) => edge,
                 None => tile.position_ms(),
             };
-            let recording = self.wall.past.get_untracked().filter(|_| key.is_past());
+            let recording = self
+                .wall
+                .past
+                .playing
+                .get_untracked()
+                .filter(|_| key.is_past());
             if recording.is_some()
                 && let Some(position) = position
             {
-                self.wall.past_at.set(position);
-                self.wall.keep_place();
+                self.wall.past.at.set(position);
+                self.wall.past.keep();
                 self.follow_past_chat(position);
             }
             let live = edge
@@ -1188,10 +1205,15 @@ impl WatchContext {
                 shapes.insert(id, shape);
             }
         }
-        if self.wall.shapes.with_untracked(|known| *known != shapes) {
-            self.wall.shapes.set(shapes);
+        if self
+            .wall
+            .tiles
+            .shapes
+            .with_untracked(|known| *known != shapes)
+        {
+            self.wall.tiles.shapes.set(shapes);
         }
-        if self.wall.past.with_untracked(Option::is_none) {
+        if self.wall.past.playing.with_untracked(Option::is_none) {
             self.follow_rewound_chat(&behind);
         }
         for (id, failure) in &current.failures {
@@ -1199,18 +1221,20 @@ impl WatchContext {
         }
         if self
             .wall
+            .tiles
             .playback
             .with_untracked(|shown| **shown != playback)
         {
-            self.wall.playback.set(Rc::new(playback));
+            self.wall.tiles.playback.set(Rc::new(playback));
         }
         if refresh
             && self
                 .wall
+                .tiles
                 .readouts
                 .with_untracked(|shown| *shown != readouts)
         {
-            self.wall.readouts.set(readouts);
+            self.wall.tiles.readouts.set(readouts);
         }
     }
 }

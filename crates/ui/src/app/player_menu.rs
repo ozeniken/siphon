@@ -84,7 +84,7 @@ fn MenuPages(
 ) -> impl IntoView {
     let page = RwSignal::new_local(Page::Main);
     // A recording has one quality.
-    let past = view.wall.past;
+    let past = view.wall.past.playing;
     let has_qualities = Signal::derive_local(move || {
         past.with(|past| past.as_ref().is_none_or(PastBroadcast::is_vod))
     });
@@ -99,9 +99,9 @@ fn MenuPages(
     let lanes = state.lanes;
     let preset_state = StoredValue::new_local(state);
     let wall = StoredValue::new_local(view.wall.clone());
-    let groups = view.wall.groups;
-    let gain_sig = view.wall.gain;
-    let pan_sig = view.wall.pan;
+    let groups = view.wall.sync.groups;
+    let gain_sig = view.wall.sound.gain;
+    let pan_sig = view.wall.sound.pan;
     let volume = Signal::derive_local(move || {
         f64::from(gain_sig.with(|gain| gain.get(&id).copied().unwrap_or(1.0)))
     });
@@ -109,10 +109,10 @@ fn MenuPages(
         f64::from(pan_sig.with(|pan| pan.get(&id).copied().unwrap_or(0.0)))
     });
     let set_volume = Binding::controlled(volume, move |value: f64| {
-        wall.with_value(|wall| wall.set_volume(id, value as f32));
+        wall.with_value(|wall| wall.sound.set_volume(id, value as f32));
     });
     let set_balance = Binding::controlled(balance, move |value: f64| {
-        wall.with_value(|wall| wall.set_pan(id, value as f32));
+        wall.with_value(|wall| wall.sound.set_pan(id, value as f32));
     });
 
     let qualities = Signal::derive_local(move || {
@@ -138,7 +138,7 @@ fn MenuPages(
             pipeline.with(|pipeline| pipeline.key.channel == id && pipeline.audio_only)
         })
     });
-    let outputs = StoredValue::new_local(view.wall.outputs.clone());
+    let outputs = StoredValue::new_local(view.wall.sound.outputs.clone());
     let picked = view.wall.quality;
     let settings = view.wall.settings;
     // Nothing picked means Auto.

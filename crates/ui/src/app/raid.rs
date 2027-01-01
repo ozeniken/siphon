@@ -190,7 +190,7 @@ pub(super) fn follow_joined(state: &UiState, view: &ViewState) -> [RenderEffect<
                         });
                     } else {
                         moves.update(|moves| moves[0].asked = true);
-                        wall.chat_wanted.set(false);
+                        wall.chat.wanted.set(false);
                         state.visit(target);
                     }
                 }
