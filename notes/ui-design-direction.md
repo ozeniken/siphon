@@ -204,17 +204,19 @@ in `app/wall.rs` and `app/chat*.rs`.
   element over the wall must stay transparent wherever the picture should show.
   ZGUI draws only on damage, so a one pixel `.frame-pulse` changes color with
   each video frame.
-- **Layout** (`app/layout.rs`, a pure function): tiles are placed absolutely,
-  exactly 16:9, with nothing between them or around the wall. Without a primary
-  stream it is the grid with the largest tiles. A `Primary` button makes up to
-  three streams primary, and the layout follows from that; there is no layout
-  picker. It tries every way to join the primary ones with full rows or columns of
-  the others and takes the one with the best sizes and the least black. Closing the
-  chat never makes a primary stream smaller, and beside a single one there are no
-  empty places as long as full rows or columns fit. Beside the
-  chat, where the wall is narrower than 16:9, two primary ones always stand on top
-  of each other, with others between them and the chat. A fourth primary stream takes the place of the one
-  made primary last. At most 32 streams.
+- **Layout** (`app/layout.rs`, a pure function): tiles are placed absolutely, each
+  in the shape of its video (9:16 ones too, so nothing is black beside them), with
+  nothing between them or around the wall. Without a primary stream it is the grid
+  with the largest tiles. A `Primary` button makes up to three streams primary, and
+  the layout follows from that; there is no layout picker. It joins the streams in
+  rows of one height and columns of one width, and such blocks again, and takes the
+  way with the best sizes of both parts and the least black. A row that is not full
+  stands in the middle.
+- The chat is 340 to 600 px wide: it takes what the videos beside it would leave
+  black. Closing it makes a primary stream much smaller only where the videos then
+  fill at least 90 % of the wall. Beside the chat two primary ones always stand on
+  top of each other. A fourth primary stream takes the place of the one made primary
+  last. At most 32 streams.
 - **No stream is selected.** A click on a picture does nothing. The chat tabs alone
   pick the chat. The keys act on the stream under the pointer, or else on the first
   primary one, or else on the first (`subject`). A stream beside a primary one is
@@ -225,7 +227,8 @@ in `app/wall.rs` and `app/chat*.rs`.
   strip at the right edge, beside the middle of the tallest stream there, or in the
   chat's header while the chat is open. The strip hides with the other controls.
 - Dragging a tile onto another has the two trade places, which also trades which
-  one is primary (`Wall::swap`). Meanwhile a label with its name follows the pointer, and
+  one is primary (`Wall::swap`), and takes the solo along when a soloed primary one
+  gives up its place. Meanwhile a label with its name follows the pointer, and
   over another tile all but the two are dimmed. A double click on a stream trades it
   with the one made primary last, or makes it primary when none is; on the only
   stream it is full screen.

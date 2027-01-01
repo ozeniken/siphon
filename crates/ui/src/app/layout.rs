@@ -27,11 +27,12 @@ const TALL: f32 = 9.0 / 16.0;
 /// A wall this much higher than 16:9 is one with the chat beside it.
 const NARROW: f32 = 1.05;
 
-/// A wall with less black than this counts as full.
-const FULL: f32 = 0.985;
+/// From this part of it on, a wall counts as full: what does so on a whole screen
+/// still does below a title bar and above a taskbar.
+const FULL: f32 = 0.9;
 
 /// How much of its size a primary stream keeps at least when the chat closes and the
-/// videos still do not fill everything.
+/// videos still leave much black.
 const KEPT: f32 = 0.85;
 
 /// The heights Twitch serves.
@@ -375,7 +376,7 @@ struct Search {
     room: Room,
     /// How many are primary.
     primary: usize,
-    /// The least size of a primary stream, unless nothing is black.
+    /// The least size of a primary stream, unless the wall is [`FULL`].
     least: f32,
     top: f32,
     best: Option<Pack>,
@@ -389,7 +390,7 @@ impl Search {
         let main = main_wide.with(main_tall, 1.0);
         let (beside_wide, beside_tall, alike) = match self.primary {
             0 => (0.0, 0.0, 1.25),
-            1 => (1.5, 1.2, 1.7),
+            1 => (1.5, 1.1, 1.7),
             _ => (0.999, 0.999, 1.7),
         };
         main.least >= wide.most * beside_wide
@@ -667,8 +668,8 @@ fn common(shapes: impl Iterator<Item = f32> + Clone, usual: f32) -> f32 {
 
 /// Where each tile goes, and how wide the wall is. The chat has the rest of the room.
 ///
-/// Closing the chat makes a primary stream smaller only where the videos then fill
-/// everything: what fit beside the chat still fits.
+/// Closing the chat makes a primary stream much smaller only where the videos
+/// then fill the wall: what fit beside the chat still fits.
 pub(super) fn arrange(streams: &[Stream], room: Room) -> (Vec<Place>, f32) {
     let room = Room {
         width: room.width.max(1.0),
@@ -850,6 +851,9 @@ mod tests {
         let (places, _) = lay("wwt", room(SCREEN, false));
         assert!(near(places[2].height, 1080.0), "{places:?}");
         assert!(near(places[0].width, 960.0), "{places:?}");
+        // Nor one beside a primary stream.
+        let (places, _) = lay("Wwwt", room((1920.0, 1036.0), false));
+        assert!(near(places[3].height, 1036.0), "{places:?}");
         // One that is primary is as high as the wall.
         let (places, _) = lay("Twwwwww", room(SCREEN, false));
         assert!(near(places[0].height, 1080.0), "{places:?}");
@@ -918,10 +922,18 @@ mod tests {
                 assert!((other.y - places[0].height).abs() <= 1.0, "{places:?}");
             }
         }
-        // Five fill everything around it.
-        let (places, _) = lay("Wwwwww", room(SCREEN, false));
-        assert!(near(places[0].width, 1280.0), "{places:?}");
-        assert!(places[1..].iter().all(|place| near(place.width, 640.0)));
+        // Five stand around it at half its size, also in a window with a title bar
+        // above it and a taskbar below.
+        for height in [1080.0, 1036.0, 988.0] {
+            let (places, _) = lay("Wwwwww", room((1920.0, height), false));
+            let width = height / 1.5 * WIDE;
+            assert!(near(places[0].width, width), "{places:?}");
+            assert!(
+                places[1..]
+                    .iter()
+                    .all(|place| near(place.width, width / 2.0))
+            );
+        }
     }
 
     #[test]
