@@ -87,12 +87,20 @@ use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED;
+use windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
 use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
 use windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
+use windows::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZING;
 use windows::Win32::UI::WindowsAndMessaging::WS_CHILD;
@@ -394,14 +402,15 @@ impl Drag {
     }
 
     /// One size step of a drag: returns once a frame of the new size has been
-    /// committed with the step's object, and has DWM show both right after.
-    fn resized(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    /// committed with the step's object, and has DWM show both right after. `synced`
+    /// says whether there should be one.
+    fn resized(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM, synced: bool) -> LRESULT {
         self.complete(hwnd);
         self.close_object();
         let mut object = HANDLE::default();
         // SAFETY: our window, on its own thread.
         unsafe { (self.layout.object)(hwnd, &mut object) };
-        if object.is_invalid() && !self.warned.replace(true) {
+        if synced && object.is_invalid() && !self.warned.replace(true) {
             warn!(target: "ui", "Windows gives no synchronization object: resizes are out of sync");
         }
         self.object.set(object);
@@ -433,6 +442,25 @@ impl Drag {
             self.complete(hwnd);
         }
         result
+    }
+}
+
+/// Has Windows ask again how much of the window is client area.
+fn frame_changed(hwnd: HWND) {
+    // SAFETY: our window, on its own thread.
+    let changed = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if let Err(error) = changed {
+        warn!(target: "ui", "composition swapchain: {error}");
     }
 }
 
@@ -477,8 +505,25 @@ unsafe extern "system" fn drag_proc(
             drag.complete(hwnd);
             drag.active.store(false, Ordering::Relaxed);
             drag.sizing.store(false, Ordering::Relaxed);
+            frame_changed(hwnd);
             // The frame that goes back to buffers of the window's size.
             drag.surface.request_redraw();
+        }
+        // Windows makes no synchronization object for a window that is all client
+        // area, as one without a system frame is. So in a drag the client area goes
+        // on for a pixel below the window, where nothing of it is seen.
+        WM_NCCALCSIZE if wparam.0 != 0 && drag.sizing.load(Ordering::Relaxed) => {
+            // SAFETY: with a nonzero `wparam` this is what `lparam` points to, and
+            // the next procedures only change it.
+            unsafe {
+                let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+                let window = (*params).rgrc[0];
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if (*params).rgrc[0] == window {
+                    (*params).rgrc[0].bottom += 1;
+                }
+                return result;
+            }
         }
         // The window has not changed size yet, so nothing is held up while the
         // first frame moves to a drag's buffers and off its display plane.
@@ -487,6 +532,7 @@ unsafe extern "system" fn drag_proc(
                 && !drag.sizing.swap(true, Ordering::Relaxed) =>
         {
             drag.surface.request_redraw();
+            frame_changed(hwnd);
             paint(hwnd);
         }
         WM_SIZE if drag.active.load(Ordering::Relaxed) && wparam.0 != SIZE_MINIMIZED as usize => {
@@ -494,8 +540,10 @@ unsafe extern "system" fn drag_proc(
             let size = (packed & 0xffff, packed >> 16);
             drag.sizing.store(true, Ordering::Relaxed);
             // A repeated size gets no new frame from the toolkit to wait for.
-            if drag.size.replace(size) != size {
-                return drag.resized(hwnd, wparam, lparam);
+            let last = drag.size.replace(size);
+            if last != size {
+                // The first is not a step of Windows', see `WM_NCCALCSIZE`.
+                return drag.resized(hwnd, wparam, lparam, last != (0, 0));
             }
         }
         _ => {}

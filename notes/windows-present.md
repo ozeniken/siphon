@@ -37,6 +37,13 @@ takes it and has the toolkit draw the new size. The frame is then shown like thi
 3. `SetSyncId(id)`, present, `SetSyncId(0)`: the present belongs to the commit.
 4. `Commit`, then `SetSynchronization(null)`.
 
+Windows makes no object for a window whose client area is the whole window
+(`DoesQualifyForResizeOptimization` in win32k, build 26100), and Siphon's is one,
+because it has no system frame. From the first `WM_SIZING` to the end of the drag
+`WM_NCCALCSIZE` therefore makes the client area one pixel taller than the window.
+That row is never seen. ikenaim has a system frame and needs nothing like it. A
+drag without an object is in the log.
+
 DWM then applies the frame and the new size together. An id is good for one
 commit, and there has to be a commit before the next is asked for. A frame that
 answers no step carries none. A step waits at most 100 ms for its frame, then lets
