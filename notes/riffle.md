@@ -1000,7 +1000,9 @@ neither does a recording.
   the wait doubles, up to 5 minutes.
 - **The change itself** (`media/lane.rs`, "Another quality"): the producer
   registers with the other quality's pipeline beside the old one, and goes on
-  from there once the segment it needs has arrived. That works because all of a
+  from there once the segment it needs has arrived. That is often a little later
+  than the old quality has it, so the producer waits for as long as the client has
+  enough to play, and sends the old one's after that. That works because all of a
   broadcast's qualities share segment numbers and timestamps, and each segment
   starts on a keyframe. The new quality has a lane number of its own,
   announced by a `StreamConfig` with `seamless` set, and the client moves each
