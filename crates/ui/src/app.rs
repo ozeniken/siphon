@@ -88,6 +88,7 @@ mod rewards;
 mod save_part;
 mod settings_page;
 mod sound;
+mod strain;
 mod sync;
 mod tabs;
 mod tile;
@@ -708,6 +709,7 @@ fn App(
         device: watch_device,
         screen,
         drawn: Cell::new(0),
+        strain: RefCell::default(),
     });
     #[cfg(windows)]
     let _ = tray_watch.set(Rc::clone(&watch));

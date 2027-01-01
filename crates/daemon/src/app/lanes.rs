@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use siphon_shared::riffle::Origin;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::ServerMessage;
@@ -29,6 +30,7 @@ use crate::adapt::refit;
 use crate::disk::library;
 use crate::lane::Start;
 use crate::media::lane::MediaSender;
+use crate::media::lane::SwitchSource;
 use crate::media::past::Past;
 use crate::registry::LanePlace;
 use crate::registry::Resolved;
@@ -49,6 +51,8 @@ pub enum LaneFound {
     Open(StreamPlayback, Option<StreamStarted>),
     /// Where a seek begins.
     Seek(PlaybackPosition, Option<StreamStarted>),
+    /// The past broadcast that plays, in another quality. Or what to tell the user.
+    Quality(Result<Rc<Past>, String>),
 }
 
 /// What a lane's media comes from.
@@ -119,6 +123,7 @@ impl App {
             LaneRequest::Open(playback) => self.stream_open(conn, asker, key, playback),
             LaneRequest::Update(playback) => self.stream_update(conn, &key, playback).map(Some),
             LaneRequest::Seek(target) => self.stream_seek(conn, asker, key, target),
+            LaneRequest::Quality(quality) => self.stream_quality(conn, asker, key, quality),
         }
     }
 
@@ -225,6 +230,12 @@ impl App {
                 .finish_open(conn, key, playback, claimed, point)
                 .map(Some),
             LaneFound::Seek(target, point) => self.finish_seek(conn, key, target, point).map(Some),
+            LaneFound::Quality(past) => past
+                .map(|past| {
+                    self.change_past(conn, key, past);
+                    Some(Response::Ack)
+                })
+                .map_err(RpcError::Failed),
         };
         loop {
             if let Some(result) = answer.transpose() {
@@ -378,7 +389,9 @@ impl App {
         conn.lanes
             .open(key.clone(), playback, position_ms, live_edge_ms, now);
         if opened {
-            conn.lanes.set_ladder(key, self.registry.ladder(key));
+            if let Some(ladder) = self.registry.ladder(key) {
+                conn.lanes.set_ladder(key, ladder);
+            }
             if point.is_none() {
                 self.begin_lower(conn, key);
             }
@@ -596,6 +609,51 @@ impl App {
         Ok(None)
     }
 
+    /// Has a lane go on in `quality` from the next segment on. It plays what it has
+    /// until then.
+    fn stream_quality(
+        &mut self,
+        conn: &mut riffle::Conn,
+        asker: Asker,
+        key: StreamKey,
+        quality: Option<QualityRef>,
+    ) -> Result<Option<Response>, RpcError> {
+        if !conn.lanes.contains(&key) {
+            return Err(RpcError::NotFound);
+        }
+        if conn.past.contains_key(&key) {
+            let wanted = StreamKey {
+                quality,
+                ..key.clone()
+            };
+            let open = self.open_past(wanted)?;
+            self.start_lane_work(conn, asker, key, false, async move {
+                LaneFound::Quality(Box::pin(open).await.map(Rc::new))
+            });
+            return Ok(None);
+        }
+        // One that is under way may be to another quality than this.
+        self.stop_switch(conn, &key);
+        let source = conn.lanes.source(&key);
+        let Some(ladder) = self.registry.ladder_to(&source, quality.as_ref()) else {
+            return Err(RpcError::Failed(
+                "the stream is not offered in this quality".to_owned(),
+            ));
+        };
+        conn.lanes.set_ladder(&key, ladder);
+        self.adapt_at = Instant::now();
+        Ok(Some(Response::Ack))
+    }
+
+    /// Has a lane go on with `past`, its past broadcast in another quality.
+    fn change_past(&self, conn: &mut riffle::Conn, key: &StreamKey, past: Rc<Past>) {
+        self.stop_switch(conn, key);
+        // For a seek, which starts in the new quality at once.
+        conn.past.insert(key.clone(), Rc::clone(&past));
+        let wake = Rc::clone(&self.serving.media_wake);
+        conn.switch_lane(key, SwitchSource::Past(past), wake, false);
+    }
+
     /// Moves the lane to where its seek begins.
     fn finish_seek(
         &self,
@@ -725,7 +783,8 @@ impl App {
             .runtime(&next)
             .and_then(|runtime| runtime.lane_consumer());
         let started = consumer.is_some_and(|consumer| {
-            conn.switch_lane(key, consumer, Rc::clone(&self.serving.media_wake), urgent)
+            let source = SwitchSource::Pipeline(consumer);
+            conn.switch_lane(key, source, Rc::clone(&self.serving.media_wake), urgent)
         });
         if !started {
             self.registry.detach(&next);
@@ -959,7 +1018,9 @@ mod tests {
         rate: 1.0,
         buffer_ms: 1_000,
         adaptive: false,
-        lines: None,
+        height: None,
+        less: 0,
+        transcodes: false,
         focused: false,
     };
 

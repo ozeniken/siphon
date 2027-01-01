@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 65; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 66; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -267,11 +267,17 @@ pub struct StreamPlayback {
     /// client's RAM, clamped to `1_000..=120_000` by the daemon.
     pub buffer_ms: u32,
     /// The daemon may serve a lower quality than the key asks for while the
-    /// connection cannot carry that one, or while `lines` needs no more.
+    /// connection cannot carry that one, or while `height` needs no more.
     pub adaptive: bool,
-    /// How many lines of picture are of use, for a stream drawn small. `None`
-    /// is all of them.
-    pub lines: Option<NonZeroU16>,
+    /// How high the picture is drawn, in pixels. An adaptive one needs no more lines
+    /// than that. `None` is as high as it gets.
+    pub height: Option<NonZeroU16>,
+    /// How many qualities lower than that an adaptive one should be, because the
+    /// client cannot keep up with it.
+    pub less: u8,
+    /// Whether `height` may choose a transcode as it does a quality that the
+    /// broadcaster encoded. Without it only a very small picture gets one.
+    pub transcodes: bool,
     /// The stream the person is watching, as opposed to one beside it: it is
     /// lowered last and raised first.
     pub focused: bool,
@@ -2366,6 +2372,12 @@ pub enum Request {
     /// Close a lane and release its claim on the pipeline.
     StreamClose {
         key: StreamKey,
+    },
+    /// Have a lane go on in another quality of its broadcast, from the next
+    /// segment on. It keeps its key. Not for a change to or from sound alone.
+    StreamQuality {
+        key: StreamKey,
+        quality: Option<QualityRef>,
     },
     /// Ask for a position. The daemon aligns to the GOP's keyframe, so the
     /// answer is [`Response::StreamStarted`], not this position verbatim.

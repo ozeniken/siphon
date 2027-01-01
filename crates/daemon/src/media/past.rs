@@ -33,6 +33,8 @@ enum Store {
     Disk(Files),
     Twitch(Chunks),
     Aired(Aired),
+    #[cfg(test)]
+    Memory(Vec<Vec<u8>>),
 }
 
 pub struct Past {
@@ -57,6 +59,23 @@ impl Past {
         Self::new(Store::Aired(media), pieces)
     }
 
+    /// `media` that begins at these times and lasts for `length_ms` each.
+    #[cfg(test)]
+    pub fn in_memory(media: Vec<(u64, Vec<u8>)>, length_ms: u64) -> Self {
+        let pieces = media
+            .iter()
+            .map(|(start_ms, _)| Piece {
+                init: None,
+                start_ms: *start_ms,
+                end_ms: start_ms + length_ms,
+                missing_ms: 0,
+                discontinuity: false,
+            })
+            .collect();
+        let media = media.into_iter().map(|(_, bytes)| bytes).collect();
+        Self::new(Store::Memory(media), pieces).expect("some media")
+    }
+
     fn new(store: Store, pieces: Vec<Piece>) -> io::Result<Self> {
         if pieces.is_empty() {
             return Err(io::ErrorKind::NotFound.into());
@@ -74,6 +93,8 @@ impl Past {
             Store::Disk(files) => files.media(piece).await,
             Store::Twitch(chunks) => chunks.media(piece).await,
             Store::Aired(aired) => aired.media(piece).await,
+            #[cfg(test)]
+            Store::Memory(media) => Ok(media[piece].clone()),
         }
     }
 
@@ -82,6 +103,8 @@ impl Past {
             Store::Disk(files) => files.init(init).await,
             Store::Twitch(chunks) => chunks.init(init).await,
             Store::Aired(aired) => aired.init(init).await,
+            #[cfg(test)]
+            Store::Memory(_) => Err(io::ErrorKind::NotFound.into()),
         }
     }
 
@@ -111,6 +134,19 @@ impl Past {
             position_ms: Some(self.end_ms()),
             window_start_ms: None,
             sequence: self.pieces.len().checked_sub(1).map(|last| last as u64),
+        }
+    }
+
+    /// The piece that goes on where piece `at` of another quality would, which
+    /// begins at `start_ms`. All qualities are cut at the same places, or nearly.
+    #[must_use]
+    pub fn same_piece(&self, at: usize, start_ms: u64) -> usize {
+        const NEARLY_MS: u64 = 500;
+        let same = self.pieces.get(at);
+        if same.is_some_and(|same| same.start_ms.abs_diff(start_ms) < NEARLY_MS) {
+            at
+        } else {
+            self.piece_at(start_ms)
         }
     }
 

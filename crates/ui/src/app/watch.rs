@@ -56,7 +56,7 @@ use super::icons::ICON_SPEAKER;
 use super::icons::ICON_SPEAKER_MUTED;
 use super::layout::Place;
 use super::layout::arrange;
-use super::layout::lines;
+use super::layout::drawn_height;
 use super::mini::ICON_MINI;
 use super::mini::ICON_MINI_LEAVE;
 use super::mini::MiniPlayer;
@@ -80,7 +80,6 @@ use super::wall::DragAction;
 use super::wall::TileDrag;
 use super::wall::WALL_CAP;
 use super::wall::Wall;
-use super::wall::auxiliary;
 use super::wall::shown_tiles;
 use super::wall::wall_order;
 use super::wall::with_chats;
@@ -660,8 +659,6 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         move |_previous: Option<()>| {
             let tiles = tiles.get();
             let primary = wall.primary.get();
-            let auxiliary = auxiliary(&tiles, &primary);
-            let any_primary = !auxiliary.is_empty();
             let kinds: Vec<bool> = tiles.iter().map(|id| primary.contains(id)).collect();
             let places: FewMap<u64, Place> = tiles
                 .iter()
@@ -669,13 +666,13 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                 .zip(arrange(&kinds, area.get()))
                 .collect();
             let scale = scale.get();
-            let mut wanted = wall.lines.borrow_mut();
+            let mut heights = wall.heights.borrow_mut();
             for (id, place) in &places {
                 let height = place.height * scale;
-                let small = auxiliary.contains(id);
-                wanted.insert(*id, lines(small, any_primary, places.len(), height));
+                heights.insert(*id, drawn_height(height));
             }
-            drop(wanted);
+            drop(heights);
+            wall.several.set(places.len() > 1);
             if layout.with_untracked(|shown| *shown != places) {
                 layout.set(places);
             }

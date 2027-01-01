@@ -135,8 +135,10 @@ pub(super) struct Wall {
     pub(super) drag: RwSignal<Option<TileDrag>, LocalStorage>,
     /// Where the pointer is during that, in the window.
     pub(super) drag_at: RwSignal<(f32, f32), LocalStorage>,
-    /// How many lines of picture each stream's tile has a use for.
-    pub(super) lines: Rc<RefCell<FewMap<u64, Option<NonZeroU16>>>>,
+    /// How high each stream is drawn, in device pixels, for its quality.
+    pub(super) heights: Rc<RefCell<FewMap<u64, Option<NonZeroU16>>>>,
+    /// More than one stream is drawn.
+    pub(super) several: Rc<Cell<bool>>,
     /// The audio sync groups, one for each color (see [`sync`]).
     pub(super) groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
     /// The paused streams. The tick pauses their players.
@@ -213,6 +215,9 @@ pub(super) struct Wall {
     /// entry is on Auto: the default watch quality, or a lower one while the
     /// connection to the daemon is too slow.
     pub(super) quality: RwSignal<FewMap<u64, Box<str>>, LocalStorage>,
+    /// How many qualities each stream is lowered by, because this PC cannot keep up
+    /// (see [`Strain`](super::strain::Strain)).
+    pub(super) strained: RwSignal<FewMap<u64, u8>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
     pub(super) playback: RwSignal<Rc<FewMap<u64, Playback>>, LocalStorage>,
@@ -275,7 +280,9 @@ impl Wall {
             back_to_all: Rc::default(),
             drag: RwSignal::new_local(None),
             drag_at: RwSignal::new_local((0.0, 0.0)),
-            lines: Rc::default(),
+            heights: Rc::default(),
+            several: Rc::default(),
+            strained: RwSignal::new_local(FewMap::new()),
             groups: RwSignal::new_local(Default::default()),
             paused: RwSignal::new_local(Vec::new()),
             muted: RwSignal::new_local(FewMap::new()),
@@ -427,14 +434,23 @@ impl Wall {
         })
     }
 
-    /// How many lines a stream has a use for. One without a tile yet gets a small
+    /// The height a stream's quality goes by. One without a tile yet gets a small
     /// one, so it is not fetched in full first.
-    pub(super) fn lines_of(&self, id: u64) -> Option<NonZeroU16> {
-        let lines = self.lines.borrow();
-        lines
+    pub(super) fn height_of(&self, id: u64) -> Option<NonZeroU16> {
+        let heights = self.heights.borrow();
+        heights
             .get(&id)
             .copied()
-            .unwrap_or_else(|| lines.values().flatten().min().copied())
+            .unwrap_or_else(|| heights.values().flatten().min().copied())
+    }
+
+    /// Whether a stream may use transcodes: one of several that is not primary, when
+    /// the setting allows it.
+    pub(super) fn takes_transcodes(&self, id: u64) -> bool {
+        self.settings
+            .with_untracked(|settings| settings.small_transcodes)
+            && self.several.get()
+            && !self.primary.with_untracked(|primary| primary.contains(&id))
     }
 
     /// The ones of `tiles` that stand beside a primary one.
@@ -608,7 +624,7 @@ impl Wall {
 
     /// Drops what was set for a stream that has left the wall.
     fn forget_stream(&self, id: u64) {
-        self.lines.borrow_mut().remove(&id);
+        self.heights.borrow_mut().remove(&id);
         if self.filled.get_untracked() == Some(id) {
             self.filled.set(None);
         }

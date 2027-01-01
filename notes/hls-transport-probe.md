@@ -214,7 +214,27 @@ writer chain, disk file, connection pool, stats. Shared: `Arc<ClientConfig>`, TL
 session cache, DNS cache with TTL, staging buffer pool. Shutdown drains pools and
 flushes readers.
 
-## 5. Caveats
+## 5. Source and transcode
+
+Measured signed out on 2027-01-01, from a cloud machine: 6 channels, all qualities at
+once, about 20 prefetch segments each. The master marks each quality with
+`IVS-VARIANT-SOURCE`. On most channels only the best one is `source`. On an enhanced
+broadcast all of them are. Where the best one is withheld, all that is offered may be
+`transcode`.
+
+How much later a segment began to arrive than the same one in the best quality
+(medians):
+
+| quality | transcode (4 channels) | source (2 channels) |
+|---|---|---|
+| 720p | 107 to 151 ms | -76 to 0 ms |
+| 480p | 200 to 255 ms | 33 ms (1 channel) |
+| 360p | 202 to 288 ms | 34 to 42 ms |
+
+The end of each segment showed the same order: transcodes 89 to 198 ms later, source
+qualities within 83 ms either way.
+
+## 6. Caveats
 
 - Single stream, single POP, a few minutes of samples. Numbers are indicative,
   not benchmarks.

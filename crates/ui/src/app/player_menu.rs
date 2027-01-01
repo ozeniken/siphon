@@ -184,11 +184,17 @@ fn MenuPages(
             (false, name) => name.unwrap_or_else(|| "Best".to_owned()),
         }
     });
+    let strained = view.wall.strained;
     let quality_note = Signal::derive_local(move || {
         if qualities.get().is_empty() {
             Some("Waiting for the stream…")
         } else if automatic.get() && slow.get() {
             Some("The connection to the daemon is too slow for more. It goes back up when it can.")
+        } else if automatic.get()
+            && lowered.get().is_some()
+            && strained.with(|strained| strained.contains_key(&id))
+        {
+            Some("This PC can't keep up with more. It goes back up when it can.")
         } else if automatic.get() && lowered.get().is_some() {
             Some("A small picture needs no more. It gets a better one when it is larger.")
         } else if past.with(Option::is_some) || recording_keys(&pipelines.get(), id).is_empty() {

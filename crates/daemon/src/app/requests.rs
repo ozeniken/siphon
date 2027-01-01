@@ -170,6 +170,9 @@ impl App {
                 return self.lane_request(conn, asker, key, LaneRequest::Update(playback));
             }
             Request::StreamClose { key } => self.stream_close(conn, key),
+            Request::StreamQuality { key, quality } => {
+                return self.lane_request(conn, asker, key, LaneRequest::Quality(quality));
+            }
             Request::StreamSeek { key, target } => {
                 return self.lane_request(conn, asker, key, LaneRequest::Seek(target));
             }

@@ -18,13 +18,6 @@ const ASPECT: f32 = 16.0 / 9.0;
 /// A wall this much higher than 16:9 is one with the chat beside it.
 const NARROW: f32 = 1.05;
 
-/// The heights Twitch serves.
-const HEIGHTS: [u16; 6] = [160, 360, 480, 720, 1080, 1440];
-
-/// Up to this many equal streams get a height that Twitch serves at the full
-/// frame rate.
-const FEW: usize = 9;
-
 /// One tile, in CSS pixels from the wall's top left corner.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Place {
@@ -454,29 +447,13 @@ pub(super) fn arrange(primary: &[bool], area: (f32, f32)) -> Vec<Place> {
         .collect()
 }
 
-/// How many lines of picture a tile `height` device pixels high has a use for,
-/// among `count` of them. `None` is all there are.
-///
-/// Only streams that are small beside others get less than they could: every one
-/// is decoded, and the graphics card has to keep up.
-pub(super) fn lines(
-    auxiliary: bool,
-    any_primary: bool,
-    count: usize,
-    height: f32,
-) -> Option<NonZeroU16> {
-    if !auxiliary && (any_primary || count <= 4) {
-        return None;
-    }
-    let height = if !auxiliary && count <= FEW {
-        height.max(720.0)
-    } else {
-        height
-    };
-    HEIGHTS
-        .into_iter()
-        .find(|lines| f32::from(*lines) >= height * 0.95)
-        .and_then(NonZeroU16::new)
+/// The height a stream's quality goes by, for a tile `height` device pixels high.
+/// It is rounded up, so that a window that is being resized does not tell the daemon
+/// of every pixel.
+pub(super) const fn drawn_height(height: f32) -> Option<NonZeroU16> {
+    const STEP: u16 = 20;
+    let steps = (height.round() as u16).div_ceil(STEP);
+    NonZeroU16::new(steps * STEP)
 }
 
 #[cfg(test)]
@@ -597,16 +574,12 @@ mod tests {
     }
 
     #[test]
-    fn small_streams_need_fewer_lines() {
-        let of = |auxiliary, primary, count, height| {
-            lines(auxiliary, primary, count, height).map(NonZeroU16::get)
-        };
-        assert_eq!(of(false, false, 2, 444.0), None, "a few are never lowered");
-        assert_eq!(of(false, true, 18, 540.0), None, "nor is a primary one");
-        assert_eq!(of(true, true, 18, 180.0), Some(360));
-        assert_eq!(of(true, true, 3, 372.0), Some(360), "nearly");
-        assert_eq!(of(false, false, 9, 358.0), Some(720), "at 60 frames");
-        assert_eq!(of(false, false, 16, 268.0), Some(360));
-        assert_eq!(of(true, true, 2, 2000.0), None);
+    fn the_height_that_counts_is_never_less_than_the_one_on_screen() {
+        let of = |height| drawn_height(height).map(NonZeroU16::get);
+        assert_eq!(of(0.0), None);
+        assert_eq!(of(3.0), Some(20));
+        assert_eq!(of(360.2), Some(360), "a rounding error");
+        assert_eq!(of(361.0), Some(380));
+        assert_eq!(of(1440.0), Some(1440));
     }
 }
