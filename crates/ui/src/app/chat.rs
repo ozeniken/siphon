@@ -110,18 +110,18 @@ pub(super) fn ChatPill(
     let pill_color = Signal::derive_local(move || format!("oklch(0.634 0.156 {:.1})", hue.get()));
     let unread = Signal::derive_local({
         let wall = wall.clone();
-        move || wall.unread.get().get(&id).copied().unwrap_or(0)
+        move || wall.chat.unread.get().get(&id).copied().unwrap_or(0)
     });
     let choose = {
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
-            wall.active_chat.set(Some(id));
-            wall.past_chat.set(false);
+            wall.chat.active.set(Some(id));
+            wall.chat.past.set(false);
         }
     };
     let offline = offline_signal(channels, id);
     let remove_stream = view.remove_stream;
-    let chats = wall.chats;
+    let chats = wall.chat.only;
     let chat_only = Signal::derive_local(move || chats.with(|chats| chats.contains(&id)));
     let add_wall = wall.clone();
 
@@ -268,23 +268,10 @@ pub(super) fn ChatDockBody(
         now.set(crate::format::now_ms());
     });
     let _clock = StoredValue::new_local(clock);
-    // A reply, an open thread, a chosen outcome and a poll choice each name something in one
-    // room.
     let user_card = state.user_card;
     let room_effect = RenderEffect::new({
-        let wall = wall.clone();
-        move |_previous: Option<()>| {
-            let active = active.get();
-            if wall.dock_room.replace(active) != active {
-                wall.reply_draft.set(None);
-                wall.open_thread.set(None);
-                wall.bet_outcome.set(None);
-                wall.poll_pick.set(None);
-                wall.rewards.close();
-                wall.emote_picker.set(false);
-                wall.tray.leave();
-            }
-        }
+        let room = wall.room.clone();
+        move |_previous: Option<()>| room.turn_to(active.get())
     });
     let _room_effect = StoredValue::new_local(room_effect);
     let status = Signal::derive_local(move || room.with(|room| room.status.clone()));
@@ -301,9 +288,9 @@ pub(super) fn ChatDockBody(
     let dock = NodeRef::new();
     let rewards_state = state.clone();
     let rewards_view = view.clone();
-    let rewards_open = wall.rewards.open;
-    let chat_following = wall.chat_following;
-    let chat_away = wall.chat_away;
+    let rewards_open = wall.room.rewards.open;
+    let chat_following = wall.chat.following;
+    let chat_away = wall.chat.away;
     let items = room.items(prefs, account_id);
     let list_of = Signal::derive_local(move || room.with(|room| room.channel));
 
@@ -312,7 +299,7 @@ pub(super) fn ChatDockBody(
             ChatHighlights(state = card_state, view = card_view, room = room, account_id = account_id, now = now)
             UserCardPanel(state = state.clone(), view = view.clone(), channel = active)
             // The card takes its place while it is open.
-            if move || wall.open_thread.get().is_some() && user_card.whom.with(Option::is_none) {
+            if move || wall.room.thread.get().is_some() && user_card.whom.with(Option::is_none) {
                 ChatThreadPanel(
                     state = thread_state.clone(),
                     view = thread_view.clone(),
@@ -411,8 +398,8 @@ pub(super) fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> i
             intents.send(Request::ClaimPoints { channel });
         }
     });
-    let rewards = view.wall.rewards;
-    let emote_picker = view.wall.emote_picker;
+    let rewards = view.wall.room.rewards;
+    let emote_picker = view.wall.room.emote_picker;
     let bits = state.bits;
     let drops = state.drops;
     let ready = Signal::derive_local(move || {
@@ -540,7 +527,7 @@ fn ChatThreadPanel(
     items: Memo<Vec<ChatItem>>,
     show_ts: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
-    let open_thread = view.wall.open_thread;
+    let open_thread = view.wall.room.thread;
     let intents = Rc::clone(&view.intents);
     let followed = Signal::derive_local(move || {
         open_thread.with(|root| {

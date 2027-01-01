@@ -180,7 +180,7 @@ FFmpeg of our own would drop both the size and that gap.
 On a pin bump, take a month-end `autobuild-*` tag (the daily ones are deleted
 after two weeks) and re-check `AVD3D12VADeviceContext` and the leading fields of
 `AVD3D12VAFrame` in `hwcontext_d3d12va.h` against `decode/d3d12.rs`. Both match
-n9.1-7.
+n9.1-70.
 
 **No fallback.** Old GPUs and some IGP drivers expose D3D11 decode with no
 usable D3D12 video device. That is reported at open time, not worked around.

@@ -223,7 +223,7 @@ pub(super) fn RewardArt(
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
-    let ui = view.wall.rewards;
+    let ui = view.wall.room.rewards;
     let channels = state.channels;
     let all = state.rewards;
     let now = view.now;
@@ -275,7 +275,7 @@ pub(super) fn RewardsPanel(state: UiState, view: ViewState, room: ActiveRoom) ->
         })
     };
     let chosen = Signal::derive_local(move || find(ui.chosen.get()?));
-    let tray = view.wall.tray;
+    let tray = view.wall.room.tray;
     let tile_state = StoredValue::new_local(state.clone());
     // One that takes only a message goes straight to the message box.
     let look = UnsyncCallback::new(move |reward: RewardView| {
@@ -420,7 +420,7 @@ fn RewardDetail(
     reward: Signal<Option<RewardView>, LocalStorage>,
     blocked: Signal<Option<String>, LocalStorage>,
 ) -> impl IntoView {
-    let ui = view.wall.rewards;
+    let ui = view.wall.room.rewards;
     let active = room.active;
     let all = state.rewards;
     let redemptions = state.redemptions;
@@ -694,8 +694,8 @@ fn GiantEmotes(
     let active = room.active;
     let own = state.own_emotes;
     let images = state.pictures;
-    let ui = view.wall.rewards;
-    let tray = view.wall.tray;
+    let ui = view.wall.room.rewards;
+    let tray = view.wall.room.tray;
     let search = RwSignal::new_local(String::new());
     if let Some(channel) = active.get_untracked() {
         view.intents.send(Request::GetOwnEmotes { channel });
@@ -775,8 +775,8 @@ fn OwnEmote(
 #[component]
 #[allow(clippy::needless_pass_by_value)]
 fn MessageEffects(view: ViewState, blocked: Signal<Option<String>, LocalStorage>) -> impl IntoView {
-    let ui = view.wall.rewards;
-    let tray = view.wall.tray;
+    let ui = view.wall.room.rewards;
+    let tray = view.wall.room.tray;
     let choose = UnsyncCallback::new(move |effect: MessageEffect| {
         if blocked.get_untracked().is_none() {
             tray.tray.set(Some(Tray::Effect(effect)));

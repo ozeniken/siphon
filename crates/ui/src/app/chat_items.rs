@@ -463,8 +463,8 @@ fn ChatMessageRow(
     points_icon: Signal<Option<String>, LocalStorage>,
 ) -> impl IntoView {
     let place = ActionsPlace::new();
-    let reply_draft = view.wall.reply_draft;
-    let open_thread = view.wall.open_thread;
+    let reply_draft = view.wall.room.reply;
+    let open_thread = view.wall.room.thread;
     let intents = Rc::clone(&view.intents);
     let deleted = msg.deleted;
     let undelivered = undelivered(msg.delivery);

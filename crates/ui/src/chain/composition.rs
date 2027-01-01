@@ -621,6 +621,11 @@ struct State {
     /// Vulkan side.
     rendered: ID3D12Fence,
     semaphore: vk::Semaphore,
+    /// Signalled by the queue once the presents before a frame have run, which
+    /// libplacebo waits for before it draws; `ready_semaphore` is its Vulkan side.
+    ready: ID3D12Fence,
+    ready_semaphore: vk::Semaphore,
+    /// The frame both fences are at.
     value: u64,
     idle: ID3D12Fence,
     idle_value: u64,
@@ -660,6 +665,9 @@ impl State {
             let rendered: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
                 .context("create the render fence")?;
+            let ready: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+                .context("create the buffer fence")?;
             let idle: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .context("create the idle fence")?;
@@ -701,7 +709,18 @@ impl State {
             composition.Commit().context("commit the visual")?;
 
             // Last, so that nothing above can leak it.
-            let semaphore = interop::import_fence(placebo, &Shared::new(&device, &rendered)?)?;
+            let (rendered_handle, ready_handle) = (
+                Shared::new(&device, &rendered)?,
+                Shared::new(&device, &ready)?,
+            );
+            let semaphore = interop::import_fence(placebo, &rendered_handle)?;
+            let ready_semaphore = match interop::import_fence(placebo, &ready_handle) {
+                Ok(ready_semaphore) => ready_semaphore,
+                Err(error) => {
+                    placebo.device().destroy_semaphore(semaphore, None);
+                    return Err(error);
+                }
+            };
             Ok(Self {
                 placebo: Rc::clone(placebo),
                 hwnd,
@@ -709,6 +728,8 @@ impl State {
                 queue,
                 rendered,
                 semaphore,
+                ready,
+                ready_semaphore,
                 value: 0,
                 idle,
                 idle_value: 0,
@@ -771,6 +792,13 @@ impl State {
     /// Waits until neither API has work left on the buffers. When this returns
     /// false the GPU may still use them, so they have to be leaked, not freed.
     fn drain(&mut self) -> bool {
+        // libplacebo waits for the presents before its last frame. One that is
+        // stuck would hold up everything on the Vulkan device for good.
+        if let Err(error) = interop::wait_fence(&self.ready, self.value, GPU_WAIT_MS) {
+            warn!(target: "ui", "composition swapchain: {error}");
+            // SAFETY: a live fence.
+            let _ = unsafe { self.ready.Signal(self.value) };
+        }
         self.placebo.finish();
         self.idle_value += 1;
         // SAFETY: live queue and fences. On a removed device the signal fails
@@ -838,7 +866,7 @@ impl State {
         self.drop_buffers();
         for _ in 0..BUFFERS {
             let target = self.target(shape)?;
-            match self.register(&target) {
+            match self.register(&target.resource) {
                 Ok((presented, available, allocator, list)) => self.buffers.push(Buffer {
                     target,
                     presented,
@@ -873,7 +901,7 @@ impl State {
 
     fn register(
         &self,
-        target: &Target,
+        resource: &ID3D12Resource,
     ) -> eros::Result<(
         IPresentationBuffer,
         HANDLE,
@@ -886,7 +914,7 @@ impl State {
         unsafe {
             let buffer = self
                 .manager
-                .AddBufferFromResource(&target.resource)
+                .AddBufferFromResource(resource)
                 .context("register a window buffer")?;
             let available = buffer
                 .GetAvailableEvent()
@@ -932,18 +960,23 @@ impl State {
             return Ok(None);
         };
         self.starved = None;
+        self.value += 1;
+        // The event says the compositor let go of the buffer. What the queue still
+        // has to do for earlier presents has to come before the drawing as well.
+        // SAFETY: a live queue and fence.
+        unsafe { self.queue.Signal(&self.ready, self.value) }
+            .context("order the drawing after the presents")?;
         let texture = self.buffers[index].target.texture;
         self.acquired = Some(index);
         // The whole buffer is drawn, so what it held does not matter.
         self.placebo
-            .release(texture, pl::VkImageLayout::VK_IMAGE_LAYOUT_UNDEFINED);
+            .release_discarded(texture, self.ready_semaphore, self.value);
         Ok(Some(texture))
     }
 
     /// Shows the frame drawn into the acquired buffer.
     fn show(&mut self, drag: &Drag, size: (u32, u32), wait: Wait) -> eros::Result<()> {
         let index = self.acquired.take().context("no frame was acquired")?;
-        self.value += 1;
         eros::ensure!(
             self.placebo.hold_external(
                 self.buffers[index].target.texture,
@@ -1048,11 +1081,11 @@ impl Drop for State {
         }
         self.drop_buffers();
         if self.drain() {
-            // SAFETY: the GPU is idle, so nothing waits on the semaphore.
+            let device = self.placebo.device();
+            // SAFETY: the GPU is idle, so nothing waits on the semaphores.
             unsafe {
-                self.placebo
-                    .device()
-                    .destroy_semaphore(self.semaphore, None);
+                device.destroy_semaphore(self.semaphore, None);
+                device.destroy_semaphore(self.ready_semaphore, None);
             }
         }
     }
@@ -1299,14 +1332,197 @@ impl Drop for Composition {
 
 #[cfg(test)]
 mod tests {
-    use super::GROWTH;
-    use super::grown;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_DESC;
+    use windows::Win32::Graphics::Direct3D12::D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    use windows::Win32::Graphics::Direct3D12::ID3D12CommandList;
+    use windows::Win32::Graphics::Direct3D12::ID3D12DescriptorHeap;
+    use windows::Win32::Graphics::Gdi::CreateCompatibleBitmap;
+    use windows::Win32::Graphics::Gdi::CreateCompatibleDC;
+    use windows::Win32::Graphics::Gdi::DeleteDC;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::Graphics::Gdi::GetDC;
+    use windows::Win32::Graphics::Gdi::GetPixel;
+    use windows::Win32::Graphics::Gdi::HDC;
+    use windows::Win32::Graphics::Gdi::ReleaseDC;
+    use windows::Win32::Graphics::Gdi::SelectObject;
+    use windows::Win32::UI::WindowsAndMessaging::WS_POPUP;
+    use windows::Win32::UI::WindowsAndMessaging::WS_VISIBLE;
+
+    use super::*;
+
+    const SHAPE: Shape = Shape {
+        width: 200,
+        height: 100,
+        hdr: false,
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(window: HWND, to: HDC, flags: u32) -> i32;
+    }
+    /// Has `PrintWindow` ask DWM, which also knows what was composed.
+    const PW_RENDERFULLCONTENT: u32 = 2;
 
     #[test]
     fn drag_buffers_grow_in_steps_and_never_shrink() {
         assert_eq!(grown(2560, 900), 2560);
         assert_eq!(grown(2560, 2560), 2560);
         assert_eq!(grown(2560, 2561), 2560 + GROWTH);
-        assert_eq!(grown(2560, 4096), super::CLEAN_WIDTH);
+        assert_eq!(grown(2560, 4096), CLEAN_WIDTH);
+    }
+
+    /// The edition is not the build: a server's `dcomp.dll` of the same number
+    /// does not have the private interfaces.
+    fn is_server() -> bool {
+        winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+            .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            .and_then(|key| key.get_value::<String, _>("InstallationType"))
+            .is_ok_and(|kind| kind == "Server")
+    }
+
+    /// Adds a buffer of one color. Nothing of it goes through Vulkan, because the
+    /// software driver in CI cannot import a window's buffer.
+    fn add_buffer(state: &mut State, color: [f32; 4]) {
+        let (format, _) = SHAPE.format();
+        let resource = interop::shared_texture(
+            &state.device,
+            format,
+            (SHAPE.width, SHAPE.height),
+            D3D12_HEAP_FLAG_ALLOW_DISPLAY,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        )
+        .expect("create a window buffer");
+        let (presented, available, allocator, list) =
+            state.register(&resource).expect("register the buffer");
+        // SAFETY: recording on live objects, which outlive the wait below. The
+        // texture goes from COMMON to a render target and back by itself.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = state
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("create a descriptor heap");
+            let view = heap.GetCPUDescriptorHandleForHeapStart();
+            state.device.CreateRenderTargetView(&resource, None, view);
+            list.Reset(&allocator, None).expect("reset the list");
+            list.ClearRenderTargetView(view, &color, None);
+            list.Close().expect("close the list");
+            let run: ID3D12CommandList = list.cast().expect("a command list");
+            state.queue.ExecuteCommandLists(&[Some(run)]);
+            state.idle_value += 1;
+            state
+                .queue
+                .Signal(&state.idle, state.idle_value)
+                .expect("signal");
+            interop::wait_fence(&state.idle, state.idle_value, GPU_WAIT_MS).expect("clear");
+        }
+        state.buffers.push(Buffer {
+            target: Target {
+                texture: std::ptr::null(),
+                image: Image::none(),
+                resource,
+            },
+            presented,
+            available,
+            allocator,
+            list,
+        });
+    }
+
+    /// The color in the middle of the window, as DWM composes it.
+    fn shown(hwnd: HWND) -> COLORREF {
+        // SAFETY: each object is released after its last use.
+        unsafe {
+            let screen = GetDC(None);
+            let memory = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, SHAPE.width as i32, SHAPE.height as i32);
+            let old = SelectObject(memory, bitmap.into());
+            let _ = PrintWindow(hwnd, memory, PW_RENDERFULLCONTENT);
+            let color = GetPixel(memory, SHAPE.width as i32 / 2, SHAPE.height as i32 / 2);
+            SelectObject(memory, old);
+            let _ = DeleteObject(bitmap.into());
+            let _ = DeleteDC(memory);
+            ReleaseDC(None, screen);
+            color
+        }
+    }
+
+    fn wait_for(hwnd: HWND, color: u32) {
+        let started = Instant::now();
+        while shown(hwnd).0 != color {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the window shows {:06x}, not {color:06x}",
+                shown(hwnd).0
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Opens the private interfaces on this Windows and presents through them,
+    /// once as a step of a resize is presented and once as at rest.
+    #[test]
+    fn presented_frames_reach_the_window() {
+        if known_build().is_err() || is_server() {
+            eprintln!("skipped: not a Windows the private interfaces are known on");
+            return;
+        }
+        let Ok((gpu, _)) = crate::gpu::create() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let placebo = Rc::new(Placebo::import(&gpu).expect("import into libplacebo"));
+        // SAFETY: a plain window of this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("Siphon test"),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                SHAPE.width as i32,
+                SHAPE.height as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("create a window");
+        Layout::load().expect("resize synchronization");
+
+        let mut state = State::new(&placebo, hwnd).expect("open the composition swapchain");
+        add_buffer(&mut state, [1.0, 0.0, 0.0, 1.0]);
+        add_buffer(&mut state, [0.0, 1.0, 0.0, 1.0]);
+        // SAFETY: a live surface.
+        unsafe {
+            state
+                .surface
+                .SetSourceRect(&RECT {
+                    left: 0,
+                    top: 0,
+                    right: SHAPE.width as i32,
+                    bottom: SHAPE.height as i32,
+                })
+                .expect("set the surface size");
+            state
+                .surface
+                .SetColorSpace(SHAPE.color_space())
+                .expect("set the color space");
+        }
+        state
+            .present_with(0, HANDLE::default())
+            .expect("present with a commit");
+        wait_for(hwnd, 0x0000_00ff);
+        state.present(1, false, 0).expect("present");
+        wait_for(hwnd, 0x0000_ff00);
+        drop(state);
+        // SAFETY: created above, on this thread.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 }

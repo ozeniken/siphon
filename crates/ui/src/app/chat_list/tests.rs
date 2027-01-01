@@ -1,5 +1,4 @@
-//! The list in a real window without a screen: the real layout, scrolling and
-//! input, and a renderer that draws nothing.
+//! The list in a window without a screen.
 
 use std::cell::RefCell;
 use std::ops::Range;
@@ -8,27 +7,9 @@ use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use zgui::atlas::SinkError;
-use zgui::atlas::TextureFormat;
-use zgui::atlas::TextureId;
-use zgui::atlas::TextureSink;
-use zgui::bits::DamageSet;
 use zgui::geom::CssPx;
-use zgui::geom::Device;
-use zgui::geom::Rect;
-use zgui::geom::Size;
 use zgui::platform::AppHandler;
-use zgui::platform::Surface;
 use zgui::platform::SurfaceEvent;
-use zgui::render::ExternalTexture;
-use zgui::render::FrameOutcome;
-use zgui::render::FrameStats;
-use zgui::render::MemoryReport;
-use zgui::render::RenderCapabilities;
-use zgui::render::RenderTarget;
-use zgui::render::Renderer;
-use zgui::render::TextureHandle;
-use zgui::scene::Scene;
 use zgui::vocab::Modifiers;
 use zgui::vocab::PointerId;
 use zgui::vocab::PointerKind;
@@ -38,70 +19,10 @@ use zgui::vocab::WheelEvent;
 use zgui_platform_headless::Harness;
 
 use super::*;
+use crate::app::headless::window;
 
 /// How many rows the daemon's ring holds, so that each new one drops one.
 const ROWS: u32 = 200;
-
-struct Nowhere {
-    target: Option<RenderTarget>,
-    textures: u64,
-}
-
-impl TextureSink for Nowhere {
-    fn create_texture(
-        &mut self,
-        _: TextureId,
-        _: Size<i32, Device>,
-        _: TextureFormat,
-    ) -> Result<(), SinkError> {
-        Ok(())
-    }
-
-    fn write_texture(
-        &mut self,
-        _: TextureId,
-        _: Rect<i32, Device>,
-        _: TextureFormat,
-        _: &[u8],
-    ) -> Result<(), SinkError> {
-        Ok(())
-    }
-
-    fn destroy_texture(&mut self, _: TextureId) {}
-}
-
-impl Renderer for Nowhere {
-    fn capabilities(&self) -> RenderCapabilities {
-        RenderCapabilities::MINIMAL
-    }
-
-    fn configure(&mut self, target: RenderTarget) {
-        self.target = Some(target);
-    }
-
-    fn target(&self) -> Option<RenderTarget> {
-        self.target
-    }
-
-    fn draw(&mut self, _: &Scene, _: &DamageSet) -> FrameOutcome {
-        FrameOutcome::Presented(FrameStats::default())
-    }
-
-    fn register_external(&mut self, _: ExternalTexture) -> TextureHandle {
-        self.textures += 1;
-        TextureHandle(self.textures)
-    }
-
-    fn release_external(&mut self, _: TextureHandle) {}
-
-    fn memory(&self) -> MemoryReport {
-        MemoryReport::ZERO
-    }
-
-    fn texture_sink(&mut self) -> &mut dyn TextureSink {
-        self
-    }
-}
 
 /// A row: its number, how tall it is in CSS pixels, and how often it changed.
 type Line = (u32, f32, u32);
@@ -184,29 +105,8 @@ struct Window {
 
 impl Window {
     fn open(scale: f64) -> Self {
-        let mut built: Option<Box<dyn AppHandler>> = None;
-        app()
-            .with_size(1200.0, 900.0)
-            .with_stylesheet(crate::css::SHEET)
-            .with_renderer(Box::new(|_: &Arc<dyn Surface>, target| {
-                Ok(Box::new(Nowhere {
-                    target: Some(target),
-                    textures: 0,
-                }))
-            }))
-            .into_handler(chat)
-            .expect("the window builds")
-            .drive(|app| {
-                built = Some(app);
-                Ok(())
-            })
-            .expect("the window is handed over");
-        let mut harness = Harness::new(built.expect("a window"));
-        let size = Size::new(DevicePx(1200.0), DevicePx(900.0));
-        harness.deliver_to_first(SurfaceEvent::ScaleFactorChanged {
-            scale_factor: scale,
-            size,
-        });
+        let app = app().with_stylesheet(crate::css::SHEET);
+        let mut harness = window(app, (1200.0, 900.0), scale, chat);
         harness.settle(64);
         let handles = HANDLES.take().expect("the view was built");
         // What changed scale is laid out again, and not only moved.

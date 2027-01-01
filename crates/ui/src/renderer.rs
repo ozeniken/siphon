@@ -84,6 +84,10 @@ pub struct UiRenderer {
     ui_texture: wgpu::Texture,
     handover: pl::VkSemaphore,
     handover_value: Cell<u64>,
+    /// Whether wgpu drew into the interface texture since libplacebo last had it.
+    interface_drawn: bool,
+    /// The handover value at which the last work on the interface texture is done.
+    interface_done: u64,
     /// The extent the UI texture and inner renderer are built for.
     width: u32,
     height: u32,
@@ -311,6 +315,8 @@ impl UiRenderer {
             ui_texture,
             handover,
             handover_value: Cell::new(0),
+            interface_drawn: true,
+            interface_done: 0,
             graphics,
             gpu,
             width,
@@ -515,6 +521,7 @@ impl UiRenderer {
         self.placebo.destroy_texture(&mut self.ui);
         self.ui = ui;
         self.ui_texture = ui_texture;
+        self.interface_drawn = true;
         self.inner = inner;
         self.width = width;
         self.height = height;
@@ -769,6 +776,13 @@ impl UiRenderer {
         }
     }
 
+    /// The next value of the handover semaphore.
+    fn next_handover(&self) -> u64 {
+        let value = self.handover_value.get() + 1;
+        self.handover_value.set(value);
+        value
+    }
+
     /// Draws the mapped pictures and the interface into the next frame of the
     /// chain and shows it. Returns whether that worked.
     #[allow(
@@ -842,9 +856,19 @@ impl UiRenderer {
 
         // ZGUI just finished a pass into the interface texture, so it is in
         // `COLOR_ATTACHMENT_OPTIMAL`; hand it to libplacebo and take it back.
+        // Being on one queue puts that pass first and does not make libplacebo wait
+        // for its pixels. Only the semaphore does.
+        if std::mem::take(&mut self.interface_drawn) {
+            self.interface_done = self.next_handover();
+            Placebo::signal_after(&self.gpu, self.handover, self.interface_done);
+        }
         self.placebo.release(
             self.ui,
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            pl::pl_vulkan_sem {
+                sem: self.handover,
+                value: self.interface_done,
+            },
         );
         // Video first (no overlays), then the interface blended over it.
         // The target is cleared once: here when there is video, otherwise
@@ -888,8 +912,7 @@ impl UiRenderer {
             tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
         }
 
-        let value = self.handover_value.get() + 1;
-        self.handover_value.set(value);
+        let value = self.next_handover();
         let held = self.placebo.hold(
             self.ui,
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -899,6 +922,7 @@ impl UiRenderer {
             },
         );
         if held {
+            self.interface_done = value;
             self.placebo.stage_wait(&self.gpu, self.handover, value);
         } else {
             tracing::warn!(target: "ui", "libplacebo: failed to take the interface texture back");
@@ -1025,6 +1049,7 @@ impl Renderer for UiRenderer {
             tracing::warn!(target: "ui", "the UI texture was not supplied");
         }
         let outcome = self.inner.draw(scene, damage);
+        self.interface_drawn = true;
         self.present(outcome)
     }
 

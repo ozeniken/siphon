@@ -509,7 +509,7 @@ fn VodCard(state: UiState, view: ViewState, card: Card) -> impl IntoView {
     };
     let is_vod = matches!(card, Card::Vod(_));
     let title = card.title();
-    let places = view.wall.places;
+    let places = view.wall.past.places;
     let watched = {
         let card = card.clone();
         Signal::derive_local(move || places.with(|places| card.watched(places)))
@@ -647,8 +647,8 @@ pub(super) fn past_name(channels: super::recordings::Channels, past: &PastBroadc
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn PastChatBody(state: UiState, view: ViewState) -> impl IntoView {
-    let past = view.wall.past;
-    let rewound = view.wall.rewound;
+    let past = view.wall.past.playing;
+    let rewound = view.wall.chat.rewound;
     let broadcast = Signal::derive_local(move || {
         let past = past.with(|past| Some((past.as_ref()?.channel(), past.as_ref()?.stream_id())));
         past.or_else(|| rewound.get())

@@ -327,7 +327,7 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
                     {match page {
                         Page::Recording => AnyView::new(view! { RecordingSettings(state = state, view = view) }),
                         Page::Notifications => AnyView::new(view! { NotificationSettings(state = state, view = view) }),
-                        Page::Video => AnyView::new(video_settings(&state, view.wall.outputs)),
+                        Page::Video => AnyView::new(video_settings(&state, view.wall.sound.outputs)),
                         Page::Chat => AnyView::new(view! { ChatSettings(state = state, view = view) }),
                         _ => AnyView::new(view! {
                             Subhead(name = "Twitch account", place = Place::Daemon)

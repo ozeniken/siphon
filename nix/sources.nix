@@ -4,26 +4,21 @@
 # way any of them can change.
 { pkgs, lib }:
 let
-  # nixos-unstable currently packages xwin 0.9.0; the manifest selection and the
-  # splat layout below are the 0.10.0 ones, so that is the version this flake
-  # builds.
-  xwinVersion = "0.10.0";
-
   # The Windows SDK and VC toolset to pin. Both names are manifest v18
   # package versions: the SDK is `Win11SDK_<sdk>` and the toolset is
   # `Microsoft.VisualStudio.Component.VC.<crt>.x86.x64`.
   sdkVersion = "10.0.28000";
   crtVersion = "14.52";
 
-  shadercVersion = "2026.4";
+  shadercVersion = "2026.5";
 
   # The FFmpeg the Windows UI links and the installer ships: BtbN's
   # `lgpl-shared` build, never a GPL one (`notes/video-decode.md`). Pin a
   # month-end `autobuild-*` tag: BtbN deletes the daily ones after two weeks.
   # `decode/d3d12.rs` spells out two structs of `hwcontext_d3d12va.h` by hand,
   # so check them against the new headers on a bump.
-  ffmpegWindowsTag = "autobuild-2026-11-30-12-45";
-  ffmpegWindowsVersion = "n9.1-7-gb19b76de55";
+  ffmpegWindowsTag = "autobuild-2026-12-31-12-43";
+  ffmpegWindowsVersion = "n9.1-70-g8012bd6348";
 
   # One checkout of the Microsoft Software License Terms covers the CRT and the
   # SDK. Both derivations that carry those files say so, and the flake's
@@ -45,7 +40,7 @@ let
   # 18` fetches from `https://aka.ms/vs/18/stable/channel` (`release` is renamed
   # to `stable` from v18 on). That URL always serves the newest release, so a
   # hash over it broke as soon as Microsoft shipped one; the copy in the tree is
-  # 18.12.1. Everything it points at is a versioned URL with its own SHA-256. To
+  # 18.13.2. Everything it points at is a versioned URL with its own SHA-256. To
   # bump, replace the file and update this hash and `msvcCache`'s.
   #
   # A fixed-output derivation rather than the bare path, so the SDK and all that
@@ -54,7 +49,7 @@ let
     pkgs.runCommandLocal "channel"
       {
         outputHashMode = "flat";
-        outputHash = "sha256-Q4u+AD6Nd4XpRKdkcO4XxZLqL2ySJbcNYJ5CKD8MFh0=";
+        outputHash = "sha256-tL/Gt2wECKNjoAtOc2nIkswk9GsThZ3FipZFqXlB3Sc=";
       }
       ''
         cp ${./vs-channel.json} $out
@@ -68,23 +63,6 @@ let
     "--sdk-version=${sdkVersion}"
     "--crt-version=${crtVersion}"
   ];
-
-  # xwin 0.10.0, with nixpkgs' own packaging: anything that moved between 0.9
-  # and 0.10 (features, build inputs) stays declared in one place.
-  xwin = pkgs.xwin.overrideAttrs (old: {
-    version = xwinVersion;
-    src = pkgs.fetchFromGitHub {
-      owner = "Jake-Shadle";
-      repo = "xwin";
-      tag = xwinVersion;
-      hash = "sha256-kUbRHrM88x3ezy0+GIpbGQfEROn16dSwPtobjdYauRM=";
-    };
-    cargoHash = "sha256-34v/YDT0Juwjv8EbwsOsmbp/Q89Z4c+BYxcA60X7Q3A=";
-    # The upstream tests want a compiler and a live manifest; the SDK below is
-    # the actual check that the binary works.
-    doCheck = false;
-    doInstallCheck = false;
-  });
 
   # The two derivations that reach the network by hand need the CA bundle; the
   # stdenv does not put one in front of them.
@@ -101,12 +79,12 @@ let
       (
         caBundleEnv
         // {
-          nativeBuildInputs = [ xwin ];
+          nativeBuildInputs = [ pkgs.xwin ];
 
           # The hash covers the downloaded payloads only, not whatever fixup would
           # rewrite, so the phases are bypassed and the command produces `$out`.
           outputHashMode = "recursive";
-          outputHash = "sha256-yAmCLyRrBm+6LCnmpRjmdqOvoGjcePkw4Fv1KZZHSP0=";
+          outputHash = "sha256-4g1U7xA/dlRDEYvjfNJL3wpbvNla7PDmsOcZdHspz5U=";
 
           meta.license = msvcLicense;
         }
@@ -125,7 +103,7 @@ let
 
     src = msvcCache;
 
-    nativeBuildInputs = [ xwin ];
+    nativeBuildInputs = [ pkgs.xwin ];
 
     meta.license = msvcLicense;
 
@@ -164,12 +142,12 @@ let
   # Headers, import libraries, DLLs and `LICENSE.txt`.
   ffmpegWindows = pkgs.fetchzip {
     url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/${ffmpegWindowsTag}/ffmpeg-${ffmpegWindowsVersion}-win64-lgpl-shared-9.1.zip";
-    hash = "sha256-xoCdWrd9qS9CM3knMEZmBKbrBHGzAVBklpt1T5biWOU=";
+    hash = "sha256-hJxCie2ILDrQaxuDdUPx/ZYxnP509KNpDTI+ovIgBWU=";
   };
 
   # The Windows prefix is cross-built from this checkout; the Linux build uses
   # nixpkgs'.
-  libplaceboRev = "b785229836d6879249ecb21551ba098ed549b5f6";
+  libplaceboRev = "8c3c0579afd1fdc42dddc7fc403de715e0b8da68";
 
   libplacebo = pkgs.fetchgit {
     url = "https://github.com/haasn/libplacebo";
@@ -177,7 +155,7 @@ let
     # Submodules included: libplacebo vendors Vulkan-Headers, fast_float and its
     # code-generator dependencies, and fetching them here is what keeps the
     # meson build offline.
-    hash = "sha256-Lmv8sryqHmWwOIztXg+JR+Pw7TlrK5vANayZXbZ4PXU=";
+    hash = "sha256-G8R/SaIEizxtYg9nuN/ifnJoMr+vdJhQXlG9fybEWLg=";
   };
 
   # shaderc has no release that carries its third_party checkouts, and its CMake
@@ -186,8 +164,8 @@ let
   # runs it once and records the tree, so the build itself stays offline.
   shadercSrc = pkgs.fetchgit {
     url = "https://github.com/google/shaderc";
-    rev = "b64fd42c4a2a9d501c47aca5d3571f7673a5e9cc";
-    hash = "sha256-T9+bpLgBQc3XmyMKL3l2Us6ZJ2d7LZJL/FpSCgA3OfE=";
+    rev = "a990be083b48bd2357fe0c2db553ca92ac125494";
+    hash = "sha256-GlBJxI6fRTlxG8AlE86XfFQw7eQf4wtMdv4vpxZxMNA=";
   };
 
   shaderc =
@@ -208,7 +186,7 @@ let
           # The hash covers the checked-out sources only. A fixup pass would rewrite
           # shebangs to this nixpkgs' bash, which changes whenever nixpkgs does.
           outputHashMode = "recursive";
-          outputHash = "sha256-2h1faV1xBQwIjEGnOb2h//adKPtDpc3ARiwFQnB7VRI=";
+          outputHash = "sha256-S3r5vty2XNxy5DiVWHDaQRLgvl595CrjGCu8sSrYeBg=";
         }
       )
       ''

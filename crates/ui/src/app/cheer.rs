@@ -82,8 +82,8 @@ fn CheerPages(
     let channels = state.channels;
     let settings = state.settings;
     let images = state.pictures;
-    let tray = view.wall.tray;
-    let draft = view.wall.chat_draft;
+    let tray = view.wall.room.tray;
+    let draft = view.wall.room.draft;
     let themes_open = RwSignal::new_local(false);
     let amount = RwSignal::new_local(String::new());
     if let Some(channel) = active.get_untracked()

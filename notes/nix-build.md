@@ -28,7 +28,7 @@ Linux, so that is the one host that can produce both.
 | input | pinned by |
 |---|---|
 | nixpkgs (LLVM, libplacebo, shaderc, meson, cmake for Linux) | `flake.lock`, bumped with `nix flake update` |
-| Rust 1.100.0 and its Windows standard library | `rust-overlay` in `flake.lock`; the version is `rustVersion` in `flake.nix` |
+| Rust 1.101.0 and its Windows standard library | `rust-overlay` in `flake.lock`; the version is `rustVersion` in `flake.nix` |
 | Cargo dependencies, including the `zgui` git workspace | `Cargo.lock` + the `cargoHashes` table in `flake.nix` (crane's `outputHashes`) |
 | Chillax (the UI's brand face) | `nix/sources.nix`: `fetchzip` of Fontshare's endpoint, hashed over the unpacked tree because the zip is generated per request |
 | libplacebo source for the Windows prefix | `nix/sources.nix`: `fetchgit` at `libplaceboRev` |
@@ -91,9 +91,8 @@ script.
 Four pieces are Nix-only plumbing worth knowing about:
 
 - **LLVM 23.** The MSVC STL in the pinned toolset statically asserts
-  `STL1000: Unexpected compiler version, expected Clang 22 or newer`, which is
-  newer than nixpkgs' default `llvmPackages` (21), so the Windows build pins
-  `llvmPackages_23`. This is the one pin that has to move together with the CRT
+  `STL1000: Unexpected compiler version, expected Clang 22 or newer`. The Windows
+  build pins `llvmPackages_23`, so a change of nixpkgs' default cannot move it. This is the one pin that has to move together with the CRT
   version: an older toolset would build with clang 21, and a newer one may want
   a newer clang still.
 - **Rust's toolchain** is `rust-overlay`'s `rust-bin`: rust-lang's own binaries,
@@ -101,8 +100,8 @@ Four pieces are Nix-only plumbing worth knowing about:
   standard library beside the host's. nixpkgs' `rustc` cannot do this job — it
   is rebuilt from source, ships only the host std, and rejects the official
   Windows std outright (`E0514: found crate core compiled by an incompatible
-  version of rustc`) — and it also lags the release: the tree has 1.99.1 while
-  stable is 1.100.0. Both packages use the same toolchain, so the daemon and
+  version of rustc`) — and it also lags the release: the tree has 1.100.1 while
+  stable is 1.101.0. Both packages use the same toolchain, so the daemon and
   the UI are always built by one compiler.
 - **bindgen.** The bindings are generated on Linux, for MSVC headers, so
   `BINDGEN_EXTRA_CLANG_ARGS` carries `--target=x86_64-pc-windows-msvc` and the
@@ -155,12 +154,9 @@ dependency layer's hash, so all ~500 crates are compiled from scratch for Zen 4
 knob on `.#windows`. The installer keeps taking `.#windows`: the release has to
 run on a CPU from this decade.
 
-## xwin, and why it is pinned here
+## The Windows SDK, and what pins it
 
-nixos-unstable currently packages xwin 0.9.0. This flake needs 0.10.0, so
-`nix/sources.nix` starts from nixpkgs' derivation and moves its version, source
-and `cargoHash` to the 0.10.0 tag with `overrideAttrs`; the build inputs and
-features stay the ones nixpkgs declares. The SDK and toolset are not "latest in
+xwin is the one nixpkgs packages. The SDK and toolset are not "latest in
 the manifest": manifest v18 is fetched and hashed, and the selection inside it is
 pinned to `--sdk-version=10.0.28000 --crt-version=14.52`, so a manifest update
 cannot move the headers or libraries under the build. Bumping either means
@@ -255,7 +251,37 @@ has the captures. CI builds all of these; locally the same command works:
 nix build .#windows-clippy
 nix build .#linux-clippy
 nix build -L .#linux-tests
+nix build -L .#windows-tests # runs nothing
 ```
+
+`windows-tests` builds the same tests for Windows, and both programs beside
+them, in a profile of its own (`windows-tests` in `Cargo.toml`). The Windows
+layer holds the dependencies of that profile too. Nothing on Linux runs the
+result: CI hands it to two Windows machines.
+
+- `windows-2025` runs every test, and then uses Siphon itself
+  (`scripts/try-siphon.ps1`): it opens the window, drags its border, closes it to
+  the tray, brings it back with a second launch and quits. Screenshots and logs
+  are in the run's artifacts.
+- `windows-11-arm` runs the one test that presents through the composition
+  swapchain. A Windows Server lacks the private interfaces it needs, and this is
+  GitHub's only Windows 11. It emulates x64. The image follows Windows updates, so
+  an update that takes the interfaces away fails here.
+
+The machines have no GPU. `scripts/test-windows.ps1` installs two Vulkan drivers
+from Mesa that draw on the CPU: `dzn` for the tests, which shares an adapter with
+D3D12, and `lvp` for Siphon, because `dzn` cannot resize a window. These stay
+untested:
+
+- D3D12 video decoding, and Vulkan reading the decoded planes. `dzn` reads shared
+  textures wrongly.
+- Siphon's own window on the composition swapchain, and its resize steps. `dzn`
+  cannot import a window buffer on Windows 11, so the test presents buffers that
+  D3D12 filled.
+- HDR, several monitors, real sound output, and anything about timing.
+
+On a PC with a GPU and `ffmpeg`, `decoded_planes_reach_libplacebo_unchanged`
+covers the first of them.
 
 They are packages as well as checks: `nix build` only inserts the system for
 `packages`/`legacyPackages`, so `.#checks.linux-clippy` would need

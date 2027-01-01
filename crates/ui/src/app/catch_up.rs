@@ -277,7 +277,7 @@ impl CatchUp {
     }
 
     /// Whether it is where it should be and plays at normal speed.
-    pub(super) fn is_there(&self) -> bool {
+    pub(super) const fn is_there(&self) -> bool {
         self.enabled && !self.correction_active && !self.samples.is_empty()
     }
 
