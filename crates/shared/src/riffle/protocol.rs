@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 65; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 66; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1200,6 +1200,14 @@ pub struct UserSubscription {
     pub gift: bool,
 }
 
+/// Who was given a sub, called what they were called then.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GiftRecipient {
+    /// `None` when Twitch did not say, or from chat saved without it.
+    pub id: Option<NonZeroU64>,
+    pub display_name: String,
+}
+
 /// What kind of row a chat message is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatKind {
@@ -1216,7 +1224,7 @@ pub enum ChatKind {
     /// first as a whole, without a recipient, and then once for each person.
     Gift {
         text: String,
-        recipient: Option<String>,
+        recipient: Option<GiftRecipient>,
     },
     /// A message sent with a channel-points reward. The title and the points
     /// are missing until they are known.
@@ -1706,6 +1714,8 @@ pub enum OutcomeColor {
 /// One of an outcome's leading bettors.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopPredictor {
+    /// `None` when Twitch did not say, or from chat saved without it.
+    pub id: Option<NonZeroU64>,
     pub display_name: String,
     pub points: u64,
     /// Points won, once the prediction resolved.
@@ -2827,6 +2837,7 @@ mod tests {
                     points: 10,
                     users: 2,
                     top_predictors: vec![TopPredictor {
+                        id: None,
                         display_name: "a".to_owned(),
                         points: 5,
                         points_won: None,

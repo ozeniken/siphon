@@ -1,7 +1,5 @@
 //! One chat message, and reading one out of what Hermes and GQL send.
 
-use std::num::NonZeroU64;
-
 use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatSegment;
@@ -20,6 +18,7 @@ use super::image::TwitchEmoteId;
 use super::irc;
 use super::twitch_art;
 use super::value::iso_ms;
+use super::value::user_id;
 
 /// The daemon-internal form of one message.
 #[derive(Debug, Clone)]
@@ -123,10 +122,7 @@ pub(super) fn pinned_user(value: &sonic_rs::Value, badges: Vec<ChatBadge>) -> Ch
     let login = value["login"].as_str().unwrap_or_default().to_owned();
     ChatUserView {
         seven_tv: None,
-        id: value["id"]
-            .as_str()
-            .and_then(|text| text.parse().ok())
-            .or_else(|| value["id"].as_u64().and_then(NonZeroU64::new)),
+        id: user_id(&value["id"]),
         display_name: value["displayName"]
             .as_str()
             .or_else(|| value["display_name"].as_str())

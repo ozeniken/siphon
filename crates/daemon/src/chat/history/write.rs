@@ -11,6 +11,7 @@ use siphon_shared::riffle::ChatBadge;
 use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Delivery;
+use siphon_shared::riffle::GiftRecipient;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::ModerationAction;
 use siphon_shared::riffle::ModerationView;
@@ -82,7 +83,7 @@ pub const fn int(id: u64) -> i64 {
     id.cast_signed()
 }
 
-const fn user(id: NonZeroU64) -> i64 {
+pub const fn user(id: NonZeroU64) -> i64 {
     int(id.get())
 }
 
@@ -807,7 +808,7 @@ impl Writer {
         }
         match &msg.kind {
             ChatKind::Notice(words) => self.notice(id, words, None)?,
-            ChatKind::Gift { text, recipient } => self.notice(id, text, recipient.as_deref())?,
+            ChatKind::Gift { text, recipient } => self.notice(id, text, recipient.as_ref())?,
             ChatKind::Redeemed { reward, .. } => {
                 let reward = self.reward(room, *reward)?;
                 diesel::insert_into(message_reward::table)
@@ -825,12 +826,18 @@ impl Writer {
         Ok(())
     }
 
-    fn notice(&mut self, id: i64, words: &str, recipient: Option<&str>) -> QueryResult<()> {
+    fn notice(
+        &mut self,
+        id: i64,
+        words: &str,
+        recipient: Option<&GiftRecipient>,
+    ) -> QueryResult<()> {
         diesel::insert_into(message_notice::table)
             .values((
                 message_notice::message.eq(id),
                 message_notice::words.eq(words),
-                message_notice::recipient.eq(recipient),
+                message_notice::recipient.eq(recipient.and_then(|person| person.id).map(user)),
+                message_notice::name.eq(recipient.map(|person| &person.display_name)),
             ))
             .execute(&mut self.db)
             .map(drop)
@@ -1113,6 +1120,7 @@ impl Writer {
                 pin::message.eq(of),
                 pin::uuid.eq(&uuid[..]),
                 pin::ends.eq(pinned.ends_at_ms),
+                pin::pinner.eq(pinned.by.map(user)),
                 pin::name.eq(&pinned.by_display_name),
             ))
             .execute(&mut self.db)

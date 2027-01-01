@@ -109,7 +109,7 @@ function replay(client: Client, channel: string): void {
       client,
       gift(
         "subgift",
-        `msg-param-recipient-display-name=${person};msg-param-recipient-user-name=${person.toLowerCase()}`,
+        `msg-param-recipient-id=${100 + people.indexOf(person)};msg-param-recipient-display-name=${person};msg-param-recipient-user-name=${person.toLowerCase()}`,
         `MockGiver gifted a Tier 1 sub to ${person}!`,
       ),
     );

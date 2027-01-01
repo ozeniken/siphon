@@ -20,6 +20,7 @@ use siphon_shared::riffle::YourBet;
 use super::code;
 use super::code::Moment;
 use super::replay::id;
+use super::replay::user;
 use super::schema::ballot;
 use super::schema::ballot_shown;
 use super::schema::ballot_state;
@@ -29,6 +30,7 @@ use super::schema::choice_leader;
 use super::schema::choice_stake;
 use super::schema::hype_train;
 use super::schema::raid;
+use super::write;
 use super::write::Writer;
 use super::write::int;
 
@@ -94,8 +96,8 @@ struct Choice {
     stake: Stake,
 }
 
-/// Points, points won, and who.
-type Leader = (i64, Option<i64>, String);
+/// Points, points won, who, and what they were called.
+type Leader = (i64, Option<i64>, Option<i64>, String);
 
 /// How much, points won, and the result.
 type Stake = (Option<i64>, Option<i64>, Option<i64>);
@@ -118,7 +120,12 @@ impl From<&PredictionView> for Ballot {
                 .iter()
                 .map(|top| {
                     let won = top.points_won.map(int);
-                    (int(top.points), won, top.display_name.clone())
+                    (
+                        int(top.points),
+                        won,
+                        top.id.map(write::user),
+                        top.display_name.clone(),
+                    )
                 })
                 .collect(),
             stake: bet.filter(|bet| bet.outcome_id == outcome.id).map_or_else(
@@ -326,7 +333,7 @@ impl Writer {
                 .execute(&mut self.db)?;
         }
         if leaders_at(&mut self.db, id, latest)? != now.leaders {
-            for (position, (points, won, name)) in (0_i64..).zip(now.leaders) {
+            for (position, (points, won, chatter, name)) in (0_i64..).zip(now.leaders) {
                 diesel::insert_into(choice_leader::table)
                     .values((
                         choice_leader::choice.eq(id),
@@ -334,6 +341,7 @@ impl Writer {
                         choice_leader::position.eq(position),
                         choice_leader::points.eq(points),
                         choice_leader::won.eq(won),
+                        choice_leader::chatter.eq(chatter),
                         choice_leader::name.eq(name),
                     ))
                     .execute(&mut self.db)?;
@@ -450,6 +458,7 @@ fn leaders_at(db: &mut SqliteConnection, of: i64, at: Moment) -> QueryResult<Vec
         .select((
             choice_leader::points,
             choice_leader::won,
+            choice_leader::chatter,
             choice_leader::name,
         ))
         .load(db)
@@ -570,7 +579,8 @@ pub fn prediction_at(
             top_predictors: choice
                 .leaders
                 .into_iter()
-                .map(|(points, won, display_name)| TopPredictor {
+                .map(|(points, won, chatter, display_name)| TopPredictor {
+                    id: user(chatter),
                     display_name,
                     points: id(points),
                     points_won: won.map(id),

@@ -17,6 +17,7 @@ use super::change;
 use super::room::Room;
 use super::value::num_any;
 use super::value::ts_any;
+use super::value::user_id;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::query::Operation;
@@ -301,6 +302,7 @@ fn prediction_from_value(event: &sonic_rs::Value) -> Option<PredictionView> {
         list.into_iter()
             .flat_map(|list| list.iter())
             .map(|predictor| TopPredictor {
+                id: user_id(&predictor["user_id"]).or_else(|| user_id(&predictor["user"]["id"])),
                 display_name: predictor["user_display_name"]
                     .as_str()
                     .or_else(|| predictor["user"]["displayName"].as_str())
@@ -366,6 +368,8 @@ pub(super) fn prediction_from_channel(channel_value: &sonic_rs::Value) -> Option
 
 #[cfg(test)]
 mod tests {
+
+    use std::num::NonZeroU64;
 
     use super::*;
     use crate::chat::tests::chatting;
@@ -463,8 +467,8 @@ mod tests {
         assert_eq!(view.outcomes[0].points, 10);
         let top = &view.outcomes[0].top_predictors[0];
         assert_eq!(
-            (top.display_name.as_str(), top.points_won),
-            ("Ann", Some(20))
+            (top.id, top.display_name.as_str(), top.points_won),
+            (NonZeroU64::new(1), "Ann", Some(20))
         );
         let bet = view.your_bet.expect("our bet");
         assert_eq!((bet.outcome_id.as_str(), bet.points), ("a", 5));

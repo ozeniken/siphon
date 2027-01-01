@@ -87,6 +87,7 @@ closed, so that second can be lost. The next start ends the visits that were ope
 ## Changing the schema
 
 Every table is `STRICT`. An id is an INTEGER or a BLOB of 16 bytes, never text. A
+person is their Twitch id, with the name they had at that time beside it. A
 badge's name and version are text, because that is all Twitch says of a badge; other
 rows name the badge by number.
 
