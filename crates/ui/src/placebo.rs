@@ -260,16 +260,22 @@ impl Placebo {
         unsafe { pl::pl_tex_destroy(self.gpu, texture) };
     }
 
-    /// Hands a wrapped image back to libplacebo, saying what layout it is in.
+    /// Hands a wrapped image back to libplacebo, saying what layout it is in and
+    /// what to wait for before it is used: nothing when `semaphore` is null.
     ///
     /// Wrapped images start held by their owner; every `pl_tex` call before a
     /// release is undefined behavior.
-    pub fn release(&self, texture: pl::pl_tex, layout: pl::VkImageLayout) {
+    pub fn release(
+        &self,
+        texture: pl::pl_tex,
+        layout: pl::VkImageLayout,
+        semaphore: pl::pl_vulkan_sem,
+    ) {
         let params = pl::pl_vulkan_release_params {
             tex: texture,
             layout,
             qf: u32::MAX,
-            ..Default::default()
+            semaphore,
         };
         // SAFETY: the texture is held by us and the layout describes the image.
         unsafe { pl::pl_vulkan_release_ex(self.gpu, &params) };
@@ -331,6 +337,16 @@ impl Placebo {
             queue.remove_wait_semaphore(semaphore);
             queue.add_wait_semaphore(semaphore, Some(value), vk::PipelineStageFlags::ALL_COMMANDS);
         });
+    }
+
+    /// Signals `semaphore` with `value` once the work wgpu has submitted so far is
+    /// done.
+    pub fn signal_after(gpu: &Gpu, semaphore: pl::VkSemaphore, value: u64) {
+        with_queue(gpu, |queue| {
+            queue.add_signal_semaphore(vk_semaphore(semaphore), Some(value));
+        });
+        // ZGUI may not have submitted anything after the last signal.
+        gpu.queue().submit([]);
     }
 
     /// A timeline semaphore for the wrap/hold handovers.

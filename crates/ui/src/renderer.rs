@@ -84,6 +84,8 @@ pub struct UiRenderer {
     ui_texture: wgpu::Texture,
     handover: pl::VkSemaphore,
     handover_value: Cell<u64>,
+    /// Whether ZGUI drew since libplacebo last had the interface texture.
+    interface_drawn: bool,
     /// The extent the UI texture and inner renderer are built for.
     width: u32,
     height: u32,
@@ -311,6 +313,7 @@ impl UiRenderer {
             ui_texture,
             handover,
             handover_value: Cell::new(0),
+            interface_drawn: true,
             graphics,
             gpu,
             width,
@@ -769,6 +772,13 @@ impl UiRenderer {
         }
     }
 
+    /// The next value of the handover semaphore.
+    fn next_handover(&self) -> u64 {
+        let value = self.handover_value.get() + 1;
+        self.handover_value.set(value);
+        value
+    }
+
     /// Draws the mapped pictures and the interface into the next frame of the
     /// chain and shows it. Returns whether that worked.
     #[allow(
@@ -842,9 +852,22 @@ impl UiRenderer {
 
         // ZGUI just finished a pass into the interface texture, so it is in
         // `COLOR_ATTACHMENT_OPTIMAL`; hand it to libplacebo and take it back.
+        // Being on one queue puts that pass first and does not make libplacebo wait
+        // for its pixels. Only the semaphore does.
+        let drawn = if std::mem::take(&mut self.interface_drawn) {
+            let value = self.next_handover();
+            Placebo::signal_after(&self.gpu, self.handover, value);
+            pl::pl_vulkan_sem {
+                sem: self.handover,
+                value,
+            }
+        } else {
+            pl::pl_vulkan_sem::default()
+        };
         self.placebo.release(
             self.ui,
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            drawn,
         );
         // Video first (no overlays), then the interface blended over it.
         // The target is cleared once: here when there is video, otherwise
@@ -888,8 +911,7 @@ impl UiRenderer {
             tracing::warn!(target: "ui", "libplacebo: render failed for {width}x{height}");
         }
 
-        let value = self.handover_value.get() + 1;
-        self.handover_value.set(value);
+        let value = self.next_handover();
         let held = self.placebo.hold(
             self.ui,
             pl::VkImageLayout::VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -1025,6 +1047,7 @@ impl Renderer for UiRenderer {
             tracing::warn!(target: "ui", "the UI texture was not supplied");
         }
         let outcome = self.inner.draw(scene, damage);
+        self.interface_drawn = true;
         self.present(outcome)
     }
 
