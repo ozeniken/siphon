@@ -66,13 +66,14 @@ impl Past {
     /// `media` that begins at these times and lasts for `length_ms` each.
     #[cfg(test)]
     pub fn in_memory(media: Vec<(u64, Vec<u8>)>, length_ms: u64) -> Self {
-        let pieces = media
-            .iter()
-            .map(|(start_ms, _)| Piece {
+        let first_ms = media.first().map_or(0, |(start_ms, _)| *start_ms);
+        let pieces = (0..)
+            .zip(&media)
+            .map(|(before, (start_ms, _))| Piece {
                 init: None,
                 start_ms: *start_ms,
                 end_ms: start_ms + length_ms,
-                missing_ms: 0,
+                missing_ms: start_ms - first_ms - before * length_ms,
                 discontinuity: false,
             })
             .collect();

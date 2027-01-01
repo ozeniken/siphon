@@ -12,6 +12,7 @@
 //! packet feed in `media` to the audio it plays.
 
 pub mod align;
+mod clock;
 #[cfg(target_os = "windows")]
 mod d3d12;
 mod ffmpeg;
@@ -20,7 +21,10 @@ mod lanes;
 mod linux;
 mod output;
 mod player;
+mod seek;
+mod shared;
 mod slot;
+mod sound;
 mod sys;
 mod tap;
 mod tape;
