@@ -209,7 +209,9 @@ in `app/wall.rs` and `app/chat*.rs`.
   stream it is the grid with the largest tiles. A `Primary` button makes up to
   three streams primary, and the layout follows from that; there is no layout
   picker. It tries every way to join the primary ones with full rows or columns of
-  the others and takes the one with the best sizes and the least black. Beside the
+  the others and takes the one with the best sizes and the least black. Closing the
+  chat never makes a primary stream smaller, and beside a single one there are no
+  empty places as long as full rows or columns fit. Beside the
   chat, where the wall is narrower than 16:9, two primary ones always stand on top
   of each other, with others between them and the chat. A fourth primary stream takes the place of the one
   made primary last. At most 32 streams.

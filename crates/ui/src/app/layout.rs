@@ -104,7 +104,13 @@ impl Shape {
         let fill = (room / self.height).min(self.height / room) * (1.0 - self.empty / self.height);
         let large: f32 = (0..primary).map(|_| self.primary.0 * width).product();
         let small = self.other.0 * width;
-        let holes = if self.empty > 0.0 { 0.92 } else { 1.0 };
+        // Empty places beside a single large stream look like a mistake, and a full
+        // row of the others leaves it larger as well.
+        let holes = match primary {
+            _ if self.empty <= 0.0 => 1.0,
+            1 => 0.55,
+            _ => 0.92,
+        };
         let alike = if self.primary.0 < self.other.1 * 1.49 {
             0.7
         } else {
@@ -263,13 +269,16 @@ struct Search {
     primary: usize,
     /// The wall's height over its width, in units of a video.
     room: f32,
+    /// The least width of a primary stream.
+    least: f32,
     top: f32,
     best: Option<Block>,
 }
 
 impl Search {
     fn consider(&mut self, shape: Shape, block: impl FnOnce() -> Block) {
-        if shape.is_clear(self.primary) {
+        let width = shape.primary.0 * (self.room / shape.height).min(1.0);
+        if width >= self.least && shape.is_clear(self.primary) {
             let score = shape.score(self.primary, self.room);
             // An equal one from a later way is not worth a change.
             if score > self.top * 1.001 {
@@ -322,8 +331,14 @@ impl Search {
 }
 
 /// Lays out `primary` streams and `others`, primary ones first. Of the ways to
-/// join them it takes the one with the best size of both and the least black.
-fn favor(primary: usize, others: usize, (width, height): (f32, f32)) -> Option<Vec<Place>> {
+/// join them it takes the one with the best size of both and the least black, and
+/// with primary ones at least `least` wide.
+fn favor(
+    primary: usize,
+    others: usize,
+    (width, height): (f32, f32),
+    least: f32,
+) -> Option<Vec<Place>> {
     // A few places may stay empty where that leaves less black.
     let loose = |count| (0..=3).flat_map(move |empty| packs(count, empty));
     let rest: Vec<Pack> = loose(others).collect();
@@ -339,6 +354,7 @@ fn favor(primary: usize, others: usize, (width, height): (f32, f32)) -> Option<V
     let mut search = Search {
         primary,
         room: height / width * ASPECT,
+        least: least / width,
         top: 0.0,
         best: None,
     };
@@ -422,12 +438,27 @@ fn equal(count: usize, (width, height): (f32, f32)) -> Vec<Place> {
 }
 
 /// Where each tile goes. `primary` says for each whether it is a primary one.
-pub(super) fn arrange(primary: &[bool], area: (f32, f32)) -> Vec<Place> {
+///
+/// `chat` is how much of the wall's width a chat would take that is closed now, and
+/// 0 when it is open. Closing it never makes a primary stream smaller: what fit
+/// beside the chat still fits.
+pub(super) fn arrange(primary: &[bool], area: (f32, f32), chat: f32) -> Vec<Place> {
     let count = primary.len();
     let big = primary.iter().filter(|primary| **primary).count();
     let area = (area.0.max(1.0), area.1.max(1.0));
     let mixed = big > 0 && big < count;
-    let favored = mixed.then(|| favor(big, count - big, area)).flatten();
+    let favored = mixed
+        .then(|| {
+            let beside = (chat > 0.0 && area.0 > chat)
+                .then(|| favor(big, count - big, (area.0 - chat, area.1), 0.0))
+                .flatten();
+            let least = beside.map_or(0.0, |places| {
+                let widths = places[..big].iter().map(|place| place.width);
+                widths.fold(f32::INFINITY, f32::min) - 1.0
+            });
+            favor(big, count - big, area, least)
+        })
+        .flatten();
     let mut places = favored.unwrap_or_else(|| equal(count, area));
     for place in &mut places {
         // Neighbors round the edge between them the same way, so that nothing
@@ -487,9 +518,12 @@ mod tests {
     /// Full screen with the chat beside it.
     const WITH_CHAT: (f32, f32) = (1580.0, 1080.0);
 
+    const CHAT: f32 = 340.0;
+
     fn wall(primary: usize, others: usize, area: (f32, f32)) -> Vec<Place> {
         let kinds: Vec<bool> = (0..primary + others).map(|index| index < primary).collect();
-        arrange(&kinds, area)
+        let chat = if area == WITH_CHAT { 0.0 } else { CHAT };
+        arrange(&kinds, area, chat)
     }
 
     fn near(value: f32, wanted: f32) -> bool {
@@ -583,13 +617,45 @@ mod tests {
             assert!(places[0].width >= 950.0, "{others}: {:?}", places[0]);
             assert!(places[0].width >= places[1].width * 1.49, "{others}");
         }
-        assert!(near(wall(1, 5, WIDE)[0].width, 1280.0));
-        assert!(near(wall(1, 12, WIDE)[0].width, 960.0));
+        assert!(near(wall(1, 7, WIDE)[0].width, 1440.0));
+    }
+
+    #[test]
+    fn closing_the_chat_never_makes_a_primary_stream_smaller() {
+        for area in [WIDE, (1920.0, 1036.0), (1280.0, 676.0), (3440.0, 1440.0)] {
+            for primary in 1..=MAX_PRIMARY {
+                for others in 1..=32 - primary {
+                    let kinds: Vec<bool> =
+                        (0..primary + others).map(|index| index < primary).collect();
+                    let least = |places: Vec<Place>| {
+                        let widths = places[..primary].iter().map(|place| place.width);
+                        widths.fold(f32::INFINITY, f32::min)
+                    };
+                    let open = least(arrange(&kinds, (area.0 - CHAT, area.1), 0.0));
+                    let closed = least(arrange(&kinds, area, CHAT));
+                    let what = format!("{primary} and {others} in {area:?}: {open} {closed}");
+                    assert!(closed >= open - 2.0, "{what}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn three_others_fill_the_row_below_a_primary_stream() {
+        for area in [WIDE, WITH_CHAT] {
+            let places = wall(1, 3, area);
+            let main = places[0];
+            assert!(near(main.width, 1440.0), "{main:?}");
+            for other in &places[1..] {
+                assert!(near(other.width, 480.0), "{other:?}");
+                assert!((other.y - main.height).abs() <= 1.0, "{other:?}");
+            }
+        }
     }
 
     #[test]
     fn tiles_keep_the_order_they_came_in() {
-        let places = arrange(&[false, true, false], WIDE);
+        let places = arrange(&[false, true, false], WIDE, CHAT);
         assert!(places[1].width > places[0].width);
         assert_eq!(places[0].width, places[2].width);
         let first = |place: Place| (place.y, place.x);

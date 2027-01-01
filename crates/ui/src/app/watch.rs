@@ -92,6 +92,9 @@ use crate::riffle::Opening;
 use crate::riffle::UiState;
 use crate::riffle::followed_rows;
 
+/// The chat beside the wall, as in `.chat-dock`.
+const CHAT_WIDTH: f32 = 340.0;
+
 /// How far behind the live edge still reads as live. Twitch lists segments in
 /// steps of two seconds, so a stream that was just opened is a few behind.
 const LIVE_WITHIN_MS: u64 = 12_000;
@@ -626,7 +629,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             _ => {
                 let size = window_size.get();
                 (
-                    (size.width.0 - 340.0).max(0.0),
+                    (size.width.0 - CHAT_WIDTH).max(0.0),
                     (size.height.0 - 44.0).max(0.0),
                 )
             }
@@ -641,10 +644,14 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             let auxiliary = auxiliary(&tiles, &primary);
             let any_primary = !auxiliary.is_empty();
             let kinds: Vec<bool> = tiles.iter().map(|id| primary.contains(id)).collect();
+            // The wall is as wide as the window only while the chat is closed.
+            let area = area.get();
+            let closed = window_size.get().width.0 - area.0 < CHAT_WIDTH / 2.0;
+            let chat = if closed { CHAT_WIDTH } else { 0.0 };
             let places: FewMap<u64, Place> = tiles
                 .iter()
                 .copied()
-                .zip(arrange(&kinds, area.get()))
+                .zip(arrange(&kinds, area, chat))
                 .collect();
             let scale = scale.get();
             let mut wanted = wall.lines.borrow_mut();
