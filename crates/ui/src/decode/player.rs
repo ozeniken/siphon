@@ -1673,14 +1673,22 @@ impl Runner {
     fn next_stretched(&mut self) -> Option<Stretched> {
         let tempo = self.tempo.as_mut()?;
         let mut samples = std::mem::take(&mut self.tempo_out);
-        let Some(pts) = tempo.next_chunk(self.speed, &mut samples) else {
+        // A small delay of its sync group.
+        let glide = self.tap.glide();
+        let speed = self.speed * glide;
+        let Some(pts) = tempo.next_chunk(speed, &mut samples) else {
             self.tempo_out = samples;
             return None;
         };
+        if glide < 1.0 {
+            let rate = f64::from(self.audio_spec.sample_rate);
+            let frames = samples.len() / usize::from(self.audio_spec.channels).max(1);
+            self.tap.glided(frames as f64 / rate);
+        }
         let offset_ms = self.clock.offset_ms().unwrap_or(0);
         Some(Stretched {
             pts_ms: ticks_to_ms(pts, tempo.timescale()).saturating_add(offset_ms),
-            speed: self.speed,
+            speed,
             samples,
         })
     }

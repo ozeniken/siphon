@@ -1,6 +1,6 @@
 //! Audio sync groups: streams of one color play the audio they share at the
-//! same moment. A group listens and lines itself up once two of its streams
-//! play, and again after anything that moved one of them.
+//! same moment. A group listens all the time while two of its streams play, and
+//! corrects what it finds. Streams that are lined up also catch up as one.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -27,39 +27,62 @@ pub(super) const SYNC_COLORS: [(&str, &str); 4] = [
 /// just opened or sought plays unevenly at first.
 const SETTLE: Duration = Duration::from_millis(1500);
 
-/// How long after a pass that found nothing the next one starts. It doubles
-/// with each one, up to the second.
-const FIRST_RETRY: Duration = Duration::from_secs(5);
-const LAST_RETRY: Duration = Duration::from_secs(60);
+/// How long after a pass that failed the next one starts.
+const RETRY: Duration = Duration::from_secs(5);
 
-/// How long a pass records, and a little more for the last buffer to come in.
-const LISTEN: Duration = Duration::from_millis((align::CAPTURE_SECS * 1000.0) as u64 + 250);
+/// How much longer than its recording a pass takes, for the last buffer.
+const LAST_BUFFER: Duration = Duration::from_millis(250);
+
+/// Streams closer together than this are left as they are.
+const CLOSE_ENOUGH: Duration = Duration::from_millis(10);
+
+/// A group that was lined up, and saw no gap since, is not expected to be this
+/// far off. Two passes have to agree on it.
+const UNLIKELY: Duration = Duration::from_millis(150);
+
+/// How far apart two passes that agree can be.
+const AGREES: Duration = Duration::from_millis(20);
+
+/// How many passes in a row may hear nothing in common before the group counts as
+/// out of sync: of one where nothing moved, and of one that had a gap. A quiet
+/// scene or an ad on one of the streams takes this long.
+const MISSES_AT_REST: u32 = 12;
+const MISSES_AFTER_GAP: u32 = 3;
 
 #[derive(Clone, Debug, Default)]
 enum Phase {
-    /// Listens once `due` has passed and its streams play.
+    /// Nothing to listen to yet.
     #[default]
     Idle,
-    Waiting {
-        due: Instant,
-        failure: Option<String>,
-    },
+    /// Listens once `due` has passed and its streams play.
+    Waiting { due: Instant },
     /// Records what each of `streams` plays, until `ends`.
     Listening {
         pass: u64,
         streams: Vec<u64>,
+        seconds: f64,
         ends: Instant,
     },
-    Synced,
 }
+
+/// How long to hold each stream back.
+type Delays = Vec<(u64, Duration)>;
 
 /// The streams of one color. Its color is its place in [`SYNC_COLORS`].
 #[derive(Clone, Debug, Default)]
 pub(super) struct SyncGroup {
     members: Vec<u64>,
+    /// The ones that a pass lined up and that were not moved since. They share
+    /// one speed.
+    aligned: Vec<u64>,
+    /// Whether nothing is known to have moved since the last good pass.
+    at_rest: bool,
     phase: Phase,
-    /// The passes that failed since something last changed.
-    failures: u32,
+    /// The passes in a row that did not hear every stream.
+    misses: u32,
+    failure: Option<String>,
+    /// The unlikely result of the last pass.
+    doubted: Option<Delays>,
 }
 
 /// What a group's menu says about it.
@@ -72,64 +95,148 @@ pub(super) enum SyncStatus {
     Failed(String),
 }
 
+/// What a pass heard.
+#[derive(Debug, Default)]
+struct Heard {
+    delays: Delays,
+    /// Why it did not hear every stream.
+    failure: Option<String>,
+}
+
 impl SyncGroup {
     pub(super) fn members(&self) -> &[u64] {
         &self.members
     }
 
+    /// The streams that share one speed.
+    pub(super) fn aligned(&self) -> &[u64] {
+        &self.aligned
+    }
+
+    /// Whether its streams have to play at about normal speed for the next pass: one
+    /// of them had a gap.
+    pub(super) const fn needs_pass(&self) -> bool {
+        !self.at_rest && self.failure.is_none()
+    }
+
     pub(super) fn status(&self) -> SyncStatus {
-        match &self.phase {
-            _ if self.members.len() < 2 => SyncStatus::Alone,
-            Phase::Synced => SyncStatus::Synced,
-            Phase::Waiting {
-                failure: Some(failure),
-                ..
-            } => SyncStatus::Failed(failure.clone()),
-            Phase::Idle | Phase::Waiting { .. } | Phase::Listening { .. } => SyncStatus::Syncing,
+        if self.members.len() < 2 {
+            return SyncStatus::Alone;
+        }
+        match &self.failure {
+            Some(failure) => SyncStatus::Failed(failure.clone()),
+            None if self.at_rest => SyncStatus::Synced,
+            None => SyncStatus::Syncing,
         }
     }
 
     /// Whether a tick has something to do for it.
     fn is_due(&self, now: Instant) -> bool {
         match &self.phase {
-            Phase::Waiting { due: at, .. } => self.members.len() > 1 && *at <= now,
+            Phase::Waiting { due: at } => self.members.len() > 1 && *at <= now,
             Phase::Listening { ends: at, .. } => *at <= now,
-            Phase::Idle | Phase::Synced => false,
+            Phase::Idle => false,
         }
     }
 
-    /// Forgets what was measured. Returns whether its status may have changed.
-    fn restart(&mut self, now: Instant) -> bool {
-        let quiet = matches!(self.phase, Phase::Waiting { failure: None, .. });
-        self.phase = Phase::Waiting {
-            due: now + SETTLE,
-            failure: None,
-        };
-        self.failures = 0;
-        !quiet
+    /// Listens again a moment from now: a stream had a gap. Returns whether what
+    /// the menu shows may have changed.
+    fn recheck(&mut self, now: Instant) -> bool {
+        let shows = std::mem::take(&mut self.at_rest) || self.failure.take().is_some();
+        self.phase = Phase::Waiting { due: now + SETTLE };
+        self.misses = 0;
+        self.doubted = None;
+        shows
     }
 
-    fn fail(&mut self, now: Instant, reason: String) {
-        self.phase = Phase::Waiting {
-            due: now + retry_after(self.failures),
-            failure: Some(reason),
-        };
-        self.failures += 1;
+    /// The same after `id` went to another place in its stream: it is no longer
+    /// lined up with the others.
+    fn restart(&mut self, id: u64, now: Instant) -> bool {
+        let before = self.aligned.len();
+        self.aligned.retain(|member| *member != id);
+        if self.aligned.len() < 2 {
+            self.aligned.clear();
+        }
+        self.recheck(now) || self.aligned.len() != before
+    }
+
+    /// Ends a pass that is on its way, because the streams change speed together.
+    fn postpone(&mut self, now: Instant) {
+        if !matches!(self.phase, Phase::Idle) {
+            self.phase = Phase::Waiting { due: now + SETTLE };
+        }
+    }
+
+    /// The streams the next pass listens to, or `None` while it has to wait. One
+    /// that is paused or on its way elsewhere does not hold up the others.
+    fn ready(&self, steady: impl Fn(u64) -> Option<bool>) -> Option<Vec<u64>> {
+        let waits = self.aligned.iter().any(|id| steady(*id) == Some(false));
+        let ready = self.members.iter().copied();
+        let ready: Vec<u64> = ready.filter(|id| steady(*id) == Some(true)).collect();
+        (!waits && ready.len() > 1).then_some(ready)
+    }
+
+    /// Takes what a pass heard. Returns the delays to apply.
+    fn take(&mut self, heard: Heard, now: Instant) -> Delays {
+        let Heard { delays, failure } = heard;
+        self.phase = Phase::Waiting { due: now };
+        let farthest = delays.iter().map(|(_, delay)| *delay).max();
+        let farthest = farthest.unwrap_or_default();
+        let known = delays.iter().all(|(id, _)| self.aligned.contains(id));
+        if self.at_rest && known && farthest > UNLIKELY {
+            let doubted = self.doubted.take();
+            if !doubted.is_some_and(|doubted| agree(&doubted, &delays)) {
+                self.doubted = Some(delays);
+                return Delays::new();
+            }
+        }
+        self.doubted = None;
+        if let Some(failure) = failure {
+            self.misses += 1;
+            let most = match (self.aligned.is_empty(), self.at_rest) {
+                (true, _) => 1,
+                (false, true) => MISSES_AT_REST,
+                (false, false) => MISSES_AFTER_GAP,
+            };
+            if self.misses >= most {
+                self.aligned = delays.iter().map(|(id, _)| *id).collect();
+                self.at_rest = false;
+                self.failure = Some(failure);
+                self.phase = Phase::Waiting { due: now + RETRY };
+            }
+        } else {
+            self.aligned = delays.iter().map(|(id, _)| *id).collect();
+            self.at_rest = true;
+            self.misses = 0;
+            self.failure = None;
+        }
+        if farthest < CLOSE_ENOUGH {
+            return Delays::new();
+        }
+        self.postpone(now);
+        delays
     }
 }
 
-/// How long to wait after a pass that followed `failures` others that failed.
-fn retry_after(failures: u32) -> Duration {
-    FIRST_RETRY
-        .saturating_mul(2_u32.saturating_pow(failures))
-        .min(LAST_RETRY)
+/// Whether two passes found the same.
+fn agree(one: &Delays, other: &Delays) -> bool {
+    one.len() == other.len()
+        && one
+            .iter()
+            .zip(other)
+            .all(|((_, one), (_, other))| one.abs_diff(*other) <= AGREES)
 }
 
-/// Whether a stream is in a group with others to keep it together with.
-pub(super) fn in_sync_group(groups: &[SyncGroup], id: u64) -> bool {
-    groups
-        .iter()
-        .any(|group| group.members.len() > 1 && group.members.contains(&id))
+/// The group in which a stream is lined up with others.
+pub(super) fn aligned_group(groups: &[SyncGroup], id: u64) -> Option<&SyncGroup> {
+    groups.iter().find(|group| group.aligned.contains(&id))
+}
+
+/// Whether a stream is in a group with others and not lined up with them yet.
+pub(super) fn awaits_pass(groups: &[SyncGroup], id: u64) -> bool {
+    groups.iter().any(|group| {
+        group.members.len() > 1 && group.members.contains(&id) && !group.aligned.contains(&id)
+    })
 }
 
 /// The group a stream is in.
@@ -146,23 +253,90 @@ fn move_to(groups: &mut [SyncGroup], id: u64, color: Option<usize>, now: Instant
     }
     if let Some(group) = from.and_then(|from| groups.get_mut(from)) {
         group.members.retain(|member| *member != id);
-        // The others still play together, unless a pass has to start over.
-        if !matches!(group.phase, Phase::Synced) || group.members.len() < 2 {
-            group.restart(now);
-        }
+        // The others still play together.
+        let at_rest = group.at_rest;
+        group.restart(id, now);
+        group.at_rest = at_rest && !group.aligned.is_empty();
     }
     if let Some(group) = color.and_then(|color| groups.get_mut(color)) {
         group.members.push(id);
-        group.restart(now);
+        group.restart(id, now);
+    }
+    true
+}
+
+/// What dragging a stream onto another with the right button does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Link {
+    /// Both groups become the one of this color.
+    Joins(usize),
+    /// They are in one group already, and the dragged one leaves it.
+    Leaves,
+    /// Every color has streams in sync.
+    NoColor,
+}
+
+/// The color in which two streams come together: the one that they have, and that
+/// of `to` when both have one. Otherwise a color without streams, or else one that
+/// a single stream waits in.
+pub(super) fn link_of(groups: &[SyncGroup], from: u64, to: u64) -> Link {
+    match (sync_color_of(groups, from), sync_color_of(groups, to)) {
+        (Some(from), Some(to)) if from == to => Link::Leaves,
+        (_, Some(color)) | (Some(color), None) => Link::Joins(color),
+        (None, None) => (0..2)
+            .find_map(|count| groups.iter().position(|group| group.members.len() == count))
+            .map_or(Link::NoColor, Link::Joins),
+    }
+}
+
+/// The streams that come together when `from` and `to` are linked, with the ones
+/// that are in a group with them.
+pub(super) fn linked(groups: &[SyncGroup], from: u64, to: u64) -> Vec<u64> {
+    let mut linked = Vec::new();
+    for id in [from, to] {
+        match sync_color_of(groups, id) {
+            Some(color) => linked.extend_from_slice(&groups[color].members),
+            None => linked.push(id),
+        }
+    }
+    linked.sort_unstable();
+    linked.dedup();
+    linked
+}
+
+/// Puts two streams, and all that are in a group with them, in one group. Takes
+/// `from` out if they are in one already. Returns whether anything changed.
+fn link(groups: &mut [SyncGroup], from: u64, to: u64, now: Instant) -> bool {
+    let color = match link_of(groups, from, to) {
+        Link::Joins(color) => color,
+        Link::Leaves => {
+            move_to(groups, from, None, now);
+            // Nothing is left to sync a single stream with.
+            if linked(groups, to, to).len() == 1 {
+                move_to(groups, to, None, now);
+            }
+            return true;
+        }
+        Link::NoColor => return false,
+    };
+    let together = linked(groups, from, to);
+    let waiting = groups[color].members.iter().copied();
+    let waiting: Vec<u64> = waiting.filter(|id| !together.contains(id)).collect();
+    for id in waiting {
+        move_to(groups, id, None, now);
+    }
+    for id in together {
+        move_to(groups, id, Some(color), now);
     }
     true
 }
 
 /// How long to hold each stream back so that all play what the latest one
-/// plays, or the streams that share no audio with the first.
-fn delays(captures: &[(u64, Vec<f32>)]) -> Result<Vec<(u64, Duration)>, Vec<u64>> {
+/// plays, and the streams that share no audio with the first. When that is all
+/// others, there are no delays.
+fn delays(captures: &[(u64, Vec<f32>)]) -> (Delays, Vec<u64>) {
     let Some(((first, reference), others)) = captures.split_first() else {
-        return Ok(Vec::new());
+        return Default::default();
     };
     let samples: Vec<&[f32]> = others
         .iter()
@@ -179,17 +353,18 @@ fn delays(captures: &[(u64, Vec<f32>)]) -> Result<Vec<(u64, Duration)>, Vec<u64>
             None => strangers.push(*id),
         }
     }
-    if !strangers.is_empty() {
-        return Err(strangers);
+    if lags.len() < 2 {
+        return (Delays::new(), strangers);
     }
     let latest = lags.iter().map(|(_, lag)| *lag).max().unwrap_or(0);
-    Ok(lags
+    let delays = lags
         .into_iter()
         .map(|(id, lag)| {
             let behind = (latest - lag) as f64 / f64::from(CAPTURE_RATE);
             (id, Duration::from_secs_f64(behind))
         })
-        .collect())
+        .collect();
+    (delays, strangers)
 }
 
 impl Wall {
@@ -199,13 +374,40 @@ impl Wall {
             .maybe_update(|groups| move_to(groups, id, color, Instant::now()));
     }
 
-    /// Makes a stream's group measure again: its playback moved, or its player
-    /// came or went.
+    /// Puts two streams and the groups they are in together, or takes `from` out of the
+    /// one they share.
+    pub(super) fn link_sync(&self, from: u64, to: u64) {
+        self.groups
+            .maybe_update(|groups| link(groups, from, to, Instant::now()));
+    }
+
+    /// Makes a stream's group line it up anew: it went to another place, or its
+    /// player came or went.
     pub(super) fn invalidate_member(&self, id: u64) {
+        if let Some(tap) = self.taps.borrow().get(&id) {
+            tap.clear_delay();
+        }
+        self.change_group(id, |group| group.restart(id, Instant::now()));
+    }
+
+    /// Makes a stream's group listen again: its audio had a gap.
+    pub(super) fn recheck_member(&self, id: u64) {
+        self.change_group(id, |group| group.recheck(Instant::now()));
+    }
+
+    /// Makes a stream's group listen later, because its speed changes.
+    pub(super) fn postpone_sync(&self, id: u64) {
+        self.change_group(id, |group| {
+            group.postpone(Instant::now());
+            false
+        });
+    }
+
+    fn change_group(&self, id: u64, change: impl FnOnce(&mut SyncGroup) -> bool) {
         self.groups.maybe_update(|groups| {
             sync_color_of(groups, id)
                 .and_then(|color| groups.get_mut(color))
-                .is_some_and(|group| group.restart(Instant::now()))
+                .is_some_and(change)
         });
     }
 
@@ -219,75 +421,88 @@ impl Wall {
     ) {
         let now = Instant::now();
         for color in 0..SYNC_COLORS.len() {
-            let Some(group) = self.groups.with_untracked(|groups| {
+            let Some(mut group) = self.groups.with_untracked(|groups| {
                 groups.get(color).filter(|group| group.is_due(now)).cloned()
             }) else {
                 continue;
             };
-            let mut next = group.clone();
-            if let Phase::Listening { pass, streams, .. } = &group.phase {
-                match self.measure(*pass, streams, channels) {
-                    Ok(delays) => {
-                        tracing::debug!(target: "media", color, ?delays, "sync group lined up");
-                        let taps = self.taps.borrow();
-                        for (member, delay) in delays {
-                            if let Some(tap) = taps.get(&member) {
-                                tap.delay_by(delay);
-                            }
-                        }
-                        next.phase = Phase::Synced;
+            let before = (group.status(), group.aligned.clone());
+            if let Phase::Listening {
+                pass,
+                streams,
+                seconds,
+                ..
+            } = std::mem::take(&mut group.phase)
+            {
+                let heard = self.measure(pass, &streams, seconds, channels);
+                tracing::debug!(target: "media", color, ?heard, "sync group heard");
+                let delays = group.take(heard, now);
+                if !delays.is_empty() {
+                    tracing::debug!(target: "media", color, ?delays, "sync group lined up");
+                }
+                let taps = self.taps.borrow();
+                for (member, delay) in delays {
+                    if let Some(tap) = taps.get(&member) {
+                        tap.delay_by(delay);
                     }
-                    Err(reason) => {
-                        tracing::debug!(target: "media", color, reason, "sync group failed");
-                        next.fail(now, reason);
-                    }
+                }
+                drop(taps);
+                if group.aligned != before.1 {
+                    self.level_catch_up(&group.aligned);
                 }
             } else {
-                let players: Vec<(u64, bool)> = group
-                    .members
-                    .iter()
-                    .filter_map(|member| Some((*member, steady(*member)?)))
-                    .collect();
-                if players.len() < 2 || players.iter().any(|(_, steady)| !steady) {
+                let Some(mut streams) = group.ready(&steady) else {
                     continue;
-                }
-                let streams: Vec<u64> = players.into_iter().map(|(member, _)| member).collect();
-                next.phase = Phase::Listening {
-                    pass: self.listen(&streams, now),
+                };
+                // The others are compared with the first, which may be the one that
+                // plays something else.
+                let first = group.misses as usize % streams.len();
+                streams.rotate_left(first);
+                let lined_up = streams.iter().all(|stream| group.aligned.contains(stream));
+                let seconds = if lined_up {
+                    align::CHECK_SECS
+                } else {
+                    align::CAPTURE_SECS
+                };
+                group.phase = Phase::Listening {
+                    pass: self.listen(&streams, seconds, now),
                     streams,
-                    ends: now + LISTEN,
+                    seconds,
+                    ends: now + Duration::from_secs_f64(seconds) + LAST_BUFFER,
                 };
             }
-            self.groups.update(|groups| {
-                if let Some(group) = groups.get_mut(color) {
-                    *group = next;
+            let shows = before != (group.status(), group.aligned.clone());
+            self.groups.maybe_update(|groups| {
+                if let Some(slot) = groups.get_mut(color) {
+                    *slot = group;
                 }
+                shows
             });
         }
     }
 
     /// Starts recording what `streams` play. Returns the number of the pass.
-    fn listen(&self, streams: &[u64], now: Instant) -> u64 {
+    fn listen(&self, streams: &[u64], seconds: f64, now: Instant) -> u64 {
         let pass = self.listen_seq.get() + 1;
         self.listen_seq.set(pass);
-        let samples = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS).ceil() as usize;
+        let samples = (f64::from(CAPTURE_RATE) * seconds).ceil() as usize;
         let taps = self.taps.borrow();
         for tap in streams.iter().filter_map(|stream| taps.get(stream)) {
-            tap.clear_delay();
             tap.begin_capture(pass, samples, now);
         }
         pass
     }
 
-    /// Compares what a pass recorded: how long to hold each stream back, or a
-    /// sentence about why it can't tell.
+    /// Compares what a pass recorded: how long to hold each stream back, and a
+    /// sentence about the ones it can't tell for.
     fn measure(
         &self,
         pass: u64,
         streams: &[u64],
+        seconds: f64,
         channels: &[RwSignal<ChannelView, LocalStorage>],
-    ) -> Result<Vec<(u64, Duration)>, String> {
-        let needed = (f64::from(CAPTURE_RATE) * align::CAPTURE_SECS * 0.7) as usize;
+    ) -> Heard {
+        let needed = (f64::from(CAPTURE_RATE) * seconds * 0.7) as usize;
         let names = |ids: &[u64]| {
             ids.iter()
                 .map(|id| display_name_for(channels, *id))
@@ -305,23 +520,28 @@ impl Wall {
                 }
             }
         }
-        if !broken.is_empty() {
-            return Err(format!("The audio of {} had a gap.", names(&broken)));
-        }
-        delays(&captures).map_err(|strangers| {
-            format!(
+        let (delays, strangers) = delays(&captures);
+        let failure = if !broken.is_empty() {
+            Some(format!("The audio of {} had a gap.", names(&broken)))
+        } else if !strangers.is_empty() {
+            Some(format!(
                 "{} and {} don't share audio, or are more than {} seconds apart.",
                 names(&streams[..1]),
                 names(&strangers),
                 align::MAX_LAG_SECS
-            )
-        })
+            ))
+        } else {
+            None
+        };
+        Heard { delays, failure }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOBODY: [u64; 0] = [];
 
     fn groups() -> [SyncGroup; SYNC_COLORS.len()] {
         Default::default()
@@ -341,6 +561,65 @@ mod tests {
     }
 
     #[test]
+    fn links_chain_and_pick_a_color_by_themselves() {
+        let now = Instant::now();
+        let mut groups = groups();
+        assert!(link(&mut groups, 1, 2, now));
+        assert!(link(&mut groups, 2, 3, now));
+        assert!(link(&mut groups, 4, 1, now));
+        assert_eq!(groups[0].members, [1, 2, 3, 4]);
+        // Two others get a color of their own.
+        assert!(link(&mut groups, 5, 6, now));
+        assert_eq!(groups[1].members, [5, 6]);
+        // Two groups become one, in the color of the second stream.
+        assert!(link(&mut groups, 2, 5, now));
+        assert_eq!(groups[0].members, NOBODY);
+        assert_eq!(groups[1].members, [5, 6, 1, 2, 3, 4]);
+        assert_eq!(groups[1].status(), SyncStatus::Syncing);
+    }
+
+    #[test]
+    fn linking_again_takes_the_dragged_stream_out() {
+        let now = Instant::now();
+        let mut groups = lined_up(3, now);
+        assert_eq!(link_of(&groups, 1, 3), Link::Leaves);
+        assert!(link(&mut groups, 1, 3, now));
+        assert_eq!(groups[0].members, [2, 3]);
+        assert_eq!(groups[0].status(), SyncStatus::Synced);
+        // Of two, none stays behind in the color.
+        assert!(link(&mut groups, 3, 2, now));
+        assert_eq!(groups[0].members, NOBODY);
+        assert!(link(&mut groups, 3, 2, now));
+        assert_eq!(groups[0].members, [2, 3]);
+    }
+
+    #[test]
+    fn a_link_takes_the_color_of_a_lone_stream_when_no_other_is_left() {
+        let now = Instant::now();
+        let mut groups = groups();
+        for color in 0..4 {
+            move_to(&mut groups, color, Some(color as usize), now);
+        }
+        move_to(&mut groups, 10, Some(0), now);
+        assert!(link(&mut groups, 20, 21, now));
+        assert_eq!(groups[1].members, [20, 21]);
+        for color in 0..4 {
+            move_to(&mut groups, 30 + color, Some(color as usize), now);
+        }
+        assert_eq!(link_of(&groups, 40, 41), Link::NoColor);
+        assert!(!link(&mut groups, 40, 41, now));
+    }
+
+    #[test]
+    fn a_stream_that_joins_leaves_the_others_lined_up() {
+        let now = Instant::now();
+        let mut groups = lined_up(2, now);
+        assert!(link(&mut groups, 9, 2, now));
+        assert_eq!(groups[0].aligned(), [1, 2]);
+        assert!(awaits_pass(&groups, 9));
+    }
+
+    #[test]
     fn a_group_listens_by_itself_once_it_has_two_streams() {
         let now = Instant::now();
         let mut groups = groups();
@@ -353,38 +632,123 @@ mod tests {
         assert!(groups[0].is_due(now + SETTLE));
     }
 
+    fn heard(ids: &[u64], ms: &[u64]) -> Heard {
+        Heard {
+            delays: ids
+                .iter()
+                .zip(ms)
+                .map(|(id, ms)| (*id, Duration::from_millis(*ms)))
+                .collect(),
+            failure: None,
+        }
+    }
+
+    fn silence() -> Heard {
+        Heard {
+            failure: Some("No.".to_owned()),
+            ..Heard::default()
+        }
+    }
+
+    /// The red group with streams 1 to `count`, lined up.
+    fn lined_up(count: u64, now: Instant) -> [SyncGroup; SYNC_COLORS.len()] {
+        let mut groups = groups();
+        let ids: Vec<u64> = (1..=count).collect();
+        for id in &ids {
+            move_to(&mut groups, *id, Some(0), now);
+        }
+        groups[0].take(heard(&ids, &vec![0; ids.len()]), now);
+        assert_eq!(groups[0].status(), SyncStatus::Synced);
+        groups
+    }
+
     #[test]
     fn a_stream_that_leaves_does_not_disturb_the_others() {
         let now = Instant::now();
-        let mut groups = groups();
-        for id in 1..=3 {
-            move_to(&mut groups, id, Some(0), now);
-        }
-        groups[0].phase = Phase::Synced;
+        let mut groups = lined_up(3, now);
         move_to(&mut groups, 3, Some(1), now);
         assert_eq!(groups[0].status(), SyncStatus::Synced);
+        assert_eq!(groups[0].aligned(), [1, 2]);
         move_to(&mut groups, 2, None, now);
         assert_eq!(groups[0].status(), SyncStatus::Alone);
+        assert_eq!(groups[0].aligned(), NOBODY);
         move_to(&mut groups, 2, Some(0), now);
         assert_eq!(groups[0].status(), SyncStatus::Syncing);
     }
 
     #[test]
-    fn failed_passes_are_tried_again_further_and_further_apart() {
+    fn a_group_that_is_lined_up_goes_on_listening() {
         let now = Instant::now();
-        let mut group = SyncGroup {
-            members: vec![1, 2],
-            ..SyncGroup::default()
-        };
-        group.fail(now, "No.".to_owned());
-        assert_eq!(group.status(), SyncStatus::Failed("No.".to_owned()));
-        assert!(group.is_due(now + FIRST_RETRY));
-        group.fail(now, "No.".to_owned());
-        assert!(!group.is_due(now + FIRST_RETRY));
-        assert_eq!(retry_after(40), LAST_RETRY);
-        assert!(group.restart(now));
-        assert!(!group.restart(now));
+        let mut groups = lined_up(2, now);
+        let group = &mut groups[0];
+        assert!(group.is_due(now), "at once");
+        assert_eq!(group.take(heard(&[1, 2], &[0, 9]), now), Delays::new());
+        let drifted = group.take(heard(&[1, 2], &[0, 30]), now);
+        assert_eq!(drifted[1], (2, Duration::from_millis(30)));
+        assert!(!group.is_due(now), "once the delay had time to play");
         assert!(group.is_due(now + SETTLE));
+        assert_eq!(group.status(), SyncStatus::Synced);
+    }
+
+    #[test]
+    fn a_large_step_out_of_nowhere_needs_a_second_pass() {
+        let now = Instant::now();
+        let mut groups = lined_up(2, now);
+        let group = &mut groups[0];
+        assert_eq!(group.take(heard(&[1, 2], &[0, 900]), now), Delays::new());
+        assert_eq!(group.take(heard(&[1, 2], &[400, 0]), now), Delays::new());
+        assert_eq!(group.take(heard(&[1, 2], &[405, 0]), now).len(), 2);
+        // After a gap it is expected.
+        assert!(group.recheck(now));
+        assert_eq!(group.status(), SyncStatus::Syncing);
+        assert_eq!(group.take(heard(&[1, 2], &[0, 900]), now).len(), 2);
+    }
+
+    #[test]
+    fn a_paused_stream_does_not_hold_up_the_others() {
+        let now = Instant::now();
+        let mut groups = lined_up(3, now);
+        let group = &mut groups[0];
+        let steady = |id| Some(id != 3);
+        assert_eq!(group.ready(steady), None, "it may only be on its delay");
+        group.restart(3, now);
+        assert_eq!(group.ready(steady), Some(vec![1, 2]));
+        group.take(heard(&[1, 2], &[0, 0]), now);
+        assert_eq!(group.ready(|_| Some(true)), Some(vec![1, 2, 3]));
+        // Where it goes on is not what the others are expected to be at.
+        assert_eq!(group.take(heard(&[1, 2, 3], &[0, 0, 900]), now).len(), 3);
+    }
+
+    #[test]
+    fn a_quiet_scene_does_not_end_the_sync() {
+        let now = Instant::now();
+        let mut groups = lined_up(2, now);
+        let group = &mut groups[0];
+        for _ in 1..MISSES_AT_REST {
+            group.take(silence(), now);
+            assert_eq!(group.status(), SyncStatus::Synced);
+        }
+        group.take(silence(), now);
+        assert_eq!(group.status(), SyncStatus::Failed("No.".to_owned()));
+        assert_eq!(group.aligned(), NOBODY);
+        assert!(!group.is_due(now));
+        assert!(group.is_due(now + RETRY), "it keeps trying");
+        group.take(heard(&[1, 2], &[0, 0]), now);
+        assert_eq!(group.status(), SyncStatus::Synced);
+    }
+
+    #[test]
+    fn a_gap_keeps_the_streams_together_and_a_seek_does_not() {
+        let now = Instant::now();
+        let mut groups = lined_up(3, now);
+        let group = &mut groups[0];
+        group.recheck(now);
+        assert_eq!(group.aligned(), [1, 2, 3]);
+        assert!(group.needs_pass());
+        group.restart(2, now);
+        assert_eq!(group.aligned(), [1, 3]);
+        group.restart(3, now);
+        assert_eq!(group.aligned(), NOBODY);
     }
 
     #[test]
@@ -402,7 +766,9 @@ mod tests {
         let early = (1, noise[shift..].to_vec());
         let late = (2, noise[..length].to_vec());
         for captures in [[early.clone(), late.clone()], [late, early]] {
-            let found = delays(&captures).expect("the same audio");
+            let (found, strangers) = delays(&captures);
+            assert_eq!(strangers, NOBODY);
+            assert_eq!(found.len(), 2);
             for (id, delay) in found {
                 let expected = if id == 1 { 0.25 } else { 0.0 };
                 assert!((delay.as_secs_f64() - expected).abs() < 0.001, "{id}");

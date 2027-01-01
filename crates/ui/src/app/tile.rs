@@ -97,6 +97,8 @@ pub(super) struct Tile {
     pub(super) finished: bool,
     /// Catch-up servo state (see [`CatchUp`]).
     pub(super) catch_up: CatchUp,
+    /// How fast it plays.
+    pub(super) speed: f32,
     /// The last [`Tile::audio_gaps`].
     pub(super) known_gaps: u64,
 }
@@ -122,6 +124,7 @@ impl Tile {
             moved: None,
             finished: false,
             catch_up: CatchUp::default(),
+            speed: 1.0,
             known_gaps: 0,
         }
     }
@@ -132,13 +135,26 @@ impl Tile {
         stats.underruns.saturating_add(stats.audio_samples_dropped)
     }
 
-    /// Whether it plays at normal speed with no seek on its way, so that a
-    /// sync group can measure it.
-    pub(super) fn is_steady(&self) -> bool {
+    /// Plays it at `speed` from now on. Returns whether that is a new one.
+    pub(super) fn play_at(&mut self, speed: f32) -> bool {
+        let changes = self.speed.to_bits() != speed.to_bits();
+        if changes {
+            self.speed = speed;
+            self.player.set_speed(speed);
+        }
+        changes
+    }
+
+    /// Whether it plays evenly with no seek or delay on its way, so that a sync
+    /// group can measure it. That takes normal speed, or one that is `shared` with
+    /// the group and close enough to normal to be only resampled.
+    pub(super) fn is_steady(&self, shared: bool) -> bool {
+        let most = if shared { RESAMPLED } else { f32::EPSILON };
         self.wanted_seek.is_none()
             && self.pending_seek.is_none()
             && self.pause.is_none()
-            && (self.catch_up.current_speed - 1.0).abs() <= f32::EPSILON
+            && (self.speed - 1.0).abs() <= most
+            && self.player.tap().is_settled()
             && self.player.has_started()
     }
 
@@ -210,6 +226,10 @@ impl LiveEdge {
         reported
     }
 }
+
+/// The furthest from normal speed at which streams that share a speed can still be
+/// compared. Further off, each keeps its pitch by cuts of its own.
+pub(super) const RESAMPLED: f32 = 0.05;
 
 /// How often the controls look again at whether a stream is live or behind. The
 /// delay they show follows every frame (see [`Readout`]), and this keeps up with

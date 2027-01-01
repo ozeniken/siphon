@@ -22,13 +22,15 @@ use super::catch_up::CATCH_UP_AUTO_WITHIN;
 use super::catch_up::CATCH_UP_ON_ITS_WAY;
 use super::catch_up::CatchUpWish;
 use super::channels::find_channel;
-use super::sync::in_sync_group;
+use super::sync::aligned_group;
+use super::sync::awaits_pass;
 use super::tile::FIRST_MEDIA;
 use super::tile::LAG_REFRESH;
 use super::tile::Look;
 use super::tile::PAUSE_HOLD;
 use super::tile::Pause;
 use super::tile::PendingSeek;
+use super::tile::RESAMPLED;
 use super::tile::Tile;
 use super::tile::WantedSeek;
 use super::tile::WatchState;
@@ -333,9 +335,8 @@ impl WatchContext {
         match tile.pause {
             None if paused => {
                 // The controller starts over when it plays on.
-                if let Some(speed) = tile.catch_up.hold(Speed::NORMAL) {
-                    tile.player.set_speed(speed);
-                }
+                tile.catch_up.hold(Speed::NORMAL);
+                tile.play_at(1.0);
                 tile.player.set_paused(true);
                 tile.pause = Some(Pause {
                     since: now,
@@ -436,7 +437,7 @@ impl WatchContext {
             });
             if !key.is_past() {
                 let wish = self.wall.catch_up_wish(id);
-                self.wall.set_catch_up(id, wish.sought(target));
+                self.wall.ask_catch_up(id, wish.sought(target));
             }
         }
     }
@@ -556,13 +557,18 @@ impl WatchContext {
             self.tend(key, tile, &look);
             drawn += tile.player.slot().presented_count();
         }
+        self.share_speeds(&mut current);
         let moved = self.drawn.replace(drawn) != drawn;
         self.wall
             .run_sync(&self.state.channels.get_untracked(), |id| {
+                let shared = self
+                    .wall
+                    .groups
+                    .with_untracked(|groups| aligned_group(groups, id).is_some());
                 let mut tiles = current.tiles.iter();
                 tiles
                     .find(|(key, _)| key.channel == id)
-                    .map(|(_, tile)| tile.is_steady())
+                    .map(|(_, tile)| tile.is_steady(shared))
             });
         self.report(&mut current, &look, moved);
         self.screen
@@ -582,7 +588,7 @@ impl WatchContext {
         let gaps = tile.audio_gaps();
         if gaps != tile.known_gaps {
             tile.known_gaps = gaps;
-            self.wall.invalidate_member(key.channel);
+            self.wall.recheck_member(key.channel);
         }
         self.heartbeat(key, tile, look);
     }
@@ -803,6 +809,7 @@ impl WatchContext {
         for (key, tile) in &mut current.tiles {
             self.tend(key, tile, &look);
         }
+        self.share_speeds(&mut current);
         self.report(&mut current, &look, false);
         let playing = !current.tiles.is_empty();
         *self.watch.borrow_mut() = Some(current);
@@ -838,12 +845,14 @@ impl WatchContext {
             return;
         }
         let wish = self.wall.catch_up_wish(key.channel);
-        let grouped = self
-            .wall
-            .groups
-            .with_untracked(|groups| in_sync_group(groups, key.channel));
         let player = &tile.player;
-        let speed = if !key.is_past() && wish.runs(grouped) {
+        // Its sync group can only line it up at normal speed.
+        let waits = wish == CatchUpWish::Auto
+            && self
+                .wall
+                .groups
+                .with_untracked(|groups| awaits_pass(groups, key.channel));
+        if !key.is_past() && wish.runs() && !waits {
             // The pipeline's reported edge as it is: extrapolating it at 1x
             // between playlist updates overstates the available media and runs
             // the ring dry.
@@ -863,40 +872,86 @@ impl WatchContext {
                 received
             };
             let now = std::time::Instant::now();
-            let far = wish == CatchUpWish::Auto && remaining > CATCH_UP_AUTO_WITHIN;
+            let target = self.wall.live_target(key.channel).map(f64::from);
+            let far = wish == CatchUpWish::Auto
+                && remaining - target.unwrap_or(0.0) > CATCH_UP_AUTO_WITHIN;
             let seeking = tile.wanted_seek.is_some() || tile.pending_seek.is_some();
             if tile.catch_up.stays_far(now, far && !seeking) {
-                self.wall.set_catch_up(key.channel, CatchUpWish::Held);
+                self.wall.settle_catch_up(key.channel, CatchUpWish::Held);
             }
-            let speed = if far {
-                tile.catch_up.hold(Speed::NORMAL)
+            if far {
+                tile.catch_up.hold(Speed::NORMAL);
             } else {
                 let pace = self.wall.pace(wish);
+                // The distance from live that the controls show.
+                let beyond = target.zip(tile.position_ms()).map(|(target, position_ms)| {
+                    let live_ms = tile.edge.at(now, edge_ms.max(newest_ms));
+                    (live_ms as f64 - position_ms as f64) / 1000.0 - target
+                });
                 tile.catch_up.enable();
+                let underruns = tile.player.stats().underruns;
                 tile.catch_up
-                    .update(now, remaining, player.stats().underruns, pace)
-            };
+                    .update(now, remaining, beyond, underruns, pace);
+            }
             let until_live = matches!(wish, CatchUpWish::On | CatchUpWish::At(_));
-            if until_live && !grouped && !seeking && tile.catch_up.is_there() {
-                self.wall.set_catch_up(key.channel, CatchUpWish::Auto);
+            if until_live && !seeking && tile.catch_up.is_there() {
+                self.wall.settle_catch_up(key.channel, CatchUpWish::Auto);
             }
-            if let Some(speed) = speed {
-                tracing::debug!(
-                    target: "media",
-                    channel = key.channel,
-                    speed,
-                    remaining,
-                    "catch-up speed"
-                );
-            }
-            speed
         } else {
-            tile.catch_up.hold(wish.picked())
-        };
-        if let Some(speed) = speed {
-            player.set_speed(speed);
-            if (speed - 1.0).abs() > f32::EPSILON {
-                // It drifts away from the delay its sync group measured.
+            tile.catch_up.hold(wish.picked());
+        }
+    }
+
+    /// Plays every stream at the speed its catch-up asks for. Streams that a sync
+    /// group lined up stay together: they play at the lowest of theirs, so that the
+    /// group gets as close to live as its latest stream can.
+    fn share_speeds(&self, current: &mut WatchState) {
+        let groups: Vec<(Vec<u64>, bool)> = self.wall.groups.with_untracked(|groups| {
+            groups
+                .iter()
+                .filter(|group| !group.aligned().is_empty())
+                .map(|group| (group.aligned().to_vec(), group.needs_pass()))
+                .collect()
+        });
+        for (aligned, needs_pass) in groups {
+            let mut tiles: Vec<(u64, &mut Tile)> = current
+                .tiles
+                .iter_mut()
+                .filter(|(key, _)| aligned.contains(&key.channel))
+                .map(|(key, tile)| (key.channel, tile))
+                .collect();
+            let lowest = tiles
+                .iter()
+                .map(|(_, tile)| tile.catch_up.offer())
+                .reduce(|(speed, ramp), other| (speed.min(other.0), ramp.min(other.1)));
+            let Some((mut speed, mut ramp)) = lowest else {
+                continue;
+            };
+            if needs_pass {
+                speed = speed.clamp(1.0 - RESAMPLED, 1.0 + RESAMPLED);
+                ramp = f64::from(speed);
+            }
+            let mut changed = false;
+            for (channel, tile) in &mut tiles {
+                tile.catch_up.follow((speed, ramp));
+                if tile.play_at(speed) {
+                    tracing::debug!(target: "media", channel, speed, "catch-up speed");
+                    changed |= (speed - 1.0).abs() > RESAMPLED;
+                }
+            }
+            if changed {
+                self.wall.postpone_sync(aligned[0]);
+            }
+        }
+        for (key, tile) in &mut current.tiles {
+            let alone = self
+                .wall
+                .groups
+                .with_untracked(|groups| aligned_group(groups, key.channel).is_none());
+            let speed = tile.catch_up.current_speed;
+            if alone && tile.pause.is_none() && tile.play_at(speed) {
+                tracing::debug!(target: "media", channel = key.channel, speed, "catch-up speed");
+                // It moves against the rest of its sync group.
                 self.wall.invalidate_member(key.channel);
             }
         }
@@ -917,7 +972,7 @@ impl WatchContext {
         let speed = if tile.pause.is_some() {
             0.0
         } else {
-            tile.catch_up.current_speed
+            tile.speed
         };
         // The daemon keeps ahead of a stream by how fast it plays.
         let paced = tile.pause.is_some()
@@ -935,7 +990,7 @@ impl WatchContext {
         });
         self.intents.send(Request::StreamUpdate {
             key: key.clone(),
-            playback: playback_at(reported, wish, tile.catch_up.current_speed),
+            playback: playback_at(reported, wish, tile.speed),
         });
         // The player's counters at the heartbeat cadence, beside the daemon's
         // own stream-update lines: puts vs presented (slot overwrites),
@@ -955,7 +1010,7 @@ impl WatchContext {
             "player stats"
         );
         tile.last_heartbeat = now;
-        tile.last_rate = tile.catch_up.current_speed;
+        tile.last_rate = tile.speed;
         tile.wish = wish;
         tile.last_sent_ms = position;
     }
@@ -1058,12 +1113,13 @@ impl WatchContext {
                 id,
                 Readout::new(
                     lag_ms,
-                    tile.catch_up.current_speed,
+                    tile.speed,
                     position,
                     edge,
                     lag_ms.map(|lag_ms| {
                         let pace = self.wall.pace(self.wall.catch_up_wish(id));
-                        pace.time_to_live(lag_ms as f64 / 1000.0)
+                        let target = f64::from(self.wall.live_target(id).unwrap_or(0));
+                        pace.time_to_live(lag_ms as f64 / 1000.0 - target)
                     }),
                 ),
             );
