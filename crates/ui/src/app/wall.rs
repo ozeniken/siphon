@@ -48,6 +48,7 @@ use super::tray::TrayUi;
 use super::vods::PastBroadcast;
 use super::watch::Playback;
 use super::watch::Readout;
+use crate::chain::StandIn;
 use crate::decode::AudioTap;
 use crate::renderer::VideoRect;
 
@@ -210,6 +211,8 @@ pub(super) struct Wall {
     pub(super) video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
     /// Whether the graphics card stopped answering, and the videos stand still.
     pub(super) gpu_stuck: RwSignal<bool, LocalStorage>,
+    /// Whether resizes are out of sync, or were.
+    pub(super) stand_in: RwSignal<StandIn, LocalStorage>,
     /// Whether leaving full screen should maximize the window again.
     pub(super) restore_maximized: Rc<Cell<bool>>,
     /// The window as a small player above all others.
@@ -304,6 +307,7 @@ impl Wall {
             readouts: RwSignal::new_local(FewMap::new()),
             video_rect,
             gpu_stuck: RwSignal::new_local(false),
+            stand_in: RwSignal::new_local(StandIn::No),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
             mini_stream: RwSignal::new_local(None),

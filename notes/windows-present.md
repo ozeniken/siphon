@@ -37,6 +37,13 @@ takes it and has the toolkit draw the new size. The frame is then shown like thi
 3. `SetSyncId(id)`, present, `SetSyncId(0)`: the present belongs to the commit.
 4. `Commit`, then `SetSynchronization(null)`.
 
+Windows makes no object for a window whose client area is the whole window
+(`DoesQualifyForResizeOptimization` in win32k, build 26100), and Siphon's is one,
+because it has no system frame. From the first `WM_SIZING` to the end of the drag
+`WM_NCCALCSIZE` therefore makes the client area one pixel taller than the window.
+That row is never seen. ikenaim has a system frame and needs nothing like it. A
+drag without an object is in the log.
+
 DWM then applies the frame and the new size together. An id is good for one
 commit, and there has to be a commit before the next is asked for. A frame that
 answers no step carries none. A step waits at most 100 ms for its frame, then lets
@@ -92,8 +99,12 @@ that may use them: 26100, where they were tested, and 26200, which shares its
 system files but was not tested. Every other build gets the Vulkan chain. To add
 one, check those ordinals and slots against its symbols first.
 
-A composition swapchain that fails while running, or whose buffers stop coming
-back in a drag, is replaced by the Vulkan chain for the life of the window.
+A composition swapchain that fails while running, or that gives no buffer back for
+half a second in a drag, is replaced by the Vulkan chain. That one has no step of a
+resize in sync, so it only stands in: the first frame after a second, outside a
+drag, goes back to a new composition swapchain. Each further failure doubles the
+wait, up to about nine minutes, unless five good ones came before it. Until 2027-01-01 it stayed for the life of the
+window, and one hitch in a drag made every later resize lag until a restart.
 
 ## HDR and SDR brightness
 
