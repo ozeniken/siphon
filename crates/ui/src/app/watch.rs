@@ -267,6 +267,25 @@ impl Readout {
     }
 }
 
+/// The controls on a video that are filled while they are on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Toggle {
+    Primary,
+    Solo,
+    CatchUp,
+}
+
+/// How many seconds behind live a stream can be kept. 0 is as close as it gets.
+const LIVE_TARGETS: [u8; 9] = [0, 2, 3, 5, 8, 10, 15, 20, 30];
+
+fn target_label(seconds: u8) -> String {
+    if seconds == 0 {
+        "As little as possible".to_owned()
+    } else {
+        format!("{seconds} seconds")
+    }
+}
+
 /// A delay behind live as the controls show it: `-4.27s`, then `-02:36`.
 fn lag_label(lag_ms: u64) -> String {
     if lag_ms < 60_000 {
@@ -1154,6 +1173,21 @@ fn WallTile(
     let hovered = RwSignal::new_local(false);
     let pointed = wall.pointed;
     let menu_open = RwSignal::new_local(false);
+    // The menu of the time behind live.
+    let target_open = RwSignal::new_local(false);
+    let settings = wall.settings;
+    let live_target =
+        Signal::derive_local(move || settings.with(|settings| settings.channel(id).live_target));
+    let target_choice = Binding::controlled(
+        Signal::derive_local(move || live_target.get().unwrap_or(0).to_string()),
+        {
+            let wall = wall.clone();
+            move |seconds: String| {
+                let seconds = seconds.parse().ok().filter(|seconds| *seconds > 0);
+                wall.set_live_target(id, seconds);
+            }
+        },
+    );
     let mini_on = wall.mini.on();
     // The narrower the picture, the fewer and smaller the controls, so that the
     // whole row always fits.
@@ -1170,7 +1204,7 @@ fn WallTile(
             if drag.get().is_some() {
                 return false;
             }
-            (menu_open.get() || paused.get()) && !offline.get()
+            (menu_open.get() || target_open.get() || paused.get()) && !offline.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
         }
     });
@@ -1218,12 +1252,17 @@ fn WallTile(
         move |_: &mut EventCx<'_, events::Click>| wall.toggle_paused(id)
     };
     let stored_wall = StoredValue::new_local(wall.clone());
+    // The button that was clicked and that the pointer is still on. Once it is off it
+    // shows no highlight for the pointer, which would look like it is half on.
+    let clicked = RwSignal::new_local(None::<Toggle>);
     let toggle_solo = move |_: &mut EventCx<'_, events::Click>| {
+        clicked.set(Some(Toggle::Solo));
         stored_wall.with_value(|wall| wall.toggle_solo(id));
     };
     // Shared, because a tooltip's content is made by a closure of its own.
     let catch_up_wall = StoredValue::new_local(wall.clone());
     let toggle_catch_up = move |_: &mut EventCx<'_, events::Click>| {
+        clicked.set(Some(Toggle::CatchUp));
         catch_up_wall.with_value(|wall| wall.toggle_catch_up(id));
     };
     let immersive = Signal::derive_local({
@@ -1244,6 +1283,7 @@ fn WallTile(
         }
     });
     let toggle_primary = move |_: &mut EventCx<'_, events::Click>| {
+        clicked.set(Some(Toggle::Primary));
         stored_wall.with_value(|wall| wall.toggle_primary(&channels.get_untracked(), id));
     };
     // The pointer can still move over a tile in the frame that takes it away, so its
@@ -1425,12 +1465,14 @@ fn WallTile(
                     control(
                         class = "text-btn tile-primary",
                         class:on = move || primary.get(),
+                        class:clicked = move || clicked.get() == Some(Toggle::Primary),
                         tabindex = Focus::Sequential,
                         a11y:label = move || if primary.get() {
                             format!("Make {} the same size as the others", display_name.get())
                         } else {
                             format!("Make {} primary, larger than the others", display_name.get())
                         },
+                        on:pointer_leave = move |_| clicked.set(None),
                         on:click = toggle_primary
                     ) {
                         vector(class = "icon", prop:svg = ICON_PRIMARY)
@@ -1509,8 +1551,10 @@ fn WallTile(
                         control(
                             class = "text-btn tile-solo",
                             class:on = move || soloed.get(),
+                            class:clicked = move || clicked.get() == Some(Toggle::Solo),
                             tabindex = Focus::Sequential,
                             a11y:label = move || if soloed.get() { "Hear every stream" } else { "Hear only this stream" },
+                            on:pointer_leave = move |_| clicked.set(None),
                             on:click = toggle_solo
                         ) {"Solo"}
                     }
@@ -1529,8 +1573,18 @@ fn WallTile(
                         }
                     }
                     if move || playing.get() && has_lag.get() {
-                        text(class = "tile-behind") {
-                            {move || readout.get().lag_ms.map_or_else(String::new, lag_label)}
+                        ContextMenu(open = target_open) {
+                            ContextMenuTrigger(class = "text-btn tile-behind tile-lag", class:on = move || live_target.get().is_some()) {
+                                text {{move || readout.get().lag_ms.map_or_else(String::new, lag_label)}}
+                            }
+                            ContextMenuContent {
+                                MenuLabel {"Stay behind live by"}
+                                MenuRadioGroup(value = target_choice, label = "Stay behind live by") {
+                                    for seconds in move || LIVE_TARGETS, key = |seconds: &u8| *seconds {
+                                        MenuRadioItem(value = seconds.to_string()) {{target_label(seconds)}}
+                                    }
+                                }
+                            }
                         }
                     }
                     if move || !recorded.get() && (behind.get().is_some() || paused.get()) {
@@ -1554,8 +1608,10 @@ fn WallTile(
                                 control(
                                     class = "text-btn tile-catch-up",
                                     class:on = move || catching_up.get(),
+                                    class:clicked = move || clicked.get() == Some(Toggle::CatchUp),
                                     tabindex = Focus::Sequential,
                                     a11y:label = "Catch up: play faster to stay at the live edge",
+                                    on:pointer_leave = move |_| clicked.set(None),
                                     on:click = toggle_catch_up
                                 ) {
                                     if move || compact.get() {

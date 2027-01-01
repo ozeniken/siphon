@@ -312,6 +312,9 @@ pub struct ChannelPrefs {
     pub pinned: bool,
     /// How loud its stream plays, in percent, once somebody has set it.
     pub volume: Option<u16>,
+    /// How many seconds behind live its stream is kept. Without one it is as
+    /// close as it gets.
+    pub live_target: Option<u8>,
 }
 
 impl Default for ChannelPrefs {
@@ -322,6 +325,7 @@ impl Default for ChannelPrefs {
             sound: true,
             pinned: false,
             volume: None,
+            live_target: None,
         }
     }
 }
