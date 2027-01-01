@@ -73,6 +73,11 @@ impl<T> Menus<T> {
         self.0.push(Kept { channel, menu });
     }
 
+    pub fn take(&mut self, channel: u64) -> Option<T> {
+        let at = self.0.iter().position(|kept| kept.channel == channel)?;
+        Some(self.0.swap_remove(at).menu)
+    }
+
     pub fn remove(&mut self, channel: u64) {
         self.0.retain(|kept| kept.channel != channel);
     }

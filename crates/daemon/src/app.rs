@@ -276,6 +276,7 @@ impl App {
             pictures: crate::picture::Pictures::default(),
             channels_state: gql::Channels {
                 by_id: HashMap::new(),
+                removed: HashMap::new(),
                 pending: Vec::new(),
                 unseen: Vec::new(),
                 baseline: Baseline::Due { at: Instant::now() },
@@ -762,6 +763,29 @@ pub mod tests {
 
             app.channels_state.by_id.get_mut(&1).expect("the row").live = false;
             assert_eq!(app.pick_credited(&[1], 0), [0; 0], "nothing is on air");
+        });
+    }
+
+    #[test]
+    fn a_removed_channel_is_back_at_once_and_is_no_news() {
+        run(async {
+            let mut app = following("one", false);
+            let row = app.channels_state.by_id.get_mut(&1).expect("the row");
+            row.live = true;
+            row.stream_id = broadcast(7);
+            row.last_stream_id = row.stream_id;
+            row.live_announced = true;
+            row.announced_stream_id = row.stream_id;
+            app.apply_remove_channel(1).expect("removed");
+            assert!(app.channels_state.by_id.is_empty());
+            drop(app.bus.take_pending());
+
+            app.request_add_channel(1);
+            assert_eq!(app.config.channels.len(), 1);
+            assert!(app.channels_state.by_id[&1].live);
+            let sent = app.bus.take_pending();
+            let news = |update: &Update| matches!(update, Update::StreamEvent(_));
+            assert!(!sent.iter().any(|sent| news(&sent.update)));
         });
     }
 

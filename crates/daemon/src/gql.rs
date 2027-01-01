@@ -51,6 +51,8 @@ impl Baseline {
 pub struct Channels {
     pub by_id: HashMap<u64, ChannelDetail>,
     pub pending: Vec<String>,
+    /// The rows of removed channels, so that one added again is there at once.
+    pub removed: HashMap<u64, ChannelDetail>,
     /// Followed channels the last baseline did not return. The user is asked
     /// about one only when the next misses it too.
     pub unseen: Vec<u64>,

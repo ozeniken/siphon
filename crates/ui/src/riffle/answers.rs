@@ -128,8 +128,9 @@ impl Reply {
                     Some(UiEvent::Started { key, started })
                 })
             }
-            Request::StreamQuality { .. } | Request::DeleteRecording { .. } => {
-                Self::refusal(|error| error_line(error.to_string()))
+            Request::StreamQuality { .. } => Self::refusal(|error| error_line(error.to_string())),
+            Request::DeleteRecording { .. } => {
+                Self::refusal(|error| UiEvent::NotDeleted(error.to_string()))
             }
             // The window shows the message already, so it has to know which one
             // did not go out.
@@ -319,6 +320,18 @@ mod tests {
             refuse(&seek),
             Some(UiEvent::Started { started: Err(reason), .. }) if reason == OFFLINE
         ));
+    }
+
+    /// The window shows the recording as gone, so it has to know that it is not.
+    #[test]
+    fn a_recording_that_stays_is_told() {
+        let delete = Request::DeleteRecording {
+            key: StreamKey::new(7, None),
+        };
+        assert!(answered(&delete, Ok(Response::Ack)).is_none());
+        for event in [answered(&delete, failed()), refuse(&delete)] {
+            assert!(matches!(event, Some(UiEvent::NotDeleted(_))));
+        }
     }
 
     /// What the window asks again by itself is not worth a message.

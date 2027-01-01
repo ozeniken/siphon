@@ -12,20 +12,13 @@ use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::SendAs;
-use sonic_rs::json;
 
 use super::message::ChatMsg;
 use super::room::Room;
 use crate::app::App;
 use crate::chat::outbox::Via;
 use crate::constants::MAX_MESSAGE_CHARS;
-use crate::query::Operation;
 use crate::utils::NanoId;
-
-const SEND_PINNED: Operation = Operation::new(
-    "SendPinnedChatMessage",
-    "3fbdef44bc463479eebaad86f182df0a96288449ed92cb68bebe09ffb9a4a719",
-);
 
 /// One queued outbound `PRIVMSG` line.
 pub struct PendingSend {
@@ -159,18 +152,6 @@ impl App {
             room.expect_answer(nonce, Via::Mutation, Instant::now());
         }
         self.publish_chat_message(channel, &own_id);
-        Ok(Response::Ack)
-    }
-
-    fn send_pinned(&mut self, channel: u64, text: &str) -> Result<Response, RpcError> {
-        if text.is_empty() || text.chars().count() > MAX_MESSAGE_CHARS {
-            return Err(RpcError::BadRequest(
-                "pinned message text is invalid".to_owned(),
-            ));
-        }
-        let input = json!({ "channelID": channel.to_string(), "messageText": text });
-        let auth = self.chat_mutation_auth()?;
-        self.spawn_pin_mutation(channel, auth, &SEND_PINNED, "sendPinnedChatMessage", &input);
         Ok(Response::Ack)
     }
 

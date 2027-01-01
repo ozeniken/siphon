@@ -112,6 +112,18 @@ impl App {
     /// Follows a channel by its id, under whatever login it has now.
     pub(super) fn request_add_channel(&mut self, id: u64) {
         self.clear_error();
+        if let Some(open) = self.channels_state.by_id.get(&id).cloned() {
+            self.follow(open);
+            return;
+        }
+        if let Some(removed) = self.channels_state.removed.remove(&id) {
+            // Its broadcast was announced before.
+            self.channels_state.by_id.insert(id, removed.clone());
+            self.follow(removed);
+            // Nothing was heard of it in between.
+            self.start_baseline_refresh();
+            return;
+        }
         let client = Rc::clone(&self.client);
         let client_id = self.client_id.clone();
         self.spawn_job(async move {
@@ -238,6 +250,9 @@ impl App {
             format!("removed {} ({})", removed.login, removed.id),
         );
         self.channels_state.unseen.drop_item(&channel);
+        if let Some(row) = self.channels_state.by_id.get(&channel) {
+            self.channels_state.removed.insert(channel, row.clone());
+        }
         let removed = self.drop_channel(channel);
         self.hermes_state.pending_unsubscribes.extend(removed);
         self.publish_config();

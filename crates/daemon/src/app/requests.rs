@@ -131,7 +131,7 @@ impl App {
                 Ok(Response::Ack)
             }
             Request::ChangeIdentity { channel, change } => {
-                self.change_identity(channel, &change);
+                self.change_identity(channel, change);
                 Ok(Response::Ack)
             }
             Request::GetFollow { channel } => {

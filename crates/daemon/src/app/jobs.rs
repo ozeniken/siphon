@@ -225,7 +225,7 @@ pub enum JobDone {
     /// Whether the account follows a channel or subscribes to it.
     ChatJoined(u64, Result<Box<crate::chat::Joined>, String>),
     /// A pin mutation finished; the error rides along for the composer notice.
-    ChatPinActionDone(u64, Result<(), String>),
+    ChatPinActionDone(u64, u128, Result<(), String>),
     /// The other channels in a room's shared chat, `None` if asking failed.
     ChatSharers(Vec<crate::chat::Sharer>),
     /// Twitch answered joining or leaving this channel's raid.
@@ -530,10 +530,8 @@ impl App {
                     }
                 }
             }
-            JobDone::ChatPinActionDone(channel, result) => {
-                if let Err(error) = result {
-                    self.chat_notice(channel, "pin action", error);
-                }
+            JobDone::ChatPinActionDone(channel, id, result) => {
+                self.on_pin_action_done(channel, id, result);
             }
             JobDone::ChatSevenTvOwnSetsDiscovered(owner, ids) => {
                 self.on_seven_tv_own_sets_discovered(owner, ids);

@@ -141,9 +141,13 @@ pub struct Watchpoints {
     due: Vec<u64>,
     slots: Vec<Slot>,
     /// Channels whose chest the user asked for, whatever their rules say, until
-    /// Twitch has answered. It is shown as claimed.
+    /// Twitch has answered. It is shown as claimed, with its points on the
+    /// balance.
     claims_asked: Vec<u64>,
+    /// Channels with a chest whose points are not on the balance yet.
     claim_channels: Vec<u64>,
+    /// What a chest pays on each channel.
+    chest_points: HashMap<u64, u64>,
     claim_in_flight: Vec<String>,
     context_in_flight: Vec<u64>,
     session_id: Option<u128>,
@@ -164,6 +168,7 @@ impl Default for Watchpoints {
             slots: Vec::new(),
             claims_asked: Vec::new(),
             claim_channels: Vec::new(),
+            chest_points: HashMap::new(),
             claim_in_flight: Vec::new(),
             context_in_flight: Vec::new(),
             session_id: None,
@@ -201,6 +206,16 @@ impl Watchpoints {
     pub(crate) fn balance(&self, channel_id: u64) -> Option<u64> {
         self.balances.get(&channel_id).copied()
     }
+
+    /// The balance to show: what Twitch last said, without what is being spent,
+    /// and with the chest that is being claimed.
+    fn shown_balance(&self, channel_id: u64) -> Option<u64> {
+        let left = self.spending.left(channel_id, self.balance(channel_id)?);
+        let claiming =
+            self.claims_asked.contains(&channel_id) && self.claim_channels.contains(&channel_id);
+        let chest = self.chest_points.get(&channel_id).filter(|_| claiming);
+        Some(left + chest.copied().unwrap_or_default())
+    }
 }
 
 /// Both streak-list reads from one job: every streak, and the subset
@@ -211,12 +226,13 @@ pub struct StreaksData {
     pub needs_progress: Vec<(u64, StreakRow)>,
 }
 
-/// `ChannelPointsContext` for one channel: the balance and the bonus
-/// claim waiting on it, if any.
+/// `ChannelPointsContext` for one channel: the balance, the bonus claim
+/// waiting on it, if any, and what such a claim pays.
 #[derive(Debug, Clone)]
 pub struct PointsContext {
     pub balance: u64,
     pub claim_id: Option<String>,
+    pub chest_points: Option<u64>,
 }
 
 /// A settled bonus claim.
@@ -465,9 +481,29 @@ async fn fetch_points_context(
     }
     let points = &community["channel"]["self"]["communityPoints"];
     Ok(Some(PointsContext {
+        chest_points: chest_points(&community["channel"]),
         balance: num_field(points, &["balance"]).ok_or("the points context has no balance")?,
         claim_id: str_field(&points["availableClaim"], &["id"]).map(str::to_owned),
     }))
+}
+
+/// What a bonus chest pays this account: the channel's amount, and a part of it
+/// more for each multiplier, such as 0.2 for a tier 1 subscription.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a float cast saturates, and a chest pays tens of points"
+)]
+fn chest_points(channel: &Value) -> Option<u64> {
+    let base = channel["communityPointsSettings"]["earning"]["claimPoints"].as_f64()?;
+    let multipliers = &channel["self"]["communityPoints"]["activeMultipliers"];
+    let more: f64 = multipliers
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|multiplier| multiplier["factor"].as_f64())
+        .sum();
+    Some(base.mul_add(more, base).round() as u64)
 }
 
 /// Twitch refuses a claim that does not name the channel as well.
@@ -1033,8 +1069,13 @@ impl App {
                 return;
             }
         };
-        self.set_balance(channel_id, context.balance);
-        let claiming = if let Some(claim_id) = context.claim_id {
+        if let Some(points) = context.chest_points {
+            self.watchpoints.chest_points.insert(channel_id, points);
+        }
+        // Twitch can still list a chest just after it was claimed.
+        let claimed = &self.private.watchpoints.claimed;
+        let claim_id = context.claim_id.filter(|id| !claimed.contains(id));
+        let claiming = if let Some(claim_id) = claim_id {
             self.watchpoints.claim_channels.add(channel_id);
             self.enqueue_claim(channel_id, Some(claim_id.clone()));
             self.watchpoints.claim_in_flight.contains(&claim_id)
@@ -1045,6 +1086,7 @@ impl App {
         if !claiming {
             self.watchpoints.claims_asked.drop_item(&channel_id);
         }
+        self.set_balance(channel_id, context.balance);
         self.sync_points_detail(channel_id);
     }
 
@@ -1097,6 +1139,8 @@ impl App {
             .map_or_else(|| channel_id.to_string(), |detail| detail.login.clone());
         match result {
             Ok(outcome) => {
+                // Before the balance, which is published with it.
+                self.watchpoints.claim_channels.drop_item(&channel_id);
                 self.set_balance(channel_id, outcome.current);
                 let claimed = &mut self.private.watchpoints.claimed;
                 if !claimed.contains(&claim_id) {
@@ -1106,7 +1150,6 @@ impl App {
                     }
                 }
                 self.queue_save();
-                self.watchpoints.claim_channels.drop_item(&channel_id);
                 self.bus.log(
                     LogLevel::Info,
                     LogSource::Watchpoints,
@@ -1145,6 +1188,8 @@ impl App {
                 if let Some(balance) = balance {
                     if kind == "points-spent" {
                         self.watchpoints.spending.balance_has_one(channel_id);
+                    } else if reason == "CLAIM" {
+                        self.watchpoints.claim_channels.drop_item(&channel_id);
                     }
                     self.set_balance(channel_id, balance);
                 }
@@ -1260,8 +1305,7 @@ impl App {
         let credited = slots.any(|slot| slot.channel == channel_id);
         let claim = self.watchpoints.claim_channels.contains(&channel_id)
             && !self.watchpoints.claims_asked.contains(&channel_id);
-        let balance = self.watchpoints.balance(channel_id);
-        let balance = balance.map(|known| self.watchpoints.spending.left(channel_id, known));
+        let balance = self.watchpoints.shown_balance(channel_id);
         let config = self.channel_config(channel_id);
         let Some(detail) = self.channels_state.by_id.get_mut(&channel_id) else {
             return;
@@ -1336,6 +1380,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::tests::following;
+    use crate::app::tests::run;
 
     fn attempt(events_in_round: u32, round: u32) -> StreakAttempt {
         StreakAttempt {
@@ -1455,6 +1501,95 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_chest_pays_more_with_each_multiplier() {
+        let pays = |multipliers: &str| {
+            let json = format!(
+                r#"{{"communityPointsSettings":{{"earning":{{"claimPoints":50}}}},
+                    "self":{{"communityPoints":{{"activeMultipliers":{multipliers}}}}}}}"#
+            );
+            chest_points(&sonic_rs::from_str(&json).expect("json"))
+        };
+        assert_eq!(pays("[]"), Some(50));
+        assert_eq!(pays("null"), Some(50));
+        assert_eq!(pays(r#"[{"reasonCode":"SUB_T1","factor":0.2}]"#), Some(60));
+        assert_eq!(chest_points(&json!({})), None);
+    }
+
+    /// An app with 1000 points on channel 1 and a chest the user claims there.
+    fn claiming() -> App {
+        let mut app = following("one", false);
+        app.login_state.access = Some("token".to_owned());
+        app.config.account = Some(siphon_shared::riffle::Account {
+            login: "me".to_owned(),
+            user_id: 9,
+            avatar: None,
+        });
+        app.config.channels[0].rules.claim_chests = false;
+        context(&mut app, 1_000, Some("chest"));
+        assert_eq!(shown(&app), (true, Some(1_000)));
+        app.claim_asked(1);
+        assert_eq!(shown(&app), (false, Some(1_050)), "at once");
+        app
+    }
+
+    fn context(app: &mut App, balance: u64, claim_id: Option<&str>) {
+        let context = PointsContext {
+            balance,
+            claim_id: claim_id.map(str::to_owned),
+            chest_points: Some(50),
+        };
+        app.on_points_context_fetched(app.watchpoints.epoch, 1, Ok(context));
+    }
+
+    fn claim_finished(app: &mut App, result: Result<ClaimOutcome, String>) {
+        app.on_claim_finished(app.watchpoints.epoch, 1, "chest".to_owned(), result);
+    }
+
+    /// Whether the chest shows, and the balance.
+    fn shown(app: &App) -> (bool, Option<u64>) {
+        let row = &app.channels_state.by_id[&1];
+        (row.points_claim, row.points_balance)
+    }
+
+    #[test]
+    fn a_claimed_chest_pays_once_before_twitch_answers() {
+        run(async {
+            let mut app = claiming();
+            context(&mut app, 1_000, Some("chest"));
+            assert_eq!(shown(&app), (false, Some(1_050)), "the claim is out");
+
+            let push = json!({
+                "type": "points-earned", "channel_id": 1, "balance": 1_050, "reason": "CLAIM",
+            });
+            app.on_points_notification(&push);
+            assert_eq!(shown(&app), (false, Some(1_050)), "counted once");
+            let outcome = ClaimOutcome {
+                earned: 50,
+                current: 1_050,
+            };
+            claim_finished(&mut app, Ok(outcome));
+            assert_eq!(shown(&app), (false, Some(1_050)));
+
+            context(&mut app, 1_050, Some("chest"));
+            assert_eq!(shown(&app), (false, Some(1_050)), "an old answer");
+        });
+    }
+
+    #[test]
+    fn a_refused_claim_takes_its_points_back() {
+        run(async {
+            let mut app = claiming();
+            context(&mut app, 1_000, Some("chest"));
+            claim_finished(&mut app, Err("no".to_owned()));
+            assert_eq!(shown(&app), (true, Some(1_000)));
+
+            let mut app = claiming();
+            context(&mut app, 1_000, None);
+            assert_eq!(shown(&app), (false, Some(1_000)), "it was gone");
+        });
     }
 
     /// The nested shape is Twitch's, the flat one the mock edge's.

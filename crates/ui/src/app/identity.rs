@@ -27,7 +27,6 @@ use super::chat::ActiveRoom;
 use super::chat_items::badge_name;
 use super::colors::sender_css_color;
 use crate::pictures::Pictures;
-use crate::riffle::Redemption;
 use crate::riffle::UiState;
 
 /// The colors every account can have, in Twitch's order.
@@ -110,16 +109,14 @@ pub(super) fn IdentityMenu(state: UiState, view: ViewState, room: ActiveRoom) ->
 fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
     let active = room.active;
     let identities = state.identities;
-    let progress = state.identity_change;
+    let refused = state.identity_refused;
     let channels = state.channels;
     let intents = Rc::clone(&view.intents);
     if let Some(channel) = active.get_untracked() {
         // It can have changed on Twitch's page.
         intents.send(Request::GetIdentity { channel });
     }
-    if progress.get_untracked() != Some(Redemption::Waiting) {
-        progress.set(None);
-    }
+    refused.set(None);
     let identity = Signal::derive_local(move || {
         let channel = active.get()?;
         identities.with(|all| all.get(&channel)?.as_ref().ok().cloned())
@@ -128,14 +125,13 @@ fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoV
         let channel = active.get()?;
         identities.with(|all| all.get(&channel)?.as_ref().err().cloned())
     });
-    let waiting = Signal::derive_local(move || progress.get() == Some(Redemption::Waiting));
     let change = UnsyncCallback::new(move |change: IdentityChange| {
         let Some(channel) = active.get_untracked() else {
             return;
         };
-        if !waiting.get_untracked() && intents.send(Request::ChangeIdentity { channel, change }) {
-            progress.set(Some(Redemption::Waiting));
-        }
+        // The daemon shows it at once.
+        refused.set(None);
+        intents.send(Request::ChangeIdentity { channel, change });
     });
     let global =
         Signal::derive_local(move || identity.get().map_or_default(|identity| identity.global));
@@ -164,7 +160,7 @@ fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoV
     let images = state.pictures;
 
     view! {
-        column(class = "identity", class:waiting = move || waiting.get()) {
+        column(class = "identity") {
             if move || identity.get().is_none() {
                 text(class = "chat-menu-note") {{move || failure.get().unwrap_or_else(|| "Loading your badges…".to_owned())}}
             } else {
@@ -187,7 +183,7 @@ fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoV
                     text(class = "chat-menu-head") {{move || format!("Badge for {}", name.get())}}
                     row(class = "identity-own") {
                         text(class = "chat-menu-label") {"Use custom badge for this channel"}
-                        Switch(size = SwitchSize::Sm, checked = own, disabled = waiting, a11y:label = "Use custom badge for this channel")
+                        Switch(size = SwitchSize::Sm, checked = own, a11y:label = "Use custom badge for this channel")
                     }
                     BadgeGrid(
                         images = images,
@@ -209,11 +205,8 @@ fn IdentityPage(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoV
                         ) {}
                     }
                 }
-                if move || matches!(progress.get(), Some(Redemption::Refused(_))) {
-                    text(class = "reward-refused") {{move || match progress.get() {
-                        Some(Redemption::Refused(why)) => why,
-                        _ => String::new(),
-                    }}}
+                if move || refused.get().is_some() {
+                    text(class = "reward-refused") {{move || refused.get().unwrap_or_default()}}
                 }
             }
         }

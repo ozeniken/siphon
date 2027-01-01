@@ -876,6 +876,7 @@ function mockRewards(channelId: string) {
   });
   return {
     isEnabled: true,
+    earning: { claimPoints: 50 },
     automaticRewards: [
       automatic("SEND_HIGHLIGHTED_MESSAGE", 20, "#FF6905", "highlight"),
       automatic("SINGLE_MESSAGE_BYPASS_SUB_MODE", 30, "#9146FF", "comments"),

@@ -305,6 +305,7 @@ pub(super) fn DeleteRecording(state: UiState, view: ViewState) -> impl IntoView 
         },
     );
     let past = view.wall.past.playing;
+    let recordings = state.recordings;
     let close = view.remove_stream;
     let intents = Rc::clone(&view.intents);
     let delete = UnsyncCallback::new(move |()| {
@@ -317,7 +318,13 @@ pub(super) fn DeleteRecording(state: UiState, view: ViewState) -> impl IntoView 
         if plays {
             close.run(key.channel);
         }
-        intents.send(Request::DeleteRecording { key });
+        if intents.send(Request::DeleteRecording { key: key.clone() }) {
+            recordings.update(|list| {
+                if let Some(list) = list {
+                    Rc::make_mut(list).retain(|recording| recording.key() != key);
+                }
+            });
+        }
     });
     let what = move || {
         deleting.get().map_or_else(String::new, |recording| {

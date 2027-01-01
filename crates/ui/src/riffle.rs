@@ -103,6 +103,8 @@ pub enum UiEvent {
     /// updates were dropped. Its lanes and their players are untouched.
     Snapshot(Box<Snapshot>),
     Update(Box<Update>),
+    /// A recording is still there, and this is why.
+    NotDeleted(String),
     /// A message this window already shows was not taken by the daemon.
     ChatUnsent {
         channel: u64,
@@ -456,8 +458,8 @@ pub struct UiState {
     /// How the account looks in each channel's chat, or why that could not be
     /// read.
     pub identities: RwSignal<Rc<PerChannel<Box<IdentityView>>>, LocalStorage>,
-    /// How the last change to that went.
-    pub identity_change: RwSignal<Option<Redemption>, LocalStorage>,
+    /// Why Twitch refused the last change to that.
+    pub identity_refused: RwSignal<Option<String>, LocalStorage>,
     /// Whether the account follows each channel on Twitch. `None` when that is
     /// not known, or when it cannot follow the channel.
     pub follows: RwSignal<Rc<FewMap<u64, Option<bool>>>, LocalStorage>,
@@ -1258,7 +1260,7 @@ impl UiState {
             rewards: RwSignal::new_local(Rc::new(FewMap::new())),
             redemptions: RwSignal::new_local(Rc::new(FewMap::new())),
             identities: RwSignal::new_local(Rc::new(FewMap::new())),
-            identity_change: RwSignal::new_local(None),
+            identity_refused: RwSignal::new_local(None),
             follows: RwSignal::new_local(Rc::new(FewMap::new())),
             follow_changes: RwSignal::new_local(Rc::new(FewMap::new())),
             cheers: RwSignal::new_local(Rc::new(FewMap::new())),
@@ -1296,7 +1298,7 @@ impl UiState {
         self.rewards.set(Rc::new(FewMap::new()));
         update_map(self.redemptions, |all| lose(all.values_mut()));
         self.identities.set(Rc::new(FewMap::new()));
-        self.identity_change.set(None);
+        self.identity_refused.set(None);
         self.follows.set(Rc::new(FewMap::new()));
         self.follow_changes.set(Rc::new(FewMap::new()));
         self.cheers.set(Rc::new(FewMap::new()));
@@ -1975,8 +1977,9 @@ impl UiState {
                 });
             }
             Update::IdentityChanged { result, .. } => {
-                self.identity_change
-                    .set(result.err().map(Redemption::Refused));
+                if let Err(why) = result {
+                    self.identity_refused.set(Some(why));
+                }
             }
             Update::Follow { channel, following } => {
                 update_map(self.follows, |all| {
@@ -2032,6 +2035,11 @@ impl UiState {
                 self.started.borrow_mut().insert(key, started.ok());
             }
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::NotDeleted(error) => {
+                self.error.set(Some(error));
+                // The window took it out of the list already.
+                self.recordings_changed.update(|count| *count += 1);
+            }
             UiEvent::Saving(saving) => self.saving.set(Some(saving)),
             UiEvent::Vods { channel, result } => self.vods.answer(channel, result),
             UiEvent::VodOpened { stream_id, result } => self.vods.opened(stream_id, result),

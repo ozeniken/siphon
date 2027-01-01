@@ -3,6 +3,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use siphon_shared::riffle::ChannelView;
 use siphon_shared::riffle::ChatRoomStatus;
 use siphon_shared::riffle::ChatRoomView;
 use siphon_shared::riffle::ChatRow;
@@ -383,14 +384,18 @@ pub(super) fn ChatPoints(state: UiState, view: ViewState, room: ActiveRoom) -> i
         if !config.with(|config| config.watchpoints_active) {
             return None;
         }
-        channels.get().iter().find_map(|row| {
+        let claimable = |row: &RwSignal<ChannelView, LocalStorage>| {
             row.with(|channel| {
                 channel
                     .points
                     .is_some_and(|points| points.claim_available)
                     .then_some(channel.id)
             })
-        })
+        };
+        // The chest of the room beside the balance goes first.
+        let here = room.active.get().and_then(|id| find_channel(channels, id));
+        here.and_then(|row| claimable(&row))
+            .or_else(|| channels.get().iter().find_map(claimable))
     });
     let intents = Rc::clone(&view.intents);
     let claim = UnsyncCallback::new(move |()| {

@@ -4,6 +4,8 @@
 //! take its place there. Every query and mutation is Twitch's own, named by
 //! its hash; see `notes/points-and-drops.md`.
 
+use std::collections::VecDeque;
+use std::mem::discriminant;
 use std::rc::Rc;
 
 use siphon_shared::riffle::BadgeChoices;
@@ -62,8 +64,9 @@ const DROP_HERE: Operation = Operation::new(
 #[derive(Default)]
 pub struct Identities {
     channels: Menus<Identity>,
-    /// The channel whose menu a change was made in, until Twitch answers.
-    changing: Option<u64>,
+    /// The changes Twitch has not answered, each with the channel whose menu it
+    /// was made in. The first is on its way; all of them show already.
+    changes: VecDeque<(u64, IdentityChange)>,
 }
 
 /// How the account looks in one channel, and the pictures in it.
@@ -71,6 +74,34 @@ pub struct Identities {
 pub struct Identity {
     view: IdentityView,
     pictures: Vec<ImageKey>,
+}
+
+/// The badge the account chose to wear here. A channel's own badge goes before
+/// the one for every channel.
+fn chosen(view: &IdentityView) -> Option<BadgeId> {
+    let own = view.channel.chosen.as_ref();
+    own.or(view.global.chosen.as_ref()).cloned()
+}
+
+/// Makes a change before Twitch has.
+fn apply(view: &mut IdentityView, change: &IdentityChange) {
+    let before = chosen(view);
+    match change {
+        IdentityChange::Color(color) => view.color = Some(*color),
+        IdentityChange::GlobalBadge(badge) => view.global.chosen.clone_from(badge),
+        IdentityChange::ChannelBadge(badge) => view.channel.chosen.clone_from(badge),
+    }
+    let after = chosen(view);
+    if before == after {
+        return;
+    }
+    view.worn.retain(|badge| Some(id_of(badge)) != before);
+    let mut offered = view.channel.offered.iter().chain(&view.global.offered);
+    if let Some(badge) = offered.find(|badge| Some(id_of(badge)) == after)
+        && !view.worn.contains(badge)
+    {
+        view.worn.push(badge.clone());
+    }
 }
 
 /// Collects the pictures of the badges it reads.
@@ -253,7 +284,7 @@ async fn change(client: &Client, auth: &Auth, body: &Value, field: &str) -> Resu
 impl App {
     /// The account is another one, or none.
     pub(crate) fn reset_identities(&mut self) {
-        if let Some(channel) = std::mem::take(&mut self.identities).changing {
+        if let Some((channel, _)) = std::mem::take(&mut self.identities).changes.pop_front() {
             self.bus.publish(Update::IdentityChanged {
                 channel,
                 result: Err("You signed out before Twitch answered.".to_owned()),
@@ -268,36 +299,64 @@ impl App {
         result: Result<Identity, String>,
     ) {
         // The read after a change knows more than one that began before it.
-        if self.identities.changing.is_none() {
+        if self.identities.changes.is_empty() {
             self.finish_read(epoch, channel, result);
         }
     }
 
-    /// Changes how the account looks. Whatever comes of it is one
+    /// Changes how the account looks: at once in the windows, and on Twitch after
+    /// the changes before it. Whatever comes of it is one
     /// [`Update::IdentityChanged`].
-    pub(crate) fn change_identity(&mut self, channel: u64, wanted: &IdentityChange) {
-        let refused = if self.identities.changing.is_some() {
-            "Twitch is still working on the last change."
-        } else if let Some((login, auth)) = self.channel_auth(channel) {
-            self.identities.changing = Some(channel);
-            let (body, field) = mutation(channel, wanted);
-            let client = Rc::clone(&self.client);
-            let epoch = self.watchpoints.epoch();
-            self.spawn_job(async move {
-                let result = change(&client, &auth, &body, field).await;
-                let identity = Identity::read(&client, &auth, channel, &login).await;
-                JobDone::IdentityChanged(epoch, channel, result, identity)
+    pub(crate) fn change_identity(&mut self, channel: u64, wanted: IdentityChange) {
+        if self.channel_auth(channel).is_none() {
+            self.bus.publish(Update::IdentityChanged {
+                channel,
+                result: Err(Identity::SIGNED_OUT.to_owned()),
             });
             return;
-        } else {
-            Identity::SIGNED_OUT
-        };
-        self.bus.publish(Update::IdentityChanged {
-            channel,
-            result: Err(refused.to_owned()),
+        }
+        if let Some(mut identity) = self.identities.channels.take(channel) {
+            apply(&mut identity.view, &wanted);
+            identity.keep(self, channel);
+        }
+        let changes = &mut self.identities.changes;
+        // Only the last choice counts of those that wait.
+        let mut at = 0;
+        changes.retain(|(other, change)| {
+            at += 1;
+            at == 1 || *other != channel || discriminant(change) != discriminant(&wanted)
         });
+        changes.push_back((channel, wanted));
+        if changes.len() == 1 {
+            self.send_identity_change();
+        }
     }
 
+    /// Sends the first change that waits.
+    fn send_identity_change(&mut self) {
+        while let Some((channel, wanted)) = self.identities.changes.front() {
+            let channel = *channel;
+            let (body, field) = mutation(channel, wanted);
+            if let Some((login, auth)) = self.channel_auth(channel) {
+                let client = Rc::clone(&self.client);
+                let epoch = self.watchpoints.epoch();
+                self.spawn_job(async move {
+                    let result = change(&client, &auth, &body, field).await;
+                    let identity = Identity::read(&client, &auth, channel, &login).await;
+                    JobDone::IdentityChanged(epoch, channel, result, identity)
+                });
+                return;
+            }
+            self.identities.changes.pop_front();
+            self.bus.publish(Update::IdentityChanged {
+                channel,
+                result: Err(Identity::SIGNED_OUT.to_owned()),
+            });
+        }
+    }
+
+    /// What Twitch has now takes the place of what was shown, under the changes
+    /// that still wait.
     pub(crate) fn on_identity_changed(
         &mut self,
         epoch: Generation,
@@ -308,12 +367,20 @@ impl App {
         if epoch != self.watchpoints.epoch() {
             return;
         }
-        self.identities.changing = None;
+        self.identities.changes.pop_front();
         // The color and the global badge count in every channel.
         self.identities.channels.clear();
-        self.on_identity_read(epoch, channel, identity);
+        let identity = identity.map(|mut identity| {
+            let waiting = self.identities.changes.iter();
+            for (_, change) in waiting.filter(|(other, _)| *other == channel) {
+                apply(&mut identity.view, change);
+            }
+            identity
+        });
+        self.finish_read(epoch, channel, identity);
         self.bus
             .publish(Update::IdentityChanged { channel, result });
+        self.send_identity_change();
     }
 }
 
@@ -409,7 +476,7 @@ mod tests {
     #[test]
     fn a_change_that_cannot_start_is_answered() {
         let mut app = crate::app::tests::app();
-        app.change_identity(7, &IdentityChange::GlobalBadge(None));
+        app.change_identity(7, IdentityChange::GlobalBadge(None));
         let answered = app.bus.take_pending().into_iter().any(|broadcast| {
             matches!(
                 broadcast.update,
@@ -420,6 +487,83 @@ mod tests {
             )
         });
         assert!(answered);
-        assert_eq!(app.identities.changing, None);
+        assert!(app.identities.changes.is_empty());
+    }
+
+    fn look() -> IdentityView {
+        let drawn = |set: &str| ChatBadge {
+            set: set.to_owned(),
+            version: "1".to_owned(),
+            title: None,
+            image: None,
+        };
+        IdentityView {
+            login: "me".to_owned(),
+            display_name: "Me".to_owned(),
+            color: None,
+            worn: vec![drawn("moderator"), drawn("turbo")],
+            global: BadgeChoices {
+                offered: vec![drawn("turbo"), drawn("premium")],
+                chosen: Some(badge("turbo", "1")),
+            },
+            channel: BadgeChoices {
+                offered: vec![drawn("subscriber")],
+                chosen: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_change_shows_as_twitch_would_make_it() {
+        let mut view = look();
+        let worn = |view: &IdentityView| {
+            let sets = view.worn.iter().map(|badge| badge.set.clone());
+            sets.collect::<Vec<_>>().join(" ")
+        };
+        let here = |badge| IdentityChange::ChannelBadge(badge);
+        let global = |badge| IdentityChange::GlobalBadge(badge);
+        apply(&mut view, &here(Some(badge("subscriber", "1"))));
+        assert_eq!(worn(&view), "moderator subscriber");
+        apply(&mut view, &global(Some(badge("premium", "1"))));
+        assert_eq!(worn(&view), "moderator subscriber", "its own goes first");
+        apply(&mut view, &here(None));
+        assert_eq!(worn(&view), "moderator premium");
+        apply(&mut view, &global(None));
+        assert_eq!(worn(&view), "moderator");
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_change_shows_at_once_and_a_refusal_takes_it_back() {
+        crate::app::tests::run(async {
+            let mut app = crate::app::tests::following("one", false);
+            app.login_state.access = Some("token".to_owned());
+            app.config.account = Some(siphon_shared::riffle::Account {
+                login: "me".to_owned(),
+                user_id: 9,
+                avatar: None,
+            });
+            let identity = || Identity {
+                view: look(),
+                pictures: Vec::new(),
+            };
+            let epoch = app.watchpoints.epoch();
+            app.on_identity_read(epoch, 1, Ok(identity()));
+            let color = |app: &App| app.identities.channels.get(1).unwrap().view.color;
+            let (red, green) = (ChatColor::Twitch(0xff_0000), ChatColor::Twitch(0x00_ff00));
+            let blue = ChatColor::Twitch(0x00_00ff);
+            for wanted in [red, green, blue] {
+                app.change_identity(1, IdentityChange::Color(wanted));
+                assert_eq!(color(&app), Some(wanted));
+            }
+            assert_eq!(app.identities.changes.len(), 2, "green is not asked for");
+
+            app.on_identity_read(epoch, 1, Ok(identity()));
+            assert_eq!(color(&app), Some(blue), "an old read does not count");
+            app.on_identity_changed(epoch, 1, Ok(()), Ok(identity()));
+            assert_eq!(color(&app), Some(blue), "the last one still waits");
+            app.on_identity_changed(epoch, 1, Err("no".to_owned()), Ok(identity()));
+            assert_eq!(color(&app), None);
+        });
     }
 }
