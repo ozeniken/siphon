@@ -74,7 +74,7 @@ impl Tape {
         let (Some(origin_ms), Some(timescale)) = (config.origin_ms(), timescale) else {
             return;
         };
-        let at_ms = super::player::ticks_to_ms(packet.pts, timescale).saturating_add(origin_ms);
+        let at_ms = super::clock::ticks_to_ms(packet.pts, timescale).saturating_add(origin_ms);
         let newest = &mut self.newest_ms[index];
         *newest = Some(newest.map_or(at_ms, |newest| newest.max(at_ms)));
         let entry = Entry {

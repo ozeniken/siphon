@@ -12,6 +12,7 @@
 //! packet feed in `media` to the audio it plays.
 
 pub mod align;
+mod clock;
 #[cfg(target_os = "windows")]
 mod d3d12;
 mod ffmpeg;

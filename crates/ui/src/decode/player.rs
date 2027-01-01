@@ -1,998 +1,17 @@
-//! The player's shared timing state: the audio ring buffer and the clock.
-//!
-//! Audio is the master clock (`notes/riffle.md`): the output callback
-//! pulls samples from the ring, and the playhead is where the *consumed*
-//! samples say it is — an underrun freezes the clock (silence is played,
-//! but not counted), so video freezes with it instead of drifting.
-//! The decode thread re-anchors the clock on every frame it pushes: the
-//! frame's presentation time paired with the ring position it was written
-//! at. Between anchors the clock is that pairing plus the samples the
-//! callback has consumed since, which stays exact across seeks (a new
-//! anchor, after the ring is discarded) and drops (a missing frame is a
-//! jump at the next anchor, not a permanent offset).
-//!
-//! Everything past the anchors is in milliseconds: container time until a
-//! seek's `StreamStarted` anchors the broadcast offset, broadcast time after.
-//!
-//! Video-only streams have no audio clock; the playhead then advances by
-//! wall time from the frame it was last anchored at.
+//! The decode thread of one watched lane, and the handle the window drives it
+//! with.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
-
-/// Converts track ticks to milliseconds, saturating rather than wrapping
-/// (a lying timestamp must not become a wild playhead).
-#[must_use]
-pub fn ticks_to_ms(ticks: i64, timescale: u32) -> i64 {
-    if timescale == 0 {
-        return 0;
-    }
-    let ms = i128::from(ticks) * 1000 / i128::from(timescale);
-    i64::try_from(ms).unwrap_or(if ticks < 0 { i64::MIN } else { i64::MAX })
-}
-
-/// A single-producer/single-consumer ring of interleaved `f32` samples,
-/// in whole frames: pushes and pops round down to the frame size so a
-/// partial write can never split a frame the callback half-plays.
-///
-/// `tail` and `head` count every sample ever accepted and consumed, masked
-/// into the buffer on use. The clock anchors against those counts, so
-/// dropping the buffer's contents does not renumber the timeline.
-pub struct Ring {
-    /// Samples as `f32` bits, atomic because a discard lets the producer
-    /// overwrite what a pop is still copying (the pop then rejects its copy).
-    buffer: Box<[AtomicU32]>,
-    /// Samples per frame (the device's channel count).
-    frame: usize,
-    /// Written by the decode thread only.
-    tail: AtomicU64,
-    /// Advanced by the audio callback, and by the decode thread's
-    /// [`Self::discard_all`].
-    head: AtomicU64,
-}
-
-impl Ring {
-    /// A ring holding at least `frames` frames of `channels` samples,
-    /// rounded up to a power of two.
-    #[must_use]
-    pub fn with_capacity(frames: usize, channels: usize) -> Self {
-        let channels = channels.max(1);
-        let capacity = frames.max(1).saturating_mul(channels).next_power_of_two();
-        Self {
-            buffer: (0..capacity).map(|_| AtomicU32::new(0)).collect(),
-            frame: channels,
-            tail: AtomicU64::new(0),
-            head: AtomicU64::new(0),
-        }
-    }
-
-    /// The buffer's samples from position `at` on, wrapping around.
-    fn slots(&self, at: u64) -> impl Iterator<Item = &AtomicU32> {
-        let (before, from) = self.buffer.split_at(at as usize & (self.buffer.len() - 1));
-        from.iter().chain(before)
-    }
-
-    /// Writes as much of `samples` as fits (whole frames only), returning
-    /// how many samples were accepted. The rest is the caller's to count.
-    pub fn push(&self, samples: &[f32]) -> usize {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
-        let room = self.buffer.len() - (tail - head) as usize;
-        let accept = room.min(samples.len()) / self.frame * self.frame;
-        for (slot, sample) in self.slots(tail).zip(&samples[..accept]) {
-            slot.store(sample.to_bits(), Ordering::Relaxed);
-        }
-        self.tail.store(tail + accept as u64, Ordering::Release);
-        accept
-    }
-
-    /// Reads up to `out.len()` samples (whole frames), returning how many
-    /// were there. Short reads are the callback's underrun signal.
-    pub fn pop(&self, out: &mut [f32]) -> usize {
-        let head = self.head.load(Ordering::Acquire);
-        let tail = self.tail.load(Ordering::Acquire);
-        let read = ((tail - head) as usize).min(out.len()) / self.frame * self.frame;
-        for (slot, sample) in self.slots(head).zip(&mut out[..read]) {
-            *sample = f32::from_bits(slot.load(Ordering::Relaxed));
-        }
-        // A discard during the copy moved `head`: these samples are gone.
-        match self.head.compare_exchange(
-            head,
-            head + read as u64,
-            Ordering::AcqRel,
-            Ordering::Relaxed,
-        ) {
-            Ok(_) => read,
-            Err(_) => 0,
-        }
-    }
-
-    /// Consumes up to `samples` (whole frames) unheard. Decode thread only, and
-    /// only while no callback pops.
-    fn skip(&self, samples: usize) {
-        let head = self.head.load(Ordering::Relaxed);
-        let left = (self.tail.load(Ordering::Relaxed) - head) as usize;
-        let skipped = left.min(samples) / self.frame * self.frame;
-        self.head.store(head + skipped as u64, Ordering::Release);
-    }
-
-    /// Drops everything buffered (a seek), counting it as consumed. Decode
-    /// thread only, like [`Self::push`].
-    pub fn discard_all(&self) {
-        self.head
-            .store(self.tail.load(Ordering::Relaxed), Ordering::Release);
-    }
-
-    /// Every sample ever accepted (the producer's timeline position).
-    #[must_use]
-    pub fn pushed_total(&self) -> u64 {
-        self.tail.load(Ordering::Relaxed)
-    }
-
-    /// Every sample ever consumed (the callback's timeline position).
-    #[must_use]
-    pub fn popped_total(&self) -> u64 {
-        self.head.load(Ordering::Relaxed)
-    }
-}
-
-/// One time-stretched audio chunk pushed into the ring: output samples
-/// from `out_pos` onward carry media time from `pts_ms`, advancing at
-/// `speed` media seconds per output second. The ring can hold chunks
-/// stretched at different speeds during a catch-up, so the clock keeps
-/// the anchors queued and picks the one covering the consumed position.
-#[derive(Clone, Copy)]
-struct AudioAnchor {
-    out_pos: u64,
-    pts_ms: i64,
-    /// Interleaved samples per second.
-    rate: f64,
-    speed: f32,
-}
-
-struct State {
-    /// Audio anchors, oldest first. `out_pos` is in interleaved samples.
-    audio: VecDeque<AudioAnchor>,
-    /// Without audio: the playhead at an instant. At most one of the two
-    /// clocks is anchored.
-    video: Option<(Instant, i64)>,
-    /// Playback speed for the video-only wall clock (the audio clock
-    /// carries each chunk's speed in its anchor).
-    speed: f32,
-    /// What turns container milliseconds into broadcast milliseconds, once
-    /// a seek has anchored it. A live lane never sought reports `Live`.
-    offset_ms: Option<i64>,
-}
-
-impl State {
-    fn now_ms(&mut self, ring: &Ring) -> Option<i64> {
-        self.now(ring).map(|(now_ms, _)| now_ms.round() as i64)
-    }
-
-    /// The playhead in milliseconds, and how fast it moves.
-    fn now(&mut self, ring: &Ring) -> Option<(f64, f32)> {
-        if let Some((at, pts_ms)) = self.video {
-            let elapsed = at.elapsed().as_secs_f64() * 1000.0 * f64::from(self.speed);
-            return Some((pts_ms as f64 + elapsed, self.speed));
-        }
-        let popped = ring.popped_total();
-        while self.audio.get(1).is_some_and(|next| next.out_pos <= popped) {
-            self.audio.pop_front();
-        }
-        let anchor = self.audio.front()?;
-        let consumed = popped as f64 - anchor.out_pos as f64;
-        let elapsed = consumed * 1000.0 * f64::from(anchor.speed) / anchor.rate;
-        Some((anchor.pts_ms as f64 + elapsed, anchor.speed))
-    }
-}
-
-/// The playhead estimate shared by the decode thread (writer), the audio
-/// callback (reader, via the ring) and the UI thread (position queries).
-pub struct Clock {
-    state: Mutex<State>,
-}
-
-impl Clock {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            state: Mutex::new(State {
-                audio: VecDeque::new(),
-                video: None,
-                speed: 1.0,
-                offset_ms: None,
-            }),
-        }
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Appends an audio anchor for a chunk pushed at ring sample position
-    /// `out_pos`, `rate` interleaved samples per second.
-    pub fn push_audio_anchor(&self, pts_ms: i64, out_pos: u64, rate: f64, speed: f32) {
-        let mut state = self.lock();
-        state.video = None;
-        state.audio.push_back(AudioAnchor {
-            out_pos,
-            pts_ms,
-            rate,
-            speed,
-        });
-        // A ring's worth of history is plenty; the consumed anchors are
-        // trimmed in `now_ms` well before this.
-        if state.audio.len() > 4096 {
-            state.audio.pop_front();
-        }
-        drop(state);
-    }
-
-    /// Sets the tempo of the video-only wall clock, from now on.
-    pub fn set_speed(&self, speed: f32, ring: &Ring) {
-        let mut state = self.lock();
-        if state.video.is_some() {
-            state.video = state.now_ms(ring).map(|now_ms| (Instant::now(), now_ms));
-        }
-        state.speed = speed;
-    }
-
-    /// Runs the clock on wall time from `pts_ms`, for a stream without audio.
-    pub fn set_video_anchor(&self, pts_ms: i64) {
-        let mut state = self.lock();
-        state.audio.clear();
-        state.video = Some((Instant::now(), pts_ms));
-    }
-
-    /// Anchors the broadcast offset from a seek's `StreamStarted`: the
-    /// keyframe it named, at `keyframe_ms` in the container, is at
-    /// `start_pts_ms`. Audio that arrived before that keyframe moves along, by
-    /// the milliseconds returned.
-    pub fn anchor_offset(&self, keyframe_ms: i64, start_pts_ms: i64) -> i64 {
-        let mut state = self.lock();
-        let offset_ms = start_pts_ms.saturating_sub(keyframe_ms);
-        let moved = offset_ms.saturating_sub(state.offset_ms.unwrap_or(0));
-        state.offset_ms = Some(offset_ms);
-        for anchor in &mut state.audio {
-            anchor.pts_ms = anchor.pts_ms.saturating_add(moved);
-        }
-        if let Some((_, pts_ms)) = &mut state.video {
-            *pts_ms = pts_ms.saturating_add(moved);
-        }
-        drop(state);
-        moved
-    }
-
-    /// Moves an anchored offset by `delta_ms`, for media pushed from now on:
-    /// the container's timeline restarted, and what is queued belongs to the
-    /// old one.
-    pub fn shift_offset(&self, delta_ms: i64) {
-        let mut state = self.lock();
-        state.offset_ms = state.offset_ms.map(|ms| ms.saturating_add(delta_ms));
-    }
-
-    /// The broadcast offset, when a seek has anchored it.
-    #[must_use]
-    pub fn offset_ms(&self) -> Option<i64> {
-        self.lock().offset_ms
-    }
-
-    /// Forgets every anchor (a seek before its anchors land, a new
-    /// configuration). The speed stays.
-    pub fn clear(&self) {
-        let mut state = self.lock();
-        state.audio.clear();
-        state.video = None;
-        state.offset_ms = None;
-        drop(state);
-    }
-
-    /// The current playhead, on the timeline of the media pushed; `None`
-    /// before the first anchor.
-    #[must_use]
-    pub fn now_ms(&self, ring: &Ring) -> Option<i64> {
-        self.lock().now_ms(ring)
-    }
-
-    /// What frames are shown by. `asked` is the largest buffer the output took, in
-    /// samples.
-    fn reading(&self, ring: &Ring, asked: u64) -> Option<Reading> {
-        let mut state = self.lock();
-        let (now_ms, speed) = state.now(ring)?;
-        let anchor = state.audio.front();
-        // The wall clock, without sound, has no steps.
-        let step_ms = anchor.map_or(0.0, |anchor| {
-            asked as f64 * 1000.0 / anchor.rate * f64::from(speed)
-        });
-        drop(state);
-        Some(Reading {
-            now_ms,
-            speed: f64::from(speed),
-            step_ms,
-        })
-    }
-
-    /// The playhead in broadcast milliseconds, when a seek has anchored
-    /// the offset. `None` on a live lane never sought (report `Live`).
-    #[must_use]
-    pub fn broadcast_ms(&self, ring: &Ring) -> Option<i64> {
-        let mut state = self.lock();
-        state.offset_ms?;
-        state.now_ms(ring)
-    }
-
-    /// The playhead in broadcast milliseconds, by `origin_ms` while no seek has
-    /// anchored the offset.
-    fn position_ms(&self, ring: &Ring, origin_ms: i64) -> Option<i64> {
-        let mut state = self.lock();
-        let origin_ms = state.offset_ms.map_or(origin_ms, |_| 0);
-        Some(state.now_ms(ring)?.saturating_add(origin_ms))
-    }
-}
-
-/// A playback tempo WSOLA can produce.
-const fn sanitize_speed(speed: f32) -> f32 {
-    if speed.is_finite() {
-        speed.clamp(0.25, 8.0)
-    } else {
-        1.0
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_failed_output_is_opened_again_soon_and_then_less_often() {
-        let waits: Vec<u128> = (0..7).map(|n| reopen_after(n).as_millis()).collect();
-        assert_eq!(waits, [100, 200, 400, 800, 1600, 2000, 2000]);
-        assert_eq!(reopen_after(u32::MAX), OUTPUT_RETRY);
-    }
-
-    #[test]
-    fn ring_round_trips_and_wraps() {
-        let ring = Ring::with_capacity(4, 2); // 8 samples
-        let data: Vec<f32> = (0..10i16).map(f32::from).collect();
-        assert_eq!(ring.push(&data), 8, "whole frames only, up to capacity");
-        let mut out = [0.0f32; 4];
-        assert_eq!(ring.pop(&mut out), 4);
-        assert_eq!(out, [0.0, 1.0, 2.0, 3.0]);
-        assert_eq!(ring.push(&data[8..]), 2);
-        let mut rest = [0.0f32; 8];
-        assert_eq!(ring.pop(&mut rest), 6);
-        assert_eq!(&rest[..6], &[4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
-        assert_eq!(ring.pop(&mut rest), 0);
-        assert_eq!(ring.pushed_total(), 10);
-        assert_eq!(ring.popped_total(), 10);
-    }
-
-    #[test]
-    fn ring_discards_to_the_producers_position() {
-        let ring = Ring::with_capacity(16, 1);
-        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0]), 4);
-        ring.discard_all();
-        assert_eq!(ring.pushed_total(), 4);
-        assert_eq!(ring.popped_total(), 4);
-        assert_eq!(ring.push(&[9.0]), 1);
-        let mut out = [0.0f32; 1];
-        assert_eq!(ring.pop(&mut out), 1);
-        assert_eq!(out, [9.0]);
-    }
-
-    #[test]
-    fn ring_skips_whole_frames_up_to_what_is_there() {
-        let ring = Ring::with_capacity(8, 2);
-        assert_eq!(ring.push(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]), 6);
-        ring.skip(3);
-        let mut out = [0.0f32; 2];
-        assert_eq!(ring.pop(&mut out), 2);
-        assert_eq!(out, [3.0, 4.0]);
-        ring.skip(100);
-        assert_eq!(ring.popped_total(), 6);
-    }
-
-    #[test]
-    fn the_audio_clock_counts_consumed_samples() {
-        let ring = Ring::with_capacity(48_000, 2);
-        let clock = Clock::new();
-        assert_eq!(clock.now_ms(&ring), None);
-        clock.push_audio_anchor(1_000, 0, 96_000.0, 1.0);
-        assert_eq!(clock.now_ms(&ring), Some(1_000));
-        // One second of 48 kHz stereo is 96_000 samples.
-        let mut second = vec![0.0f32; 96_000];
-        assert_eq!(ring.push(&second), 96_000);
-        assert_eq!(ring.pop(&mut second), 96_000);
-        assert_eq!(clock.now_ms(&ring), Some(2_000));
-        // An underrun (nothing to pop) freezes the clock.
-        assert_eq!(ring.pop(&mut second), 0);
-        assert_eq!(clock.now_ms(&ring), Some(2_000));
-    }
-
-    #[test]
-    fn a_restarted_container_moves_only_later_audio() {
-        let ring = Ring::with_capacity(4_000, 1);
-        let clock = Clock::new();
-        clock.push_audio_anchor(900, 0, 1_000.0, 1.0);
-        assert_eq!(clock.broadcast_ms(&ring), None, "unanchored reports Live");
-        // The keyframe at container second 1 is broadcast ms 61_000.
-        clock.anchor_offset(1_000, 61_000);
-        assert_eq!(clock.broadcast_ms(&ring), Some(60_900), "audio before it");
-        // The container restarts at 0, one second into what is queued.
-        clock.shift_offset(900 + 1_000);
-        let offset = clock.offset_ms().expect("anchored");
-        clock.push_audio_anchor(offset, 1_000, 1_000.0, 1.0);
-        let mut half = vec![0.0f32; 500];
-        for (played, expected) in [(500, 61_400), (1_000, 61_900), (1_500, 62_400)] {
-            assert_eq!(ring.push(&half), 500);
-            assert_eq!(ring.pop(&mut half), 500);
-            assert_eq!(clock.broadcast_ms(&ring), Some(expected), "at {played}");
-        }
-    }
-
-    #[test]
-    fn the_ring_holds_two_of_the_largest_buffers_asked_for() {
-        assert_eq!(ring_ahead(96_000, 0), 28_800);
-        assert_eq!(ring_ahead(96_000, 960), 28_800);
-        assert_eq!(ring_ahead(96_000, 192_000), 384_000);
-    }
-
-    #[test]
-    fn frames_an_output_makes_due_together_are_not_late() {
-        // 10 ms at a time, as most do, and 200 ms at a time.
-        assert_eq!(late_after_ms(96_000, 960, 1.0), 50);
-        assert_eq!(late_after_ms(96_000, 19_200, 1.5), 340);
-        assert_eq!(late_after_ms(96_000, 0, 1.5), LATE_MS);
-    }
-
-    #[test]
-    fn a_new_speed_does_not_move_the_wall_clock() {
-        let ring = Ring::with_capacity(16, 1);
-        let clock = Clock::new();
-        let hour = Duration::from_secs(3_600);
-        let Some(started) = Instant::now().checked_sub(hour) else {
-            return;
-        };
-        clock.lock().video = Some((started, 0));
-        clock.set_speed(1.1, &ring);
-        let now = clock.now_ms(&ring).expect("anchored");
-        assert!((3_600_000..3_601_000).contains(&now), "got {now}");
-    }
-
-    #[test]
-    fn a_paused_wall_clock_stands_still() {
-        let ring = Ring::with_capacity(16, 1);
-        let clock = Clock::new();
-        clock.set_video_anchor(1_000);
-        clock.set_speed(0.0, &ring);
-        let paused = clock.now_ms(&ring);
-        std::thread::sleep(Duration::from_millis(20));
-        assert_eq!(clock.now_ms(&ring), paused);
-        clock.set_speed(1.0, &ring);
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(clock.now_ms(&ring) > paused);
-    }
-
-    /// A player whose picture is closed, playing lane 1 in milliseconds.
-    fn dark_runner() -> Runner {
-        let (_, feed) = crate::media::feed(1);
-        let (_, commands) = kanal::bounded(1);
-        let spec = AudioSpec {
-            channels: 1,
-            sample_rate: 1_000,
-        };
-        let mut runner = Runner {
-            feed,
-            commands,
-            stop: Arc::default(),
-            key: StreamKey {
-                channel: 1,
-                stream_id: None,
-                quality: None,
-                origin: siphon_shared::riffle::Origin::Live,
-            },
-            lanes: Lanes::default(),
-            device: None,
-            slot: Arc::new(VideoSlot::new(|| None)),
-            clock: Arc::new(Clock::new()),
-            ring: Arc::new(Ring::with_capacity(20_000, 1)),
-            counters: Arc::default(),
-            tap: Arc::new(AudioTap::new(1_000)),
-            faults: Arc::default(),
-            audio_spec: spec,
-            video: None,
-            audio: None,
-            video_broken: false,
-            video_reopens: 0,
-            audio_broken: false,
-            config: None,
-            origin_ms: None,
-            discard_before_ms: i64::MIN,
-            silent_before_ms: i64::MIN,
-            tape: Tape::default(),
-            pending_anchor_ms: None,
-            newest_frame_ms: i64::MIN,
-            shown_ms: i64::MIN,
-            pending: VecDeque::new(),
-            deferred: VecDeque::new(),
-            stretched: VecDeque::new(),
-            held: VecDeque::new(),
-            holding: None,
-            rejoining: false,
-            awaiting_config: false,
-            flow: Flow::Playing,
-            tempo: None,
-            tempo_out: Vec::new(),
-            speed: 1.0,
-            overrun_at: None,
-        };
-        runner.lanes.bind(1);
-        runner.config = Some(video_config(1080));
-        runner
-    }
-
-    fn video_config(height: u32) -> StreamConfig {
-        StreamConfig {
-            video: Some(siphon_shared::riffle::VideoConfig {
-                codec: siphon_shared::riffle::VideoCodec::H264,
-                extradata: Vec::new(),
-                width: height * 16 / 9,
-                height,
-                timescale: 1_000,
-                origin_ms: None,
-            }),
-            audio: None,
-        }
-    }
-
-    fn picture(lane: u16, pts: i64) -> Packet {
-        Packet {
-            lane,
-            class: Class::Video,
-            pts,
-            dts: pts,
-            keyframe: pts % 2_000 == 0,
-            bytes: [].into(),
-        }
-    }
-
-    /// Plays the sound of `runner` up to `ms`, from zero.
-    fn hear(runner: &Runner, ms: usize) {
-        runner.clock.push_audio_anchor(0, 0, 1_000.0, 1.0);
-        runner.ring.push(&vec![0.0; ms]);
-        runner.ring.skip(ms);
-    }
-
-    fn kept(runner: &Runner) -> Vec<i64> {
-        runner.deferred.iter().map(|packet| packet.pts).collect()
-    }
-
-    #[test]
-    fn the_end_of_a_timeline_plays_whole_before_the_next_one() {
-        let mut runner = dark_runner();
-        runner.ring = Arc::new(Ring::with_capacity(RING_SECONDS * 1_000, 1));
-        let mut tempo = TempoStretcher::new(1, 1_000, 1_000);
-        tempo.push(0, &vec![0.5; 20_000]);
-        runner.tempo = Some(tempo);
-        runner.stretch_rest();
-        if let Some(tempo) = &mut runner.tempo {
-            tempo.push(60_000, &[0.5; 1_000]);
-        }
-        let mut heard = Vec::new();
-        while runner.has_audio_to_come() {
-            runner.fill_ring();
-            runner.ring.skip(100);
-            heard.extend(runner.clock.now_ms(&runner.ring));
-        }
-        let old = heard.iter().take_while(|&&ms| ms < 60_000).count();
-        let expected: Vec<i64> = (1..=old as i64).map(|step| step * 100).collect();
-        assert_eq!(heard[..old], expected);
-        assert!(old >= 199, "{old} steps of 100 ms out of 20 s");
-        assert!(heard[old..].is_sorted() && heard.len() > old + 5);
-        let dropped = &runner.counters.audio_samples_dropped;
-        assert_eq!(dropped.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn a_closed_picture_keeps_packets_from_the_last_keyframe_passed() {
-        let mut runner = dark_runner();
-        hear(&runner, 4_100);
-        for pts in (1_500..=8_000).step_by(500) {
-            runner.keep(picture(1, pts));
-        }
-        let expected: Vec<i64> = (4_000..=8_000).step_by(500).collect();
-        assert_eq!(kept(&runner), expected);
-    }
-
-    #[test]
-    fn a_closed_picture_takes_over_a_new_quality_once_the_clock_is_there() {
-        let mut runner = dark_runner();
-        runner.lanes.announce(2, video_config(720));
-        hear(&runner, 1_000);
-        runner.keep(picture(1, 0));
-        runner.keep(picture(2, 2_000));
-        runner.trim_kept();
-        assert_eq!(kept(&runner), [0, 2_000]);
-        assert!(runner.lanes.plays(Class::Video, 1));
-        hear(&runner, 1_500);
-        runner.trim_kept();
-        assert_eq!(kept(&runner), [2_000]);
-        assert!(runner.lanes.plays(Class::Video, 2));
-        assert_eq!(runner.config, Some(video_config(720)));
-    }
-
-    fn origin_config(origin_ms: i64) -> StreamConfig {
-        let mut config = video_config(720);
-        config.audio = Some(siphon_shared::riffle::AudioConfig {
-            extradata: Vec::new(),
-            timescale: 1_000,
-            sample_rate: 1_000,
-            channels: 1,
-            origin_ms: None,
-        });
-        config.set_origin_ms(Some(origin_ms));
-        config
-    }
-
-    fn sound(pts: i64) -> Packet {
-        Packet {
-            class: Class::Audio,
-            ..picture(1, pts)
-        }
-    }
-
-    #[test]
-    fn the_sound_before_the_target_of_a_seek_is_left_out() {
-        let mut runner = dark_runner();
-        runner.config = Some(origin_config(0));
-        runner.on_seek(61_500, 60_000);
-        // The origin anchors it before any frame does.
-        runner.on_config(origin_config(60_000));
-        assert_eq!(runner.clock.offset_ms(), Some(60_000));
-        assert!(!runner.sound_is_due(&sound(0)));
-        assert!(!runner.sound_is_due(&sound(1_479)));
-        assert!(runner.sound_is_due(&sound(1_480)), "it holds the target");
-        assert!(runner.sound_is_due(&sound(1_000)), "only until the first");
-    }
-
-    #[test]
-    fn the_target_of_a_seek_is_gone_with_the_next_one() {
-        let mut runner = dark_runner();
-        runner.on_seek(61_500, 60_000);
-        runner.flush_for_seek();
-        assert_eq!(runner.pending_anchor_ms, None);
-        assert_eq!(runner.discard_before_ms, i64::MIN);
-        assert_eq!(runner.silent_before_ms, i64::MIN);
-    }
-
-    #[test]
-    fn a_seek_in_what_was_received_plays_from_its_keyframe() {
-        let mut runner = dark_runner();
-        runner.config = None;
-        let (sender, _commands) = kanal::unbounded();
-        let bell = Arc::default();
-        let mut output = Output::new(None, Commands { sender, bell });
-        let feed = |runner: &mut Runner, output: &mut Output, message| {
-            runner.handle(InMsg::Feed(message), output);
-        };
-        let config = FeedMsg::Config {
-            lane: 1,
-            key: runner.key.clone(),
-            config: origin_config(60_000),
-            seamless: false,
-        };
-        feed(&mut runner, &mut output, config);
-        for pts in (0..10_000).step_by(500) {
-            feed(&mut runner, &mut output, FeedMsg::Packet(picture(1, pts)));
-            feed(&mut runner, &mut output, FeedMsg::Packet(sound(pts)));
-        }
-        let reach = |runner: &Runner| {
-            let load = |of: &AtomicI64| of.load(Ordering::Relaxed);
-            let counters = &runner.counters;
-            (load(&counters.reach_from), load(&counters.reach_to))
-        };
-        assert_eq!(reach(&runner), (60_000, 69_500));
-
-        let go = |runner: &mut Runner, output: &mut Output, target: u64| {
-            let counters = &runner.counters;
-            counters.seeking_to.store(target as i64, Ordering::Relaxed);
-            runner.handle(InMsg::Cmd(PlayerCmd::SeekHere(target)), output);
-        };
-        go(&mut runner, &mut output, 65_200);
-        assert_eq!(kept(&runner).first(), Some(&4_000));
-        assert_eq!(runner.discard_before_ms, 65_200);
-        assert_eq!(reach(&runner), (60_000, 69_500), "nothing is lost");
-        assert_eq!(runner.counters.newest_ms.load(Ordering::Relaxed), 69_500);
-
-        go(&mut runner, &mut output, 80_000);
-        assert_eq!(runner.discard_before_ms, 65_200, "it plays on");
-        assert_eq!(runner.counters.missed.load(Ordering::Relaxed), 80_000);
-        let seeking = runner.counters.seeking_to.load(Ordering::Relaxed);
-        assert_eq!(seeking, i64::MIN);
-    }
-
-    /// A player without a picture, and the output it plays nothing on.
-    struct Driven {
-        runner: Runner,
-        output: Output,
-    }
-
-    impl Driven {
-        /// Nothing has arrived yet.
-        fn new() -> Self {
-            let mut runner = dark_runner();
-            runner.config = None;
-            runner.lanes = Lanes::default();
-            let (sender, _commands) = kanal::unbounded();
-            let bell = Arc::default();
-            let output = Output::new(None, Commands { sender, bell });
-            Self { runner, output }
-        }
-
-        fn command(&mut self, command: PlayerCmd) {
-            self.runner.handle(InMsg::Cmd(command), &mut self.output);
-        }
-
-        /// What [`Player::seek_sent`] does.
-        fn seek_sent(&mut self, target_ms: i64) {
-            let seeking_to = &self.runner.counters.seeking_to;
-            seeking_to.store(target_ms, Ordering::Relaxed);
-            self.command(PlayerCmd::SeekSent);
-        }
-
-        fn config(&mut self, lane: u16, config: StreamConfig, seamless: bool) {
-            let message = FeedMsg::Config {
-                lane,
-                key: self.runner.key.clone(),
-                config,
-                seamless,
-            };
-            self.runner.handle(InMsg::Feed(message), &mut self.output);
-        }
-
-        /// Pictures 500 ms apart.
-        fn pictures(&mut self, lane: u16, pts: std::ops::Range<i64>) {
-            for pts in pts.step_by(500) {
-                let message = InMsg::Feed(FeedMsg::Packet(picture(lane, pts)));
-                self.runner.handle(message, &mut self.output);
-            }
-        }
-
-        fn is_seeking(&self) -> bool {
-            self.runner.counters.seeking_to.load(Ordering::Relaxed) != i64::MIN
-        }
-
-        fn position_ms(&self) -> i64 {
-            self.runner.counters.last_put_pts.load(Ordering::Relaxed)
-        }
-
-        fn offset_ms(&self) -> Option<i64> {
-            self.runner.clock.offset_ms()
-        }
-
-        /// How many pictures a frame with this time adds to those shown or waiting.
-        #[cfg(target_os = "linux")]
-        fn decoded(&mut self, pts: i64) -> usize {
-            let frame = Frame::alloc().expect("a frame");
-            // SAFETY: the frame was just allocated, and nothing else has it.
-            unsafe { (*frame.ptr()).pts = pts };
-            let count = |runner: &Runner| {
-                let shown = runner.counters.video_frames.load(Ordering::Relaxed);
-                shown as usize + runner.pending.len()
-            };
-            let before = count(&self.runner);
-            self.runner.present_video(frame, 1_000);
-            count(&self.runner) - before
-        }
-    }
-
-    fn halves(range: std::ops::Range<i64>) -> Vec<i64> {
-        range.step_by(500).collect()
-    }
-
-    /// What is under way from the old place is dropped, whether the new lane's
-    /// configuration comes before the daemon's answer or after it.
-    #[test]
-    fn a_seek_plays_only_what_follows_its_configuration() {
-        for early in [false, true] {
-            let mut player = Driven::new();
-            player.config(1, origin_config(60_000), false);
-            player.pictures(1, 0..2_000);
-            assert_eq!(kept(&player.runner), halves(0..2_000));
-
-            player.seek_sent(33_000);
-            assert!(player.is_seeking());
-            assert!(kept(&player.runner).is_empty());
-            player.pictures(1, 2_000..4_000);
-            let answer = PlayerCmd::Seek {
-                target_ms: 33_000,
-                start_pts_ms: 32_000,
-            };
-            if early {
-                player.config(2, origin_config(30_000), false);
-                player.pictures(2, 2_000..3_000);
-                assert!(kept(&player.runner).is_empty(), "held");
-                player.command(answer);
-            } else {
-                player.command(answer);
-                player.pictures(1, 4_000..5_000);
-                assert!(kept(&player.runner).is_empty(), "the old place");
-                // Another quality of the old place is none of the new one.
-                player.config(3, origin_config(60_000), true);
-                player.config(2, origin_config(30_000), false);
-                player.pictures(2, 2_000..3_000);
-            }
-            assert!(!player.is_seeking());
-            assert_eq!(player.position_ms(), 33_000);
-            assert_eq!(player.offset_ms(), Some(30_000));
-            assert_eq!(kept(&player.runner), halves(2_000..3_000));
-            player.pictures(2, 3_000..4_000);
-            assert_eq!(kept(&player.runner), halves(2_000..4_000));
-        }
-    }
-
-    #[test]
-    fn a_seek_without_success_plays_what_was_held() {
-        let mut player = Driven::new();
-        player.config(1, origin_config(60_000), false);
-        player.seek_sent(33_000);
-        player.pictures(1, 0..2_000);
-        player.command(PlayerCmd::SeekRefused);
-        assert!(!player.is_seeking());
-        assert_eq!(kept(&player.runner), halves(0..2_000));
-        player.command(PlayerCmd::SeekRefused);
-
-        // Nor does one that is never answered hold for good.
-        player.seek_sent(33_000);
-        for _ in 0..=HELD_MAX {
-            assert!(player.is_seeking());
-            player.pictures(1, 4_000..4_500);
-        }
-        assert!(!player.is_seeking());
-        assert!(!kept(&player.runner).is_empty());
-    }
-
-    #[test]
-    fn a_pause_holds_the_feed_and_gives_it_back_in_order() {
-        let mut player = Driven::new();
-        player.config(1, origin_config(0), false);
-        player.pictures(1, 0..1_000);
-        player.command(PlayerCmd::Pause(true));
-        player.command(PlayerCmd::Pause(true));
-        player.pictures(1, 1_000..2_000);
-        assert_eq!(kept(&player.runner), halves(0..1_000));
-        player.command(PlayerCmd::Pause(false));
-        player.pictures(1, 2_000..3_000);
-        assert_eq!(kept(&player.runner), halves(0..3_000));
-
-        // Going on before the answer of a seek still waits for that.
-        player.command(PlayerCmd::Pause(true));
-        player.seek_sent(33_000);
-        player.command(PlayerCmd::Pause(false));
-        player.config(2, origin_config(30_000), false);
-        player.pictures(2, 2_000..3_000);
-        assert!(kept(&player.runner).is_empty());
-        player.command(PlayerCmd::Seek {
-            target_ms: 33_000,
-            start_pts_ms: 32_000,
-        });
-        assert_eq!(kept(&player.runner), halves(2_000..3_000));
-    }
-
-    /// The picture starts at the target, by the configuration's origin or, without
-    /// one, by the keyframe that the daemon named.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_seek_shows_nothing_before_its_target() {
-        for origin_ms in [Some(30_000), None] {
-            let mut config = origin_config(0);
-            config.set_origin_ms(origin_ms);
-            let mut player = Driven::new();
-            player.seek_sent(33_000);
-            player.command(PlayerCmd::Seek {
-                target_ms: 33_000,
-                start_pts_ms: 32_000,
-            });
-            player.config(2, config, false);
-            assert_eq!(player.offset_ms(), origin_ms);
-            let shown: Vec<usize> = [2_000, 2_500, 3_000, 2_900, 3_500]
-                .map(|pts| player.decoded(pts))
-                .into();
-            assert_eq!(shown, [0, 0, 1, 1, 1], "only up to the target");
-            assert_eq!(player.offset_ms(), Some(30_000));
-        }
-    }
-
-    /// Another configuration for the same place, before the target is there.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_new_configuration_keeps_a_seeks_target_while_its_origin_is_known() {
-        for (origin_ms, kept) in [(Some(20_000), true), (None, false)] {
-            let mut player = Driven::new();
-            player.seek_sent(33_000);
-            player.command(PlayerCmd::Seek {
-                target_ms: 33_000,
-                start_pts_ms: 32_000,
-            });
-            player.config(2, origin_config(30_000), false);
-            assert_eq!(player.decoded(2_000), 0);
-            let mut other = video_config(1_080);
-            other.set_origin_ms(origin_ms);
-            player.config(2, other, false);
-            assert_eq!(player.offset_ms(), origin_ms);
-            assert_eq!(player.decoded(12_500), usize::from(!kept));
-            assert_eq!(player.decoded(13_000), 1);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_seek_while_paused_shows_one_picture() {
-        let mut player = Driven::new();
-        player.config(1, origin_config(60_000), false);
-        player.command(PlayerCmd::Pause(true));
-        player.seek_sent(33_000);
-        player.command(PlayerCmd::Seek {
-            target_ms: 33_000,
-            start_pts_ms: 32_000,
-        });
-        player.config(2, origin_config(30_000), false);
-        player.pictures(2, 2_000..3_500);
-        assert_eq!(kept(&player.runner), halves(2_000..3_500), "not paused yet");
-        assert_eq!(player.decoded(2_500), 0);
-        assert_eq!(player.decoded(3_000), 1);
-        assert_eq!(player.position_ms(), 33_000);
-        // Paused again: the next one waits, and so does the feed.
-        player.decoded(3_500);
-        assert_eq!(player.position_ms(), 33_000);
-        player.pictures(2, 3_500..4_500);
-        assert_eq!(kept(&player.runner), halves(2_000..3_500));
-        player.command(PlayerCmd::Pause(false));
-        assert_eq!(kept(&player.runner).last(), Some(&4_000));
-    }
-
-    /// The origin is corrected without the timeline being broken.
-    #[test]
-    fn another_origin_moves_what_comes_and_drops_nothing() {
-        let mut player = Driven::new();
-        player.seek_sent(33_000);
-        player.command(PlayerCmd::Seek {
-            target_ms: 33_000,
-            start_pts_ms: 32_000,
-        });
-        player.config(2, origin_config(30_000), false);
-        player.pictures(2, 2_000..4_000);
-        player.config(2, origin_config(30_040), false);
-        assert_eq!(player.offset_ms(), Some(30_040));
-        assert_eq!(kept(&player.runner), halves(2_000..4_000));
-        // After a large step their times mean something else.
-        player.config(2, origin_config(90_000), false);
-        assert_eq!(player.offset_ms(), Some(90_000));
-        assert!(kept(&player.runner).is_empty());
-    }
-
-    #[test]
-    fn a_seek_without_a_picture_is_anchored_by_its_keyframe() {
-        let mut runner = dark_runner();
-        runner.pending_anchor_ms = Some(62_000);
-        runner.keep(picture(1, 2_000));
-        assert_eq!(runner.clock.offset_ms(), Some(60_000));
-    }
-}
-
-// ------------------------------------------------------- decode thread
-
-use std::sync::Arc;
-use std::thread::JoinHandle;
 
 use cpal::traits::DeviceTrait;
 use cpal::traits::StreamTrait;
@@ -1006,11 +25,13 @@ use super::PlayerCmd;
 use super::Stats;
 use super::backend::HwDevice;
 use super::backend::VideoDecoder;
+use super::clock::Clock;
+use super::clock::Ring;
+use super::clock::ticks_to_ms;
 use super::ffmpeg::AudioDecoder;
 use super::lanes::Lanes;
 use super::lanes::Route;
 use super::output;
-use super::slot::Reading;
 use super::slot::SlotFrame;
 use super::slot::VideoSlot;
 use super::tap::AudioTap;
@@ -3114,5 +2135,547 @@ impl Runner {
             self.flow = Flow::Paused;
         }
         produced
+    }
+}
+
+/// A playback tempo WSOLA can produce.
+const fn sanitize_speed(speed: f32) -> f32 {
+    if speed.is_finite() {
+        speed.clamp(0.25, 8.0)
+    } else {
+        1.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_output_is_opened_again_soon_and_then_less_often() {
+        let waits: Vec<u128> = (0..7).map(|n| reopen_after(n).as_millis()).collect();
+        assert_eq!(waits, [100, 200, 400, 800, 1600, 2000, 2000]);
+        assert_eq!(reopen_after(u32::MAX), OUTPUT_RETRY);
+    }
+
+    #[test]
+    fn the_ring_holds_two_of_the_largest_buffers_asked_for() {
+        assert_eq!(ring_ahead(96_000, 0), 28_800);
+        assert_eq!(ring_ahead(96_000, 960), 28_800);
+        assert_eq!(ring_ahead(96_000, 192_000), 384_000);
+    }
+
+    #[test]
+    fn frames_an_output_makes_due_together_are_not_late() {
+        // 10 ms at a time, as most do, and 200 ms at a time.
+        assert_eq!(late_after_ms(96_000, 960, 1.0), 50);
+        assert_eq!(late_after_ms(96_000, 19_200, 1.5), 340);
+        assert_eq!(late_after_ms(96_000, 0, 1.5), LATE_MS);
+    }
+
+    /// A player whose picture is closed, playing lane 1 in milliseconds.
+    fn dark_runner() -> Runner {
+        let (_, feed) = crate::media::feed(1);
+        let (_, commands) = kanal::bounded(1);
+        let spec = AudioSpec {
+            channels: 1,
+            sample_rate: 1_000,
+        };
+        let mut runner = Runner {
+            feed,
+            commands,
+            stop: Arc::default(),
+            key: StreamKey {
+                channel: 1,
+                stream_id: None,
+                quality: None,
+                origin: siphon_shared::riffle::Origin::Live,
+            },
+            lanes: Lanes::default(),
+            device: None,
+            slot: Arc::new(VideoSlot::new(|| None)),
+            clock: Arc::new(Clock::new()),
+            ring: Arc::new(Ring::with_capacity(20_000, 1)),
+            counters: Arc::default(),
+            tap: Arc::new(AudioTap::new(1_000)),
+            faults: Arc::default(),
+            audio_spec: spec,
+            video: None,
+            audio: None,
+            video_broken: false,
+            video_reopens: 0,
+            audio_broken: false,
+            config: None,
+            origin_ms: None,
+            discard_before_ms: i64::MIN,
+            silent_before_ms: i64::MIN,
+            tape: Tape::default(),
+            pending_anchor_ms: None,
+            newest_frame_ms: i64::MIN,
+            shown_ms: i64::MIN,
+            pending: VecDeque::new(),
+            deferred: VecDeque::new(),
+            stretched: VecDeque::new(),
+            held: VecDeque::new(),
+            holding: None,
+            rejoining: false,
+            awaiting_config: false,
+            flow: Flow::Playing,
+            tempo: None,
+            tempo_out: Vec::new(),
+            speed: 1.0,
+            overrun_at: None,
+        };
+        runner.lanes.bind(1);
+        runner.config = Some(video_config(1080));
+        runner
+    }
+
+    fn video_config(height: u32) -> StreamConfig {
+        StreamConfig {
+            video: Some(siphon_shared::riffle::VideoConfig {
+                codec: siphon_shared::riffle::VideoCodec::H264,
+                extradata: Vec::new(),
+                width: height * 16 / 9,
+                height,
+                timescale: 1_000,
+                origin_ms: None,
+            }),
+            audio: None,
+        }
+    }
+
+    fn picture(lane: u16, pts: i64) -> Packet {
+        Packet {
+            lane,
+            class: Class::Video,
+            pts,
+            dts: pts,
+            keyframe: pts % 2_000 == 0,
+            bytes: [].into(),
+        }
+    }
+
+    /// Plays the sound of `runner` up to `ms`, from zero.
+    fn hear(runner: &Runner, ms: usize) {
+        runner.clock.push_audio_anchor(0, 0, 1_000.0, 1.0);
+        runner.ring.push(&vec![0.0; ms]);
+        runner.ring.skip(ms);
+    }
+
+    fn kept(runner: &Runner) -> Vec<i64> {
+        runner.deferred.iter().map(|packet| packet.pts).collect()
+    }
+
+    #[test]
+    fn the_end_of_a_timeline_plays_whole_before_the_next_one() {
+        let mut runner = dark_runner();
+        runner.ring = Arc::new(Ring::with_capacity(RING_SECONDS * 1_000, 1));
+        let mut tempo = TempoStretcher::new(1, 1_000, 1_000);
+        tempo.push(0, &vec![0.5; 20_000]);
+        runner.tempo = Some(tempo);
+        runner.stretch_rest();
+        if let Some(tempo) = &mut runner.tempo {
+            tempo.push(60_000, &[0.5; 1_000]);
+        }
+        let mut heard = Vec::new();
+        while runner.has_audio_to_come() {
+            runner.fill_ring();
+            runner.ring.skip(100);
+            heard.extend(runner.clock.now_ms(&runner.ring));
+        }
+        let old = heard.iter().take_while(|&&ms| ms < 60_000).count();
+        let expected: Vec<i64> = (1..=old as i64).map(|step| step * 100).collect();
+        assert_eq!(heard[..old], expected);
+        assert!(old >= 199, "{old} steps of 100 ms out of 20 s");
+        assert!(heard[old..].is_sorted() && heard.len() > old + 5);
+        let dropped = &runner.counters.audio_samples_dropped;
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_closed_picture_keeps_packets_from_the_last_keyframe_passed() {
+        let mut runner = dark_runner();
+        hear(&runner, 4_100);
+        for pts in (1_500..=8_000).step_by(500) {
+            runner.keep(picture(1, pts));
+        }
+        let expected: Vec<i64> = (4_000..=8_000).step_by(500).collect();
+        assert_eq!(kept(&runner), expected);
+    }
+
+    #[test]
+    fn a_closed_picture_takes_over_a_new_quality_once_the_clock_is_there() {
+        let mut runner = dark_runner();
+        runner.lanes.announce(2, video_config(720));
+        hear(&runner, 1_000);
+        runner.keep(picture(1, 0));
+        runner.keep(picture(2, 2_000));
+        runner.trim_kept();
+        assert_eq!(kept(&runner), [0, 2_000]);
+        assert!(runner.lanes.plays(Class::Video, 1));
+        hear(&runner, 1_500);
+        runner.trim_kept();
+        assert_eq!(kept(&runner), [2_000]);
+        assert!(runner.lanes.plays(Class::Video, 2));
+        assert_eq!(runner.config, Some(video_config(720)));
+    }
+
+    fn origin_config(origin_ms: i64) -> StreamConfig {
+        let mut config = video_config(720);
+        config.audio = Some(siphon_shared::riffle::AudioConfig {
+            extradata: Vec::new(),
+            timescale: 1_000,
+            sample_rate: 1_000,
+            channels: 1,
+            origin_ms: None,
+        });
+        config.set_origin_ms(Some(origin_ms));
+        config
+    }
+
+    fn sound(pts: i64) -> Packet {
+        Packet {
+            class: Class::Audio,
+            ..picture(1, pts)
+        }
+    }
+
+    #[test]
+    fn the_sound_before_the_target_of_a_seek_is_left_out() {
+        let mut runner = dark_runner();
+        runner.config = Some(origin_config(0));
+        runner.on_seek(61_500, 60_000);
+        // The origin anchors it before any frame does.
+        runner.on_config(origin_config(60_000));
+        assert_eq!(runner.clock.offset_ms(), Some(60_000));
+        assert!(!runner.sound_is_due(&sound(0)));
+        assert!(!runner.sound_is_due(&sound(1_479)));
+        assert!(runner.sound_is_due(&sound(1_480)), "it holds the target");
+        assert!(runner.sound_is_due(&sound(1_000)), "only until the first");
+    }
+
+    #[test]
+    fn the_target_of_a_seek_is_gone_with_the_next_one() {
+        let mut runner = dark_runner();
+        runner.on_seek(61_500, 60_000);
+        runner.flush_for_seek();
+        assert_eq!(runner.pending_anchor_ms, None);
+        assert_eq!(runner.discard_before_ms, i64::MIN);
+        assert_eq!(runner.silent_before_ms, i64::MIN);
+    }
+
+    #[test]
+    fn a_seek_in_what_was_received_plays_from_its_keyframe() {
+        let mut runner = dark_runner();
+        runner.config = None;
+        let (sender, _commands) = kanal::unbounded();
+        let bell = Arc::default();
+        let mut output = Output::new(None, Commands { sender, bell });
+        let feed = |runner: &mut Runner, output: &mut Output, message| {
+            runner.handle(InMsg::Feed(message), output);
+        };
+        let config = FeedMsg::Config {
+            lane: 1,
+            key: runner.key.clone(),
+            config: origin_config(60_000),
+            seamless: false,
+        };
+        feed(&mut runner, &mut output, config);
+        for pts in (0..10_000).step_by(500) {
+            feed(&mut runner, &mut output, FeedMsg::Packet(picture(1, pts)));
+            feed(&mut runner, &mut output, FeedMsg::Packet(sound(pts)));
+        }
+        let reach = |runner: &Runner| {
+            let load = |of: &AtomicI64| of.load(Ordering::Relaxed);
+            let counters = &runner.counters;
+            (load(&counters.reach_from), load(&counters.reach_to))
+        };
+        assert_eq!(reach(&runner), (60_000, 69_500));
+
+        let go = |runner: &mut Runner, output: &mut Output, target: u64| {
+            let counters = &runner.counters;
+            counters.seeking_to.store(target as i64, Ordering::Relaxed);
+            runner.handle(InMsg::Cmd(PlayerCmd::SeekHere(target)), output);
+        };
+        go(&mut runner, &mut output, 65_200);
+        assert_eq!(kept(&runner).first(), Some(&4_000));
+        assert_eq!(runner.discard_before_ms, 65_200);
+        assert_eq!(reach(&runner), (60_000, 69_500), "nothing is lost");
+        assert_eq!(runner.counters.newest_ms.load(Ordering::Relaxed), 69_500);
+
+        go(&mut runner, &mut output, 80_000);
+        assert_eq!(runner.discard_before_ms, 65_200, "it plays on");
+        assert_eq!(runner.counters.missed.load(Ordering::Relaxed), 80_000);
+        let seeking = runner.counters.seeking_to.load(Ordering::Relaxed);
+        assert_eq!(seeking, i64::MIN);
+    }
+
+    /// A player without a picture, and the output it plays nothing on.
+    struct Driven {
+        runner: Runner,
+        output: Output,
+    }
+
+    impl Driven {
+        /// Nothing has arrived yet.
+        fn new() -> Self {
+            let mut runner = dark_runner();
+            runner.config = None;
+            runner.lanes = Lanes::default();
+            let (sender, _commands) = kanal::unbounded();
+            let bell = Arc::default();
+            let output = Output::new(None, Commands { sender, bell });
+            Self { runner, output }
+        }
+
+        fn command(&mut self, command: PlayerCmd) {
+            self.runner.handle(InMsg::Cmd(command), &mut self.output);
+        }
+
+        /// What [`Player::seek_sent`] does.
+        fn seek_sent(&mut self, target_ms: i64) {
+            let seeking_to = &self.runner.counters.seeking_to;
+            seeking_to.store(target_ms, Ordering::Relaxed);
+            self.command(PlayerCmd::SeekSent);
+        }
+
+        fn config(&mut self, lane: u16, config: StreamConfig, seamless: bool) {
+            let message = FeedMsg::Config {
+                lane,
+                key: self.runner.key.clone(),
+                config,
+                seamless,
+            };
+            self.runner.handle(InMsg::Feed(message), &mut self.output);
+        }
+
+        /// Pictures 500 ms apart.
+        fn pictures(&mut self, lane: u16, pts: std::ops::Range<i64>) {
+            for pts in pts.step_by(500) {
+                let message = InMsg::Feed(FeedMsg::Packet(picture(lane, pts)));
+                self.runner.handle(message, &mut self.output);
+            }
+        }
+
+        fn is_seeking(&self) -> bool {
+            self.runner.counters.seeking_to.load(Ordering::Relaxed) != i64::MIN
+        }
+
+        fn position_ms(&self) -> i64 {
+            self.runner.counters.last_put_pts.load(Ordering::Relaxed)
+        }
+
+        fn offset_ms(&self) -> Option<i64> {
+            self.runner.clock.offset_ms()
+        }
+
+        /// How many pictures a frame with this time adds to those shown or waiting.
+        #[cfg(target_os = "linux")]
+        fn decoded(&mut self, pts: i64) -> usize {
+            let frame = Frame::alloc().expect("a frame");
+            // SAFETY: the frame was just allocated, and nothing else has it.
+            unsafe { (*frame.ptr()).pts = pts };
+            let count = |runner: &Runner| {
+                let shown = runner.counters.video_frames.load(Ordering::Relaxed);
+                shown as usize + runner.pending.len()
+            };
+            let before = count(&self.runner);
+            self.runner.present_video(frame, 1_000);
+            count(&self.runner) - before
+        }
+    }
+
+    fn halves(range: std::ops::Range<i64>) -> Vec<i64> {
+        range.step_by(500).collect()
+    }
+
+    /// What is under way from the old place is dropped, whether the new lane's
+    /// configuration comes before the daemon's answer or after it.
+    #[test]
+    fn a_seek_plays_only_what_follows_its_configuration() {
+        for early in [false, true] {
+            let mut player = Driven::new();
+            player.config(1, origin_config(60_000), false);
+            player.pictures(1, 0..2_000);
+            assert_eq!(kept(&player.runner), halves(0..2_000));
+
+            player.seek_sent(33_000);
+            assert!(player.is_seeking());
+            assert_eq!(kept(&player.runner), halves(0..0));
+            player.pictures(1, 2_000..4_000);
+            let answer = PlayerCmd::Seek {
+                target_ms: 33_000,
+                start_pts_ms: 32_000,
+            };
+            if early {
+                player.config(2, origin_config(30_000), false);
+                player.pictures(2, 2_000..3_000);
+                assert_eq!(kept(&player.runner), halves(0..0), "held");
+                player.command(answer);
+            } else {
+                player.command(answer);
+                player.pictures(1, 4_000..5_000);
+                assert_eq!(kept(&player.runner), halves(0..0), "the old place");
+                // Another quality of the old place is none of the new one.
+                player.config(3, origin_config(60_000), true);
+                player.config(2, origin_config(30_000), false);
+                player.pictures(2, 2_000..3_000);
+            }
+            assert!(!player.is_seeking());
+            assert_eq!(player.position_ms(), 33_000);
+            assert_eq!(player.offset_ms(), Some(30_000));
+            assert_eq!(kept(&player.runner), halves(2_000..3_000));
+            player.pictures(2, 3_000..4_000);
+            assert_eq!(kept(&player.runner), halves(2_000..4_000));
+        }
+    }
+
+    #[test]
+    fn a_seek_without_success_plays_what_was_held() {
+        let mut player = Driven::new();
+        player.config(1, origin_config(60_000), false);
+        player.seek_sent(33_000);
+        player.pictures(1, 0..2_000);
+        player.command(PlayerCmd::SeekRefused);
+        assert!(!player.is_seeking());
+        assert_eq!(kept(&player.runner), halves(0..2_000));
+        player.command(PlayerCmd::SeekRefused);
+
+        // Nor does one that is never answered hold for good.
+        player.seek_sent(33_000);
+        for _ in 0..=HELD_MAX {
+            assert!(player.is_seeking());
+            player.pictures(1, 4_000..4_500);
+        }
+        assert!(!player.is_seeking());
+        assert_ne!(kept(&player.runner), halves(0..0));
+    }
+
+    #[test]
+    fn a_pause_holds_the_feed_and_gives_it_back_in_order() {
+        let mut player = Driven::new();
+        player.config(1, origin_config(0), false);
+        player.pictures(1, 0..1_000);
+        player.command(PlayerCmd::Pause(true));
+        player.command(PlayerCmd::Pause(true));
+        player.pictures(1, 1_000..2_000);
+        assert_eq!(kept(&player.runner), halves(0..1_000));
+        player.command(PlayerCmd::Pause(false));
+        player.pictures(1, 2_000..3_000);
+        assert_eq!(kept(&player.runner), halves(0..3_000));
+
+        // Going on before the answer of a seek still waits for that.
+        player.command(PlayerCmd::Pause(true));
+        player.seek_sent(33_000);
+        player.command(PlayerCmd::Pause(false));
+        player.config(2, origin_config(30_000), false);
+        player.pictures(2, 2_000..3_000);
+        assert_eq!(kept(&player.runner), halves(0..0));
+        player.command(PlayerCmd::Seek {
+            target_ms: 33_000,
+            start_pts_ms: 32_000,
+        });
+        assert_eq!(kept(&player.runner), halves(2_000..3_000));
+    }
+
+    /// The picture starts at the target, by the configuration's origin or, without
+    /// one, by the keyframe that the daemon named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seek_shows_nothing_before_its_target() {
+        for origin_ms in [Some(30_000), None] {
+            let mut config = origin_config(0);
+            config.set_origin_ms(origin_ms);
+            let mut player = Driven::new();
+            player.seek_sent(33_000);
+            player.command(PlayerCmd::Seek {
+                target_ms: 33_000,
+                start_pts_ms: 32_000,
+            });
+            player.config(2, config, false);
+            assert_eq!(player.offset_ms(), origin_ms);
+            let shown: Vec<usize> = [2_000, 2_500, 3_000, 2_900, 3_500]
+                .map(|pts| player.decoded(pts))
+                .into();
+            assert_eq!(shown, [0, 0, 1, 1, 1], "only up to the target");
+            assert_eq!(player.offset_ms(), Some(30_000));
+        }
+    }
+
+    /// Another configuration for the same place, before the target is there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_configuration_keeps_a_seeks_target_while_its_origin_is_known() {
+        for (origin_ms, kept) in [(Some(20_000), true), (None, false)] {
+            let mut player = Driven::new();
+            player.seek_sent(33_000);
+            player.command(PlayerCmd::Seek {
+                target_ms: 33_000,
+                start_pts_ms: 32_000,
+            });
+            player.config(2, origin_config(30_000), false);
+            assert_eq!(player.decoded(2_000), 0);
+            let mut other = video_config(1_080);
+            other.set_origin_ms(origin_ms);
+            player.config(2, other, false);
+            assert_eq!(player.offset_ms(), origin_ms);
+            assert_eq!(player.decoded(12_500), usize::from(!kept));
+            assert_eq!(player.decoded(13_000), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seek_while_paused_shows_one_picture() {
+        let mut player = Driven::new();
+        player.config(1, origin_config(60_000), false);
+        player.command(PlayerCmd::Pause(true));
+        player.seek_sent(33_000);
+        player.command(PlayerCmd::Seek {
+            target_ms: 33_000,
+            start_pts_ms: 32_000,
+        });
+        player.config(2, origin_config(30_000), false);
+        player.pictures(2, 2_000..3_500);
+        assert_eq!(kept(&player.runner), halves(2_000..3_500), "not paused yet");
+        assert_eq!(player.decoded(2_500), 0);
+        assert_eq!(player.decoded(3_000), 1);
+        assert_eq!(player.position_ms(), 33_000);
+        // Paused again: the next one waits, and so does the feed.
+        player.decoded(3_500);
+        assert_eq!(player.position_ms(), 33_000);
+        player.pictures(2, 3_500..4_500);
+        assert_eq!(kept(&player.runner), halves(2_000..3_500));
+        player.command(PlayerCmd::Pause(false));
+        assert_eq!(kept(&player.runner).last(), Some(&4_000));
+    }
+
+    /// The origin is corrected without the timeline being broken.
+    #[test]
+    fn another_origin_moves_what_comes_and_drops_nothing() {
+        let mut player = Driven::new();
+        player.seek_sent(33_000);
+        player.command(PlayerCmd::Seek {
+            target_ms: 33_000,
+            start_pts_ms: 32_000,
+        });
+        player.config(2, origin_config(30_000), false);
+        player.pictures(2, 2_000..4_000);
+        player.config(2, origin_config(30_040), false);
+        assert_eq!(player.offset_ms(), Some(30_040));
+        assert_eq!(kept(&player.runner), halves(2_000..4_000));
+        // After a large step their times mean something else.
+        player.config(2, origin_config(90_000), false);
+        assert_eq!(player.offset_ms(), Some(90_000));
+        assert_eq!(kept(&player.runner), halves(0..0));
+    }
+
+    #[test]
+    fn a_seek_without_a_picture_is_anchored_by_its_keyframe() {
+        let mut runner = dark_runner();
+        runner.pending_anchor_ms = Some(62_000);
+        runner.keep(picture(1, 2_000));
+        assert_eq!(runner.clock.offset_ms(), Some(60_000));
     }
 }
