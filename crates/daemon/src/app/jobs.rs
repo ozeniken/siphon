@@ -53,6 +53,8 @@ use crate::utils::NanoId;
 /// One message for the loop's queue.
 pub enum JobDone {
     AddResolved(String, Box<Result<gql::FetchedChannel, GqlError>>),
+    /// Why chat is not being saved.
+    ChatNotSaved(String),
     /// The channel a [`Request::VisitChannel`] named.
     VisitFound {
         conn: usize,
@@ -335,6 +337,7 @@ impl App {
                 });
                 self.answer(conns, asker, result);
             }
+            JobDone::ChatNotSaved(problem) => self.set_error(problem),
             JobDone::AddResolved(login, result) => {
                 self.complete_add_login(&login, *result);
             }

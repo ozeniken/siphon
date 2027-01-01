@@ -46,6 +46,7 @@ use super::pins::Pin;
 use super::room::RingRow;
 use super::twitch_art::TwitchArt;
 use crate::app::App;
+use crate::app::JobDone;
 use crate::picture::CACHE;
 
 mod cards;
@@ -53,6 +54,7 @@ mod code;
 mod replay;
 mod schema;
 mod search;
+mod upgrade;
 mod write;
 
 use write::Writer;
@@ -64,12 +66,16 @@ const SCHEMA: [&str; 3] = [
     include_str!("history/search.sql"),
 ];
 
-/// `PRAGMA user_version` of what that makes. One higher for every change.
+/// `PRAGMA user_version` of what that makes. One higher for every change, with a
+/// step in `upgrade.rs`.
 const VERSION: i32 = 5;
 
 /// How long events gather before they are written to the disk together. What a
 /// crash can lose.
 const GATHER: Duration = Duration::from_secs(1);
+
+/// The time between two reports that chat could not be written.
+const REPORT_EVERY: Duration = Duration::from_hours(1);
 
 /// Something that happened to a chat.
 #[derive(Debug)]
@@ -190,6 +196,24 @@ enum Job {
     },
 }
 
+impl Job {
+    /// Tells whoever asked that there is no answer.
+    fn refuse(self, why: &str) {
+        match self {
+            Self::Event(..) => {}
+            Self::Read { answer, .. } => {
+                let _ = answer.send(Err(why.to_owned()));
+            }
+            Self::Search { answer, .. } => {
+                let _ = answer.send(Err(why.to_owned()));
+            }
+        }
+    }
+}
+
+/// Where the thread says that chat is not being saved, in words for the user.
+type Problems = kanal::Sender<String>;
+
 /// The thread that writes, if there is one. Dropping this waits for it to end,
 /// so the loop must not, except when the daemon ends.
 #[derive(Default)]
@@ -218,19 +242,22 @@ pub struct History {
 impl History {
     /// Saves to the database at `path`, which is made when there is none, once
     /// the thread `before` is done with it.
-    pub fn open(path: PathBuf, before: Thread) -> Self {
-        Self::open_with(path, FILES, before)
+    pub fn open(path: PathBuf, before: Thread, problems: Problems) -> Self {
+        Self::open_with(path, FILES, before, problems)
     }
 
-    fn open_with(path: PathBuf, pictures: Pictures, before: Thread) -> Self {
+    fn open_with(path: PathBuf, pictures: Pictures, before: Thread, problems: Problems) -> Self {
         let (jobs, todo) = mpsc::channel();
+        let no_thread = problems.clone();
         let thread = std::thread::Builder::new()
             .name("chat-history".to_owned())
             .spawn(move || {
                 drop(before);
-                run(&path, pictures, &todo);
+                run(&path, pictures, &todo, &problems);
             })
-            .inspect_err(|error| tracing::error!(target: "chat", "no chat history: {error}"))
+            .inspect_err(|error| {
+                let _ = no_thread.send(format!("Siphon is not saving chat: {error}"));
+            })
             .ok();
         Self {
             jobs,
@@ -255,7 +282,7 @@ impl History {
     }
 }
 
-/// Opens the database, and makes what is missing of it.
+/// Opens the database. Makes it when there is none, and upgrades an older one.
 fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     #[derive(QueryableByName)]
     struct Made {
@@ -269,8 +296,9 @@ fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     let path = path.to_str().ok_or("its path is not text")?;
     let mut db = SqliteConnection::establish(path)?;
     // A power cut can undo the last transactions with this, but break nothing.
+    // An upgrade needs foreign keys off, and a transaction cannot switch them.
     db.batch_execute(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = OFF;",
     )?;
     let made: Made = diesel::sql_query("PRAGMA user_version").get_result(&mut db)?;
     match made.user_version {
@@ -278,28 +306,38 @@ fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
             db.batch_execute(&SCHEMA.concat())?;
             db.batch_execute(&format!("PRAGMA user_version = {VERSION}"))
         })?,
-        VERSION => {}
-        other => return Err(format!("it has version {other}, not {VERSION}").into()),
+        from => upgrade::upgrade(&mut db, from)?,
     }
+    db.batch_execute("PRAGMA foreign_keys = ON")?;
     Ok(db)
 }
 
-fn run(path: &Path, pictures: Pictures, jobs: &mpsc::Receiver<Job>) {
+fn run(path: &Path, pictures: Pictures, jobs: &mpsc::Receiver<Job>, problems: &Problems) {
     let opened = open(path).and_then(|db| Ok(Writer::new(db, pictures.read)?));
     let mut writer = match opened {
         Ok(writer) => writer,
         Err(error) => {
-            tracing::error!(target: "chat", "cannot open {}: {error}", path.display());
+            let problem = format!("Siphon is not saving chat: {error} ({})", path.display());
+            tracing::error!(target: "chat", "{problem}");
+            let _ = problems.send(problem.clone());
+            for job in jobs {
+                job.refuse(&problem);
+            }
             return;
         }
     };
     let mut failing = false;
+    let mut reported: Option<Instant> = None;
     while let Ok(first) = jobs.recv() {
         let result = gather(&mut writer, pictures, first, jobs);
         if let Err(error) = &result
             && !failing
         {
             tracing::error!(target: "chat", "cannot save chat: {error}");
+            if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
+                reported = Some(Instant::now());
+                let _ = problems.send(format!("Siphon could not save some of the chat: {error}"));
+            }
         }
         failing = result.is_err();
     }
@@ -381,9 +419,22 @@ impl App {
             self.chat_history_ending = history.stop();
         } else if let Some(path) = &self.chat_history_path {
             let before = std::mem::take(&mut self.chat_history_ending);
-            self.chat_history = Some(History::open(path.clone(), before));
+            let (problems, found) = kanal::unbounded();
+            self.chat_history = Some(History::open(path.clone(), before, problems));
+            self.report_chat_problems(found.to_async());
         }
         self.record_everything();
+    }
+
+    /// Passes on what the thread says, for as long as it runs.
+    fn report_chat_problems(&self, found: kanal::AsyncReceiver<String>) {
+        let jobs = self.jobs_tx.clone();
+        compio::runtime::spawn(async move {
+            while let Ok(problem) = found.recv().await {
+                let _ = jobs.send(Box::new(JobDone::ChatNotSaved(problem)));
+            }
+        })
+        .detach();
     }
 
     /// Writes down the chat as it is. Nobody did when it came to be.

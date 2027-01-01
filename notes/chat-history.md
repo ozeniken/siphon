@@ -15,6 +15,7 @@ The code is `crates/daemon/src/chat/history.rs` and the folder beside it:
 - `search.rs` finds messages (`SearchChat`), with what `search.sql` adds.
 - `cards.rs` does both for the cards over a chat: predictions, polls, raids and
   hype trains.
+- `upgrade.rs` brings a file from an older Siphon up to date.
 - `history.rs` has the events, the thread, and what the app calls (`record_*`).
 
 ## Design
@@ -91,6 +92,23 @@ person is their Twitch id, with the name they had at that time beside it. A
 badge's name and version are text, because that is all Twitch says of a badge; other
 rows name the badge by number.
 
-`PRAGMA user_version` is the version, `VERSION` in `history.rs`. Raise it with every
-change. There is no upgrade code: a database with another version is left alone, and
-chat is not saved until somebody has converted it.
+`PRAGMA user_version` is the version, `VERSION` in `history.rs`. Siphon 1.0 has 5.
+To change the schema:
+
+1. Change `schema.sql`, `cards.sql` or `search.sql`, and `schema.rs`.
+2. Raise `VERSION`.
+3. Add a step to `STEPS` in `upgrade.rs`. Without it the code does not compile.
+   Never change a step that was released.
+
+A step is a function, mostly some SQL. All steps run in one transaction on the
+thread that writes, before it writes anything, and a file that fails stays as it was.
+Foreign keys are off until the end and are checked then, so a step can make a new
+table, copy the rows, drop the old table and rename the new one. Dropping a table
+drops its indexes and triggers too: make them again.
+
+`tests/version-5.sql` is a database of 1.0 with some chat in it. The tests upgrade it,
+compare the result with a new database, and play it back. Never change that file. When
+a release has a new version, a file like it for that version is worth adding.
+
+A file from a newer Siphon is left alone. When chat cannot be opened or written, the
+window shows why in the error bar, and a search answers with the same words.
