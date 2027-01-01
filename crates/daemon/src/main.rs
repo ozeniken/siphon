@@ -39,6 +39,7 @@ mod registry;
 mod rewards;
 mod riffle;
 mod scheduler;
+mod segment_data;
 mod sha1;
 mod spending;
 mod spool;

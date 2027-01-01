@@ -525,9 +525,18 @@ As built:
   the target — or the segment's first when the target precedes them all. Twitch's
   fMP4 segments carry several IRAPs, so a segment boundary is not a GOP boundary
   and the answer must come from the access units.
-- Only a **closed** spool is demuxed. The newest window segment is usually still
-  arriving, and reading it would wait for the download; the last keyframe
-  before it is a GOP-aligned start the client's discard covers.
+- The newest window segment is usually still arriving, and is not demuxed: reading
+  it would wait for the rest of the broadcast; the last keyframe before it is a
+  GOP-aligned start the client's discard covers.
+- **The window keeps addresses, not bytes.** Twitch lists the last half minute,
+  some 30 MB at source quality, and a viewer at the edge reads a few seconds of it.
+  The scheduler lets go of the bytes of segments that ended 8 s before the edge
+  (`EDGE_KEPT_MS`), and never fetches those a new pipeline finds already listed.
+  `SegmentData::open` downloads one again for whoever wants it: a seek, a saved
+  clip, a lane that is behind, or a recording that starts. Once an old segment was
+  read nothing is let go for a minute, so a viewer who stays behind the edge does
+  not download everything twice. With one 720p60 stream the daemon holds 20 MB
+  instead of 34 (Linux, no huge pages).
 - The reply's `start_pts_ms` is the keyframe on the broadcast timeline (the same
   anchor rule the producer uses, so the first unit it sends agrees exactly) and
   `start_sequence` is that segment's playlist sequence. The lane's estimate moves

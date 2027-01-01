@@ -82,6 +82,7 @@ use crate::http::Client;
 use crate::lane::LaneHandle;
 use crate::lane::Start;
 use crate::lane::slot;
+use crate::media::SegmentMeta;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
 use crate::media::dvr::Following;
@@ -1750,8 +1751,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
             else {
                 return;
             };
-            let reader = segment.reader.clone();
-            match self.feed_growing(segment).await {
+            let Some(reader) = segment.data.open() else {
+                return;
+            };
+            match self.feed_growing(segment.meta, reader.clone()).await {
                 // The download gave up. The scheduler fetches the segment again
                 // once the playlist lists it, and that copy has the rest.
                 Outcome::Done if reader.is_failed() => return,
@@ -1776,10 +1779,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
     }
 
     /// [`Self::feed`] for a segment that is still downloading.
-    async fn feed_growing(&mut self, segment: LiveSegment) -> Outcome {
-        let LiveSegment {
-            meta, mut reader, ..
-        } = segment;
+    async fn feed_growing(&mut self, meta: SegmentMeta, mut reader: Reader) -> Outcome {
         let Some(mut source) = self.demux.source.take() else {
             return Outcome::Closed;
         };
@@ -1907,7 +1907,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 self.drain_live().await;
                 let segment = LiveSegment {
                     meta: chunk.meta,
-                    reader: reader.clone(),
+                    data: reader.clone().into(),
                     discontinuity: false,
                 };
                 match self.feed(segment, align).await {
@@ -2004,9 +2004,12 @@ impl<S: Sink + 'static> LaneProducer<S> {
     async fn feed(&mut self, segment: LiveSegment, align: Option<u64>) -> Outcome {
         let LiveSegment {
             meta,
-            mut reader,
+            data,
             discontinuity,
         } = segment;
+        let Some(mut reader) = data.open() else {
+            return Outcome::Done;
+        };
         if !self.read_segment(&mut reader).await {
             return Outcome::Closed;
         }
@@ -2126,7 +2129,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
             .iter()
             .chain(held)
             .find(|next| next.meta.sequence == sequence + 1 && !next.discontinuity);
-        let Some(mut reader) = next.map(|next| next.reader.clone()) else {
+        let Some(mut reader) = next.and_then(|next| next.data.open()) else {
             return false;
         };
         let arrives = compio::time::timeout(JOIN_WAIT, reader.next_view(&self.wake));
@@ -2584,7 +2587,9 @@ mod tests {
                 duration_ms: 2_000,
                 pdt_ms: None,
             },
-            reader: Spool::filled(arena, &WakeSet::new(), bytes).expect("spool"),
+            data: Spool::filled(arena, &WakeSet::new(), bytes)
+                .expect("spool")
+                .into(),
         }
     }
 
@@ -2979,7 +2984,7 @@ mod tests {
             let wakes = WakeSet::new();
             let (mut writer, reader) = Spool::open(&harness.arena, &wakes).expect("spool");
             let mut segment = spooled_at(&harness.arena, &[], 2, 2_000);
-            segment.reader = reader.clone();
+            segment.data = reader.clone().into();
             let _ = harness
                 .feed
                 .try_send(SegmentMessage::Prefetch(segment.clone()));
@@ -2991,7 +2996,7 @@ mod tests {
             let prefetched = harness.collector.count();
             assert!(prefetched > listed);
 
-            segment.reader = reader;
+            segment.data = reader.into();
             let _ = harness.feed.try_send(SegmentMessage::Segment(segment));
             compio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(
@@ -3021,7 +3026,7 @@ mod tests {
                     write(&mut writer, &following[..following.len() / 2]);
                 }
                 let mut next = spooled_at(&harness.arena, &[], 8, 62_000);
-                next.reader = reader;
+                next.data = reader.into();
                 harness.segment_at(&bytes, 7, 60_000);
                 let _ = harness.feed.try_send(SegmentMessage::Prefetch(next));
                 let handle = harness.handle();

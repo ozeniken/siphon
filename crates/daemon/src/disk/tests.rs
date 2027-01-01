@@ -472,7 +472,7 @@ fn live(range: std::ops::RangeInclusive<u64>) -> Vec<SegmentMessage> {
         .map(|sequence| {
             SegmentMessage::Segment(LiveSegment {
                 meta: meta(sequence, 2_000),
-                reader: spool(&[100 + u8::try_from(sequence).unwrap(); LIVE_BYTES]),
+                data: spool(&[100 + u8::try_from(sequence).unwrap(); LIVE_BYTES]).into(),
                 discontinuity: false,
             })
         })
