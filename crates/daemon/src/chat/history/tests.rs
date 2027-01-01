@@ -211,7 +211,7 @@ impl Stage {
                 "@{tags}msg-id=resub;login=chatter{who};system-msg=They\\ssubscribed. :tmi.twitch.tv USERNOTICE #nas :{text}"
             ),
             2 => format!(
-                "@{tags}msg-id=subgift;login=chatter{who};msg-param-recipient-display-name=Bo;system-msg=A\\sgift. :tmi.twitch.tv USERNOTICE #nas"
+                "@{tags}msg-id=subgift;login=chatter{who};msg-param-recipient-display-name=Bo;msg-param-recipient-id={who};system-msg=A\\sgift. :tmi.twitch.tv USERNOTICE #nas"
             ),
             3 => format!(
                 "@{tags}msg-id=announcement;login=chatter{who};msg-param-color=PURPLE :tmi.twitch.tv USERNOTICE #nas :{text}"
@@ -338,7 +338,7 @@ impl Stage {
                 };
                 let pin = self.uuid();
                 json(&format!(
-                    r#"{{"type":"pin-message","data":{{"id":"{pin}","pinned_by":{{"display_name":"Mod"}},
+                    r#"{{"type":"pin-message","data":{{"id":"{pin}","pinned_by":{{"id":"77","display_name":"Mod"}},
                     "message":{{"id":"{message}","sender":{{"id":"21","login":"chatter21","display_name":"Chatter21",
                     "badges":[{{"id":"subscriber","version":"1"}}]}},"content":{{"text":"one pinned"}},
                     "sent_at":1798405967,"ends_at":1798406967}}}}}}"#
@@ -396,6 +396,7 @@ impl Stage {
                     outcome.points += points;
                     outcome.users += 1;
                     outcome.top_predictors = vec![TopPredictor {
+                        id: NonZeroU64::new(points),
                         display_name: format!("Better{points}"),
                         points,
                         points_won: None,
@@ -791,6 +792,9 @@ fn play(seed: u64) {
         assert_varied(&stage.seen);
         compare_found(&folder, &stage.seen);
         let mut db = folder.open();
+        // No window is told who pinned it, only their name.
+        let pinners = schema::pin::table.select(schema::pin::pinner).distinct();
+        assert_eq!(pinners.load(&mut db), Ok(vec![Some(77_i64)]));
         assert!(read_back(&mut db, before + 1000).is_none(), "closed");
         assert!(read_back(&mut db, 1000).is_none(), "before it all");
     });
@@ -961,7 +965,7 @@ fn another_version_is_left_alone() {
     let path = folder.db();
     let name = path.to_str().expect("text").to_owned();
     let mut old = SqliteConnection::establish(&name).expect("it opens");
-    old.batch_execute("PRAGMA user_version = 3; CREATE TABLE message (id);")
+    old.batch_execute("PRAGMA user_version = 4; CREATE TABLE message (id);")
         .expect("the old form");
     drop(old);
     let history = History::open_with(path, FAKE, Thread::default());

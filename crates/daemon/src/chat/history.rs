@@ -65,7 +65,7 @@ const SCHEMA: [&str; 3] = [
 ];
 
 /// `PRAGMA user_version` of what that makes. One higher for every change.
-const VERSION: i32 = 4;
+const VERSION: i32 = 5;
 
 /// How long events gather before they are written to the disk together. What a
 /// crash can lose.
