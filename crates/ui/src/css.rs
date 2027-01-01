@@ -2950,8 +2950,9 @@ pub const SHEET: &str = css!(
 /* ============ Chat ============ */
 /* Close to Twitch's own: one dense paragraph a message, no boxes, and the
    actions over a message only while the pointer is on it. */
+/* Its width is the layout's: it takes what the videos leave at its side. */
 .chat-dock {
-    flex: 0 0 340px;
+    flex: none;
     width: 340px;
     border-left: 1px solid var(--line-2);
     background-color: var(--panel);
@@ -4089,8 +4090,10 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     margin-right: 5px;
 }
+/* Without a box of its own: ZGUI takes an inline box for unchanged when its line
+   wraps anew, and the emotes in it would stay where they were. */
 .chat-segments {
-    display: inline;
+    display: contents;
 }
 .chat-seg {
     display: inline;
@@ -4359,6 +4362,8 @@ pub const SHEET: &str = css!(
 }
 /* The words of a "Highlight My Message", in Twitch's purple. */
 .highlighted .chat-segments {
+    /* A box again, for the background around all of it. */
+    display: inline;
     background-color: #755ebc;
     color: #ffffff;
     padding: 2px 4px;

@@ -1069,6 +1069,7 @@ impl WatchContext {
         let mut playback = FewMap::new();
         let mut readouts = FewMap::new();
         let mut behind = FewMap::new();
+        let mut shapes = self.wall.shapes.get_untracked();
         let mut refresh = drawing;
         let now = std::time::Instant::now();
         for (key, tile) in &mut current.tiles {
@@ -1141,6 +1142,12 @@ impl WatchContext {
                 behind.insert(id, lag_ms);
             }
             playback.insert(id, shown);
+            if let Some(shape) = tile.player.shape() {
+                shapes.insert(id, shape);
+            }
+        }
+        if self.wall.shapes.with_untracked(|known| *known != shapes) {
+            self.wall.shapes.set(shapes);
         }
         if self.wall.past.with_untracked(Option::is_none) {
             self.follow_rewound_chat(&behind);

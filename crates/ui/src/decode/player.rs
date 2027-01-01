@@ -681,6 +681,8 @@ struct Counters {
     resyncs: AtomicU64,
     /// Whether a frame went to the slot since the picture was last closed.
     pictured: AtomicBool,
+    /// The picture's width and height, 16 bits each. 0 until they are known.
+    size: AtomicU32,
     /// Mixer routing, gain (linear, 0-4) and balance pan (-1..1): the
     /// window stores them, the audio callback reads them.
     audible: AtomicBool,
@@ -717,6 +719,7 @@ impl Default for Counters {
             asked: AtomicU64::new(0),
             resyncs: AtomicU64::new(0),
             pictured: AtomicBool::new(false),
+            size: AtomicU32::new(0),
             audible: AtomicBool::new(true),
             gain: AtomicU32::new(1.0f32.to_bits()),
             pan: AtomicU32::new(0.0f32.to_bits()),
@@ -901,6 +904,14 @@ impl Player {
         let counters = &self.counters;
         counters.pictured.load(Ordering::Relaxed)
             || (self.is_sound_only() && counters.audio_packets.load(Ordering::Relaxed) > 0)
+    }
+
+    /// The picture's width over its height, which is known before the first one.
+    #[must_use]
+    pub fn shape(&self) -> Option<f32> {
+        let size = self.counters.size.load(Ordering::Relaxed);
+        let (width, height) = ((size >> 16) as u16, size as u16);
+        (width > 0 && height > 0).then(|| f32::from(width) / f32::from(height))
     }
 
     /// Broadcast milliseconds of the newest media received, which runs ahead
@@ -2196,6 +2207,11 @@ impl Runner {
         else {
             return;
         };
+        if let (Ok(width), Ok(height)) = (u16::try_from(config.width), u16::try_from(config.height))
+        {
+            let size = u32::from(width) << 16 | u32::from(height);
+            self.counters.size.store(size, Ordering::Relaxed);
+        }
         let Some(device) = &self.device else {
             return;
         };
