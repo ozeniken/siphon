@@ -326,6 +326,11 @@ asked for: ALSA's null device takes 2 s at once. With the whole backlog stretche
 arrival, a new speed was heard only once all of it had played at the old one:
 12 s later when 12 s behind.
 
+When a timeline ends with more waiting than that (a gap, a new origin, another
+decoder), the rest is stretched at once, since the stretcher forgets it, and waits
+in `Runner::stretched` for the ring. The ring itself holds five seconds: once it has
+gone round, all of its memory is in use for each stream.
+
 The ring can hold chunks stretched at different speeds during a catch-up, so
 the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
 sample rate, channels, speed) and picks the anchor covering the consumed sample
@@ -333,7 +338,7 @@ position. The video clock schema uses the same speed for video-only/muted
 playback. Speeding up makes frames due faster than the display draws them; the
 slot drops the late ones, as it does at 1× (`notes/video-decode.md`).
 
-The speed controller decides with every 16 ms tick. It steers by the **least media
+The speed controller decides with every 50 ms tick. It steers by the **least media
 there was to play in the last 4 s**, and wants that near a floor. Media comes in
 pieces: about 0.1 s at a time where the daemon can fetch prefetch segments as they
 are made, and a whole 2 s segment at once on channels that list none. How much
@@ -520,9 +525,18 @@ As built:
   the target — or the segment's first when the target precedes them all. Twitch's
   fMP4 segments carry several IRAPs, so a segment boundary is not a GOP boundary
   and the answer must come from the access units.
-- Only a **closed** spool is demuxed. The newest window segment is usually still
-  arriving, and reading it would wait for the download; the last keyframe
-  before it is a GOP-aligned start the client's discard covers.
+- The newest window segment is usually still arriving, and is not demuxed: reading
+  it would wait for the rest of the broadcast; the last keyframe before it is a
+  GOP-aligned start the client's discard covers.
+- **The window keeps addresses, not bytes.** Twitch lists the last half minute,
+  some 30 MB at source quality, and a viewer at the edge reads a few seconds of it.
+  The scheduler lets go of the bytes of segments that ended 8 s before the edge
+  (`EDGE_KEPT_MS`), and never fetches those a new pipeline finds already listed.
+  `SegmentData::open` downloads one again for whoever wants it: a seek, a saved
+  clip, a lane that is behind, or a recording that starts. Once an old segment was
+  read nothing is let go for a minute, so a viewer who stays behind the edge does
+  not download everything twice. With one 720p60 stream the daemon holds 20 MB
+  instead of 34 (Linux, no huge pages).
 - The reply's `start_pts_ms` is the keyframe on the broadcast timeline (the same
   anchor rule the producer uses, so the first unit it sends agrees exactly) and
   `start_sequence` is that segment's playlist sequence. The lane's estimate moves

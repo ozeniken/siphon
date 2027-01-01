@@ -38,6 +38,7 @@ pub use output::list as sound_outputs;
 pub use player::Player;
 pub use player::join_closed;
 use siphon_shared::settings::SoundOutput;
+pub use slot::Refresh;
 pub use slot::VideoSlot;
 pub use tap::AudioTap;
 pub use tap::CAPTURE_RATE;

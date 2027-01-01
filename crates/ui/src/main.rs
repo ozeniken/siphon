@@ -35,11 +35,13 @@ mod highlights;
 #[cfg(windows)]
 mod interop;
 mod media;
+mod memory_log;
 mod notify;
 mod part;
 mod pictures;
 mod placebo;
 mod presets;
+mod refresh;
 mod renderer;
 mod riffle;
 mod service;
@@ -50,6 +52,9 @@ mod shared;
 mod tray;
 mod user_card;
 mod window_renderer;
+
+#[global_allocator]
+static GLOBAL: memory_log::Counted = memory_log::Counted;
 
 fn main() {
     use crate::riffle::EVENT_QUEUE_CAP;
@@ -90,6 +95,9 @@ fn main() {
         (tray, app_single_instance::start_primary(APP_ID, tray::show))
     };
 
+    #[cfg(windows)]
+    memory_log::start();
+
     // The UI owns the daemon: it starts one that is not listening, and stops it
     // below.
     service::ensure_running();
@@ -121,6 +129,8 @@ fn main() {
         // A window that never opened leaves a daemon that may be recording.
         Err(error) => tracing::error!(target: "app", "{error:?}"),
     }
+    #[cfg(windows)]
+    tray::drop_action_handler();
     decode::join_closed();
     #[cfg(windows)]
     {

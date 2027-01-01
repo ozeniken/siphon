@@ -541,20 +541,19 @@ impl<'a> Reader<'a> {
         self.mentions
             .insert(id.clone(), stored.flags & code::MENTION != 0);
 
-        let drawn: Vec<(i64, i64, i64, Vec<u8>)> = message_emote::table
+        let drawn: Vec<(i64, i64, code::StoredImage)> = message_emote::table
             .inner_join(image::table)
             .filter(message_emote::message.eq(row))
             .order(message_emote::start)
             .select((
                 message_emote::start,
                 message_emote::length,
-                image::source,
-                image::key,
+                (image::source, image::key, image::text),
             ))
             .load(self.db)?;
         let mut twitch = Vec::with_capacity(drawn.len());
-        for (start, length, source, key) in drawn {
-            let ImageKey::TwitchEmote(emote) = code::read_image(source, &key)? else {
+        for (start, length, stored) in drawn {
+            let ImageKey::TwitchEmote(emote) = code::read_image(&stored)? else {
                 return Err(code::unknown("emote"));
             };
             let start = usize::try_from(start).map_err(|_| code::unknown("emote"))?;
@@ -689,11 +688,11 @@ impl<'a> Reader<'a> {
     }
 
     fn image(&mut self, row: i64) -> QueryResult<ImageKey> {
-        let (source, key): (i64, Vec<u8>) = image::table
+        let stored: code::StoredImage = image::table
             .find(row)
-            .select((image::source, image::key))
+            .select((image::source, image::key, image::text))
             .first(self.db)?;
-        code::read_image(source, &key)
+        code::read_image(&stored)
     }
 
     fn maybe_image(&mut self, row: Option<i64>) -> QueryResult<Option<ImageKey>> {
@@ -702,7 +701,7 @@ impl<'a> Reader<'a> {
 
     /// The emotes that held in a scope, by provider.
     fn emotes(&mut self, of: Scope) -> QueryResult<[EmoteMap; Provider::ALL.len()]> {
-        type Row = (i64, Vec<u8>, String, i64, i64, i64, i64);
+        type Row = (code::StoredImage, String, i64, i64, i64, i64);
 
         let mut emotes: [EmoteMap; Provider::ALL.len()] = Default::default();
         let Some(of) = find_scope(self.db, of)? else {
@@ -718,8 +717,7 @@ impl<'a> Reader<'a> {
                     .or(scope_emote::until.gt(self.at.0)),
             )
             .select((
-                image::source,
-                image::key,
+                (image::source, image::key, image::text),
                 emote::code,
                 emote::provider,
                 emote::animated,
@@ -731,13 +729,13 @@ impl<'a> Reader<'a> {
             held = held.filter(emote::code.eq_any(only));
         }
         let held: Vec<Row> = held.load(self.db)?;
-        for (source, key, name, provider, animated, zero_width, effects) in held {
+        for (stored, name, provider, animated, zero_width, effects) in held {
             let provider = code::read_provider(provider)?;
             emotes[provider as usize].insert(
                 name.into(),
                 EmoteDef {
                     provider,
-                    image: code::read_image(source, &key)?,
+                    image: code::read_image(&stored)?,
                     animated: animated != 0,
                     zero_width: zero_width != 0,
                     modifier_flags: effects.try_into().map_err(|_| code::unknown("effect"))?,
@@ -763,7 +761,7 @@ impl<'a> Reader<'a> {
 
     /// Twitch's badges and cheermotes in a scope.
     fn art(&mut self, of: Scope) -> QueryResult<TwitchArt> {
-        type Drawn = (String, String, Option<String>, i64, Vec<u8>);
+        type Drawn = (String, String, Option<String>, code::StoredImage);
 
         let mut art = TwitchArt::default();
         let Some(of) = find_scope(self.db, of)? else {
@@ -786,16 +784,15 @@ impl<'a> Reader<'a> {
                 badge::name,
                 badge::version,
                 badge_art::title,
-                image::source,
-                image::key,
+                (image::source, image::key, image::text),
             ))
             .into_boxed();
         if let Some(only) = &self.only {
             badges = badges.filter(badge::name.eq_any(only));
         }
         let badges: Vec<Drawn> = badges.load(self.db)?;
-        for (name, version, title, source, key) in badges {
-            let image = code::read_image(source, &key)?;
+        for (name, version, title, stored) in badges {
+            let image = code::read_image(&stored)?;
             let versions = art.badges.entry(name).or_default();
             versions.insert(version, Badge { image, title });
         }
@@ -811,18 +808,17 @@ impl<'a> Reader<'a> {
             .select((
                 cheermote::prefix,
                 cheermote::bits,
-                image::source,
-                image::key,
+                (image::source, image::key, image::text),
             ))
             .into_boxed();
         if let Some(only) = &self.only {
             cheers = cheers.filter(cheermote::prefix.eq_any(only));
         }
-        let cheers: Vec<(String, i64, i64, Vec<u8>)> = cheers.load(self.db)?;
-        for (prefix, bits, source, key) in cheers {
+        let cheers: Vec<(String, i64, code::StoredImage)> = cheers.load(self.db)?;
+        for (prefix, bits, stored) in cheers {
             let bits = bits.try_into().map_err(|_| code::unknown("cheermote"))?;
             let tiers = art.cheers.entry(prefix).or_default();
-            tiers.insert(bits, code::read_image(source, &key)?);
+            tiers.insert(bits, code::read_image(&stored)?);
         }
         Ok(art)
     }
@@ -925,7 +921,7 @@ impl<'a> Reader<'a> {
         let worn = state.cosmetics.known.values().flatten();
         drawn.extend(worn.flat_map(Cosmetic::pictures).cloned());
         for key in drawn.iter().filter(|key| !(pictures.has)(key.id())) {
-            let (source, stored) = code::image(key);
+            let (source, stored, _) = code::image(key);
             let bytes: Option<Vec<u8>> = image::table
                 .inner_join(picture::table)
                 .filter(image::source.eq(source))

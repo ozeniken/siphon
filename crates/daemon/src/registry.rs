@@ -487,7 +487,7 @@ impl StreamRuntime {
         let segment = LiveSegment {
             discontinuity: false,
             meta: chunk.meta,
-            reader,
+            data: reader.into(),
         };
         seek_point(&[segment], init.as_ref(), target_ms, &self.wakes).await
     }
@@ -571,14 +571,19 @@ impl StreamRuntime {
             let _ = timeout(PATIENCE, arrived).await;
             let window: Vec<LiveSegment> = {
                 let window = self.live_window.borrow();
-                let closed = window.iter().filter(|segment| segment.reader.is_closed());
-                closed.cloned().collect()
+                let wanted = window.iter().filter(|segment| {
+                    segment.meta.start_ms.get() < to_ms && from_ms < segment.meta.end_ms().get()
+                });
+                wanted
+                    .filter(|segment| segment.data.is_ready())
+                    .cloned()
+                    .collect()
             };
             let init = self.init.borrow().clone();
             let archive = self.dvr.snapshot().unwrap_or_default();
             let client = Rc::clone(&self.client);
             let wakes = Rc::clone(&self.wakes);
-            aired::open(client, wakes, &archive, window, init, from_ms..to_ms)
+            aired::open(client, wakes, &archive, &window, init, from_ms..to_ms)
         }
     }
 
@@ -592,10 +597,15 @@ impl StreamRuntime {
         let archived = from_ms >= live_start
             || self.dvr.is_absent()
             || (self.dvr.snapshot().is_some() && self.dvr.covers(live_start.min(to_ms) - 1));
+        // Looks at all of them, because that is what sends for those that were let go.
         let arriving = window
             .iter()
-            .any(|segment| segment.meta.start_ms.get() < to_ms && !segment.reader.is_closed());
-        archived && !arriving
+            .filter(|segment| {
+                segment.meta.start_ms.get() < to_ms && from_ms < segment.meta.end_ms().get()
+            })
+            .filter(|segment| !segment.data.is_ready())
+            .count();
+        archived && arriving == 0
     }
 
     fn before_window(&self, target_ms: u64) -> bool {
@@ -612,7 +622,7 @@ impl StreamRuntime {
         match after.checked_sub(1).and_then(|at| window.get(at)) {
             // The newest segment is always still arriving, and a seek there
             // begins in the one before.
-            Some(segment) => after == window.len() || segment.reader.is_closed(),
+            Some(segment) => after == window.len() || segment.data.is_ready(),
             None if window.is_empty() => false,
             None => {
                 self.dvr.is_absent()
@@ -648,9 +658,9 @@ impl StreamRuntime {
 /// keyframe at or before the target, never the target itself, because trimming
 /// back to the target would remove the keyframe the target needs to decode.
 ///
-/// The newest segment in the window is usually still being written, so only a
-/// closed spool is demuxed: reading an open one would wait for the rest of the
-/// download. The last keyframe before a segment that
+/// The newest segment in the window is usually still being written, and is not
+/// demuxed: reading it would wait for the rest of the broadcast. An older one
+/// that was let go is downloaded again first. The last keyframe before a segment that
 /// is still arriving is a GOP-aligned start too, and the client's discard
 /// covers the difference.
 ///
@@ -680,11 +690,14 @@ pub async fn seek_point(
     let mut bytes = Vec::new();
     let mut init_bytes = Vec::new();
     for segment in window.iter().rev() {
-        if segment.meta.start_ms.get() > target_ms || !segment.reader.is_closed() {
+        if segment.meta.start_ms.get() > target_ms || segment.data.is_growing() {
             continue;
         }
+        let Some(reader) = segment.data.open() else {
+            continue;
+        };
         bytes.clear();
-        read_to_end(&segment.reader, &wake, &mut bytes).await;
+        read_to_end(&reader, &wake, &mut bytes).await;
         let Some(container) = Container::detect(&bytes) else {
             continue;
         };
@@ -2023,12 +2036,7 @@ mod tests {
         Spool::filled(arena, wakes, bytes).expect("spool")
     }
 
-    const fn retained(
-        reader: Reader,
-        sequence: u64,
-        timestamp_ms: u64,
-        duration_ms: u64,
-    ) -> LiveSegment {
+    fn retained(reader: Reader, sequence: u64, timestamp_ms: u64, duration_ms: u64) -> LiveSegment {
         LiveSegment {
             discontinuity: false,
             meta: SegmentMeta {
@@ -2037,7 +2045,7 @@ mod tests {
                 duration_ms,
                 pdt_ms: None,
             },
-            reader,
+            data: reader.into(),
         }
     }
 

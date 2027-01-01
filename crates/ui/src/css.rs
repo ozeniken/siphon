@@ -1967,18 +1967,6 @@ pub const SHEET: &str = css!(
     width: 18px;
     height: 18px;
 }
-/* One pixel that changes with every video frame, so that ZGUI draws it. */
-.frame-pulse {
-    position: absolute;
-    left: 0;
-    bottom: 0;
-    width: 1px;
-    height: 1px;
-    background-color: oklch(0 0 0);
-}
-.frame-pulse.odd {
-    background-color: oklch(0.05 0 0);
-}
 .tile-note {
     position: relative;
     font-size: 14px;

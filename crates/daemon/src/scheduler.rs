@@ -21,6 +21,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::arena::ArenaSet;
+use crate::constants::EDGE_KEPT_MS;
 use crate::constants::MAX_MANIFEST;
 use crate::downloader::FetchRequest;
 use crate::http::Client;
@@ -31,6 +32,8 @@ use crate::metrics::StreamMetrics;
 use crate::playlist::Event;
 use crate::playlist::ManifestParseError;
 use crate::playlist::Playlist;
+use crate::segment_data::Refetch;
+use crate::segment_data::SegmentData;
 use crate::spool::ArenaFull;
 use crate::spool::ConsumerWake;
 use crate::spool::Reader;
@@ -94,7 +97,7 @@ impl ConsumerRegistration {
 #[derive(Clone, Debug)]
 pub struct LiveSegment {
     pub meta: SegmentMeta,
-    pub reader: Reader,
+    pub data: SegmentData,
     /// An `#EXT-X-DISCONTINUITY` precedes it: its timestamps start a new clock.
     /// It rides on the segment rather than being its own message, so a consumer
     /// that skips, replays or prefetches still sees it exactly where it applies.
@@ -227,6 +230,20 @@ impl PlaylistWindow {
             .retain(|segment| segment.meta.sequence >= front);
     }
 
+    /// Lets go of the bytes that a viewer at the live edge has passed.
+    fn let_go(&self) {
+        let Some(newest) = self.segments.last() else {
+            return;
+        };
+        let edge = newest.meta.end_ms().get();
+        for segment in &self.segments {
+            if segment.meta.end_ms().get() + EDGE_KEPT_MS > edge {
+                break;
+            }
+            segment.data.grow_old();
+        }
+    }
+
     /// Record a dispatched live segment, moving the cursor past it.
     fn live(&mut self, segment: LiveSegment) {
         self.segment_tail = segment.meta.sequence + 1;
@@ -272,6 +289,8 @@ pub struct StreamScheduler {
     wakes: Rc<WakeSet>,
     stream_url: Box<str>,
     downloaders: AsyncSender<FetchRequest>,
+    /// Gets back the segments whose bytes were let go.
+    refetch: Rc<Refetch>,
     receive: Receiver<ConsumerRegistration>,
     reader_wake: Rc<ConsumerWake>,
 
@@ -310,12 +329,14 @@ impl StreamScheduler {
         receive: Receiver<ConsumerRegistration>,
         reader_wake: Rc<ConsumerWake>,
     ) -> Self {
+        let refetch = Refetch::new(Rc::clone(&arena), Rc::clone(&wakes), downloaders.clone());
         Self {
             client,
             arena,
             wakes,
             stream_url,
             downloaders,
+            refetch: Rc::new(refetch),
             receive,
             reader_wake,
 
@@ -599,7 +620,7 @@ impl StreamScheduler {
             .position(|s| s.segment.meta.sequence == expected_sequence && s.url.as_ref() == url)
             .map(|idx| self.prefetches.swap_remove(idx))
             // A failed prefetch holds nothing, or half of it: fetch it again.
-            .filter(|prefetch| !prefetch.segment.reader.is_failed());
+            .filter(|prefetch| !prefetch.segment.data.is_failed());
 
         debug!(
             sequence = expected_sequence,
@@ -615,15 +636,22 @@ impl StreamScheduler {
             duration = duration.as_secs_f64(),
         );
 
-        let (reader, writer) = if let Some(prefetch) = prefetch {
-            (prefetch.segment.reader, None)
-        } else {
+        let url = Rc::<str>::from(url);
+        let (data, writer) = if let Some(prefetch) = prefetch {
+            (prefetch.segment.data, None)
+        } else if send_to_live {
             let (writer, reader) = Spool::open(&self.arena, &self.wakes).union()?;
-            (reader, Some(writer))
+            let data = SegmentData::new(Some(reader), Rc::clone(&url), &self.refetch);
+            (data, Some(writer))
+        } else {
+            // What the playlist listed before this pipeline started is fetched
+            // once somebody reads it.
+            let data = SegmentData::new(None, Rc::clone(&url), &self.refetch);
+            (data, None)
         };
         let segment = LiveSegment {
             meta,
-            reader,
+            data,
             discontinuity,
         };
         self.window.live(segment.clone());
@@ -631,7 +659,7 @@ impl StreamScheduler {
         if let Some(writer) = writer {
             self.downloaders
                 .send(FetchRequest {
-                    url: Rc::from(url),
+                    url,
                     map: None,
                     writer,
                     span: span.clone(),
@@ -699,7 +727,7 @@ impl StreamScheduler {
 
         let segment = LiveSegment {
             meta,
-            reader,
+            data: SegmentData::new(Some(reader), Rc::clone(&url), &self.refetch),
             discontinuity,
         };
         self.readers.retain_unordered(|consumer| {
@@ -844,6 +872,7 @@ impl StreamScheduler {
             );
         }
 
+        self.window.let_go();
         self.window.publish(&self.live_window, &self.init_window);
         // A seek may wait for the window to reach its target.
         self.wakes.wake_all();

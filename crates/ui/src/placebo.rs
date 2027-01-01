@@ -3,12 +3,15 @@
 //! The device is imported, not created: wgpu owns it and libplacebo shares the
 //! instance, physical device, device and graphics queue.
 
+use std::cell::RefCell;
 use std::ffi::CStr;
 use std::ffi::CString;
 use std::ffi::c_char;
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
+use std::rc::Weak;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
@@ -24,10 +27,10 @@ pub struct Placebo {
     log: pl::pl_log,
     vulkan: pl::pl_vulkan,
     gpu: pl::pl_gpu,
-    /// Draws the interface. Every stream has a [`PictureRenderer`] of its
-    /// own: a renderer keeps its scalers' tables and its measured peak from
-    /// frame to frame, which two pictures would undo for each other.
+    /// Draws the interface. The streams are drawn by [`Filter`]s.
     renderer: pl::pl_renderer,
+    /// The filters there are, for the next stream that needs one like them.
+    filters: RefCell<Vec<Weak<Filter>>>,
     /// Compiled shaders, kept between runs.
     cache: pl::pl_cache,
     /// The folder `cache` reads and writes, which holds a pointer to this.
@@ -161,6 +164,7 @@ impl Placebo {
             vulkan,
             gpu,
             renderer,
+            filters: RefCell::default(),
             _entry: entry,
         })
     }
@@ -413,13 +417,79 @@ impl Placebo {
     }
 }
 
+/// A libplacebo renderer that draws streams.
+///
+/// It keeps its shaders, its scalers' tables and its intermediate textures from
+/// frame to frame, some 30 MB at 1440p. Streams that need the same ones share it.
+struct Filter {
+    raw: pl::pl_renderer,
+    /// What it draws. `None` until it has drawn, and for an HDR stream, whose
+    /// measured peak it keeps too.
+    job: RefCell<Option<Job>>,
+    /// The GPU it is on, which has to outlive it.
+    _placebo: Rc<Placebo>,
+}
+
+/// Everything a [`Filter`] keeps things for.
+#[derive(Clone)]
+struct Job {
+    preset: Arc<Preset>,
+    /// The size of the source and of the picture made from it.
+    sizes: [[i32; 2]; 2],
+    formats: [pl::pl_fmt; 2],
+    colors: [pl::pl_color_space; 2],
+}
+
+impl Job {
+    fn same(&self, other: &Self) -> bool {
+        let same = |index: usize| {
+            // SAFETY: both are live color spaces.
+            unsafe { pl::pl_color_space_equal(&self.colors[index], &other.colors[index]) }
+        };
+        Arc::ptr_eq(&self.preset, &other.preset)
+            && self.sizes == other.sizes
+            && self.formats == other.formats
+            && same(0)
+            && same(1)
+    }
+}
+
+impl Filter {
+    fn new(placebo: &Rc<Placebo>) -> eros::Result<Rc<Self>> {
+        // SAFETY: the log and GPU are live.
+        let raw = unsafe { pl::pl_renderer_create(placebo.log, placebo.gpu) };
+        eros::ensure!(!raw.is_null(), "libplacebo refused to create a renderer");
+        let filter = Rc::new(Self {
+            raw,
+            job: RefCell::default(),
+            _placebo: Rc::clone(placebo),
+        });
+        let mut filters = placebo.filters.borrow_mut();
+        filters.retain(|filter| filter.strong_count() > 0);
+        filters.push(Rc::downgrade(&filter));
+        drop(filters);
+        Ok(filter)
+    }
+
+    fn draws(&self, job: &Job) -> bool {
+        self.job.borrow().as_ref().is_some_and(|own| own.same(job))
+    }
+}
+
+impl Drop for Filter {
+    fn drop(&mut self) {
+        // SAFETY: created in `new` and destroyed once, before its GPU.
+        unsafe { pl::pl_renderer_destroy(&raw mut self.raw) };
+    }
+}
+
 /// What draws one stream, from frame to frame.
 ///
 /// The window is put together again for every change in the interface, and most
 /// of those bring no new frame. The finished picture is therefore kept, and
 /// copied until something it was made from changes.
 pub struct PictureRenderer {
-    raw: pl::pl_renderer,
+    filter: Rc<Filter>,
     /// The finished picture, as large as its place in the window. Null until
     /// there is one.
     kept: pl::pl_tex,
@@ -450,7 +520,7 @@ pub enum Drawn {
 /// Everything a finished picture depends on.
 struct Ingredients {
     serial: u64,
-    preset: Rc<Preset>,
+    preset: Arc<Preset>,
     format: pl::pl_fmt,
     color: pl::pl_color_space,
     white: Option<f32>,
@@ -459,7 +529,7 @@ struct Ingredients {
 impl Ingredients {
     fn same(&self, other: &Self) -> bool {
         self.serial == other.serial
-            && Rc::ptr_eq(&self.preset, &other.preset)
+            && Arc::ptr_eq(&self.preset, &other.preset)
             && self.format == other.format
             && self.white == other.white
             // SAFETY: both are live color spaces.
@@ -502,11 +572,8 @@ impl Place {
 
 impl PictureRenderer {
     pub fn new(placebo: &Rc<Placebo>) -> eros::Result<Self> {
-        // SAFETY: the log and GPU are live.
-        let raw = unsafe { pl::pl_renderer_create(placebo.log, placebo.gpu) };
-        eros::ensure!(!raw.is_null(), "libplacebo refused to create a renderer");
         Ok(Self {
-            raw,
+            filter: Filter::new(placebo)?,
             kept: ptr::null(),
             made_from: None,
             last_place: None,
@@ -542,7 +609,7 @@ impl PictureRenderer {
         };
         let wanted = Ingredients {
             serial: picture.serial,
-            preset: Rc::clone(&loaded.preset),
+            preset: Arc::clone(&loaded.preset),
             format: window_params.format,
             color: target.color,
             white,
@@ -555,6 +622,7 @@ impl PictureRenderer {
             self.copy_kept(window, place, origin);
             return Drawn::Reused;
         }
+        self.share(picture.frame, &wanted, place);
         self.made_from = None;
         let params = pl::pl_tex_params {
             w: place.width,
@@ -584,6 +652,43 @@ impl PictureRenderer {
             self.copy_kept(window, place, origin);
         }
         drawn
+    }
+
+    /// Moves to the filter that draws pictures like this one already, or away
+    /// from one that other streams use for something else.
+    fn share(&mut self, image: &pl::pl_frame, wanted: &Ingredients, place: Place) {
+        // SAFETY: a mapped frame's first plane is a live texture.
+        let source = unsafe { (*image.planes[0].texture).params };
+        let job = (!is_hdr(image.color.transfer)).then(|| Job {
+            preset: Arc::clone(&wanted.preset),
+            sizes: [[source.w, source.h], [place.width, place.height]],
+            formats: [source.format, wanted.format],
+            colors: [image.color, wanted.color],
+        });
+        if let Some(job) = &job {
+            if self.filter.draws(job) {
+                return;
+            }
+            let like = self.placebo.filters.borrow().iter().find_map(|filter| {
+                let filter = filter.upgrade()?;
+                filter.draws(job).then_some(filter)
+            });
+            if let Some(filter) = like {
+                self.filter = filter;
+                return;
+            }
+        }
+        if Rc::strong_count(&self.filter) > 1 {
+            match Filter::new(&self.placebo) {
+                Ok(filter) => self.filter = filter,
+                // The shared one draws it too, only slower.
+                Err(error) => {
+                    tracing::warn!(target: "ui", "two streams keep sharing a renderer: {error}");
+                    return;
+                }
+            }
+        }
+        *self.filter.job.borrow_mut() = job;
     }
 
     /// Copies the kept picture to its place in `into`.
@@ -645,7 +750,7 @@ impl PictureRenderer {
         params.skip_target_clearing = true;
         // SAFETY: both frames describe live textures on this renderer's GPU,
         // and `loaded` keeps every pointer in the params alive for the call.
-        if unsafe { pl::pl_render_image(self.raw, &image, &target, &params) } {
+        if unsafe { pl::pl_render_image(self.filter.raw, &image, &target, &params) } {
             Drawn::Filtered
         } else {
             Drawn::Failed
@@ -656,7 +761,7 @@ impl PictureRenderer {
     /// step out from then on, so the picture itself does not say.
     pub fn problems(&self, loaded: &LoadedPreset) -> Vec<String> {
         // SAFETY: the renderer is live.
-        let errors = unsafe { pl::pl_renderer_get_errors(self.raw) };
+        let errors = unsafe { pl::pl_renderer_get_errors(self.filter.raw) };
         if errors.errors == pl::pl_render_error::PL_RENDER_ERR_NONE {
             return Vec::new();
         }
@@ -683,21 +788,19 @@ impl PictureRenderer {
     /// turns a step off for good once it fails.
     pub fn forget_errors(&self) {
         // SAFETY: the renderer is live, and null means every error.
-        unsafe { pl::pl_renderer_reset_errors(self.raw, ptr::null()) };
+        unsafe { pl::pl_renderer_reset_errors(self.filter.raw, ptr::null()) };
     }
 }
 
 impl Drop for PictureRenderer {
     fn drop(&mut self) {
         self.forget_picture();
-        // SAFETY: created in `new` and destroyed once, before its GPU.
-        unsafe { pl::pl_renderer_destroy(&raw mut self.raw) };
     }
 }
 
 /// A preset ready to draw with: its user shaders are loaded on this GPU.
 pub struct LoadedPreset {
-    pub preset: Rc<Preset>,
+    pub preset: Arc<Preset>,
     hooks: Vec<*const pl::pl_hook>,
     /// Each hook's signature and its file's name.
     names: Vec<(u64, String)>,
@@ -708,7 +811,7 @@ pub struct LoadedPreset {
 impl LoadedPreset {
     /// Also returns what is wrong with the shaders. One that does not load is
     /// left out.
-    pub fn new(placebo: &Rc<Placebo>, preset: Rc<Preset>) -> (Self, Vec<String>) {
+    pub fn new(placebo: &Rc<Placebo>, preset: Arc<Preset>) -> (Self, Vec<String>) {
         let mut hooks = Vec::new();
         let mut names = Vec::new();
         let mut problems = Vec::new();
@@ -830,6 +933,12 @@ fn set_parameter(hook: *const pl::pl_hook, name: &str, value: f32) -> Result<(),
 /// Needs no GPU, so a preset file is checked where it is read.
 pub struct Options(pl::pl_options);
 
+// SAFETY: plain memory of ours, which libplacebo ties to no thread.
+unsafe impl Send for Options {}
+// SAFETY: only `set` writes to it, and takes it exclusively. (`get` does too, and
+// is for tests, which keep their options to one thread.)
+unsafe impl Sync for Options {}
+
 impl Options {
     /// Everything off.
     pub fn new() -> Self {
@@ -840,7 +949,7 @@ impl Options {
 
     /// Sets one option, and returns whether libplacebo knows it and accepts
     /// the value.
-    pub fn set(&self, key: &str, value: &str) -> bool {
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
         let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) else {
             return false;
         };
@@ -1364,6 +1473,81 @@ mod tests {
 
         drop(renderer);
         for texture in [&mut source, &mut window, &mut direct] {
+            placebo.destroy_texture(texture);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// Two streams that look alike share a filter and keep their own pictures,
+    /// until one of them gets another preset or an HDR frame. Skips without a
+    /// GPU.
+    #[test]
+    fn streams_of_one_size_share_a_filter() {
+        let Ok((gpu, _)) = crate::gpu::create() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let placebo = Rc::new(Placebo::import(&gpu).expect("import into libplacebo"));
+        let folder = std::env::temp_dir().join(format!("siphon-share-{}", std::process::id()));
+        let library = Library::open(folder.clone());
+        let load = |name: &str| {
+            let preset = library.get(&PresetRef::from(name.to_owned()));
+            LoadedPreset::new(&placebo, preset).0
+        };
+        let (fast, sharp) = (load("fast"), load("high-quality"));
+        let (primaries, transfer) = sdr();
+        let pixels = usize::try_from(SOURCE.0 * SOURCE.1).expect("a size");
+        let mut sources = [0.25, 0.75].map(|level| {
+            let texels = [level, level, level, 1.0].repeat(pixels);
+            texture(&placebo, SOURCE, Some(&texels))
+        });
+        let mut window = texture(&placebo, TARGET, None);
+        let mut target = frame(window, color(primaries, transfer, 0.0));
+        target.crop = pl::pl_rect2df {
+            x1: 160.0,
+            y1: 90.0,
+            ..Default::default()
+        };
+        let mut streams = [(); 2].map(|()| PictureRenderer::new(&placebo).expect("a renderer"));
+        let mut show = |stream: usize, serial, preset: &LoadedPreset, hdr: bool| {
+            let (primaries, transfer) = if hdr { pq() } else { sdr() };
+            let image = frame(sources[stream], color(primaries, transfer, 0.0));
+            let picture = Picture {
+                frame: &image,
+                serial,
+            };
+            let drawn = streams[stream].present(&picture, &target, preset, None);
+            assert_eq!(drawn, Drawn::Filtered);
+            if !hdr {
+                let level = [0.25, 0.75][stream];
+                let read = read(&placebo, window, TARGET);
+                let reds: Vec<f32> = read.as_chunks::<4>().0.iter().map(|it| it[0]).collect();
+                flat(&reds, level, "a shared filter");
+            }
+            Rc::ptr_eq(&streams[0].filter, &streams[1].filter)
+        };
+
+        for stream in [0, 1] {
+            assert!(!show(stream, 1, &fast, false), "their sizes are new");
+        }
+        show(0, 2, &fast, false);
+        assert!(show(1, 2, &fast, false), "both draw the same way");
+        assert!(show(0, 3, &fast, false));
+        assert!(!show(0, 4, &sharp, false), "a new preset");
+        assert!(!show(1, 3, &fast, false));
+        assert!(show(1, 4, &sharp, false), "the other one follows");
+        assert!(!show(1, 5, &sharp, true), "an HDR frame");
+        assert!(show(1, 6, &sharp, false));
+
+        drop(streams);
+        assert!(
+            placebo
+                .filters
+                .borrow()
+                .iter()
+                .all(|filter| filter.strong_count() == 0)
+        );
+        for texture in sources.iter_mut().chain([&mut window]) {
             placebo.destroy_texture(texture);
         }
         let _ = std::fs::remove_dir_all(&folder);

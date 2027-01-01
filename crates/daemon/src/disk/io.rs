@@ -64,7 +64,9 @@ pub(super) async fn append_live_segment(
     metrics: &DiskMetrics,
 ) -> Result<Option<SegmentRecord>, DiskOutputError> {
     let mut hasher = Xxh3::new();
-    let mut reader = segment.reader;
+    let Some(mut reader) = segment.data.open() else {
+        return Ok(None);
+    };
     let mut written = 0u64;
     while let Some(view) = reader.next_view(wake).await {
         let len = view.as_init().len() as u64;

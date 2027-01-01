@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -56,13 +57,15 @@ mod write;
 
 use write::Writer;
 
-/// What makes the database, one step for each version of it (`PRAGMA
-/// user_version`). One that people have is not changed any more.
-const STEPS: [&str; 3] = [
+/// What makes the database.
+const SCHEMA: [&str; 3] = [
     include_str!("history/schema.sql"),
     include_str!("history/cards.sql"),
     include_str!("history/search.sql"),
 ];
+
+/// `PRAGMA user_version` of what that makes. One higher for every change.
+const VERSION: i32 = 4;
 
 /// How long events gather before they are written to the disk together. What a
 /// crash can lose.
@@ -204,7 +207,7 @@ impl Drop for Thread {
 /// far is on the disk. [`History::stop`] does not wait for that.
 pub struct History {
     /// Before `thread`, which ends when this is gone.
-    jobs: kanal::Sender<Job>,
+    jobs: mpsc::Sender<Job>,
     thread: Thread,
     /// The pictures already told, so that each is told once.
     told: HashSet<ImageKey>,
@@ -220,7 +223,7 @@ impl History {
     }
 
     fn open_with(path: PathBuf, pictures: Pictures, before: Thread) -> Self {
-        let (jobs, todo) = kanal::unbounded();
+        let (jobs, todo) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("chat-history".to_owned())
             .spawn(move || {
@@ -270,20 +273,18 @@ fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )?;
     let made: Made = diesel::sql_query("PRAGMA user_version").get_result(&mut db)?;
-    let made = usize::try_from(made.user_version)?;
-    let missing = STEPS
-        .get(made..)
-        .ok_or_else(|| format!("version {made} is from a newer Siphon"))?;
-    for (version, step) in (made + 1..).zip(missing) {
-        db.transaction(|db| {
-            db.batch_execute(step)?;
-            db.batch_execute(&format!("PRAGMA user_version = {version}"))
-        })?;
+    match made.user_version {
+        0 => db.transaction(|db| {
+            db.batch_execute(&SCHEMA.concat())?;
+            db.batch_execute(&format!("PRAGMA user_version = {VERSION}"))
+        })?,
+        VERSION => {}
+        other => return Err(format!("it has version {other}, not {VERSION}").into()),
     }
     Ok(db)
 }
 
-fn run(path: &Path, pictures: Pictures, jobs: &kanal::Receiver<Job>) {
+fn run(path: &Path, pictures: Pictures, jobs: &mpsc::Receiver<Job>) {
     let opened = open(path).and_then(|db| Ok(Writer::new(db, pictures.read)?));
     let mut writer = match opened {
         Ok(writer) => writer,
@@ -314,7 +315,7 @@ fn gather(
     writer: &mut Writer,
     pictures: Pictures,
     first: Job,
-    jobs: &kanal::Receiver<Job>,
+    jobs: &mpsc::Receiver<Job>,
 ) -> QueryResult<()> {
     let until = Instant::now() + GATHER;
     let mut result = Ok(());
@@ -345,6 +346,7 @@ fn gather(
                 let _ = answer.send(found.map_err(|error| error.to_string()));
             }
         }
+        // `kanal` has this too, and keeps a core busy for as long as it waits.
         next = jobs
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .ok();

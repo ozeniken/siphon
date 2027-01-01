@@ -30,6 +30,7 @@ use zgui::surface::wgpu;
 use zgui_render_wgpu::Gpu;
 
 use super::Acquired;
+use super::Wait;
 use crate::placebo::Placebo;
 
 /// The swapchain libplacebo presents with, and the handles it needs to live.
@@ -281,7 +282,9 @@ impl Chain {
 
     /// Acquires the next image. A frame that is returned must be followed by
     /// [`Self::end`].
-    pub fn begin(&self) -> Option<Acquired> {
+    ///
+    /// In mailbox mode one is always free, so `_wait` changes nothing.
+    pub fn begin(&self, _wait: Wait) -> Option<Acquired> {
         let mut sc_frame = pl::pl_swapchain_frame::default();
         // SAFETY: the swapchain is live and the out-parameter is a local.
         if !unsafe { pl::pl_swapchain_start_frame(self.swapchain, &mut sc_frame) } {
@@ -314,14 +317,30 @@ impl Chain {
         })
     }
 
-    pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
+    /// The compositor does not say.
+    #[cfg(not(windows))]
+    #[allow(clippy::unused_self, reason = "the Windows chain has the same call")]
+    pub const fn is_minimized(&self) -> bool {
+        false
+    }
+
+    /// A resize has no steps of its own here.
+    #[allow(clippy::unused_self, reason = "the Windows chain has the same call")]
+    pub const fn is_resizing(&self) -> bool {
+        false
+    }
+
+    pub fn end(&self, width: u32, height: u32, scale: f64, wait: Wait) -> bool {
         // SAFETY: a frame was acquired and rendered before this call.
         if !unsafe { pl::pl_swapchain_submit_frame(self.swapchain) } {
             warn!(target: "ui", "WSI: swapchain submit failed");
             return false;
         }
-        self.surface
-            .pre_present_frame(Size::<i32, Device>::new(width as i32, height as i32), scale);
+        // What ZGUI is told of a frame it did not draw would count as its own.
+        if wait == Wait::Compositor {
+            self.surface
+                .pre_present_frame(Size::<i32, Device>::new(width as i32, height as i32), scale);
+        }
         // SAFETY: the submitted image is the one acquired by `begin`.
         unsafe { pl::pl_swapchain_swap_buffers(self.swapchain) };
         true
