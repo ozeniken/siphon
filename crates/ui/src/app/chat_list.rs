@@ -272,7 +272,7 @@ where
             }
         ) {
             column(class = "chat-msg-list", node_ref = list) {
-                { keep_following(items, of, following, away, follow, place) }
+                { keep_following(items, of, following, away, follow, resized, place) }
                 {children.into_view_once()}
                 Gap(height = Signal::derive_local(move || window.get().lead), list = list)
                 for item in shown, key = move |item: &T| id(item) {
@@ -330,6 +330,8 @@ fn keep_following<T: Send + Sync + 'static>(
     following: RwSignal<bool, LocalStorage>,
     away: RwSignal<bool, LocalStorage>,
     follow: StoredValue<Follow, LocalStorage>,
+    // Told that a row is not as tall as it was.
+    resized: RwSignal<(), LocalStorage>,
     // Told where the list is after each layout.
     at: RwSignal<Place, LocalStorage>,
 ) -> impl IntoView {
@@ -366,7 +368,16 @@ fn keep_following<T: Send + Sync + 'static>(
             to_end();
         }
     });
-    // And after a layout, for a row that got taller, or a list that did.
+    // A row got taller, as when its pictures arrive. Without this the list goes
+    // there only once it is told of its new length, a layout later, and that is
+    // more of them than ZGUI does in one frame.
+    let growing = RenderEffect::new(move |_| {
+        resized.track();
+        if following.get_untracked() {
+            to_end();
+        }
+    });
+    // And after a layout, for a list that got taller.
     let moving = RenderEffect::new(move |_| {
         let Some(context) = context else {
             return;
@@ -395,7 +406,7 @@ fn keep_following<T: Send + Sync + 'static>(
             to_end();
         }
     });
-    let _effects = StoredValue::new_local((arriving, asked, moving));
+    let _effects = StoredValue::new_local((arriving, asked, growing, moving));
     view! {
         box(a11y:hidden = true)
     }
