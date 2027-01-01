@@ -720,6 +720,266 @@ mod tests {
         assert_eq!(seeking, i64::MIN);
     }
 
+    /// A player without a picture, and the output it plays nothing on.
+    struct Driven {
+        runner: Runner,
+        output: Output,
+    }
+
+    impl Driven {
+        /// Nothing has arrived yet.
+        fn new() -> Self {
+            let mut runner = dark_runner();
+            runner.config = None;
+            runner.lanes = Lanes::default();
+            let (sender, _commands) = kanal::unbounded();
+            let bell = Arc::default();
+            let output = Output::new(None, Commands { sender, bell });
+            Self { runner, output }
+        }
+
+        fn command(&mut self, command: PlayerCmd) {
+            self.runner.handle(InMsg::Cmd(command), &mut self.output);
+        }
+
+        /// What [`Player::seek_sent`] does.
+        fn seek_sent(&mut self, target_ms: i64) {
+            let seeking_to = &self.runner.counters.seeking_to;
+            seeking_to.store(target_ms, Ordering::Relaxed);
+            self.command(PlayerCmd::SeekSent);
+        }
+
+        fn config(&mut self, lane: u16, config: StreamConfig, seamless: bool) {
+            let message = FeedMsg::Config {
+                lane,
+                key: self.runner.key.clone(),
+                config,
+                seamless,
+            };
+            self.runner.handle(InMsg::Feed(message), &mut self.output);
+        }
+
+        /// Pictures 500 ms apart.
+        fn pictures(&mut self, lane: u16, pts: std::ops::Range<i64>) {
+            for pts in pts.step_by(500) {
+                let message = InMsg::Feed(FeedMsg::Packet(picture(lane, pts)));
+                self.runner.handle(message, &mut self.output);
+            }
+        }
+
+        fn is_seeking(&self) -> bool {
+            self.runner.counters.seeking_to.load(Ordering::Relaxed) != i64::MIN
+        }
+
+        fn position_ms(&self) -> i64 {
+            self.runner.counters.last_put_pts.load(Ordering::Relaxed)
+        }
+
+        fn offset_ms(&self) -> Option<i64> {
+            self.runner.clock.offset_ms()
+        }
+
+        /// How many pictures a frame with this time adds to those shown or waiting.
+        #[cfg(target_os = "linux")]
+        fn decoded(&mut self, pts: i64) -> usize {
+            let frame = Frame::alloc().expect("a frame");
+            // SAFETY: the frame was just allocated, and nothing else has it.
+            unsafe { (*frame.ptr()).pts = pts };
+            let count = |runner: &Runner| {
+                let shown = runner.counters.video_frames.load(Ordering::Relaxed);
+                shown as usize + runner.pending.len()
+            };
+            let before = count(&self.runner);
+            self.runner.present_video(frame, 1_000);
+            count(&self.runner) - before
+        }
+    }
+
+    fn halves(range: std::ops::Range<i64>) -> Vec<i64> {
+        range.step_by(500).collect()
+    }
+
+    /// What is under way from the old place is dropped, whether the new lane's
+    /// configuration comes before the daemon's answer or after it.
+    #[test]
+    fn a_seek_plays_only_what_follows_its_configuration() {
+        for early in [false, true] {
+            let mut player = Driven::new();
+            player.config(1, origin_config(60_000), false);
+            player.pictures(1, 0..2_000);
+            assert_eq!(kept(&player.runner), halves(0..2_000));
+
+            player.seek_sent(33_000);
+            assert!(player.is_seeking());
+            assert!(kept(&player.runner).is_empty());
+            player.pictures(1, 2_000..4_000);
+            let answer = PlayerCmd::Seek {
+                target_ms: 33_000,
+                start_pts_ms: 32_000,
+            };
+            if early {
+                player.config(2, origin_config(30_000), false);
+                player.pictures(2, 2_000..3_000);
+                assert!(kept(&player.runner).is_empty(), "held");
+                player.command(answer);
+            } else {
+                player.command(answer);
+                player.pictures(1, 4_000..5_000);
+                assert!(kept(&player.runner).is_empty(), "the old place");
+                // Another quality of the old place is none of the new one.
+                player.config(3, origin_config(60_000), true);
+                player.config(2, origin_config(30_000), false);
+                player.pictures(2, 2_000..3_000);
+            }
+            assert!(!player.is_seeking());
+            assert_eq!(player.position_ms(), 33_000);
+            assert_eq!(player.offset_ms(), Some(30_000));
+            assert_eq!(kept(&player.runner), halves(2_000..3_000));
+            player.pictures(2, 3_000..4_000);
+            assert_eq!(kept(&player.runner), halves(2_000..4_000));
+        }
+    }
+
+    #[test]
+    fn a_seek_without_success_plays_what_was_held() {
+        let mut player = Driven::new();
+        player.config(1, origin_config(60_000), false);
+        player.seek_sent(33_000);
+        player.pictures(1, 0..2_000);
+        player.command(PlayerCmd::SeekRefused);
+        assert!(!player.is_seeking());
+        assert_eq!(kept(&player.runner), halves(0..2_000));
+        player.command(PlayerCmd::SeekRefused);
+
+        // Nor does one that is never answered hold for good.
+        player.seek_sent(33_000);
+        for _ in 0..=HELD_MAX {
+            assert!(player.is_seeking());
+            player.pictures(1, 4_000..4_500);
+        }
+        assert!(!player.is_seeking());
+        assert!(!kept(&player.runner).is_empty());
+    }
+
+    #[test]
+    fn a_pause_holds_the_feed_and_gives_it_back_in_order() {
+        let mut player = Driven::new();
+        player.config(1, origin_config(0), false);
+        player.pictures(1, 0..1_000);
+        player.command(PlayerCmd::Pause(true));
+        player.command(PlayerCmd::Pause(true));
+        player.pictures(1, 1_000..2_000);
+        assert_eq!(kept(&player.runner), halves(0..1_000));
+        player.command(PlayerCmd::Pause(false));
+        player.pictures(1, 2_000..3_000);
+        assert_eq!(kept(&player.runner), halves(0..3_000));
+
+        // Going on before the answer of a seek still waits for that.
+        player.command(PlayerCmd::Pause(true));
+        player.seek_sent(33_000);
+        player.command(PlayerCmd::Pause(false));
+        player.config(2, origin_config(30_000), false);
+        player.pictures(2, 2_000..3_000);
+        assert!(kept(&player.runner).is_empty());
+        player.command(PlayerCmd::Seek {
+            target_ms: 33_000,
+            start_pts_ms: 32_000,
+        });
+        assert_eq!(kept(&player.runner), halves(2_000..3_000));
+    }
+
+    /// The picture starts at the target, by the configuration's origin or, without
+    /// one, by the keyframe that the daemon named.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seek_shows_nothing_before_its_target() {
+        for origin_ms in [Some(30_000), None] {
+            let mut config = origin_config(0);
+            config.set_origin_ms(origin_ms);
+            let mut player = Driven::new();
+            player.seek_sent(33_000);
+            player.command(PlayerCmd::Seek {
+                target_ms: 33_000,
+                start_pts_ms: 32_000,
+            });
+            player.config(2, config, false);
+            assert_eq!(player.offset_ms(), origin_ms);
+            let shown: Vec<usize> = [2_000, 2_500, 3_000, 2_900, 3_500]
+                .map(|pts| player.decoded(pts))
+                .into();
+            assert_eq!(shown, [0, 0, 1, 1, 1], "only up to the target");
+            assert_eq!(player.offset_ms(), Some(30_000));
+        }
+    }
+
+    /// Another configuration for the same place, before the target is there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_new_configuration_keeps_a_seeks_target_while_its_origin_is_known() {
+        for (origin_ms, kept) in [(Some(20_000), true), (None, false)] {
+            let mut player = Driven::new();
+            player.seek_sent(33_000);
+            player.command(PlayerCmd::Seek {
+                target_ms: 33_000,
+                start_pts_ms: 32_000,
+            });
+            player.config(2, origin_config(30_000), false);
+            assert_eq!(player.decoded(2_000), 0);
+            let mut other = video_config(1_080);
+            other.set_origin_ms(origin_ms);
+            player.config(2, other, false);
+            assert_eq!(player.offset_ms(), origin_ms);
+            assert_eq!(player.decoded(12_500), usize::from(!kept));
+            assert_eq!(player.decoded(13_000), 1);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_seek_while_paused_shows_one_picture() {
+        let mut player = Driven::new();
+        player.config(1, origin_config(60_000), false);
+        player.command(PlayerCmd::Pause(true));
+        player.seek_sent(33_000);
+        player.command(PlayerCmd::Seek {
+            target_ms: 33_000,
+            start_pts_ms: 32_000,
+        });
+        player.config(2, origin_config(30_000), false);
+        player.pictures(2, 2_000..3_500);
+        assert_eq!(kept(&player.runner), halves(2_000..3_500), "not paused yet");
+        assert_eq!(player.decoded(2_500), 0);
+        assert_eq!(player.decoded(3_000), 1);
+        assert_eq!(player.position_ms(), 33_000);
+        // Paused again: the next one waits, and so does the feed.
+        player.decoded(3_500);
+        assert_eq!(player.position_ms(), 33_000);
+        player.pictures(2, 3_500..4_500);
+        assert_eq!(kept(&player.runner), halves(2_000..3_500));
+        player.command(PlayerCmd::Pause(false));
+        assert_eq!(kept(&player.runner).last(), Some(&4_000));
+    }
+
+    /// The origin is corrected without the timeline being broken.
+    #[test]
+    fn another_origin_moves_what_comes_and_drops_nothing() {
+        let mut player = Driven::new();
+        player.seek_sent(33_000);
+        player.command(PlayerCmd::Seek {
+            target_ms: 33_000,
+            start_pts_ms: 32_000,
+        });
+        player.config(2, origin_config(30_000), false);
+        player.pictures(2, 2_000..4_000);
+        player.config(2, origin_config(30_040), false);
+        assert_eq!(player.offset_ms(), Some(30_040));
+        assert_eq!(kept(&player.runner), halves(2_000..4_000));
+        // After a large step their times mean something else.
+        player.config(2, origin_config(90_000), false);
+        assert_eq!(player.offset_ms(), Some(90_000));
+        assert!(kept(&player.runner).is_empty());
+    }
+
     #[test]
     fn a_seek_without_a_picture_is_anchored_by_its_keyframe() {
         let mut runner = dark_runner();
