@@ -732,6 +732,11 @@ impl UiRenderer {
         self.chain.as_ref().is_some_and(Chain::is_resizing)
     }
 
+    /// Whether the chain waits for a frame of the interface.
+    pub fn wants_frame(&self) -> bool {
+        self.chain.as_ref().is_some_and(Chain::wants_frame)
+    }
+
     fn is_minimized(&self) -> bool {
         self.chain.as_ref().is_some_and(Chain::is_minimized)
     }

@@ -330,6 +330,10 @@ impl Stage {
         if let Some(renderer) = shared.awake_mut() {
             renderer.follow();
         }
+        // Video alone draws no frame of the interface for a long time.
+        if shared.awake().is_some_and(UiRenderer::wants_frame) {
+            shared.surface.request_redraw();
+        }
         let resizing = shared.awake().is_some_and(UiRenderer::is_resizing);
         if resizing {
             shared.present_video(handle.ticks.next(), true);

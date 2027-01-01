@@ -96,7 +96,7 @@ A composition swapchain that fails while running, or that gives no buffer back f
 half a second in a drag, is replaced by the Vulkan chain. That one has no step of a
 resize in sync, so it only stands in: the first frame after a second, outside a
 drag, goes back to a new composition swapchain. Each further failure doubles the
-wait, up to about nine minutes. Until 2027-01-01 it stayed for the life of the
+wait, up to about nine minutes, unless five good ones came before it. Until 2027-01-01 it stayed for the life of the
 window, and one hitch in a drag made every later resize lag until a restart.
 
 ## HDR and SDR brightness

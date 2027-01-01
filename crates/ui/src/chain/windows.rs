@@ -31,6 +31,8 @@ use crate::placebo::Placebo;
 /// swapchain. Every further one doubles it, [`LONGEST`] times at most.
 const STAND_IN: Duration = Duration::from_secs(1);
 const LONGEST: u32 = 9;
+/// How long it has to work for its earlier failures not to count any more.
+const STEADY: Duration = Duration::from_secs(300);
 
 fn window(gpu_surface: &Arc<dyn GpuSurface>) -> Option<HWND> {
     let RawWindowHandle::Win32(window) = gpu_surface.window_handle().ok()?.as_raw() else {
@@ -54,8 +56,11 @@ pub struct Chain {
     gpu_surface: Arc<dyn GpuSurface>,
     display: Rc<crate::settings::Display>,
     size: (u32, u32),
-    /// How often the composition swapchain has failed.
+    /// How often the composition swapchain has failed without working for
+    /// [`STEADY`] in between.
     failures: u32,
+    /// Since when it has worked, while it does.
+    working: Option<Instant>,
     /// When to go back to it.
     back_at: Option<Instant>,
     window: Option<HWND>,
@@ -88,6 +93,7 @@ impl Chain {
             display: Rc::clone(display),
             size: (width, height),
             failures: 0,
+            working: None,
             back_at: None,
             window,
             _corners: window.map(Corners::round),
@@ -100,6 +106,7 @@ impl Chain {
             match this.composition() {
                 Ok(chain) => {
                     this.backend = chain;
+                    this.working = Some(Instant::now());
                     return Ok(this);
                 }
                 Err(error) => {
@@ -147,6 +154,10 @@ impl Chain {
     /// failed. Resizes are only in step with the window on the latter, so it comes
     /// back after a while.
     fn stand_in(&mut self) {
+        let working = self.working.take();
+        if working.is_some_and(|since| since.elapsed() >= STEADY) {
+            self.failures = 0;
+        }
         self.back_at = Some(Instant::now() + STAND_IN * (1 << self.failures.min(LONGEST)));
         self.failures += 1;
         // The window has to be free of the old chain first.
@@ -161,7 +172,10 @@ impl Chain {
         self.back_at = None;
         self.backend = Backend::None;
         match self.composition() {
-            Ok(chain) => self.backend = chain,
+            Ok(chain) => {
+                self.backend = chain;
+                self.working = Some(Instant::now());
+            }
             Err(error) => {
                 warn!(target: "ui", "composition swapchain: still not working: {error}");
                 self.stand_in();
@@ -169,15 +183,18 @@ impl Chain {
         }
     }
 
+    /// Whether it is time for the composition swapchain to come back, which the
+    /// next frame of the interface does.
+    pub fn wants_frame(&self) -> bool {
+        self.back_at.is_some_and(|at| Instant::now() >= at) && !dragging() && !self.is_minimized()
+    }
+
     /// Follows the display before a frame is acquired, and changes the chain when
     /// the composition swapchain has failed or is to be tried again.
     pub fn apply_display(&mut self) {
         if matches!(&self.backend, Backend::Composition(chain) if chain.failed()) {
             self.stand_in();
-        } else if self.back_at.is_some_and(|at| Instant::now() >= at)
-            && !dragging()
-            && !self.is_minimized()
-        {
+        } else if self.wants_frame() {
             self.come_back();
         }
         match &mut self.backend {
