@@ -21,7 +21,6 @@
 //! [`riffle::Conn`]: crate::riffle::Conn
 
 use std::cell::Cell;
-use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;

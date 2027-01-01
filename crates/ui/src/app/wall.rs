@@ -221,6 +221,8 @@ pub(super) struct Wall {
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
     pub(super) playback: RwSignal<Rc<FewMap<u64, Playback>>, LocalStorage>,
+    /// The width of each stream's video over its height, once it is known.
+    pub(super) shapes: RwSignal<FewMap<u64, f32>, LocalStorage>,
     /// The numbers in them that change with every frame, by channel id.
     pub(super) readouts: RwSignal<FewMap<u64, Readout>, LocalStorage>,
     /// Where the renderer draws each picture on screen, by channel id.
@@ -322,6 +324,7 @@ impl Wall {
             catch_up: RwSignal::new_local(FewMap::new()),
             quality: RwSignal::new_local(FewMap::new()),
             playback: RwSignal::new_local(Rc::new(FewMap::new())),
+            shapes: RwSignal::new_local(FewMap::new()),
             readouts: RwSignal::new_local(FewMap::new()),
             video_rect,
             gpu_stuck: RwSignal::new_local(false),
@@ -509,7 +512,7 @@ impl Wall {
     }
 
     /// Has two streams trade places, which makes one primary that takes the place
-    /// of a primary one.
+    /// of a primary one. If that one is the only one heard, the other is from now on.
     pub(super) fn swap(&self, channels: &[RwSignal<ChannelView, LocalStorage>], a: u64, b: u64) {
         let trade = |ids: &mut Vec<u64>| {
             for id in ids {
@@ -526,6 +529,16 @@ impl Wall {
         }
         trade(&mut order);
         self.order.set(order);
+        let heir = self.primary.with_untracked(|primary| {
+            self.solo
+                .with_untracked(|solo| solo_heir(primary, |id| solo.contains_key(&id), (a, b)))
+        });
+        if let Some((from, to)) = heir {
+            self.solo.update(|solo| {
+                solo.remove(&from);
+                solo.insert(to, true);
+            });
+        }
         self.primary.update(trade);
     }
 
@@ -1064,6 +1077,18 @@ pub(super) fn with_chats(mut members: Vec<u64>, chats: &[u64]) -> Vec<u64> {
     members
 }
 
+/// Which stream of a `pair` that trades places gives its solo to which: a primary
+/// one to the one that takes its place.
+fn solo_heir(
+    primary: &[u64],
+    soloed: impl Fn(u64) -> bool,
+    (a, b): (u64, u64),
+) -> Option<(u64, u64)> {
+    let (from, to) = if primary.contains(&a) { (a, b) } else { (b, a) };
+    let takes_place = primary.contains(&from) && !primary.contains(&to);
+    (takes_place && soloed(from) && !soloed(to)).then_some((from, to))
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1101,6 +1126,17 @@ mod tests {
         assert_eq!(order.len(), WALL_CAP);
         assert_eq!(order[0], 100);
         assert!(!order.contains(&cap), "the last one goes");
+    }
+
+    #[test]
+    fn a_solo_goes_to_the_stream_that_takes_the_primary_place() {
+        let heir = |soloed: &[u64], pair| solo_heir(&[1, 2], |id| soloed.contains(&id), pair);
+        assert_eq!(heir(&[1], (5, 1)), Some((1, 5)));
+        assert_eq!(heir(&[1], (1, 5)), Some((1, 5)));
+        assert_eq!(heir(&[2], (5, 1)), None, "another one is heard");
+        assert_eq!(heir(&[5], (5, 1)), None, "it has it already");
+        assert_eq!(heir(&[1, 5], (5, 1)), None);
+        assert_eq!(heir(&[1], (1, 2)), None, "both stay primary");
     }
 
     #[test]

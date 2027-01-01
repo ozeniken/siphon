@@ -316,6 +316,10 @@ pub(super) const fn playback_at(
 
 /// What a stream is to be served, and what it may be served when the connection
 /// is short of room.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is its own fact about the stream"
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Wish {
     /// Its quality is on Auto.
