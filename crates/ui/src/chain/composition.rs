@@ -87,12 +87,20 @@ use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::CreateWindowExW;
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+use windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW;
 use windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED;
+use windows::Win32::UI::WindowsAndMessaging::SWP_FRAMECHANGED;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE;
+use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
+use windows::Win32::UI::WindowsAndMessaging::SetWindowPos;
 use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
 use windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
+use windows::Win32::UI::WindowsAndMessaging::WM_NCCALCSIZE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZE;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZING;
 use windows::Win32::UI::WindowsAndMessaging::WS_CHILD;
@@ -130,9 +138,10 @@ const CLEAN_WIDTH: u32 = 4096;
 const GROWTH: u32 = 256;
 /// How long to wait for the compositor to give a buffer back.
 const BUFFER_WAIT_MS: u32 = 100;
-/// Buffers failing to come back this many times in a row, in a drag, means the
-/// presents are stuck, which once froze the display until a restart.
-const STUCK: u32 = 5;
+/// No buffer coming back for this long, in a drag, means the presents are stuck,
+/// which once froze the display until a restart. This is time and not a count of
+/// attempts: the video thread makes one at every refresh, without waiting.
+const STUCK: Duration = Duration::from_millis(500);
 /// How long the GPU may take over a frame before the chain is given up on.
 const GPU_WAIT_MS: u32 = 2000;
 /// How long the window waits for a frame of its new size. The toolkit answers
@@ -275,9 +284,9 @@ impl Channel {
 /// The subclass slot this chain owns on the window.
 const SUBCLASS_ID: usize = 0x5152;
 
-/// What the window procedure and the chain tell each other. Everything but the two
+/// What the window procedure and the chain tell each other. Everything but the
 /// flags is for the window's thread alone. Video is presented from another one, and
-/// never while `sizing`.
+/// never while `stepping`.
 struct Drag {
     layout: Layout,
     /// Layout synchronization only starts for a window that has a child with it
@@ -288,12 +297,16 @@ struct Drag {
     active: AtomicBool,
     /// From the first border move of a drag to its end.
     sizing: AtomicBool,
+    /// From a step's `WM_SIZE` until DWM is let go of it.
+    stepping: AtomicBool,
     /// The size the window waits for a frame of.
     awaited: Cell<Option<(u32, u32)>>,
     /// The size of the last step.
     size: Cell<(u32, u32)>,
     /// The resize step's object, until a commit takes it.
     object: Cell<HANDLE>,
+    /// Whether the log has it that a step had no object.
+    warned: Cell<bool>,
     /// Whether the frame the window waits for has been committed.
     drawn: Cell<bool>,
     /// Whether DWM is still holding the last step back.
@@ -329,9 +342,11 @@ impl Drag {
             surface: Arc::clone(surface),
             active: AtomicBool::new(false),
             sizing: AtomicBool::new(false),
+            stepping: AtomicBool::new(false),
             awaited: Cell::new(None),
             size: Cell::new((0, 0)),
             object: Cell::new(HANDLE::default()),
+            warned: Cell::new(false),
             drawn: Cell::new(false),
             held: Cell::new(false),
             // SAFETY: a plain registration of a constant name.
@@ -387,16 +402,22 @@ impl Drag {
             // SAFETY: our window, on its own thread.
             unsafe { (self.layout.completed)(hwnd) };
         }
+        self.stepping.store(false, Ordering::Relaxed);
     }
 
     /// One size step of a drag: returns once a frame of the new size has been
-    /// committed with the step's object, and has DWM show both right after.
-    fn resized(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    /// committed with the step's object, and has DWM show both right after. `synced`
+    /// says whether there should be one.
+    fn resized(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM, synced: bool) -> LRESULT {
         self.complete(hwnd);
+        self.stepping.store(true, Ordering::Relaxed);
         self.close_object();
         let mut object = HANDLE::default();
         // SAFETY: our window, on its own thread.
         unsafe { (self.layout.object)(hwnd, &mut object) };
+        if synced && object.is_invalid() && !self.warned.replace(true) {
+            warn!(target: "ui", "Windows gives no synchronization object: resizes are out of sync");
+        }
         self.object.set(object);
         self.awaited.set(Some(self.size.get()));
         self.drawn.set(false);
@@ -414,6 +435,12 @@ impl Drag {
         }
         self.awaited.set(None);
         self.close_object();
+        if object.is_invalid() {
+            // DWM holds nothing back. A release that is still on its way would end
+            // the next step before its frame is there.
+            self.stepping.store(false, Ordering::Relaxed);
+            return result;
+        }
         self.held.set(true);
         // Not from in here: this window has a redirection bitmap, and for such a
         // window a step completed inside `WM_SIZE` leaves its timeout running.
@@ -426,6 +453,25 @@ impl Drag {
             self.complete(hwnd);
         }
         result
+    }
+}
+
+/// Has Windows ask again how much of the window is client area.
+fn frame_changed(hwnd: HWND) {
+    // SAFETY: our window, on its own thread.
+    let changed = unsafe {
+        SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+    };
+    if let Err(error) = changed {
+        warn!(target: "ui", "composition swapchain: {error}");
     }
 }
 
@@ -469,9 +515,27 @@ unsafe extern "system" fn drag_proc(
         WM_EXITSIZEMOVE => {
             drag.complete(hwnd);
             drag.active.store(false, Ordering::Relaxed);
-            drag.sizing.store(false, Ordering::Relaxed);
+            if drag.sizing.swap(false, Ordering::Relaxed) {
+                frame_changed(hwnd);
+            }
             // The frame that goes back to buffers of the window's size.
             drag.surface.request_redraw();
+        }
+        // Windows makes no synchronization object for a window that is all client
+        // area, as one without a system frame is. So in a drag the client area goes
+        // on for a pixel below the window, where nothing of it is seen.
+        WM_NCCALCSIZE if wparam.0 != 0 && drag.sizing.load(Ordering::Relaxed) => {
+            // SAFETY: with a nonzero `wparam` this is what `lparam` points to, and
+            // the next procedures only change it.
+            unsafe {
+                let params = lparam.0 as *mut NCCALCSIZE_PARAMS;
+                let window = (*params).rgrc[0];
+                let result = DefSubclassProc(hwnd, message, wparam, lparam);
+                if (*params).rgrc[0] == window {
+                    (*params).rgrc[0].bottom += 1;
+                }
+                return result;
+            }
         }
         // The window has not changed size yet, so nothing is held up while the
         // first frame moves to a drag's buffers and off its display plane.
@@ -480,6 +544,7 @@ unsafe extern "system" fn drag_proc(
                 && !drag.sizing.swap(true, Ordering::Relaxed) =>
         {
             drag.surface.request_redraw();
+            frame_changed(hwnd);
             paint(hwnd);
         }
         WM_SIZE if drag.active.load(Ordering::Relaxed) && wparam.0 != SIZE_MINIMIZED as usize => {
@@ -487,8 +552,10 @@ unsafe extern "system" fn drag_proc(
             let size = (packed & 0xffff, packed >> 16);
             drag.sizing.store(true, Ordering::Relaxed);
             // A repeated size gets no new frame from the toolkit to wait for.
-            if drag.size.replace(size) != size {
-                return drag.resized(hwnd, wparam, lparam);
+            let last = drag.size.replace(size);
+            if last != size {
+                // The first is not a step of Windows', see `WM_NCCALCSIZE`.
+                return drag.resized(hwnd, wparam, lparam, last != (0, 0));
             }
         }
         _ => {}
@@ -574,7 +641,8 @@ struct State {
     /// Whether that was a drag, with room to grow in.
     roomy: bool,
     acquired: Option<usize>,
-    stuck: u32,
+    /// Since when a drag has found no free buffer.
+    starved: Option<Instant>,
 }
 
 impl State {
@@ -657,7 +725,7 @@ impl State {
                 shape: None,
                 roomy: false,
                 acquired: None,
-                stuck: 0,
+                starved: None,
             })
         }
     }
@@ -856,11 +924,14 @@ impl State {
         self.ensure(shape, sizing)?;
         let Some(index) = self.free(wait) else {
             // Outside a drag the display may just be asleep.
-            self.stuck += u32::from(dragging);
-            eros::ensure!(self.stuck < STUCK, "the compositor stopped taking frames");
+            self.starved = dragging.then(|| self.starved.unwrap_or_else(Instant::now));
+            eros::ensure!(
+                self.starved.is_none_or(|since| since.elapsed() < STUCK),
+                "the compositor stopped taking frames"
+            );
             return Ok(None);
         };
-        self.stuck = 0;
+        self.starved = None;
         let texture = self.buffers[index].target.texture;
         self.acquired = Some(index);
         // The whole buffer is drawn, so what it held does not matter.
@@ -1104,6 +1175,11 @@ impl Composition {
     pub const fn configure(&mut self, ui: (u32, u32)) -> (u32, u32) {
         (self.width, self.height) = ui;
         ui
+    }
+
+    /// Whether a step of a resize is not on screen yet.
+    pub fn is_stepping(&self) -> bool {
+        self.drag.stepping.load(Ordering::Relaxed)
     }
 
     /// Whether a border is being dragged.

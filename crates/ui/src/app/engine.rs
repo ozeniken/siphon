@@ -58,8 +58,6 @@ pub(super) struct WatchContext {
     pub(super) screen: Stage,
     /// How many frames had been shown at the last tick.
     pub(super) drawn: Cell<u64>,
-    /// Whether the last tick asked for the next one within a frame or so.
-    pub(super) hurry: Cell<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -538,6 +536,10 @@ impl WatchContext {
         if self.wall.gpu_stuck.get_untracked() != gpu_stuck {
             self.wall.gpu_stuck.set(gpu_stuck);
         }
+        let stand_in = crate::chain::stand_in();
+        if self.wall.stand_in.get_untracked() != stand_in {
+            self.wall.stand_in.set(stand_in);
+        }
         self.state.presets.refresh();
         self.state
             .presets
@@ -565,7 +567,7 @@ impl WatchContext {
         self.report(&mut current, &look, moved);
         self.screen
             .play(!current.tiles.is_empty() && self.mode.get_untracked() == Mode::Watch);
-        self.hurry.set(self.screen.follow());
+        self.screen.follow();
         *self.watch.borrow_mut() = Some(current);
     }
 
@@ -1187,11 +1189,7 @@ pub(super) fn arm_watch(
             .borrow()
             .as_ref()
             .is_some_and(|current| !current.tiles.is_empty());
-        let every = match (playing, context.hurry.get()) {
-            (true, true) => HELD_TICK,
-            (true, false) => PLAY_TICK,
-            (false, _) => IDLE_TICK,
-        };
+        let every = if playing { PLAY_TICK } else { IDLE_TICK };
         if let Some(slot) = next.upgrade() {
             arm_watch(
                 context,
@@ -1205,10 +1203,6 @@ pub(super) fn arm_watch(
 
 /// How often the watch tick runs while a stream plays, and while none does.
 const PLAY_TICK: Duration = Duration::from_millis(50);
-
-/// The same while a border is held: the ticks then show the video, as each frame of
-/// the window may belong to a size step. See [`Stage::follow`].
-const HELD_TICK: Duration = Duration::from_millis(8);
 
 pub(super) const IDLE_TICK: Duration = Duration::from_millis(250);
 

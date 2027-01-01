@@ -156,7 +156,9 @@ let
   chillax = pkgs.fetchzip {
     url = "https://api.fontshare.com/v2/fonts/download/chillax";
     extension = "zip";
-    hash = "sha256-MUxvpgRE42wQQKa54oMjIZt9WmQNjBuK7DbS0DxtkXk=";
+    # Its CSS is stamped with the year of the request. Nothing here uses it.
+    postFetch = "rm -r $out/Fonts/WEB";
+    hash = "sha256-6zomdpYebJpSlEODBHTADpBR5eM3/5XhO4wE8+kgeqo=";
   };
 
   # Headers, import libraries, DLLs and `LICENSE.txt`.
