@@ -207,24 +207,6 @@ impl Placebo {
         unsafe { pl::pl_vulkan_release_ex(self.gpu, &params) };
     }
 
-    /// Releases a wrapped image whose content is not needed: libplacebo draws into
-    /// it once `semaphore` reaches `value`.
-    #[cfg(windows)]
-    pub fn release_discarded(&self, texture: pl::pl_tex, semaphore: vk::Semaphore, value: u64) {
-        let params = pl::pl_vulkan_release_params {
-            tex: texture,
-            layout: pl::VkImageLayout::VK_IMAGE_LAYOUT_UNDEFINED,
-            qf: vk::QUEUE_FAMILY_IGNORED,
-            semaphore: pl::pl_vulkan_sem {
-                sem: semaphore.as_raw() as usize as *mut pl::VkSemaphore_T,
-                value,
-            },
-        };
-        // SAFETY: the texture is held by us and the semaphore is a live timeline
-        // semaphore.
-        unsafe { pl::pl_vulkan_release_ex(self.gpu, &params) };
-    }
-
     /// Wraps a `VkImage` someone else owns into a libplacebo texture.
     ///
     /// The image must have been created with `usage` and stay alive until

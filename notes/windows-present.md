@@ -4,9 +4,9 @@
 (`chain/composition.rs`), or the Vulkan one Linux uses (`chain/wsi.rs`) where
 that is unavailable. `SIPHON_PRESENT=vulkan` forces the second, to compare.
 
-The design was measured in a prototype (`vk-dxgi-fps --comp`, outside this
-repository) on one PC, Windows build 26100 with an NVIDIA card. Siphon 1.0 runs it
-on the same PC.
+**Status: compiled, never run.** The design was measured in a prototype
+(`vk-dxgi-fps --comp`, outside this repository) on one PC, Windows build 26100
+with an NVIDIA card. The port has not been on a screen yet.
 
 ## Why not `IDXGISwapChain`
 
@@ -18,21 +18,8 @@ shows one without the other. The composition swapchain API
 
 Three buffers of exactly the window's size, presented by the manager. They are
 allocated `ALLOW_DISPLAY`, so they can reach independent flip. libplacebo draws
-into them through Vulkan (`interop.rs`). Two shared fences order the two APIs on
-the GPU, as in ikenaim (`render.rs`, `docs/PROOF.md`):
-
-1. The buffer's event says that the compositor let go of it.
-2. The D3D12 queue signals `ready`, and Vulkan waits for it before it draws.
-3. Vulkan hands the buffer to the external queue family and signals `rendered`.
-4. The D3D12 queue waits for `rendered`, then presents.
-
-Siphon left out step 2 until 2027-01-01. Vulkan could then draw while the queue
-still had work for earlier presents. Measured on 1.0 that day with one 1080p60
-stream and the window at rest (SDR, 144 Hz): the buffer's own last present had
-finished in all 7,239 frames. So step 2 guards against a case that did not occur
-there, at a cost of 0.01 ms a frame, 3.8 ms at most. The horizontal bands seen on
-1.0 have another cause, or come up while the window moves or resizes, in full
-screen or in HDR, which were not measured.
+into them through Vulkan (`interop.rs`), and a shared fence makes the present
+wait for the drawing on the GPU.
 
 ## In a border drag
 
