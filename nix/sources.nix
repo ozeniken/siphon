@@ -156,7 +156,7 @@ let
   chillax = pkgs.fetchzip {
     url = "https://api.fontshare.com/v2/fonts/download/chillax";
     extension = "zip";
-    hash = "sha256-MUxvpgRE42wQQKa54oMjIZt9WmQNjBuK7DbS0DxtkXk=";
+    hash = "sha256-7vcFzrSC4cflLshuD5Ddf1r2/jX+4kfSo12PyVGdCf0=";
   };
 
   # Headers, import libraries, DLLs and `LICENSE.txt`.
