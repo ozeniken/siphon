@@ -496,7 +496,7 @@ fn ChatMessageRow(
         ChatKind::Gift { text, recipient } => Some(GiftText::new(
             text,
             &msg.sender.display_name,
-            recipient.as_deref(),
+            recipient.as_ref().map(|person| &*person.display_name),
         )),
         _ => None,
     };

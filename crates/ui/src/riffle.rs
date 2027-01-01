@@ -678,6 +678,7 @@ impl Worker {
             | Request::GetRecordings
             | Request::StreamOpen { .. }
             | Request::StreamUpdate { .. }
+            | Request::StreamQuality { .. }
             | Request::StreamClose { .. } => {}
             request => match chat_request_channel(request) {
                 Some(channel) => {
@@ -1011,6 +1012,17 @@ impl Worker {
                                         Update::Error(Some(error.to_string())),
                                     )));
                                 }
+                            }
+                        })
+                        .detach();
+                    }
+                    Intent::Rpc(request @ Request::StreamQuality { .. }) => {
+                        let client = Rc::clone(client);
+                        let events = events.clone();
+                        compio::runtime::spawn(async move {
+                            if let Err(error) = client.request(request).await {
+                                let update = Update::Error(Some(error.to_string()));
+                                let _ = events.try_send(UiEvent::Update(Box::new(update)));
                             }
                         })
                         .detach();

@@ -1,5 +1,6 @@
 //! A room's pinned message, and pinning one.
 
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use siphon_shared::riffle::ChatKind;
@@ -18,6 +19,7 @@ use super::message::message_from_gql;
 use super::message::pinned_user;
 use super::value::epoch_ms;
 use super::value::iso_ms;
+use super::value::user_id;
 use crate::app::App;
 use crate::app::JobDone;
 use crate::query::Auth;
@@ -44,6 +46,8 @@ const UNPIN: Operation = Operation::new(
 pub struct Pin {
     pub(super) id: String,
     pub(super) message: ChatMsg,
+    /// Who pinned it.
+    pub(super) by: Option<NonZeroU64>,
     pub(super) by_display_name: String,
     pub(super) ends_at_ms: Option<i64>,
 }
@@ -240,6 +244,7 @@ fn pin_from_hermes(data: &sonic_rs::Value) -> Option<Pin> {
                 content["text"].as_str()?.to_owned(),
             )
         },
+        by: user_id(&data["pinned_by"]["id"]),
         by_display_name: data["pinned_by"]["display_name"]
             .as_str()
             .unwrap_or_default()
@@ -254,6 +259,7 @@ pub(super) fn pin_from_gql(channel_value: &sonic_rs::Value) -> Option<Pin> {
     Some(Pin {
         id: node["id"].as_str()?.to_owned(),
         message: message_from_gql(&node["pinnedMessage"])?,
+        by: user_id(&node["pinnedBy"]["id"]),
         by_display_name: node["pinnedBy"]["displayName"]
             .as_str()
             .unwrap_or_default()
@@ -288,6 +294,7 @@ mod tests {
             pinned.message.id,
             MessageId::from_twitch("033d267c-203a-4345-8c31-2f14271814a4")
         );
+        assert_eq!(pinned.by, NonZeroU64::new(112_206_400));
         assert_eq!(pinned.message.sender.login, "fossabot");
         assert_eq!(pinned.message.sender.display_name, "Fossabot");
         assert_eq!(

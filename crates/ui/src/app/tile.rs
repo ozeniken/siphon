@@ -3,7 +3,10 @@ use std::num::NonZeroU16;
 use std::time::Duration;
 
 use siphon_shared::few::FewMap;
+use siphon_shared::riffle::AUDIO_ONLY;
+use siphon_shared::riffle::Origin;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
 
@@ -64,6 +67,8 @@ pub(super) struct Look {
 #[allow(clippy::struct_excessive_bools, reason = "each is its own small state")]
 pub(super) struct Tile {
     pub(super) player: crate::decode::Player,
+    /// The quality it was last asked for in.
+    pub(super) quality: Option<QualityRef>,
     /// When it was opened: the grace window before the daemon's lane row
     /// exists (attach resolves variants and spawns the pipeline).
     pub(super) opened_at: std::time::Instant,
@@ -97,15 +102,22 @@ pub(super) struct Tile {
     pub(super) finished: bool,
     /// Catch-up servo state (see [`CatchUp`]).
     pub(super) catch_up: CatchUp,
+    /// How fast it plays.
+    pub(super) speed: f32,
     /// The last [`Tile::audio_gaps`].
     pub(super) known_gaps: u64,
 }
 
 impl Tile {
-    pub(super) fn new(player: crate::decode::Player, wish: Wish) -> Self {
+    pub(super) fn new(
+        player: crate::decode::Player,
+        quality: Option<QualityRef>,
+        wish: Wish,
+    ) -> Self {
         let now = std::time::Instant::now();
         Self {
             player,
+            quality,
             opened_at: now,
             saw_lane: false,
             wanted_seek: None,
@@ -122,8 +134,23 @@ impl Tile {
             moved: None,
             finished: false,
             catch_up: CatchUp::default(),
+            speed: 1.0,
             known_gaps: 0,
         }
+    }
+
+    /// Whether this stream, opened as `key`, can go on as `wanted` without being
+    /// opened again. That takes the same broadcast in another quality, and both
+    /// with a picture.
+    pub(super) fn goes_on_as(&self, key: &StreamKey, wanted: &StreamKey) -> bool {
+        let pictured = |quality: &Option<QualityRef>| !matches!(quality, Some(QualityRef::Exact(id)) if **id == *AUDIO_ONLY);
+        key == wanted
+            || (key.channel == wanted.channel
+                && key.stream_id == wanted.stream_id
+                && key.origin == wanted.origin
+                && key.origin != Origin::Recording
+                && pictured(&self.quality)
+                && pictured(&wanted.quality))
     }
 
     /// How many times its audio had a gap or lost a part.
@@ -132,13 +159,26 @@ impl Tile {
         stats.underruns.saturating_add(stats.audio_samples_dropped)
     }
 
-    /// Whether it plays at normal speed with no seek on its way, so that a
-    /// sync group can measure it.
-    pub(super) fn is_steady(&self) -> bool {
+    /// Plays it at `speed` from now on. Returns whether that is a new one.
+    pub(super) fn play_at(&mut self, speed: f32) -> bool {
+        let changes = self.speed.to_bits() != speed.to_bits();
+        if changes {
+            self.speed = speed;
+            self.player.set_speed(speed);
+        }
+        changes
+    }
+
+    /// Whether it plays evenly with no seek or delay on its way, so that a sync
+    /// group can measure it. That takes normal speed, or one that is `shared` with
+    /// the group and close enough to normal to be only resampled.
+    pub(super) fn is_steady(&self, shared: bool) -> bool {
+        let most = if shared { RESAMPLED } else { f32::EPSILON };
         self.wanted_seek.is_none()
             && self.pending_seek.is_none()
             && self.pause.is_none()
-            && (self.catch_up.current_speed - 1.0).abs() <= f32::EPSILON
+            && (self.speed - 1.0).abs() <= most
+            && self.player.tap().is_settled()
             && self.player.has_started()
     }
 
@@ -211,6 +251,10 @@ impl LiveEdge {
     }
 }
 
+/// The furthest from normal speed at which streams that share a speed can still be
+/// compared. Further off, each keeps its pitch by cuts of its own.
+pub(super) const RESAMPLED: f32 = 0.05;
+
 /// How often the controls look again at whether a stream is live or behind. The
 /// delay they show follows every frame (see [`Readout`]), and this keeps up with
 /// it where no frame arrives.
@@ -264,20 +308,30 @@ pub(super) const fn playback_at(
         buffer_ms: if wish.parked { 1 } else { 0 },
         adaptive: wish.adaptive,
         focused: wish.focused,
-        lines: wish.lines,
+        height: wish.height,
+        less: wish.less,
+        transcodes: wish.transcodes,
     }
 }
 
 /// What a stream is to be served, and what it may be served when the connection
 /// is short of room.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is its own fact about the stream"
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Wish {
     /// Its quality is on Auto.
     pub(super) adaptive: bool,
     /// It is the one being watched, and not one beside it.
     pub(super) focused: bool,
-    /// The lines of picture its tile has a use for, or all.
-    pub(super) lines: Option<NonZeroU16>,
+    /// How high it is drawn, in device pixels.
+    pub(super) height: Option<NonZeroU16>,
+    /// How many qualities lower it has to be for this PC to keep up.
+    pub(super) less: u8,
+    /// It is a smaller one, and those may use transcodes.
+    pub(super) transcodes: bool,
     /// It is paused, and needs nothing now.
     pub(super) parked: bool,
 }

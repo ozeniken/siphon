@@ -1,5 +1,5 @@
 //! The settings menu on a stream's picture. Its first page has a row for each
-//! setting; a row opens a page with the choices, which stays open after one is
+//! setting. Sliders and the sync colors are on it; any other row opens a page with the choices, which stays open after one is
 //! made, so that several can be tried in a row.
 
 use siphon_shared::riffle::AUDIO_ONLY;
@@ -38,7 +38,6 @@ enum Page {
     Main,
     Quality,
     Speed,
-    Sync,
     Preset,
     Sound,
     Part,
@@ -185,11 +184,17 @@ fn MenuPages(
             (false, name) => name.unwrap_or_else(|| "Best".to_owned()),
         }
     });
+    let strained = view.wall.strained;
     let quality_note = Signal::derive_local(move || {
         if qualities.get().is_empty() {
             Some("Waiting for the stream…")
         } else if automatic.get() && slow.get() {
             Some("The connection to the daemon is too slow for more. It goes back up when it can.")
+        } else if automatic.get()
+            && lowered.get().is_some()
+            && strained.with(|strained| strained.contains_key(&id))
+        {
+            Some("This PC can't keep up with more. It goes back up when it can.")
         } else if automatic.get() && lowered.get().is_some() {
             Some("A small picture needs no more. It gets a better one when it is larger.")
         } else if past.with(Option::is_some) || recording_keys(&pipelines.get(), id).is_empty() {
@@ -221,12 +226,15 @@ fn MenuPages(
             speed_name(speed.get())
         }
     });
+    let target =
+        Signal::derive_local(move || settings.with(|settings| settings.channel(id).live_target));
     let speed_note = Signal::derive_local(move || {
         let top = settings.with(|settings| settings.catch_up_speed);
         match wish.get() {
             _ if !is_live.get() => None,
-            CatchUpWish::Auto | CatchUpWish::On => Some(format!(
-                "Plays up to {top} to catch up, slower the closer it gets to live. Settings has the top speed."
+            CatchUpWish::Auto | CatchUpWish::On => Some(target.get().map_or_else(
+                || format!("Plays up to {top} to catch up, slower the closer it gets to live. Settings has the top speed."),
+                |seconds| format!("Stays {seconds} seconds behind live. Right-click the time behind live on the video to change that.")
             )),
             CatchUpWish::At(speed) if speed > Speed::NORMAL => {
                 Some("Slows down to normal as it gets to live.".to_owned())
@@ -244,45 +252,46 @@ fn MenuPages(
         groups.with(|groups| Some(groups.get(color.get()?)?.status()))
     });
     let sync_value = Signal::derive_local(move || {
-        color.get().zip(status.get()).map_or_else(
-            || "None".to_owned(),
-            |(color, status)| {
-                let name = SYNC_COLORS[color].0;
-                match status {
-                    SyncStatus::Alone => name.to_owned(),
-                    SyncStatus::Syncing => format!("{name}, syncing"),
-                    SyncStatus::Synced => format!("{name}, in sync"),
-                    SyncStatus::Failed(_) => format!("{name}, not in sync"),
-                }
-            },
-        )
+        status.get().map_or("", |status| match status {
+            SyncStatus::Alone => "",
+            SyncStatus::Syncing => "Syncing…",
+            SyncStatus::Synced => "In sync",
+            SyncStatus::Failed(_) => "Not in sync",
+        })
     });
-    let sync_note = Signal::derive_local(move || match status.get() {
-        None => "Streams of the same color play their shared audio together.".to_owned(),
-        Some(SyncStatus::Alone) => {
+    let sync_note = Signal::derive_local(move || match status.get()? {
+        SyncStatus::Alone => {
             let name = color.get().map_or("", |color| SYNC_COLORS[color].0);
-            format!("Put another stream in {name} to sync them.")
+            Some(format!("Put another stream in {name} to sync them."))
         }
-        Some(SyncStatus::Syncing) => "Listening to line the streams up…".to_owned(),
-        Some(SyncStatus::Synced) => "In sync.".to_owned(),
-        Some(SyncStatus::Failed(reason)) => format!("{reason} Siphon keeps trying."),
+        SyncStatus::Failed(reason) => Some(format!("{reason} Siphon keeps trying.")),
+        SyncStatus::Syncing | SyncStatus::Synced => None,
     });
     let others_in = move |color: usize| {
-        Signal::derive_local(move || {
-            let list = channels.get();
-            groups.with(|groups| {
-                groups[color]
-                    .members()
-                    .iter()
-                    .filter(|member| **member != id)
-                    .map(|member| display_name_for(&list, *member))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
+        let list = channels.get();
+        groups.with(|groups| {
+            groups[color]
+                .members()
+                .iter()
+                .filter(|member| **member != id)
+                .map(|member| display_name_for(&list, *member))
+                .collect::<Vec<_>>()
+                .join(", ")
         })
     };
-    let pick = move |color: Option<usize>| {
-        UnsyncCallback::new(move |()| wall.with_value(|wall| wall.set_sync_color(id, color)))
+    // What a color is and who is in it.
+    let color_label = move |index: usize| {
+        let (name, others) = (SYNC_COLORS[index].0, others_in(index));
+        if others.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{name}: {others}")
+        }
+    };
+    // The color it has takes it out again.
+    let pick = move |index: usize| {
+        let wanted = (color.get_untracked() != Some(index)).then_some(index);
+        wall.with_value(|wall| wall.set_sync_color(id, wanted));
     };
 
     view! {
@@ -301,11 +310,36 @@ fn MenuPages(
                     open = UnsyncCallback::new(move |()| page.set(Page::Speed))
                 )
                 if move || !alone.get() {
-                    MenuRow(
-                        label = "Audio sync",
-                        value = sync_value,
-                        open = UnsyncCallback::new(move |()| page.set(Page::Sync))
-                    )
+                    row(class = "menu-sync") {
+                        text(class = "menu-label") {"Audio sync"}
+                        box(class = "menu-value") {
+                            text {{move || sync_value.get()}}
+                        }
+                        row(class = "menu-colors") {
+                            for index in move || 0..SYNC_COLORS.len(), key = |index: &usize| *index {
+                                Tooltip {
+                                    TooltipTrigger {
+                                        control(
+                                            class = "menu-color",
+                                            class:chosen = move || color.get() == Some(index),
+                                            tabindex = Focus::Sequential,
+                                            a11y:label = move || {
+                                                let picked = if color.get() == Some(index) { ", chosen" } else { "" };
+                                                format!("Audio sync {}{picked}", color_label(index))
+                                            },
+                                            on:click = move |_| pick(index)
+                                        ) {
+                                            box(class = "menu-dot", style:background-color = Some(SYNC_COLORS[index].1.to_owned())) {}
+                                        }
+                                    }
+                                    TooltipContent {{move || color_label(index)}}
+                                }
+                            }
+                        }
+                    }
+                    if move || sync_note.get().is_some() {
+                        text(class = "menu-note menu-note--row") {{move || sync_note.get().unwrap_or_default()}}
+                    }
                 }
                 PresetRow(
                     state = preset_state.get_value(),
@@ -376,7 +410,7 @@ fn MenuPages(
                     MenuChoice(
                         label = "Auto",
                         chosen = paced,
-                        choose = UnsyncCallback::new(move |()| wall.with_value(|wall| wall.set_catch_up(id, CatchUpWish::On)))
+                        choose = UnsyncCallback::new(move |()| wall.with_value(|wall| wall.ask_catch_up(id, CatchUpWish::On)))
                     )
                 }
                 for offered in move || SPEEDS, key = |offered: &f64| offered.to_bits() {
@@ -389,25 +423,6 @@ fn MenuPages(
                 if move || speed_note.get().is_some() {
                     text(class = "menu-note") {{move || speed_note.get().unwrap_or_default()}}
                 }
-            }
-        }
-        if move || page.get() == Page::Sync {
-            MenuPage(title = "Audio sync", back = UnsyncCallback::new(move |()| page.set(Page::Main))) {
-                MenuChoice(
-                    label = "None",
-                    chosen = Signal::derive_local(move || color.get().is_none()),
-                    choose = pick(None)
-                )
-                for index in move || 0..SYNC_COLORS.len(), key = |index: &usize| *index {
-                    MenuChoice(
-                        label = SYNC_COLORS[index].0,
-                        note = others_in(index),
-                        dot = Some(SYNC_COLORS[index].1),
-                        chosen = Signal::derive_local(move || color.get() == Some(index)),
-                        choose = pick(Some(index))
-                    )
-                }
-                text(class = "menu-note") {{move || sync_note.get()}}
             }
         }
         if move || page.get() == Page::Sound {
@@ -536,9 +551,6 @@ pub(super) fn MenuChoice(
     /// A quieter text at its end.
     #[prop(into, optional)]
     note: Option<Signal<String, LocalStorage>>,
-    /// A dot of this CSS color before the label.
-    #[prop(default = None)]
-    dot: Option<&'static str>,
     chosen: Signal<bool, LocalStorage>,
     choose: UnsyncCallback<()>,
 ) -> impl IntoView {
@@ -553,9 +565,6 @@ pub(super) fn MenuChoice(
                 if move || chosen.get() {
                     vector(class = "icon", prop:svg = ICON_TICK)
                 }
-            }
-            if move || dot.is_some() {
-                box(class = "menu-dot", style:background-color = dot.map(str::to_owned)) {}
             }
             box(class = "menu-choice__label") {
                 text {{move || label.get()}}

@@ -919,12 +919,23 @@ impl SegmentStream {
         }
     }
 
-    /// Whether what was pulled goes up to `sequence`, or right before it.
-    fn reaches(&self, sequence: u64) -> bool {
+    /// Waits for one more message to be looked at. `false` when none can come.
+    async fn arrives(&mut self) -> bool {
+        let Ok(message) = self.messages.recv().await else {
+            return false;
+        };
+        self.held.push_back(message);
+        true
+    }
+
+    /// Whether what was pulled goes up to `sequence`. Segments that are still
+    /// downloading count when they can be fed `growing`.
+    fn reaches(&self, sequence: u64, growing: bool) -> bool {
         self.held
             .iter()
+            .filter(|message| growing || !matches!(message, SegmentMessage::Prefetch(_)))
             .filter_map(sequence_of)
-            .any(|held| held + 1 >= sequence)
+            .any(|held| held >= sequence)
     }
 
     /// Drops the pulled segments before `sequence`.
@@ -966,10 +977,16 @@ const fn sequence_of(message: &SegmentMessage) -> Option<u64> {
     }
 }
 
+/// What the media of a new quality comes from.
+pub enum SwitchSource {
+    Pipeline(LaneConsumer),
+    /// For a lane that plays a past broadcast.
+    Past(Rc<Past>),
+}
+
 /// Moves a running lane to another quality of the same broadcast.
 pub struct SwitchOrder {
-    /// The pipeline of the new quality.
-    pub consumer: LaneConsumer,
+    pub source: SwitchSource,
     /// The number the new quality's objects carry, and their ids.
     pub lane: u64,
     pub ids: Rc<Cell<u64>>,
@@ -1006,6 +1023,8 @@ struct Incoming {
     ids: Rc<Cell<u64>>,
     config: ConfigSink,
     urgent: bool,
+    /// How many segments it had too late to go on with.
+    missed: u32,
 }
 
 /// Where the old quality of a lane ended, until the first segment of the new
@@ -1151,6 +1170,16 @@ const VOD_AHEAD_MS: u32 = 5_000;
 /// most 200 ms after the one before was whole.
 const JOIN_WAIT: Duration = Duration::from_millis(500);
 
+/// How long a segment waits at most for its copy in a new quality.
+const SWITCH_WAIT: Duration = Duration::from_secs(1);
+
+/// What the client has left to play at least when that wait ends.
+const SPARE_MS: u64 = 200;
+
+/// After this many segments that a new quality had too late it is taken anyway:
+/// it may always be later than the old one.
+const MISSED_MAX: u32 = 3;
+
 /// Prefetches held for their turn; a playlist announces two at a time.
 const AHEAD_MAX: usize = 4;
 
@@ -1199,6 +1228,11 @@ struct Demux {
 impl Demux {
     /// Forget the source and its clock, keeping the init.
     fn reset(&mut self) {
+        self.close_source();
+        self.carried = None;
+    }
+
+    fn close_source(&mut self) {
         self.source = None;
         self.anchor = [None; 2];
         self.shared_anchor = None;
@@ -1207,7 +1241,11 @@ impl Demux {
     /// The next segment is of another quality, whose clocks are the same.
     fn change_quality(&mut self) {
         let container = self.source.as_ref().map(SegmentSource::container);
-        self.carried = container.map(|container| (container, self.anchor, self.shared_anchor));
+        // Without a source this is the next change in a row, and the clock is still
+        // the one that was carried to the last.
+        if let Some(container) = container {
+            self.carried = Some((container, self.anchor, self.shared_anchor));
+        }
         self.source = None;
         self.init = None;
         // MPEG-TS needs nothing first, and a segment that is still downloading
@@ -1218,10 +1256,14 @@ impl Demux {
     }
 
     /// A new init segment: the container's framing changed, so everything
-    /// derived from it is stale.
+    /// derived from it is stale. Each registration repeats the one in use, which
+    /// changes nothing.
     fn set_init(&mut self, init: Vec<u8>) {
+        if self.init.as_ref() == Some(&init) {
+            return;
+        }
         self.init = Some(init);
-        self.reset();
+        self.close_source();
     }
 
     /// A source for a different container: its clock has nothing to do with
@@ -1447,15 +1489,24 @@ impl<S: Sink + 'static> LaneProducer<S> {
 
     /// Plays a past broadcast from `start` to its end, and then waits to be stopped:
     /// the client may still seek back.
-    async fn run_past(mut self, past: Rc<Past>, start: Option<Start>) {
+    async fn run_past(mut self, mut past: Rc<Past>, start: Option<Start>) {
         let first = start.map_or(0, |start| start.sequence);
+        let mut next = usize::try_from(first).unwrap_or(usize::MAX);
         let mut align = start.map(|start| start.pts_ms);
         let mut init = None;
-        for (at, piece) in past.pieces().iter().enumerate() {
-            let sequence = at as u64;
-            if sequence < first {
-                continue;
+        while let Some(mut piece) = past.pieces().get(next).copied() {
+            if let Some(other) = self.take_past() {
+                next = other.same_piece(next, piece.start_ms);
+                past = other;
+                init = None;
+                let Some(same) = past.pieces().get(next).copied() else {
+                    break;
+                };
+                piece = same;
             }
+            let at = next;
+            next += 1;
+            let sequence = at as u64;
             if piece.init != init
                 && let Some(wanted) = piece.init
             {
@@ -1578,6 +1629,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     if resume_seq.is_some_and(|seq| segment.meta.sequence < seq) {
                         continue;
                     }
+                    if align.is_none() && self.takes_over(sequence).await {
+                        continue;
+                    }
                     match self.feed(segment, align).await {
                         Outcome::Done => self.fed_through = Some(sequence),
                         Outcome::Closed => break,
@@ -1623,8 +1677,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
             }
             return false;
         }
-        if let Some(order) = self.switching.order.take() {
-            let consumer = order.consumer;
+        if let Some(order) = self.switching.order.take()
+            && let SwitchSource::Pipeline(consumer) = order.source
+        {
             let stream = SegmentStream::register(consumer.slot, true, &consumer.reader_wake);
             // Without a stream the pipeline is gone, and the owner gives up on
             // it after a while.
@@ -1636,6 +1691,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 ids: order.ids,
                 config: order.config,
                 urgent: order.urgent,
+                missed: 0,
             });
         }
         if let Some(incoming) = &mut self.incoming {
@@ -1646,12 +1702,45 @@ impl<S: Sink + 'static> LaneProducer<S> {
 
     /// Whether the new quality can go on at `sequence`.
     fn can_switch(&mut self, sequence: Option<u64>) -> bool {
-        self.follow_orders()
-            && self.incoming.as_ref().is_some_and(|incoming| {
-                sequence.map_or(!incoming.stream.held.is_empty(), |sequence| {
-                    incoming.stream.reaches(sequence)
-                })
-            })
+        if !self.follow_orders() {
+            return false;
+        }
+        let Some(incoming) = &self.incoming else {
+            return false;
+        };
+        let Some(sequence) = sequence else {
+            return !incoming.stream.held.is_empty();
+        };
+        if incoming.urgent || incoming.missed > MISSED_MAX {
+            return incoming.stream.reaches(sequence.saturating_sub(1), true);
+        }
+        let growing = self.demux.shared_anchor.is_some();
+        incoming.stream.reaches(sequence, growing)
+    }
+
+    /// Goes on with the new quality at `sequence`, which the old one has now. The
+    /// new one may have it a moment later, and is waited for as long as the client
+    /// has enough to play. `false` when the old one has to go on.
+    async fn takes_over(&mut self, sequence: u64) -> bool {
+        if self.start.is_some() || self.next_sequence() != Some(sequence) || !self.follow_orders() {
+            return false;
+        }
+        let now = Instant::now();
+        let spare = self.handle.buffered_ahead_ms(now).saturating_sub(SPARE_MS);
+        let until = now + Duration::from_millis(spare).min(SWITCH_WAIT);
+        while !self.can_switch(Some(sequence)) {
+            let Some(incoming) = self.incoming.as_mut().filter(|next| !next.urgent) else {
+                return false;
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            let arrives = compio::time::timeout(left, incoming.stream.arrives());
+            if !matches!(or_stop(&self.stop, arrives).await, Some(Ok(true))) {
+                incoming.missed += 1;
+                return false;
+            }
+        }
+        self.switch();
+        true
     }
 
     /// Whether the new quality's archive can go on at `cursor`.
@@ -1696,10 +1785,29 @@ impl<S: Sink + 'static> LaneProducer<S> {
         }
         self.ahead.clear();
         self.prefetched_through = None;
+        self.vod = incoming.vod;
+        self.wake = incoming.wake;
+        self.go_on_as(incoming.lane, incoming.ids, incoming.config);
+    }
+
+    /// The new quality of a past broadcast, if one was asked for. The lane has
+    /// changed to it then.
+    fn take_past(&mut self) -> Option<Rc<Past>> {
+        let order = self.switching.order.take()?;
+        let SwitchSource::Past(past) = order.source else {
+            return None;
+        };
+        self.go_on_as(order.lane, order.ids, order.config);
+        Some(past)
+    }
+
+    /// What follows is the new quality, under a lane number of its own.
+    fn go_on_as(&mut self, lane: u64, ids: Rc<Cell<u64>>, config: ConfigSink) {
         self.sent_through = [None, None];
         self.video_gap = false;
+        let sent = self.handle.sent_by_track();
         self.rejoin = Some(Rejoin {
-            sent_ms: self.handle.sent_by_track(),
+            sent_ms: sent.map(|sent| Some(sent? + self.missing_ms)),
             video_from: 0,
         });
         self.demux.change_quality();
@@ -1707,12 +1815,10 @@ impl<S: Sink + 'static> LaneProducer<S> {
             .sent_config
             .take()
             .map(|(config, _)| (config.video.is_some(), config.audio.is_some()));
-        self.vod = incoming.vod;
-        self.wake = incoming.wake;
-        self.config = incoming.config;
-        let lane = u16::try_from(incoming.lane).unwrap_or(u16::MAX);
-        self.packer = Packer::for_lane(lane, incoming.ids.get(), self.sink.budget());
-        self.ids = incoming.ids;
+        self.config = config;
+        let lane = u16::try_from(lane).unwrap_or(u16::MAX);
+        self.packer = Packer::for_lane(lane, ids.get(), self.sink.budget());
+        self.ids = ids;
         self.switching.state.set(SwitchState::Done);
         debug!(
             channel = self.key.channel,
@@ -1751,6 +1857,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
             else {
                 return;
             };
+            if self.takes_over(next).await {
+                return;
+            }
             let Some(reader) = segment.data.open() else {
                 return;
             };
@@ -2349,6 +2458,13 @@ impl<S: Sink + 'static> LaneProducer<S> {
         if self.switching.state.get() == SwitchState::Idle && self.incoming.is_none() {
             return false;
         }
+        // A past broadcast changes between two pieces only.
+        let order = self.switching.order.borrow();
+        let is_past = |order: &SwitchOrder| matches!(order.source, SwitchSource::Past(_));
+        if order.as_ref().is_some_and(is_past) {
+            return false;
+        }
+        drop(order);
         let ready = if self.replaying {
             let sent = self.handle.sent_by_track().into_iter().flatten().min();
             sent.is_some_and(|sent| self.can_switch_replay(sent))
@@ -2645,7 +2761,9 @@ mod tests {
                     rate,
                     buffer_ms,
                     adaptive: false,
-                    lines: None,
+                    height: None,
+                    less: 0,
+                    transcodes: false,
                     focused: false,
                 },
                 position_ms,
@@ -3355,12 +3473,12 @@ mod tests {
             let config = ConfigSink::new(sink, Rc::default(), StreamKey::new(1, None), 7);
             let producer = self.producer.as_ref().expect("running");
             producer.switch(SwitchOrder {
-                consumer: LaneConsumer {
+                source: SwitchSource::Pipeline(LaneConsumer {
                     slot,
                     wake: ConsumerWake::new(),
                     reader_wake: ConsumerWake::new(),
                     vod: None,
-                },
+                }),
                 lane: 7,
                 ids: Rc::new(Cell::new(7 * LANE_ID_SPAN)),
                 config: config.seamless(),
@@ -3408,16 +3526,19 @@ mod tests {
             let registrations = harness.order(false);
             harness.half_seconds(&harness.feed, &[2]);
             let next = registered(&registrations).await;
+            // It has this one too late, and the old quality goes on.
+            harness.half_seconds(&next, &[1]);
+            until(|| handle.sent_ms() == 1_400).await;
             assert_eq!(harness.state(), SwitchState::Waiting);
-            harness.half_seconds(&next, &[1, 2, 3]);
             harness.half_seconds(&harness.feed, &[3]);
+            harness.half_seconds(&next, &[2, 3]);
             until(|| harness.state() == SwitchState::Done).await;
             assert!(harness.feed.is_closed(), "the old pipeline is let go of");
 
             harness.half_seconds(&next, &[4]);
             until(|| handle.sent_ms() == 2_400).await;
-            let before: Vec<i64> = (5..20).map(|tenth| tenth * 100).collect();
-            let after: Vec<i64> = (20..25).map(|tenth| tenth * 100).collect();
+            let before: Vec<i64> = (5..15).map(|tenth| tenth * 100).collect();
+            let after: Vec<i64> = (15..25).map(|tenth| tenth * 100).collect();
             assert_eq!(harness.collector.sent_ms(0), before);
             assert_eq!(harness.collector.sent_ms(7), after);
             let lanes: Vec<u16> = harness
@@ -3458,6 +3579,85 @@ mod tests {
             assert_eq!(handle.debt(Instant::now()), Duration::ZERO);
             harness.stop();
         });
+    }
+
+    /// A pause registers again, and that repeats the init segment. The clock has to
+    /// be there still when the quality changes right after it.
+    #[test]
+    fn a_repeated_init_segment_keeps_the_clock_for_the_next_quality() {
+        let source = || SegmentSource::new(Container::Ts, None).expect("needs no init segment");
+        let mut demux = Demux::default();
+        demux.set_init(vec![1]);
+        assert!(!demux.set_source(source()), "the first clock");
+        demux.shared_anchor = Some(5);
+        demux.set_init(vec![1]);
+        assert!(demux.source.is_some());
+        demux.change_quality();
+        demux.source = None;
+        // Called off before a segment of it arrived.
+        demux.change_quality();
+        demux.set_init(vec![2]);
+        assert!(demux.set_source(source()));
+        assert_eq!(demux.shared_anchor, Some(5));
+
+        demux.change_quality();
+        demux.reset();
+        assert!(!demux.set_source(source()), "the timeline started over");
+    }
+
+    /// Half seconds of a past broadcast, beginning with the one of this number.
+    fn past_from(first: u64) -> Rc<Past> {
+        let half_second = |sequence: u64| {
+            let start_ms = sequence * 500;
+            let start = i64::try_from(start_ms).expect("small");
+            (start_ms, ts_segment(start, 5))
+        };
+        Rc::new(Past::in_memory((first..6).map(half_second).collect(), 500))
+    }
+
+    /// A past broadcast changes its quality between two pieces, whichever number
+    /// the next piece has in the other one.
+    #[test]
+    fn a_past_broadcast_changes_its_quality_between_two_pieces() {
+        for first in [0, 1] {
+            run(async {
+                let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+                let handle = harness.handle();
+                harness.producer.take();
+                let key = StreamKey::new(1, None);
+                let sink = |lane| {
+                    let out = Rc::clone(&harness.config_out);
+                    ConfigSink::new(out, Rc::default(), key.clone(), lane)
+                };
+                harness.collector.room.set(Some(7));
+                let producer = LaneProducer::spawn_past(
+                    key.clone(),
+                    handle.clone(),
+                    past_from(0),
+                    Rc::clone(&harness.collector),
+                    3,
+                    Rc::new(Cell::new(3 * LANE_ID_SPAN)),
+                    sink(3),
+                );
+                until(|| harness.collector.count() == 7).await;
+                producer.switch(SwitchOrder {
+                    source: SwitchSource::Past(past_from(first)),
+                    lane: 7,
+                    ids: Rc::new(Cell::new(7 * LANE_ID_SPAN)),
+                    config: sink(7).seamless(),
+                    urgent: false,
+                });
+                harness.collector.room.set(None);
+                harness.collector.space.wake_all();
+                until(|| handle.sent_ms() == 2_900).await;
+                assert_eq!(producer.switch_state(), SwitchState::Done);
+                let of = |tenths: std::ops::Range<i64>| -> Vec<i64> {
+                    tenths.map(|tenth| tenth * 100).collect()
+                };
+                assert_eq!(harness.collector.sent_ms(3), of(0..10));
+                assert_eq!(harness.collector.sent_ms(7), of(10..30));
+            });
+        }
     }
 
     #[test]

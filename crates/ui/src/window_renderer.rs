@@ -134,12 +134,12 @@ unsafe impl Send for Shared {}
 
 impl Shared {
     /// Puts the video frames that belong to a refresh on screen.
-    fn present_video(&mut self, refresh: Refresh, own_thread: bool) {
+    fn present_video(&mut self, refresh: Refresh) {
         // A new device first gets the whole interface.
         if !self.fresh
             && let Some(renderer) = self.awake_mut()
         {
-            renderer.present_video(refresh, own_thread);
+            renderer.present_video(refresh);
         }
     }
 
@@ -285,7 +285,7 @@ fn present_video(
         let tick = display.wait();
         ticks.set(tick);
         // After a long wait for the lock, the refresh that comes next.
-        lock(shared).present_video(tick.next_after(Instant::now()), false);
+        lock(shared).present_video(tick.next_after(Instant::now()));
     }
 }
 
@@ -313,28 +313,25 @@ impl Stage {
     }
 
     /// Has the video follow the settings and the wall, which ZGUI's frames do on
-    /// their own. While a border is held it also shows the video: that is up to
-    /// this thread then. Returns whether it has to be called again within a frame or
-    /// so, and not only at the next tick.
-    pub fn follow(&self) -> bool {
+    /// their own.
+    pub fn follow(&self) {
         let handle = self.0.borrow();
         let Some(handle) = &*handle else {
-            return false;
+            return;
         };
         let mut shared = match handle.shared.try_lock() {
             Ok(shared) => shared,
             Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            // A picture is being shown.
-            Err(TryLockError::WouldBlock) => return true,
+            // A picture is being shown. The next tick will do.
+            Err(TryLockError::WouldBlock) => return,
         };
         if let Some(renderer) = shared.awake_mut() {
             renderer.follow();
         }
-        let resizing = shared.awake().is_some_and(UiRenderer::is_resizing);
-        if resizing {
-            shared.present_video(handle.ticks.next(), true);
+        // Video alone draws no frame of the interface for a long time.
+        if shared.awake().is_some_and(UiRenderer::wants_frame) {
+            shared.surface.request_redraw();
         }
-        resizing
     }
 }
 

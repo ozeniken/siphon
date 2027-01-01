@@ -1897,7 +1897,8 @@ pub const SHEET: &str = css!(
     object-fit: cover;
     filter: blur(32px);
 }
-/* While a tile is dragged over another, only those two stay bright. */
+/* While a tile is dragged over another, only those two stay bright, and the ones
+   in sync with them if that is what the drag does. */
 .tile-drop {
     position: absolute;
     left: 0;
@@ -1925,6 +1926,9 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     white-space: nowrap;
+}
+.drag-ghost .menu-dot {
+    margin-left: 2px;
 }
 .drag-ghost .avatar {
     width: 28px;
@@ -2061,6 +2065,13 @@ pub const SHEET: &str = css!(
     margin: 0 4px;
     white-space: nowrap;
 }
+.text-btn.tile-lag.tile-lag {
+    flex-direction: row;
+    font-variation-settings: "wght" 400, "wdth" 100;
+    font-weight: 400;
+    margin: 0;
+    padding: 0 6px;
+}
 .tile-live {
     display: flex;
     align-items: center;
@@ -2120,7 +2131,11 @@ pub const SHEET: &str = css!(
     font-weight: 600;
     white-space: nowrap;
 }
-.text-btn.on {
+.text-btn.clicked:hover {
+    background-color: transparent;
+}
+.text-btn.on,
+.text-btn.on:hover {
     background-color: var(--ink);
     color: var(--paper);
 }
@@ -2403,6 +2418,40 @@ pub const SHEET: &str = css!(
     height: 14px;
     flex: none;
     border-radius: 50%;
+}
+.menu-sync {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 8px;
+    height: 38px;
+    padding: 0 6px 0 10px;
+    color: var(--ink);
+    font-size: 13.5px;
+}
+.menu-colors {
+    display: flex;
+    flex: none;
+}
+.menu-color {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 2px solid transparent;
+    border-radius: 50%;
+    background-color: transparent;
+}
+.menu-color:hover {
+    background-color: oklch(1 0 0 / 0.14);
+}
+.menu-color.chosen {
+    border-color: var(--ink);
+}
+.menu-note.menu-note--row {
+    padding-top: 0;
 }
 .menu-choice__label {
     flex: 0 1 auto;
@@ -2901,8 +2950,9 @@ pub const SHEET: &str = css!(
 /* ============ Chat ============ */
 /* Close to Twitch's own: one dense paragraph a message, no boxes, and the
    actions over a message only while the pointer is on it. */
+/* Its width is the layout's: it takes what the videos leave at its side. */
 .chat-dock {
-    flex: 0 0 340px;
+    flex: none;
     width: 340px;
     border-left: 1px solid var(--line-2);
     background-color: var(--panel);
@@ -4040,8 +4090,10 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     margin-right: 5px;
 }
+/* Without a box of its own: ZGUI takes an inline box for unchanged when its line
+   wraps anew, and the emotes in it would stay where they were. */
 .chat-segments {
-    display: inline;
+    display: contents;
 }
 .chat-seg {
     display: inline;
@@ -4310,6 +4362,8 @@ pub const SHEET: &str = css!(
 }
 /* The words of a "Highlight My Message", in Twitch's purple. */
 .highlighted .chat-segments {
+    /* A box again, for the background around all of it. */
+    display: inline;
     background-color: #755ebc;
     color: #ffffff;
     padding: 2px 4px;

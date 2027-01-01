@@ -45,6 +45,7 @@ CREATE TABLE choice_leader (
   position INTEGER NOT NULL,
   points   INTEGER NOT NULL,
   won      INTEGER,
+  chatter  INTEGER, -- NULL when Twitch did not say
   name     TEXT    NOT NULL,
   PRIMARY KEY (choice, since, position)
 ) STRICT, WITHOUT ROWID;

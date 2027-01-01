@@ -391,8 +391,23 @@ there, the rule above holds 1× from about 25 s on, with no underrun in 6 minute
 Every stream is caught up by itself (`CatchUpWish`). It holds at 1× after the
 user goes back (unless they picked a speed), or when the stream stays more than 30 s behind, until
 `Skip to live` or `Catch up` is pressed; a stream whose catch-up was turned off
-stays off. A stream in a sync group with others also plays at 1×, because the
-group measures and delays its members at normal speed and catch-up would undo that.
+stays off.
+
+**A target of the user's own.** A right-click on the time behind live sets how many
+seconds behind live a stream stays. It is kept for each channel
+(`ChannelPrefs::live_target`), and the time shows filled while there is one. The servo
+then takes the smaller of two errors: the media there is over the floor, and the time
+behind live over the target. So a target closer than the stream can manage gives the
+same as none. A stream that is too close plays at 0.9× until it is there. Nothing is
+played twice, and 5 s take about 50 s.
+
+**A sync group catches up as one stream.** Streams that a pass lined up
+(`SyncGroup::aligned`) share one speed: each has its own servo, and all play at the
+lowest speed that one of them asks for (`WatchContext::share_speeds`). The group gets as
+close to live as the stream with the least media ahead can, and stays together on the
+way. `Catch up`, a picked speed and a hold go to every stream of the color. A stream of a
+color that is not lined up yet plays at 1× to be measured, unless the user asked it to
+catch up. It then does so on its own, and is measured once it is there.
 
 ### Wall mixer and sync groups
 
@@ -415,18 +430,23 @@ reads them.
 
 A sync group is a set of wall streams that carry shared audio (co-streams,
 watch-party feeds) and should play that audio together. There are four, each a
-color, and a stream is in one or none (`app/sync.rs`). Picking the color in a
-stream's settings menu is all the user does. The watch tick starts a listening
-pass once two members have a player, every one of those plays at normal speed
-with no seek on its way, and nothing moved for 1.5 s:
+color, and a stream is in one or none (`app/sync.rs`). The user picks the color in a
+stream's settings menu, or drags one stream onto another with the right button. Such a
+link joins both groups in the color of the stream it ends on, or else in the one of the
+other. Two streams without a color get a free one. Between streams of one color, the drag
+takes out the one it starts on. While two members play, the group listens
+all the time, one pass after another, and corrects what each pass finds. A pass
+starts 1.5 s after anything that moved one. It hears the members that play at normal
+speed with no seek or delay on their way, and waits for those that were lined up. Those
+may also share a speed within 5% of normal, which only resamples them, all alike:
 
-1. Each member's output tap asks its audio callback to record an 8.5 s mono
-   downmix resampled to 8 kHz. The tap is taken from the samples actually
+1. Each member's output tap asks its audio callback to record a mono
+   downmix resampled to 8 kHz: 8.5 s at first, and 5 s once the group is lined up. The tap is taken from the samples actually
    handed to the device, before the strip's gain/pan, and reserves its capture
    buffer up front so the real-time callback never allocates. Every capture
    starts with what is heard at one shared instant, because each player has its
    own output stream and callback phase.
-2. After 8.75 s the tick finds each member's lag against the first member
+2. A quarter of a second after that the tick finds each member's lag against the first member
    (`decode/align.rs`) with GCC-PHAT over ±4 s, because two streams opened at
    different moments are easily a segment or two apart: one real FFT per
    capture, the
@@ -438,7 +458,7 @@ with no seek on its way, and nothing moved for 1.5 s:
    offset. An underrun during the pass voids that member's capture, since
    what follows it plays later than before. Captures shorter than the full 8.5 s
    shrink the search range so that more than half of the capture still
-   overlaps. A positive lag `d` means `other[n + d] == reference[n]`, so
+   overlaps: 5 s reach 2.25 s. A positive lag `d` means `other[n + d] == reference[n]`, so
    `other` is late.
 
    This runs on the window thread, once per pass: 2.6 ms for a pair and 8.4 ms
@@ -450,20 +470,29 @@ with no seek on its way, and nothing moved for 1.5 s:
    correlation over the full window is not a substitute: with this many lags to
    choose from, it found 0.15 somewhere in every unrelated pair tried.
 3. The group's latest stream is the anchor (largest lag); every earlier member
-   gets an output delay of `latest - lag`. The callback emits exactly that
-   much silence without popping the ring, which freezes that player's audio
-   clock and therefore its video pacer; the early stream resumes where it left
-   off, aligned with the latest one.
+   gets an output delay of `latest - lag`, unless all are within 10 ms. Up to 150 ms
+   the member plays 3% slower until it has fallen back that far, which only resamples
+   and leaves no hole. For more, the callback emits exactly that much silence
+   without popping the ring, which freezes that player's audio clock and therefore its
+   video pacer; the early stream resumes where it left off, aligned with the latest one.
 
-A pass that finds a gap, silence or unrelated audio says so in the menu and is
-tried again after 5 s, then after twice as long each time, up to a minute.
-Whatever moves one member against the others makes the group measure again: a
-seek, a player that opens or closes, a catch-up speed, an underrun or dropped
-audio samples, and a stream that joins the group. One that leaves does not,
-since the others still play together. Alignment only delays early streams (it
-does not trim late ones or stretch tempo), so synced streams trade some live
-latency for a common playback point. Because the tap records pre-fader samples,
-a muted member still has a running audio callback and takes part normally.
+Passes that go on for hours will sometimes hear wrong or nothing:
+
+- A group at rest that is suddenly more than 150 ms off needs a second pass that
+  agrees within 20 ms. After an underrun or dropped samples one pass is enough, since a
+  step is expected.
+- A pass without common audio (a quiet scene, an ad on one stream) changes nothing at
+  first. The group counts as out of sync after 12 in a row, or after 3 when there was a
+  gap. The menu then gives the reason, and the group tries again every 5 s.
+- A stranger among three or more does not stop the others: they are corrected, and
+  another stream is the reference in the next pass.
+
+A seek, a pause and a player that opens or closes take that stream out of the lined up
+ones until a pass hears it again. A gap does not: the group plays within 5% of normal
+speed until the next pass has corrected it. A stream that leaves does not disturb the others.
+Alignment only delays early streams, and the shared catch-up takes that back where there
+is media for it. Because the tap records pre-fader samples, a muted member still has a
+running audio callback and takes part normally.
 
 ### Which device plays it
 
@@ -927,7 +956,7 @@ recorder's `disk` counters. It also carries `qualities`: the pictures a viewer c
 between, best first, of the orientation that plays by default.
 
 A viewer's quality is part of the `StreamKey` it opens, and `None` is the best
-one. Two keys that come to the same variant share a pipeline; any other quality
+one. Picking another later keeps the key and the lane (`StreamQuality`, below). Two keys that come to the same variant share a pipeline; any other quality
 gets its own, so what is watched never changes what is recorded. A recording
 that joins a viewer's pipeline keeps the quality it was asked for
 (`Consumers::recorded_as`), which its vertical copy is found by.
@@ -943,11 +972,20 @@ neither does a recording.
   is the one being looked at. The quality in its `StreamKey` stays what was
   asked for and is the most it gets; `LaneView::lowered` names what it is
   served in when that is less.
-- **Size**: `StreamPlayback::lines` says how many lines of picture the client has a
-  use for, because many small streams are bounded by what it can decode. An
-  adaptive lane opens in, and moves to, the lowest quality with that many, over the
-  pipe too. When the number grows it goes up at once. That quality is then the
-  most the connection's rules give it. `LaneView::slow` tells a lane that is lower
+- **Size**: `StreamPlayback::height` says how high the picture is drawn. Where the
+  broadcaster encoded the lower qualities too (`IVS-VARIANT-SOURCE="source"`, an
+  enhanced broadcast), an adaptive lane opens in, and moves to, the lowest one with
+  at least that many lines, over the pipe too. Transcodes reach the viewer later
+  (`hls-transport-probe.md`), so only a picture under 200 pixels gets one. With
+  "Transcodes for smaller streams" on, those that are not primary get them by the
+  same rule as source qualities (`StreamPlayback::transcodes`). When the
+  height grows the lane goes up at the next segment. That quality is then the most
+  the connection's rules give it.
+- **A slow PC**: the client counts the frames that came too late to be shown. With
+  one in ten late for three seconds, it lowers the streams beside the main one, and
+  then the main one, by `StreamPlayback::less` qualities, one at a time
+  (`crates/ui/src/app/strain.rs`). It tries a better one after a minute without late
+  frames, and waits longer each time that fails. `LaneView::slow` tells a lane that is lower
   because of the connection from one that is lower because it is small.
 - **Down**: a lane that needs longer to send its media than the media plays
   builds up debt. Past one second, the lanes share what the connection was
@@ -962,12 +1000,18 @@ neither does a recording.
   the wait doubles, up to 5 minutes.
 - **The change itself** (`media/lane.rs`, "Another quality"): the producer
   registers with the other quality's pipeline beside the old one, and goes on
-  from there once the segment it needs has arrived. That works because all of a
+  from there once the segment it needs has arrived. That is often a little later
+  than the old quality has it, so the producer waits for as long as the client has
+  enough to play, and sends the old one's after that. That works because all of a
   broadcast's qualities share segment numbers and timestamps, and each segment
   starts on a keyframe. The new quality has a lane number of its own,
   announced by a `StreamConfig` with `seamless` set, and the client moves each
   track at its first packet under that number (`decode/lanes.rs`). The sound
   and the clock go on.
+- **Picking a quality** by hand, and back to Auto, makes the same change
+  (`Request::StreamQuality`), and the lane keeps its key. A VOD changes at its next
+  chunk, which can be 10 s later. A change to or from sound alone still opens another
+  lane, and has a gap.
 
 A lost video datagram is still not sent again, so a link that is too slow smears
 the picture until the lane is lower and a keyframe has arrived.
@@ -1365,7 +1409,7 @@ renderers genuinely differ.
   use `Weak` subscribers.
 - `StreamKey` is `{ channel, stream_id, quality }` and names no login: the UI
   resolves that for display from its channel list.
-- Quality is part of `StreamKey`; a quality change is remove + add, with
+- Quality is part of `StreamKey`. A change to or from sound alone is remove + add, with
   `force` if the old viewer must go.
 - The UI never writes config; the daemon acks an intent and publishes the
   resulting config update.

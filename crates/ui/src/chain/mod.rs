@@ -13,6 +13,8 @@
 
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 
 use libplacebo_sys as pl;
 use siphon_shared::settings::HdrMode;
@@ -44,6 +46,30 @@ pub use wsi::Chain;
 
 #[cfg(windows)]
 pub use self::windows::Chain;
+
+/// Whether the Vulkan chain stands in for the composition swapchain on Windows,
+/// where only the latter keeps a resize in sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code, reason = "only Windows has two chains"))]
+pub enum StandIn {
+    /// It does not, or the user has seen that it does.
+    #[default]
+    No,
+    Now,
+    /// It did, and the user has not seen that yet.
+    Over,
+}
+
+static STAND_IN: Mutex<StandIn> = Mutex::new(StandIn::No);
+
+pub fn stand_in() -> StandIn {
+    *STAND_IN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Notes a change of the chain, or with [`StandIn::No`] that the user has seen it.
+pub fn note_stand_in(state: StandIn) {
+    *STAND_IN.lock().unwrap_or_else(PoisonError::into_inner) = state;
+}
 
 /// Whether to present in HDR now. Only Windows has it, and says whether the
 /// display the window is on is in it.

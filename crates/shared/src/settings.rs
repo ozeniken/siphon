@@ -312,6 +312,9 @@ pub struct ChannelPrefs {
     pub pinned: bool,
     /// How loud its stream plays, in percent, once somebody has set it.
     pub volume: Option<u16>,
+    /// How many seconds behind live its stream is kept. Without one it is as
+    /// close as it gets.
+    pub live_target: Option<u8>,
 }
 
 impl Default for ChannelPrefs {
@@ -322,6 +325,7 @@ impl Default for ChannelPrefs {
             sound: true,
             pinned: false,
             volume: None,
+            live_target: None,
         }
     }
 }
@@ -551,6 +555,9 @@ pub struct ClientSettings {
     /// The quality a stream plays in until another is picked on its player.
     /// Never the quality of a recording.
     pub watch_quality: PreferredQuality,
+    /// Smaller streams on Auto may use Twitch's transcodes, which are a little
+    /// further behind live than what the broadcaster encoded.
+    pub small_transcodes: bool,
     /// How loud a channel plays that has no volume of its own, in percent: the
     /// volume last set on any stream, at most 100.
     pub volume: u16,
@@ -727,6 +734,7 @@ impl Default for ClientSettings {
             tearing: false,
             preferred_quality: PreferredQuality::default(),
             watch_quality: PreferredQuality::default(),
+            small_transcodes: false,
             volume: 100,
             sound_output: None,
             catch_up_speed: Speed(150),
@@ -866,6 +874,7 @@ mod tests {
             tearing: true,
             preferred_quality: PreferredQuality::P720,
             watch_quality: PreferredQuality::P480,
+            small_transcodes: true,
             video_preset: PresetRef::File("sharp".to_owned()),
             tile_preset: PresetRef::HighQuality,
             sound_output: Some(SoundOutput {

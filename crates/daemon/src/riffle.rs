@@ -21,6 +21,7 @@ use compio::io::AsyncWriteExt as _;
 use siphon_shared::few::FewMap;
 use siphon_shared::riffle::FrameDecoder;
 use siphon_shared::riffle::PlaybackPosition;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::ReadHalf;
 use siphon_shared::riffle::ServerMessage;
 use siphon_shared::riffle::StreamKey;
@@ -48,6 +49,7 @@ use crate::media::lane::PipeSignal;
 use crate::media::lane::ProducerHandle;
 use crate::media::lane::Sink;
 use crate::media::lane::SwitchOrder;
+use crate::media::lane::SwitchSource;
 use crate::media::lane::SwitchState;
 use crate::media::part::Part;
 use crate::media::past::Past;
@@ -234,6 +236,7 @@ pub enum LaneRequest {
     Open(StreamPlayback),
     Update(StreamPlayback),
     Seek(PlaybackPosition),
+    Quality(Option<QualityRef>),
 }
 
 /// A lane request whose answer needs the network, and what the client asked of
@@ -518,12 +521,12 @@ impl Conn {
         }
     }
 
-    /// Tells one lane's producer to go on with `consumer`'s pipeline, the same
+    /// Tells one lane's producer to go on with `source`, the same
     /// broadcast in another quality. `false` when the lane has no producer.
     pub fn switch_lane(
         &mut self,
         key: &StreamKey,
-        consumer: LaneConsumer,
+        source: SwitchSource,
         wake: Rc<PipeSignal>,
         urgent: bool,
     ) -> bool {
@@ -533,7 +536,7 @@ impl Conn {
             return false;
         };
         producing.handle.switch(SwitchOrder {
-            consumer,
+            source,
             lane: next.lane,
             ids: Rc::clone(&next.ids),
             config: config.seamless(),
@@ -1116,7 +1119,9 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
-                        lines: None,
+                        height: None,
+                        less: 0,
+                        transcodes: false,
                         focused: false,
                     },
                 })
@@ -1153,7 +1158,9 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
-                        lines: None,
+                        height: None,
+                        less: 0,
+                        transcodes: false,
                         focused: false,
                     },
                 })
@@ -1458,7 +1465,9 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
-                        lines: None,
+                        height: None,
+                        less: 0,
+                        transcodes: false,
                         focused: false,
                     },
                 })
@@ -1725,7 +1734,9 @@ mod tests {
                     rate: 1.0,
                     buffer_ms: 30_000,
                     adaptive: false,
-                    lines: None,
+                    height: None,
+                    less: 0,
+                    transcodes: false,
                     focused: false,
                 },
             };
@@ -1814,7 +1825,9 @@ mod tests {
                         rate: 1.0,
                         buffer_ms: 30_000,
                         adaptive: false,
-                        lines: None,
+                        height: None,
+                        less: 0,
+                        transcodes: false,
                         focused: false,
                     },
                 })

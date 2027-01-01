@@ -1166,6 +1166,11 @@ fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
             toasts.push(Toast::new(message));
         }
     });
+    let small_transcodes = settings_switch(
+        settings,
+        |settings| settings.small_transcodes,
+        |settings, on| settings.small_transcodes = on,
+    );
     let watch_quality = Binding::controlled(
         Signal::derive_local(move || {
             settings.with(|settings| settings.watch_quality.label().to_owned())
@@ -1212,6 +1217,12 @@ fn video_settings(state: &UiState, outputs: Outputs) -> impl IntoView {
             sub = "The most a stream on Auto uses. Its player can pick another. Recordings keep their own.",
             value = watch_quality,
             options = Signal::derive_local(quality_labels),
+            last = false
+        )
+        SettingSwitch(
+            name = "Transcodes for smaller streams",
+            sub = "Streams that aren't primary may use Twitch's transcodes when those are as large as the picture. Less to download and decode, but up to 0.3 s further behind live.",
+            checked = small_transcodes,
             last = false
         )
         row(class = "setting-row") {

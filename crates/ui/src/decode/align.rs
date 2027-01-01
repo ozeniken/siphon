@@ -23,9 +23,12 @@ use realfft::num_complex::Complex;
 /// Maximum lag searched, in seconds. Two streams opened at different moments
 /// are easily a segment or two of 2 s apart.
 pub const MAX_LAG_SECS: f64 = 4.0;
-/// Capture duration for a sync pass, in seconds: the lag may take up to half
-/// of it (see [`max_lag`]).
+/// Capture duration for a pass that searches all of [`MAX_LAG_SECS`], in
+/// seconds: the lag may take up to half of it (see [`max_lag`]).
 pub const CAPTURE_SECS: f64 = 8.5;
+/// Capture duration for streams that were lined up before. It finds lags of
+/// up to 2.25 s.
+pub const CHECK_SECS: f64 = 5.0;
 /// Minimum waveform correlation at the lag to treat two feeds as shared audio.
 pub const MIN_CORR: f64 = 0.15;
 /// Minimum whitened peak, as the fraction of the band that agrees on the lag.
@@ -52,6 +55,7 @@ pub fn find_lags(
     // Room for the largest lag past the longest capture: the correlation is
     // circular, and a searched lag must not wrap onto the other end.
     let wanted = (MAX_LAG_SECS * f64::from(sample_rate)).round() as usize;
+    let wanted = max_lag(longest, wanted, sample_rate).unwrap_or(0);
     let size = (longest + wanted).next_power_of_two().max(2);
     let mut planner = RealFftPlanner::<f64>::new();
     let forward = planner.plan_fft_forward(size);

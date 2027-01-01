@@ -4,6 +4,8 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use zgui::atlas::SinkError;
@@ -119,6 +121,9 @@ struct Handles {
     port: NodeRef,
     /// The element in the middle of every row.
     marks: StoredValue<HashMap<u32, NodeRef>, LocalStorage>,
+    /// A row that is taller than its line says, and by how much: its pictures
+    /// came after it.
+    grown: RwSignal<(u32, f32), LocalStorage>,
 }
 
 thread_local! {
@@ -133,6 +138,7 @@ fn chat() -> impl IntoView {
         away: RwSignal::new_local(false),
         port: NodeRef::new(),
         marks: StoredValue::new_local(HashMap::new()),
+        grown: RwSignal::new_local((0, 0.0)),
     };
     HANDLES.set(Some(handles));
     let row = move |(number, height, _): Line| {
@@ -140,9 +146,16 @@ fn chat() -> impl IntoView {
         handles.marks.update_value(|marks| {
             marks.insert(number, mark);
         });
+        let height = move || {
+            let (row, by) = handles.grown.get();
+            Some(format!(
+                "{}px",
+                if row == number { height + by } else { height }
+            ))
+        };
         view! {
             column(class = "chat-msg") {
-                box(node_ref = mark, style:height = format!("{height}px"))
+                box(node_ref = mark, style:height = height)
             }
         }
     };
@@ -462,4 +475,55 @@ fn a_nudge_is_forgotten_when_the_next_row_comes() {
     // The scrollbar turns no wheel.
     assert!(follow.moved(false, at(600.0), later));
     assert!(!follow.moved(true, at(400.0), later));
+}
+
+/// Counts the frames ZGUI painted before their layout had settled.
+struct Unsettled(Arc<AtomicU32>);
+
+impl tracing::Subscriber for Unsettled {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "zgui::observe"
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+fn a_row_that_grows_while_following_settles_in_its_frame() {
+    let count = Arc::new(AtomicU32::new(0));
+    let _guard = tracing::subscriber::set_default(Unsettled(Arc::clone(&count)));
+    for scale in [1.0, 1.25] {
+        let mut window = Window::open(scale);
+        // A test on another thread may have been the first to come to ZGUI's
+        // warning, which is then off for this one as well.
+        tracing::callsite::rebuild_interest_cache();
+        count.store(0, Ordering::Relaxed);
+        for back in [1, 3, 10] {
+            for by in [20.0, 0.0, 30.0, 8.0, 64.0, 0.0] {
+                window.handles.grown.set((ROWS - back, by));
+                window.tick();
+                let top = window.newest();
+                window.harness.settle(8);
+                assert!(
+                    (top - window.newest()).abs() < 0.5,
+                    "row {back} from the end, {by} taller at {scale}: not at the end at once"
+                );
+            }
+        }
+        assert_eq!(count.load(Ordering::Relaxed), 0, "at {scale}");
+    }
 }

@@ -43,11 +43,13 @@ use super::save_part::Picked;
 use super::sound::Outputs;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncGroup;
-use super::sync::in_sync_group;
+use super::sync::aligned_group;
+use super::sync::sync_color_of;
 use super::tray::TrayUi;
 use super::vods::PastBroadcast;
 use super::watch::Playback;
 use super::watch::Readout;
+use crate::chain::StandIn;
 use crate::decode::AudioTap;
 use crate::renderer::VideoRect;
 
@@ -69,10 +71,20 @@ pub(super) enum Browse {
     Vods(u64),
 }
 
-/// A tile being dragged, and the one it would trade places with.
+/// What dragging a tile onto another does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DragAction {
+    /// They trade places.
+    Swap,
+    /// They play in sync, with the groups they are in, or stop if they do already.
+    Sync,
+}
+
+/// A tile being dragged, and the one under the pointer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TileDrag {
     pub(super) id: u64,
+    pub(super) action: DragAction,
     pub(super) over: Option<u64>,
 }
 
@@ -123,8 +135,10 @@ pub(super) struct Wall {
     pub(super) drag: RwSignal<Option<TileDrag>, LocalStorage>,
     /// Where the pointer is during that, in the window.
     pub(super) drag_at: RwSignal<(f32, f32), LocalStorage>,
-    /// How many lines of picture each stream's tile has a use for.
-    pub(super) lines: Rc<RefCell<FewMap<u64, Option<NonZeroU16>>>>,
+    /// How high each stream is drawn, in device pixels, for its quality.
+    pub(super) heights: Rc<RefCell<FewMap<u64, Option<NonZeroU16>>>>,
+    /// More than one stream is drawn.
+    pub(super) several: Rc<Cell<bool>>,
     /// The audio sync groups, one for each color (see [`sync`]).
     pub(super) groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
     /// The paused streams. The tick pauses their players.
@@ -201,15 +215,22 @@ pub(super) struct Wall {
     /// entry is on Auto: the default watch quality, or a lower one while the
     /// connection to the daemon is too slow.
     pub(super) quality: RwSignal<FewMap<u64, Box<str>>, LocalStorage>,
+    /// How many qualities each stream is lowered by, because this PC cannot keep up
+    /// (see [`Strain`](super::strain::Strain)).
+    pub(super) strained: RwSignal<FewMap<u64, u8>, LocalStorage>,
     /// What each stream's controls show, by channel id (see
     /// [`WatchContext::report`]).
     pub(super) playback: RwSignal<Rc<FewMap<u64, Playback>>, LocalStorage>,
+    /// The width of each stream's video over its height, once it is known.
+    pub(super) shapes: RwSignal<FewMap<u64, f32>, LocalStorage>,
     /// The numbers in them that change with every frame, by channel id.
     pub(super) readouts: RwSignal<FewMap<u64, Readout>, LocalStorage>,
     /// Where the renderer draws each picture on screen, by channel id.
     pub(super) video_rect: Arc<Mutex<FewMap<u64, VideoRect>>>,
     /// Whether the graphics card stopped answering, and the videos stand still.
     pub(super) gpu_stuck: RwSignal<bool, LocalStorage>,
+    /// Whether resizes are out of sync, or were.
+    pub(super) stand_in: RwSignal<StandIn, LocalStorage>,
     /// Whether leaving full screen should maximize the window again.
     pub(super) restore_maximized: Rc<Cell<bool>>,
     /// The window as a small player above all others.
@@ -261,7 +282,9 @@ impl Wall {
             back_to_all: Rc::default(),
             drag: RwSignal::new_local(None),
             drag_at: RwSignal::new_local((0.0, 0.0)),
-            lines: Rc::default(),
+            heights: Rc::default(),
+            several: Rc::default(),
+            strained: RwSignal::new_local(FewMap::new()),
             groups: RwSignal::new_local(Default::default()),
             paused: RwSignal::new_local(Vec::new()),
             muted: RwSignal::new_local(FewMap::new()),
@@ -301,9 +324,11 @@ impl Wall {
             catch_up: RwSignal::new_local(FewMap::new()),
             quality: RwSignal::new_local(FewMap::new()),
             playback: RwSignal::new_local(Rc::new(FewMap::new())),
+            shapes: RwSignal::new_local(FewMap::new()),
             readouts: RwSignal::new_local(FewMap::new()),
             video_rect,
             gpu_stuck: RwSignal::new_local(false),
+            stand_in: RwSignal::new_local(StandIn::No),
             restore_maximized: Rc::new(Cell::new(false)),
             mini: mini::MiniPlayer::new(settings),
             mini_stream: RwSignal::new_local(None),
@@ -412,14 +437,27 @@ impl Wall {
         })
     }
 
-    /// How many lines a stream has a use for. One without a tile yet gets a small
+    /// The height a stream's quality goes by. One without a tile yet gets a small
     /// one, so it is not fetched in full first.
-    pub(super) fn lines_of(&self, id: u64) -> Option<NonZeroU16> {
-        let lines = self.lines.borrow();
-        lines
+    pub(super) fn height_of(&self, id: u64) -> Option<NonZeroU16> {
+        let heights = self.heights.borrow();
+        heights
             .get(&id)
             .copied()
-            .unwrap_or_else(|| lines.values().flatten().min().copied())
+            .unwrap_or_else(|| heights.values().flatten().min().copied())
+    }
+
+    pub(super) fn small_transcodes(&self) -> bool {
+        self.settings
+            .with_untracked(|settings| settings.small_transcodes)
+    }
+
+    /// Whether a stream may use transcodes: one of several that is not primary, when
+    /// the setting allows it.
+    pub(super) fn takes_transcodes(&self, id: u64) -> bool {
+        self.small_transcodes()
+            && self.several.get()
+            && !self.primary.with_untracked(|primary| primary.contains(&id))
     }
 
     /// The ones of `tiles` that stand beside a primary one.
@@ -478,7 +516,7 @@ impl Wall {
     }
 
     /// Has two streams trade places, which makes one primary that takes the place
-    /// of a primary one.
+    /// of a primary one. If that one is the only one heard, the other is from now on.
     pub(super) fn swap(&self, channels: &[RwSignal<ChannelView, LocalStorage>], a: u64, b: u64) {
         let trade = |ids: &mut Vec<u64>| {
             for id in ids {
@@ -495,6 +533,16 @@ impl Wall {
         }
         trade(&mut order);
         self.order.set(order);
+        let heir = self.primary.with_untracked(|primary| {
+            self.solo
+                .with_untracked(|solo| solo_heir(primary, |id| solo.contains_key(&id), (a, b)))
+        });
+        if let Some((from, to)) = heir {
+            self.solo.update(|solo| {
+                solo.remove(&from);
+                solo.insert(to, true);
+            });
+        }
         self.primary.update(trade);
     }
 
@@ -593,7 +641,7 @@ impl Wall {
 
     /// Drops what was set for a stream that has left the wall.
     fn forget_stream(&self, id: u64) {
-        self.lines.borrow_mut().remove(&id);
+        self.heights.borrow_mut().remove(&id);
         if self.filled.get_untracked() == Some(id) {
             self.filled.set(None);
         }
@@ -818,14 +866,66 @@ impl Wall {
         } else {
             CatchUpWish::At(speed)
         };
-        self.set_catch_up(id, wish);
+        self.ask_catch_up(id, wish);
     }
 
     pub(super) fn toggle_catch_up(&self, id: u64) {
-        let grouped = self
-            .groups
-            .with_untracked(|groups| in_sync_group(groups, id));
-        self.set_catch_up(id, self.catch_up_wish(id).toggled(grouped));
+        self.ask_catch_up(id, self.catch_up_wish(id).toggled());
+    }
+
+    /// What the user wants for a stream goes for its whole sync group, which
+    /// stays together.
+    pub(super) fn ask_catch_up(&self, id: u64, wish: CatchUpWish) {
+        self.set_catch_up(id, wish);
+        let members = self.groups.with_untracked(|groups| {
+            sync_color_of(groups, id).map(|color| groups[color].members().to_vec())
+        });
+        for member in members.unwrap_or_default() {
+            self.set_catch_up(member, wish);
+        }
+    }
+
+    /// Ends a catch-up that is over for a stream, and for those it is lined up
+    /// with: they are there with the first of them.
+    pub(super) fn settle_catch_up(&self, id: u64, wish: CatchUpWish) {
+        self.set_catch_up(id, wish);
+        let aligned = self.groups.with_untracked(|groups| {
+            aligned_group(groups, id).map(|group| group.aligned().to_vec())
+        });
+        for member in aligned.unwrap_or_default() {
+            self.set_catch_up(member, wish);
+        }
+    }
+
+    /// Gives streams that were just lined up one wish. One that is held holds the
+    /// others too.
+    pub(super) fn level_catch_up(&self, ids: &[u64]) {
+        let wishes = || ids.iter().map(|id| self.catch_up_wish(*id));
+        let held = wishes().find(|wish| !wish.runs());
+        let Some(wish) = held.or_else(|| wishes().max_by_key(|wish| *wish != CatchUpWish::Auto))
+        else {
+            return;
+        };
+        for id in ids {
+            self.set_catch_up(*id, wish);
+        }
+    }
+
+    /// How many seconds behind live the user wants a stream, or `None` for as
+    /// close as it gets.
+    pub(super) fn live_target(&self, id: u64) -> Option<u8> {
+        self.settings
+            .with_untracked(|settings| settings.channel(id).live_target)
+    }
+
+    /// Sets that, and goes there.
+    pub(super) fn set_live_target(&self, id: u64, seconds: Option<u8>) {
+        crate::settings::update(self.settings, |settings| {
+            let mut prefs = settings.channel(id);
+            prefs.live_target = seconds;
+            settings.set_channel(id, prefs);
+        });
+        self.ask_catch_up(id, CatchUpWish::On);
     }
 
     pub(super) fn catch_up_wish(&self, id: u64) -> CatchUpWish {
@@ -848,10 +948,10 @@ impl Wall {
 
     /// Whether a stream is being kept at the live edge, for its controls.
     pub(super) fn catching_up(&self, id: u64) -> Signal<bool, LocalStorage> {
-        let (wishes, groups) = (self.catch_up, self.groups);
+        let wishes = self.catch_up;
         Signal::derive_local(move || {
             let wish = wishes.with(|wishes| wishes.get(&id).copied().unwrap_or_default());
-            wish.runs(groups.with(|groups| in_sync_group(groups, id)))
+            wish.runs()
         })
     }
 
@@ -981,6 +1081,18 @@ pub(super) fn with_chats(mut members: Vec<u64>, chats: &[u64]) -> Vec<u64> {
     members
 }
 
+/// Which stream of a `pair` that trades places gives its solo to which: a primary
+/// one to the one that takes its place.
+fn solo_heir(
+    primary: &[u64],
+    soloed: impl Fn(u64) -> bool,
+    (a, b): (u64, u64),
+) -> Option<(u64, u64)> {
+    let (from, to) = if primary.contains(&a) { (a, b) } else { (b, a) };
+    let takes_place = primary.contains(&from) && !primary.contains(&to);
+    (takes_place && soloed(from) && !soloed(to)).then_some((from, to))
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1018,6 +1130,17 @@ mod tests {
         assert_eq!(order.len(), WALL_CAP);
         assert_eq!(order[0], 100);
         assert!(!order.contains(&cap), "the last one goes");
+    }
+
+    #[test]
+    fn a_solo_goes_to_the_stream_that_takes_the_primary_place() {
+        let heir = |soloed: &[u64], pair| solo_heir(&[1, 2], |id| soloed.contains(&id), pair);
+        assert_eq!(heir(&[1], (5, 1)), Some((1, 5)));
+        assert_eq!(heir(&[1], (1, 5)), Some((1, 5)));
+        assert_eq!(heir(&[2], (5, 1)), None, "another one is heard");
+        assert_eq!(heir(&[5], (5, 1)), None, "it has it already");
+        assert_eq!(heir(&[1, 5], (5, 1)), None);
+        assert_eq!(heir(&[1], (1, 2)), None, "both stay primary");
     }
 
     #[test]

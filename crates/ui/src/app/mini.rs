@@ -45,7 +45,8 @@ const DRAG_SLOP: f32 = 4.0;
 /// changed more. `None` when it has that shape already.
 fn shaped(was: (f32, f32), now: (f32, f32)) -> Option<(f32, f32)> {
     let (width, height) = now;
-    if width.mul_add(-9.0 / 16.0, height).abs() < 1.5 {
+    // A drag on Windows adds a pixel below the window (`chain/composition.rs`).
+    if width.mul_add(-9.0 / 16.0, height).abs() < 2.5 {
         return None;
     }
     let by_width = (width - was.0).abs() * 9.0 >= (height - was.1).abs() * 16.0;

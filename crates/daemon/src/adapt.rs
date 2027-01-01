@@ -25,10 +25,15 @@
 //!
 //! # Size
 //!
-//! A stream drawn small needs no more lines than it is drawn with. [`refit`]
-//! moves such a lane to the lowest quality that has them, and back once it is
-//! drawn larger, whatever the connection is: many streams at once are bounded by
-//! what the client can decode. That quality is then the lane's best.
+//! A stream drawn small looks the same in a lower quality. [`best_needed`] says
+//! which one, and [`refit`] moves the lane there, and back once it is drawn larger,
+//! whatever the connection is. That quality is then the lane's best.
+//!
+//! An enhanced broadcast has lower qualities that the broadcaster encoded. They are
+//! as close to live as the best one, so the lowest that has the lines on screen is
+//! used. Twitch's transcodes arrive 0.1 to 0.3 s later (measured,
+//! `notes/hls-transport-probe.md`), so only a very small picture, or one that lags,
+//! gets those. A client may say that it takes them like the others.
 
 use std::num::NonZeroU16;
 use std::rc::Rc;
@@ -36,6 +41,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use siphon_shared::riffle::StreamKey;
+#[cfg(doc)]
+use siphon_shared::riffle::StreamPlayback;
 
 /// Falling this far behind is no hiccup any more. The client has about two
 /// seconds of media in hand at the live edge, so this is before it runs dry.
@@ -70,17 +77,39 @@ pub struct Rung {
     pub bandwidth: u32,
     /// The height of its picture.
     pub lines: u16,
+    /// The broadcaster encoded it, as opposed to Twitch.
+    pub source: bool,
 }
 
-/// The rung that a client which draws `lines` lines needs: the lowest that has as
-/// many, or nearly.
+/// Below this height on screen, in pixels, a transcode is good enough.
+const VERY_SMALL: u16 = 200;
+/// How many lines a transcode needs for that, in percent of the height on screen.
+const TRANSCODE_LINES: u32 = 250;
+
+/// What a client has a use for, from its [`StreamPlayback`].
+#[derive(Clone, Copy, Default)]
+pub struct Need {
+    pub height: Option<NonZeroU16>,
+    pub less: u8,
+    pub transcodes: bool,
+}
+
+/// The rung of a `ladder`, from `top` on, for what a client needs. Without a height
+/// it is `top`.
 #[must_use]
-pub fn best_needed(ladder: &[Rung], lines: Option<NonZeroU16>) -> usize {
-    let Some(lines) = lines else {
-        return 0;
-    };
-    let enough = |rung: &Rung| u32::from(rung.lines) * 100 >= u32::from(lines.get()) * 95;
-    ladder.iter().rposition(enough).unwrap_or(0)
+pub fn best_needed(ladder: &[Rung], top: usize, need: Need) -> usize {
+    let fits = need.height.map(NonZeroU16::get).and_then(|height| {
+        ladder.iter().rposition(|rung| {
+            if rung.source || need.transcodes {
+                rung.lines >= height
+            } else {
+                let wanted = u32::from(height) * TRANSCODE_LINES / 100;
+                height < VERY_SMALL && u32::from(rung.lines) >= wanted
+            }
+        })
+    });
+    let lowest = ladder.len().saturating_sub(1);
+    (fits.unwrap_or(top).max(top) + usize::from(need.less)).min(lowest)
 }
 
 /// One lane, as the decision sees it.
@@ -90,8 +119,10 @@ pub fn best_needed(ladder: &[Rung], lines: Option<NonZeroU16>) -> usize {
 )]
 pub struct Load {
     pub key: StreamKey,
-    /// What it can be served in, best first. The first is what was asked for.
+    /// What the broadcast is offered in, best first.
     pub ladder: Rc<[Rung]>,
+    /// What was asked for, and the most it gets.
+    pub top: usize,
     /// The one it is served now.
     pub rung: usize,
     /// The best one it has a use for (see [`best_needed`]).
@@ -124,7 +155,7 @@ pub fn refit(lanes: &[Load]) -> Vec<Action> {
     lanes
         .iter()
         .filter_map(|lane| {
-            let best = if lane.adaptive { lane.best } else { 0 };
+            let best = if lane.adaptive { lane.best } else { lane.top };
             let wrong = if lane.adaptive && lane.slow {
                 lane.rung < best
             } else {
@@ -384,12 +415,14 @@ mod tests {
     fn load(channel: u64, focused: bool) -> Load {
         let ladder = [("1080p60", 6), ("720p60", 3), ("480p", 1)].map(|(id, mbit)| Rung {
             lines: id.split('p').next().unwrap().parse().unwrap(),
+            source: id == "1080p60",
             id: id.into(),
             bandwidth: mbit * MBIT,
         });
         Load {
             key: StreamKey::new(channel, None),
             ladder: Rc::new(ladder),
+            top: 0,
             rung: 0,
             best: 0,
             moving: false,
@@ -518,16 +551,71 @@ mod tests {
         );
     }
 
+    fn drawn(height: u16) -> Need {
+        Need {
+            height: NonZeroU16::new(height),
+            ..Need::default()
+        }
+    }
+
     #[test]
-    fn a_small_picture_needs_no_more_lines_than_it_has() {
+    fn a_client_that_takes_transcodes_gets_them_by_the_same_rule() {
         let ladder = load(1, true).ladder;
-        let best = |lines| best_needed(&ladder, NonZeroU16::new(lines));
-        assert_eq!(best(0), 0, "no limit");
-        assert_eq!(best(2160), 0);
+        let best = |height| {
+            let need = Need {
+                transcodes: true,
+                ..drawn(height)
+            };
+            best_needed(&ladder, 0, need)
+        };
+        assert_eq!(best(721), 0);
+        assert_eq!(best(720), 1);
+        assert_eq!(best(480), 2);
+    }
+
+    #[test]
+    fn only_a_very_small_picture_gets_a_transcode() {
+        let ladder = load(1, true).ladder;
+        let best = |height| best_needed(&ladder, 0, drawn(height));
+        assert_eq!(best(0), 0, "drawn in full");
         assert_eq!(best(1080), 0);
-        assert_eq!(best(750), 1, "nearly");
-        assert_eq!(best(500), 2);
-        assert_eq!(best(90), 2);
+        assert_eq!(best(360), 0);
+        assert_eq!(best(200), 0);
+        assert_eq!(best(199), 1);
+        assert_eq!(best(180), 2);
+        assert_eq!(best(40), 2);
+    }
+
+    #[test]
+    fn a_quality_from_the_broadcaster_has_at_least_the_lines_on_screen() {
+        let mut ladder = load(1, true).ladder.to_vec();
+        for rung in &mut ladder {
+            rung.source = true;
+        }
+        let best = |height| best_needed(&ladder, 0, drawn(height));
+        assert_eq!(best(1440), 0);
+        assert_eq!(best(721), 0);
+        assert_eq!(best(720), 1);
+        assert_eq!(best(481), 1);
+        assert_eq!(best(480), 2);
+        assert_eq!(best(20), 2);
+    }
+
+    #[test]
+    fn a_client_that_cannot_keep_up_gets_less() {
+        let ladder = load(1, true).ladder;
+        let best = |top, height, less| {
+            let need = Need {
+                less,
+                ..drawn(height)
+            };
+            best_needed(&ladder, top, need)
+        };
+        assert_eq!(best(0, 0, 1), 1);
+        assert_eq!(best(0, 400, 2), 2);
+        assert_eq!(best(0, 400, 9), 2, "there is nothing under the lowest");
+        assert_eq!(best(1, 400, 0), 1, "no more than was asked for");
+        assert_eq!(best_needed(&[], 0, drawn(400)), 0);
     }
 
     #[test]
@@ -605,6 +693,16 @@ mod tests {
         let before = now.checked_sub(secs(1)).expect("after the start");
         assert_eq!(adapt.tick(before, Link::default(), &lanes, false), []);
         assert_eq!(adapt.tick(now, Link::default(), &lanes, false).len(), 1);
+    }
+
+    #[test]
+    fn a_picked_quality_is_moved_to_from_either_side() {
+        for (rung, top) in [(0, 1), (2, 1), (2, 0)] {
+            let mut lane = load(1, true);
+            lane.adaptive = false;
+            (lane.rung, lane.top) = (rung, top);
+            assert_eq!(refit(&[lane]), [switch(1, top, false)]);
+        }
     }
 
     #[test]

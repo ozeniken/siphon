@@ -184,8 +184,7 @@ impl Default for CatchUp {
 /// Whether a stream is kept at the live edge by playing it faster.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum CatchUpWish {
-    /// By itself, unless it is in a sync group: what keeps those together is
-    /// that they all play at normal speed.
+    /// By itself. In a sync group only once that lined it up.
     #[default]
     Auto,
     /// The user turned it on, and it runs from however far behind. That lasts
@@ -202,10 +201,9 @@ pub(super) enum CatchUpWish {
 }
 
 impl CatchUpWish {
-    pub(super) fn runs(self, grouped: bool) -> bool {
+    pub(super) fn runs(self) -> bool {
         match self {
-            Self::Auto => !grouped,
-            Self::On => true,
+            Self::Auto | Self::On => true,
             Self::Held | Self::Off => false,
             Self::At(speed) => speed > Speed::NORMAL,
         }
@@ -219,12 +217,8 @@ impl CatchUpWish {
         }
     }
 
-    pub(super) fn toggled(self, grouped: bool) -> Self {
-        if self.runs(grouped) {
-            Self::Off
-        } else {
-            Self::On
-        }
+    pub(super) fn toggled(self) -> Self {
+        if self.runs() { Self::Off } else { Self::On }
     }
 
     /// After the user went to a place in the stream.
@@ -287,25 +281,35 @@ impl CatchUp {
         self.enabled && !self.correction_active && !self.samples.is_empty()
     }
 
-    /// Disables the servo and plays at one speed, which is returned when it is a
-    /// new one.
-    pub(super) fn hold(&mut self, speed: Speed) -> Option<f32> {
-        let factor = speed.factor() as f32;
-        let changes = self.enabled || (self.current_speed - factor).abs() > 1e-3;
+    /// Disables the servo and plays at one speed.
+    pub(super) fn hold(&mut self, speed: Speed) {
         self.enabled = false;
         self.correction_active = false;
-        self.current_speed = factor;
+        self.current_speed = speed.factor() as f32;
         self.ramp = speed.factor();
         self.samples.clear();
-        changes.then_some(factor)
     }
 
-    /// One observation of the seconds of media there are to play. Returns the
-    /// new speed when it changed by more than a 0.01 step.
+    /// The speed it would play at, and the same before the 0.01 step.
+    pub(super) const fn offer(&self) -> (f32, f64) {
+        (self.current_speed, self.ramp)
+    }
+
+    /// Plays at the speed of its sync group from now on.
+    pub(super) const fn follow(&mut self, (speed, ramp): (f32, f64)) {
+        self.current_speed = speed;
+        self.ramp = ramp;
+    }
+
+    /// One observation of the seconds of media there are to play. `beyond` is how
+    /// many seconds further behind live it is than the user wants, if they said so.
+    /// It gets there or as close as the media allows. Returns the new speed when it
+    /// changed by more than a 0.01 step.
     pub(super) fn update(
         &mut self,
         now: std::time::Instant,
         remaining: f64,
+        beyond: Option<f64>,
         underruns: u64,
         pace: Pace,
     ) -> Option<f32> {
@@ -344,6 +348,7 @@ impl CatchUp {
         );
         let swing = (most - least).min(CATCH_UP_SWING_MAX);
         let error = least - self.gained - CATCH_UP_SWING_KEPT.mul_add(swing, floor);
+        let error = beyond.map_or(error, |beyond| error.min(beyond));
         let abs_error = error.abs();
         if self.correction_active && abs_error <= CATCH_UP_DEADZONE_INNER {
             self.correction_active = false;
@@ -404,22 +409,21 @@ mod tests {
         use CatchUpWish::Off;
         use CatchUpWish::On;
         let back = PendingSeek::Precise(1);
-        assert!(Auto.runs(false));
-        assert!(!Auto.runs(true), "a sync group plays at normal speed");
+        assert!(Auto.runs());
         assert_eq!(Auto.sought(back), Held);
         assert_eq!(Held.sought(PendingSeek::LiveEdge), Auto);
-        assert_eq!(Held.toggled(false), On);
+        assert_eq!(Held.toggled(), On);
         assert_eq!(On.sought(back), Held);
-        assert_eq!(Auto.toggled(false), Off);
+        assert_eq!(Auto.toggled(), Off);
         assert_eq!(Off.sought(PendingSeek::LiveEdge), Off, "off stays off");
         let (fast, slow) = (
             CatchUpWish::At(Speed::of(2.0)),
             CatchUpWish::At(Speed::of(0.5)),
         );
-        assert!(fast.runs(false) && !slow.runs(false));
+        assert!(fast.runs() && !slow.runs());
         assert_eq!(fast.sought(back), fast);
         assert_eq!(fast.sought(PendingSeek::LiveEdge), Auto);
-        assert_eq!(slow.toggled(false), On);
+        assert_eq!(slow.toggled(), On);
     }
 
     #[test]
@@ -431,6 +435,46 @@ mod tests {
         assert!(!catch_up.stays_far(at(500), false));
         assert!(!catch_up.stays_far(at(1_200), true), "it starts over");
         assert!(catch_up.stays_far(at(2_300), true));
+    }
+
+    /// The same with a target of `target` seconds behind live.
+    fn play_to_target(behind: f64, piece: f64, target: f64) -> Vec<(f64, f64)> {
+        const TICK: Duration = Duration::from_millis(50);
+        let start = std::time::Instant::now();
+        let mut catch_up = CatchUp::default();
+        catch_up.enable();
+        let mut lag = behind;
+        let mut ticks = Vec::new();
+        for tick in 0..3_600 {
+            let elapsed = TICK * tick;
+            lag = (1.0 - f64::from(catch_up.current_speed)).mul_add(TICK.as_secs_f64(), lag);
+            let remaining = lag - elapsed.as_secs_f64() % piece;
+            catch_up.update(
+                start + elapsed,
+                remaining,
+                Some(lag - target),
+                0,
+                up_to(1.5),
+            );
+            ticks.push((lag, f64::from(catch_up.current_speed)));
+        }
+        ticks
+    }
+
+    #[test]
+    fn a_target_is_reached_from_both_sides_and_held() {
+        for piece in PIECES {
+            for behind in [4.0, 20.0] {
+                let ticks = play_to_target(behind, piece, 8.0);
+                for (lag, speed) in &ticks[3_000..] {
+                    assert!((lag - 8.0).abs() < 0.3, "{lag} s from {behind}");
+                    assert!((speed - 1.0).abs() < 0.02, "{speed}x");
+                }
+            }
+        }
+        // Closer than whole segments allow: as close as it can.
+        let (lag, _) = play_to_target(8.0, 2.0, 1.0)[3_599];
+        assert!((2.0..3.5).contains(&lag), "{lag}");
     }
 
     /// Plays from `behind` seconds behind the newest media, which comes `piece`
@@ -447,7 +491,7 @@ mod tests {
             let newest = (elapsed.as_secs_f64() / piece).floor() * piece;
             let speed = f64::from(catch_up.current_speed);
             position = speed.mul_add(TICK.as_secs_f64(), position);
-            catch_up.update(start + elapsed, newest - position, 0, pace);
+            catch_up.update(start + elapsed, newest - position, None, 0, pace);
             elapsed += TICK;
             ticks.push((newest - position, f64::from(catch_up.current_speed)));
         }

@@ -10,6 +10,7 @@ use siphon_shared::riffle::ChatRow;
 use siphon_shared::riffle::ChatUserView;
 use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::FollowersOnly;
+use siphon_shared::riffle::GiftRecipient;
 use siphon_shared::riffle::IdentityView;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::ModeratedUser;
@@ -462,7 +463,12 @@ fn notice_kind(line: &irc::IrcLine<'_>) -> Option<ChatKind> {
             recipient: line
                 .tag("msg-param-recipient-display-name")
                 .filter(|name| !name.is_empty())
-                .map(str::to_owned),
+                .map(|name| GiftRecipient {
+                    id: line
+                        .tag("msg-param-recipient-id")
+                        .and_then(|id| id.parse().ok()),
+                    display_name: name.to_owned(),
+                }),
         },
         _ => ChatKind::Notice(text),
     })
@@ -794,7 +800,10 @@ mod tests {
             ),
             Some(ChatKind::Gift {
                 text: "Giver gifted a Tier 1 sub to Viewer!".to_owned(),
-                recipient: Some("Viewer".to_owned()),
+                recipient: Some(GiftRecipient {
+                    id: NonZeroU64::new(5),
+                    display_name: "Viewer".to_owned(),
+                }),
             })
         );
     }

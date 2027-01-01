@@ -94,7 +94,7 @@ pub const fn id(stored: i64) -> u64 {
     stored.cast_unsigned()
 }
 
-fn user(stored: Option<i64>) -> Option<NonZeroU64> {
+pub fn user(stored: Option<i64>) -> Option<NonZeroU64> {
     stored.and_then(|user| NonZeroU64::new(id(user)))
 }
 
@@ -524,7 +524,11 @@ impl<'a> Reader<'a> {
                 || {
                     message_notice::table
                         .find(row)
-                        .select((message_notice::words, message_notice::recipient))
+                        .select((
+                            message_notice::words,
+                            message_notice::recipient,
+                            message_notice::name,
+                        ))
                         .first(&mut **db.borrow_mut())
                 },
                 || {
@@ -665,21 +669,29 @@ impl<'a> Reader<'a> {
     }
 
     fn pin(&mut self) -> QueryResult<Option<Pin>> {
-        type Row = (i64, i64, Vec<u8>, Option<i64>, String);
+        type Row = (i64, i64, Vec<u8>, Option<i64>, Option<i64>, String);
 
         let pinned: Option<Row> = pin::table
             .filter(pin::room.eq(int(self.room)))
             .filter(pin::id.le(self.at.0))
             .filter(pin::until.is_null().or(pin::until.gt(self.at.0)))
             .order(pin::id.desc())
-            .select((pin::id, pin::message, pin::uuid, pin::ends, pin::name))
+            .select((
+                pin::id,
+                pin::message,
+                pin::uuid,
+                pin::ends,
+                pin::pinner,
+                pin::name,
+            ))
             .first(self.db)
             .optional()?;
         pinned
-            .map(|(at, message, uuid, ends_at_ms, by_display_name)| {
+            .map(|(at, message, uuid, ends_at_ms, by, by_display_name)| {
                 Ok(Pin {
                     id: code::read_uuid(&uuid, false)?.to_string(),
                     message: self.message(message, at)?,
+                    by: user(by),
                     by_display_name,
                     ends_at_ms,
                 })

@@ -204,15 +204,19 @@ in `app/wall.rs` and `app/chat*.rs`.
   element over the wall must stay transparent wherever the picture should show.
   ZGUI draws only on damage, so a one pixel `.frame-pulse` changes color with
   each video frame.
-- **Layout** (`app/layout.rs`, a pure function): tiles are placed absolutely,
-  exactly 16:9, with nothing between them or around the wall. Without a primary
-  stream it is the grid with the largest tiles. A `Primary` button makes up to
-  three streams primary, and the layout follows from that; there is no layout
-  picker. It tries every way to join the primary ones with full rows or columns of
-  the others and takes the one with the best sizes and the least black. Beside the
-  chat, where the wall is narrower than 16:9, two primary ones always stand on top
-  of each other, with others between them and the chat. A fourth primary stream takes the place of the one
-  made primary last. At most 32 streams.
+- **Layout** (`app/layout.rs`, a pure function): tiles are placed absolutely, each
+  in the shape of its video (9:16 ones too, so nothing is black beside them), with
+  nothing between them or around the wall. Without a primary stream it is the grid
+  with the largest tiles. A `Primary` button makes up to three streams primary, and
+  the layout follows from that; there is no layout picker. It joins the streams in
+  rows of one height and columns of one width, and such blocks again, and takes the
+  way with the best sizes of both parts and the least black. A row that is not full
+  stands in the middle.
+- The chat is 340 to 600 px wide: it takes what the videos beside it would leave
+  black. Closing it makes a primary stream much smaller only where the videos then
+  fill at least 90 % of the wall. Beside the chat two primary ones always stand on
+  top of each other. A fourth primary stream takes the place of the one made primary
+  last. At most 32 streams.
 - **No stream is selected.** A click on a picture does nothing. The chat tabs alone
   pick the chat. The keys act on the stream under the pointer, or else on the first
   primary one, or else on the first (`subject`). A stream beside a primary one is
@@ -223,13 +227,17 @@ in `app/wall.rs` and `app/chat*.rs`.
   strip at the right edge, beside the middle of the tallest stream there, or in the
   chat's header while the chat is open. The strip hides with the other controls.
 - Dragging a tile onto another has the two trade places, which also trades which
-  one is primary (`Wall::swap`). Meanwhile a label with its name follows the pointer, and
+  one is primary (`Wall::swap`), and takes the solo along when a soloed primary one
+  gives up its place. Meanwhile a label with its name follows the pointer, and
   over another tile all but the two are dimmed. A double click on a stream trades it
   with the one made primary last, or makes it primary when none is; on the only
   stream it is full screen.
-- Every stream is decoded. An auxiliary one, or one of more than four equal ones,
-  tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
-  Auto gets the lowest quality with as many (see `riffle.md`).
+- Dragging with the right button puts the two in sync (`Wall::link_sync`), with all
+  that are in sync with either. The label then says with whom, beside the color the
+  group gets, and the whole group stays bright. If they are in sync already, the
+  dragged one leaves the group.
+- Every stream is decoded. Each tells the daemon how high its tile is, and its
+  quality on Auto goes by that (see `riffle.md`).
 - Everything that belongs to one stream is on that stream's picture, shown while
   the pointer is there: profile picture, title, name, game, viewers and uptime,
   Follow, `Primary` and remove on top; seek bar, pause, mute, volume, Solo,
@@ -257,7 +265,8 @@ in `app/wall.rs` and `app/chat*.rs`.
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
   that several can be compared. The controls stay on screen while it is open. It
-  holds the quality, the sync group (from two streams on), volume up to 150% and
+  holds the quality, the sync colors (from two streams on, in the row itself: a click
+  picks one and a second click leaves it), volume up to 150% and
   balance, and the sound output, which is the one from Settings and so the same for
   every stream. Quality lists what Twitch offers for this broadcast and lasts until the
   window closes. Its last entry is Audio only: the tile then shows the channel's
@@ -268,6 +277,8 @@ in `app/wall.rs` and `app/chat*.rs`.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
   in the settings menu, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).
+- A right-click on the time behind live opens the targets: as little as possible, or 2 to
+  30 s. With a target the time is black on white, as Solo is while it is on.
 - The seek bar runs from the start of the broadcast to the live edge. A drag
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s

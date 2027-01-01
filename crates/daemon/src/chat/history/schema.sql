@@ -200,7 +200,8 @@ CREATE TABLE message_emote (
 CREATE TABLE message_notice (
   message   INTEGER PRIMARY KEY REFERENCES message,
   words     TEXT NOT NULL,
-  recipient TEXT
+  recipient INTEGER, -- who got the gift, NULL when Twitch did not say
+  name      TEXT     -- what they were called then
 ) STRICT;
 CREATE TABLE message_reward (
   message INTEGER PRIMARY KEY REFERENCES message,
@@ -291,6 +292,7 @@ CREATE TABLE pin (
   message INTEGER NOT NULL REFERENCES message,
   uuid    BLOB    NOT NULL CHECK (length(uuid) = 16),
   ends    INTEGER, -- when it was due to end, in milliseconds
-  name    TEXT NOT NULL -- who pinned it
+  pinner  INTEGER, -- who pinned it, NULL when Twitch did not say
+  name    TEXT NOT NULL -- what they were called then
 ) STRICT;
 CREATE INDEX pin_of ON pin (room);
