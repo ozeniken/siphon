@@ -19,6 +19,8 @@ use std::ffi::c_void;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -107,6 +109,7 @@ use zgui::platform::GpuSurface;
 use zgui::platform::Surface;
 
 use super::Acquired;
+use super::Wait;
 use super::wants_hdr;
 use crate::interop;
 use crate::interop::Image;
@@ -272,8 +275,9 @@ impl Channel {
 /// The subclass slot this chain owns on the window.
 const SUBCLASS_ID: usize = 0x5152;
 
-/// What the window procedure and the chain tell each other. Both run on the
-/// window's thread.
+/// What the window procedure and the chain tell each other. Everything but the two
+/// flags is for the window's thread alone. Video is presented from another one, and
+/// never while `sizing`.
 struct Drag {
     layout: Layout,
     /// Layout synchronization only starts for a window that has a child with it
@@ -281,9 +285,9 @@ struct Drag {
     child: HWND,
     surface: Arc<dyn Surface>,
     /// Between `WM_ENTERSIZEMOVE` and `WM_EXITSIZEMOVE`.
-    active: Cell<bool>,
+    active: AtomicBool,
     /// From the first border move of a drag to its end.
-    sizing: Cell<bool>,
+    sizing: AtomicBool,
     /// The size the window waits for a frame of.
     awaited: Cell<Option<(u32, u32)>>,
     /// The size of the last step.
@@ -323,8 +327,8 @@ impl Drag {
             layout,
             child,
             surface: Arc::clone(surface),
-            active: Cell::new(false),
-            sizing: Cell::new(false),
+            active: AtomicBool::new(false),
+            sizing: AtomicBool::new(false),
             awaited: Cell::new(None),
             size: Cell::new((0, 0)),
             object: Cell::new(HANDLE::default()),
@@ -459,26 +463,29 @@ unsafe extern "system" fn drag_proc(
             return LRESULT(0);
         }
         WM_ENTERSIZEMOVE => {
-            drag.active.set(true);
+            drag.active.store(true, Ordering::Relaxed);
             drag.size.set((0, 0));
         }
         WM_EXITSIZEMOVE => {
             drag.complete(hwnd);
-            drag.active.set(false);
-            drag.sizing.set(false);
+            drag.active.store(false, Ordering::Relaxed);
+            drag.sizing.store(false, Ordering::Relaxed);
             // The frame that goes back to buffers of the window's size.
             drag.surface.request_redraw();
         }
         // The window has not changed size yet, so nothing is held up while the
         // first frame moves to a drag's buffers and off its display plane.
-        WM_SIZING if drag.active.get() && !drag.sizing.replace(true) => {
+        WM_SIZING
+            if drag.active.load(Ordering::Relaxed)
+                && !drag.sizing.swap(true, Ordering::Relaxed) =>
+        {
             drag.surface.request_redraw();
             paint(hwnd);
         }
-        WM_SIZE if drag.active.get() && wparam.0 != SIZE_MINIMIZED as usize => {
+        WM_SIZE if drag.active.load(Ordering::Relaxed) && wparam.0 != SIZE_MINIMIZED as usize => {
             let packed = lparam.0 as u32;
             let size = (packed & 0xffff, packed >> 16);
-            drag.sizing.set(true);
+            drag.sizing.store(true, Ordering::Relaxed);
             // A repeated size gets no new frame from the toolkit to wait for.
             if drag.size.replace(size) != size {
                 return drag.resized(hwnd, wparam, lparam);
@@ -821,14 +828,18 @@ impl State {
     }
 
     /// A buffer the compositor is done with, if one turns up in time.
-    fn free(&self) -> Option<usize> {
+    fn free(&self, wait: Wait) -> Option<usize> {
         // Both sides are `BUFFERS` long.
         let mut events = [HANDLE::default(); BUFFERS];
         for (event, entry) in events.iter_mut().zip(&self.buffers) {
             *event = entry.available;
         }
+        let patience = match wait {
+            Wait::Compositor => BUFFER_WAIT_MS,
+            Wait::No => 0,
+        };
         // SAFETY: the events live as long as their buffers.
-        let woke = unsafe { WaitForMultipleObjects(&events, false, BUFFER_WAIT_MS) };
+        let woke = unsafe { WaitForMultipleObjects(&events, false, patience) };
         let index = woke.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
         (index < events.len()).then_some(index)
     }
@@ -840,9 +851,10 @@ impl State {
         shape: Shape,
         dragging: bool,
         sizing: bool,
+        wait: Wait,
     ) -> eros::Result<Option<pl::pl_tex>> {
         self.ensure(shape, sizing)?;
-        let Some(index) = self.free() else {
+        let Some(index) = self.free(wait) else {
             // Outside a drag the display may just be asleep.
             self.stuck += u32::from(dragging);
             eros::ensure!(self.stuck < STUCK, "the compositor stopped taking frames");
@@ -858,7 +870,7 @@ impl State {
     }
 
     /// Shows the frame drawn into the acquired buffer.
-    fn show(&mut self, drag: &Drag, size: (u32, u32)) -> eros::Result<()> {
+    fn show(&mut self, drag: &Drag, size: (u32, u32), wait: Wait) -> eros::Result<()> {
         let index = self.acquired.take().context("no frame was acquired")?;
         self.value += 1;
         eros::ensure!(
@@ -871,6 +883,9 @@ impl State {
         );
         // SAFETY: a live queue and fence.
         unsafe { self.queue.Wait(&self.rendered, self.value) }.context("wait for the frame")?;
+        if wait == Wait::No {
+            return self.present(index, drag.active.load(Ordering::Relaxed), 0);
+        }
         // The frame the window is waiting for, or any other.
         let answers = drag.awaited.get() == Some(size);
         let object = drag.object.get();
@@ -878,7 +893,7 @@ impl State {
             self.present_with(index, object)?;
             drag.close_object();
         } else {
-            self.present(index, drag.active.get(), 0)?;
+            self.present(index, drag.active.load(Ordering::Relaxed), 0)?;
         }
         if answers {
             drag.drawn.set(true);
@@ -1072,7 +1087,7 @@ impl Composition {
     /// finds its buffers are the wrong kind and replaces them.
     pub fn apply_display(&mut self) {
         // New buffers would hold up a resize, so that waits for its end.
-        if self.drag.sizing.get() {
+        if self.drag.sizing.load(Ordering::Relaxed) {
             return;
         }
         let want = wants_hdr(&self.display);
@@ -1091,7 +1106,12 @@ impl Composition {
         ui
     }
 
-    pub fn begin(&self) -> Option<Acquired> {
+    /// Whether a border is being dragged.
+    pub fn is_resizing(&self) -> bool {
+        self.drag.sizing.load(Ordering::Relaxed)
+    }
+
+    pub fn begin(&self, wait: Wait) -> Option<Acquired> {
         if self.failed.get() {
             return None;
         }
@@ -1100,19 +1120,24 @@ impl Composition {
             height: self.height.max(1),
             hdr: self.hdr,
         };
-        if self.drag.awaited.get().is_none() {
+        if wait == Wait::Compositor && self.drag.awaited.get().is_none() {
             // DWM takes no commit of ours while it holds a step back.
             self.drag.complete(self.hwnd);
         }
-        let acquired =
-            self.state
-                .borrow_mut()
-                .acquire(shape, self.drag.active.get(), self.drag.sizing.get());
+        let acquired = self.state.borrow_mut().acquire(
+            shape,
+            self.drag.active.load(Ordering::Relaxed),
+            self.drag.sizing.load(Ordering::Relaxed),
+            wait,
+        );
         let texture = match acquired {
             Ok(Some(texture)) => texture,
             Ok(None) => {
-                // The interface was drawn and still has to be shown.
-                self.surface.request_redraw();
+                // The interface was drawn and still has to be shown. A picture is
+                // tried again at the next refresh.
+                if wait == Wait::Compositor {
+                    self.surface.request_redraw();
+                }
                 return None;
             }
             Err(error) => {
@@ -1170,13 +1195,16 @@ impl Composition {
         })
     }
 
-    pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
-        self.surface
-            .pre_present_frame(Size::<i32, Device>::new(width as i32, height as i32), scale);
+    pub fn end(&self, width: u32, height: u32, scale: f64, wait: Wait) -> bool {
+        // What ZGUI is told of a frame it did not draw would count as its own.
+        if wait == Wait::Compositor {
+            self.surface
+                .pre_present_frame(Size::<i32, Device>::new(width as i32, height as i32), scale);
+        }
         let shown = self
             .state
             .borrow_mut()
-            .show(&self.drag, (self.width, self.height));
+            .show(&self.drag, (self.width, self.height), wait);
         match shown {
             Ok(()) => true,
             Err(error) => {

@@ -846,7 +846,6 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                 .map_or_else(|| name(drag.id), |over| format!("Swap with {}", name(over)))
         })
     });
-    let frame_pulse = wall.frame_pulse;
 
     view! {
         row(class = "watch-wrap", class:picking = move || empty.get() && rooms.get().is_empty(), on:pointer_move = poke) {
@@ -914,8 +913,6 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                                 }
                             }
                         }
-                        // The change that makes ZGUI draw the next video frame.
-                        box(class = "frame-pulse", class:odd = move || frame_pulse.get()) {}
                     }
                 }
             }
@@ -1108,10 +1105,19 @@ fn WallTile(
                 primary_sig.with(|primary| !places.keys().any(|other| primary.contains(other)))
             })
     });
-    // Every tile binds its own surface handle from the wall registry;
-    // the tick publishes each tile's bounds for the renderer's
-    // per-tile video passes.
+    // Where the renderer draws the video. The tick says it too, but the picture
+    // has to move in the frame that moves the tile.
     let surface_ref = wall.surface_for(id);
+    let bounds = surface_ref.observe_border_box();
+    let moved = RenderEffect::new({
+        let wall = wall.clone();
+        move |_previous: Option<()>| {
+            if let Some(bounds) = bounds.get() {
+                wall.move_picture(id, bounds);
+            }
+        }
+    });
+    let _moved = StoredValue::new_local(moved);
     // The channel may be opened from a list that shows no previews, so the tile
     // asks for its own.
     // It is of the live stream: no use offline, or for a recording.

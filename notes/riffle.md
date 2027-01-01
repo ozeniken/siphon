@@ -326,6 +326,11 @@ asked for: ALSA's null device takes 2 s at once. With the whole backlog stretche
 arrival, a new speed was heard only once all of it had played at the old one:
 12 s later when 12 s behind.
 
+When a timeline ends with more waiting than that (a gap, a new origin, another
+decoder), the rest is stretched at once, since the stretcher forgets it, and waits
+in `Runner::stretched` for the ring. The ring itself holds five seconds: once it has
+gone round, all of its memory is in use for each stream.
+
 The ring can hold chunks stretched at different speeds during a catch-up, so
 the clock queues one anchor per pushed chunk (`out_pos`, media `pts`, timescale,
 sample rate, channels, speed) and picks the anchor covering the consumed sample
@@ -333,7 +338,7 @@ position. The video clock schema uses the same speed for video-only/muted
 playback. Speeding up makes frames due faster than the display draws them; the
 slot drops the late ones, as it does at 1× (`notes/video-decode.md`).
 
-The speed controller decides with every 16 ms tick. It steers by the **least media
+The speed controller decides with every 50 ms tick. It steers by the **least media
 there was to play in the last 4 s**, and wants that near a floor. Media comes in
 pieces: about 0.1 s at a time where the daemon can fetch prefetch segments as they
 are made, and a whole 2 s segment at once on channels that list none. How much

@@ -309,6 +309,16 @@ impl TempoStretcher {
         let drop_frames = drop_frames.min(available);
         self.source.drain(..drop_frames * self.channels);
         self.head_frame += drop_frames as i64;
+        // A seek brings half a minute at once, and its room would be kept for good.
+        let enough = self.source.len().max(self.least_room()) * 2;
+        if self.source.capacity() > enough * 2 {
+            self.source.shrink_to(enough);
+        }
+    }
+
+    /// One second of source, in samples.
+    const fn least_room(&self) -> usize {
+        self.sample_rate as usize * self.channels
     }
 }
 

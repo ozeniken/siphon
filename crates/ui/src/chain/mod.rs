@@ -73,6 +73,16 @@ pub const fn sdr_white() -> f32 {
     200.0
 }
 
+/// Whether a frame may wait for a buffer to draw into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// For the compositor to give one back. Only on the window's thread, which is
+    /// also the one that answers its resizes.
+    Compositor,
+    /// Not at all: there is another refresh soon.
+    No,
+}
+
 /// The frame a chain acquired for this presentation, and the extent of the
 /// image it draws into. The overlay parts are expressed in that extent.
 pub struct Acquired {

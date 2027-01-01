@@ -295,6 +295,15 @@ pub fn set_action_handler(handler: impl Fn(TrayAction) + 'static) {
     guard_event_target();
 }
 
+/// Lets go of the handler, as the window closes for good. It holds the streams that
+/// play and the graphics device. A thread's own values are only dropped as the
+/// process ends, and closing the device then crashes in NVIDIA's driver.
+pub fn drop_action_handler() {
+    // Out of the slot first, as dropping it runs a lot of code.
+    let handler = HANDLER.with(|slot| slot.borrow_mut().take());
+    drop(handler);
+}
+
 /// The window class winit gives the hidden window its event loop runs on.
 const EVENT_TARGET_CLASS: &str = "Winit Thread Event Target";
 

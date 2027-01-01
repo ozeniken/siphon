@@ -7402,7 +7402,7 @@ dependencies = [
 [[package]]
 name = "zgui"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "web-time",
  "zgui-atlas",
@@ -7434,7 +7434,7 @@ dependencies = [
 [[package]]
 name = "zgui-a11y"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "zgui-bits",
@@ -7450,7 +7450,7 @@ dependencies = [
 [[package]]
 name = "zgui-anim"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui-bits",
  "zgui-dom",
@@ -7463,12 +7463,12 @@ dependencies = [
 [[package]]
 name = "zgui-arena"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 
 [[package]]
 name = "zgui-atlas"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "etagere",
  "rustc-hash 2.1.4",
@@ -7480,7 +7480,7 @@ dependencies = [
 [[package]]
 name = "zgui-bits"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "bitflags 2.13.2",
  "zgui-geom",
@@ -7489,7 +7489,7 @@ dependencies = [
 [[package]]
 name = "zgui-canvas"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "kurbo",
  "peniko",
@@ -7502,12 +7502,12 @@ dependencies = [
 [[package]]
 name = "zgui-color"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 
 [[package]]
 name = "zgui-css"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "app_units",
  "cssparser",
@@ -7524,7 +7524,7 @@ dependencies = [
 [[package]]
 name = "zgui-custom"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "zgui-elements",
@@ -7539,7 +7539,7 @@ dependencies = [
 [[package]]
 name = "zgui-dom"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -7565,7 +7565,7 @@ dependencies = [
 [[package]]
 name = "zgui-edit"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui-dom",
  "zgui-geom",
@@ -7576,7 +7576,7 @@ dependencies = [
 [[package]]
 name = "zgui-elements"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "kurbo",
  "zgui-canvas",
@@ -7590,7 +7590,7 @@ dependencies = [
 [[package]]
 name = "zgui-geom"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "bytemuck",
 ]
@@ -7598,7 +7598,7 @@ dependencies = [
 [[package]]
 name = "zgui-image"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "image",
  "thiserror 2.0.21",
@@ -7608,7 +7608,7 @@ dependencies = [
 [[package]]
 name = "zgui-input"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "smallvec",
@@ -7625,7 +7625,7 @@ dependencies = [
 [[package]]
 name = "zgui-interned"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
 ]
@@ -7633,7 +7633,7 @@ dependencies = [
 [[package]]
 name = "zgui-layout"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "cephal",
  "rayon",
@@ -7656,7 +7656,7 @@ dependencies = [
 [[package]]
 name = "zgui-paint"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "smallvec",
@@ -7684,7 +7684,7 @@ dependencies = [
 [[package]]
 name = "zgui-platform"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "raw-window-handle",
@@ -7697,7 +7697,7 @@ dependencies = [
 [[package]]
 name = "zgui-platform-headless"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "web-time",
@@ -7709,7 +7709,7 @@ dependencies = [
 [[package]]
 name = "zgui-platform-wayland"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -7734,7 +7734,7 @@ dependencies = [
 [[package]]
 name = "zgui-platform-web"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "js-sys",
@@ -7752,7 +7752,7 @@ dependencies = [
 [[package]]
 name = "zgui-platform-winit"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -7776,7 +7776,7 @@ dependencies = [
 [[package]]
 name = "zgui-profile"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "tracing",
  "web-time",
@@ -7785,7 +7785,7 @@ dependencies = [
 [[package]]
 name = "zgui-reactive"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "any_spawner",
  "futures",
@@ -7801,7 +7801,7 @@ dependencies = [
 [[package]]
 name = "zgui-render"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "thiserror 2.0.21",
  "web-time",
@@ -7814,7 +7814,7 @@ dependencies = [
 [[package]]
 name = "zgui-render-vector-coverage"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "bytemuck",
  "kurbo",
@@ -7833,7 +7833,7 @@ dependencies = [
 [[package]]
 name = "zgui-render-vector-vello"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "kurbo",
  "peniko",
@@ -7853,7 +7853,7 @@ dependencies = [
 [[package]]
 name = "zgui-render-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "ash",
  "bincode",
@@ -7878,7 +7878,7 @@ dependencies = [
 [[package]]
 name = "zgui-runtime"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "thiserror 2.0.21",
@@ -7915,7 +7915,7 @@ dependencies = [
 [[package]]
 name = "zgui-scene"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "bytemuck",
  "kurbo",
@@ -7934,7 +7934,7 @@ dependencies = [
 [[package]]
 name = "zgui-scroll"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "smallvec",
@@ -7948,7 +7948,7 @@ dependencies = [
 [[package]]
 name = "zgui-shader"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui-geom",
  "zgui-paint",
@@ -7962,7 +7962,7 @@ dependencies = [
 [[package]]
 name = "zgui-shader-macro"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "bincode",
  "naga",
@@ -7975,7 +7975,7 @@ dependencies = [
 [[package]]
 name = "zgui-style"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -8004,7 +8004,7 @@ dependencies = [
 [[package]]
 name = "zgui-svg"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "kurbo",
  "peniko",
@@ -8017,7 +8017,7 @@ dependencies = [
 [[package]]
 name = "zgui-text"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "kurbo",
@@ -8034,7 +8034,7 @@ dependencies = [
 [[package]]
 name = "zgui-text-parley"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "fontique",
  "kurbo",
@@ -8055,7 +8055,7 @@ dependencies = [
 [[package]]
 name = "zgui-text-style"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "smallvec",
@@ -8069,7 +8069,7 @@ dependencies = [
 [[package]]
 name = "zgui-ui"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui",
  "zgui-ui-icons",
@@ -8080,7 +8080,7 @@ dependencies = [
 [[package]]
 name = "zgui-ui-icons"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui",
 ]
@@ -8088,7 +8088,7 @@ dependencies = [
 [[package]]
 name = "zgui-ui-primitives"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui",
 ]
@@ -8096,7 +8096,7 @@ dependencies = [
 [[package]]
 name = "zgui-ui-tokens"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui",
 ]
@@ -8104,7 +8104,7 @@ dependencies = [
 [[package]]
 name = "zgui-view"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui-geom",
  "zgui-interned",
@@ -8115,7 +8115,7 @@ dependencies = [
 [[package]]
 name = "zgui-view-dom"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "tracing",
@@ -8128,7 +8128,7 @@ dependencies = [
 [[package]]
 name = "zgui-view-macro"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -8138,7 +8138,7 @@ dependencies = [
 [[package]]
 name = "zgui-vocab"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "accesskit",
  "zgui-geom",
@@ -8148,7 +8148,7 @@ dependencies = [
 [[package]]
 name = "zgui-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "rustc-hash 2.1.4",
  "tracing",
@@ -8169,7 +8169,7 @@ dependencies = [
 [[package]]
 name = "zgui-wgsl"
 version = "0.1.0"
-source = "git+https://github.com/sheoiken/zgui?rev=05c18f38ecf74dfd4df70fe4d003bad52c92ad8e#05c18f38ecf74dfd4df70fe4d003bad52c92ad8e"
+source = "git+https://github.com/ikenoclasts/zgui?rev=551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5#551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5"
 dependencies = [
  "zgui-scene",
 ]

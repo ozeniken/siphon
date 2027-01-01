@@ -10,11 +10,13 @@ use raw_window_handle::RawWindowHandle;
 use tracing::info;
 use tracing::warn;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 use zgui::platform::GpuSurface;
 use zgui::platform::Surface;
 use zgui_render_wgpu::Gpu;
 
 use super::Acquired;
+use super::Wait;
 use super::composition::Composition;
 use super::corners::Corners;
 use super::display::Watch;
@@ -44,6 +46,7 @@ pub struct Chain {
     gpu_surface: Arc<dyn GpuSurface>,
     display: Rc<crate::settings::Display>,
     size: (u32, u32),
+    window: Option<HWND>,
     /// The window's own, so they outlive a change of backend.
     _corners: Option<Corners>,
     _drags: Option<Drags>,
@@ -72,6 +75,7 @@ impl Chain {
             gpu_surface: Arc::clone(gpu_surface),
             display: Rc::clone(display),
             size: (width, height),
+            window,
             _corners: window.map(Corners::round),
             _drags: window.map(Drags::watch),
             // Before a backend, which picks its format by it.
@@ -146,18 +150,34 @@ impl Chain {
         self.size
     }
 
-    pub fn begin(&self) -> Option<Acquired> {
+    /// Whether nothing of the window can be seen because it is minimized.
+    pub fn is_minimized(&self) -> bool {
+        // SAFETY: a plain query, which also takes the handle of a closed window.
+        self.window
+            .is_some_and(|window| unsafe { IsIconic(window) }.as_bool())
+    }
+
+    /// Whether the size of the window is being dragged.
+    pub fn is_resizing(&self) -> bool {
         match &self.backend {
-            Backend::Composition(chain) => chain.begin(),
-            Backend::Vulkan(chain) => chain.begin(),
+            Backend::Composition(chain) => chain.is_resizing(),
+            Backend::Vulkan(chain) => chain.is_resizing(),
+            Backend::None => false,
+        }
+    }
+
+    pub fn begin(&self, wait: Wait) -> Option<Acquired> {
+        match &self.backend {
+            Backend::Composition(chain) => chain.begin(wait),
+            Backend::Vulkan(chain) => chain.begin(wait),
             Backend::None => None,
         }
     }
 
-    pub fn end(&self, width: u32, height: u32, scale: f64) -> bool {
+    pub fn end(&self, width: u32, height: u32, scale: f64, wait: Wait) -> bool {
         match &self.backend {
-            Backend::Composition(chain) => chain.end(width, height, scale),
-            Backend::Vulkan(chain) => chain.end(width, height, scale),
+            Backend::Composition(chain) => chain.end(width, height, scale, wait),
+            Backend::Vulkan(chain) => chain.end(width, height, scale, wait),
             Backend::None => false,
         }
     }

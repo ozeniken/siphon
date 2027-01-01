@@ -9,6 +9,7 @@ use std::ffi::c_char;
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ash::vk;
@@ -450,7 +451,7 @@ pub enum Drawn {
 /// Everything a finished picture depends on.
 struct Ingredients {
     serial: u64,
-    preset: Rc<Preset>,
+    preset: Arc<Preset>,
     format: pl::pl_fmt,
     color: pl::pl_color_space,
     white: Option<f32>,
@@ -459,7 +460,7 @@ struct Ingredients {
 impl Ingredients {
     fn same(&self, other: &Self) -> bool {
         self.serial == other.serial
-            && Rc::ptr_eq(&self.preset, &other.preset)
+            && Arc::ptr_eq(&self.preset, &other.preset)
             && self.format == other.format
             && self.white == other.white
             // SAFETY: both are live color spaces.
@@ -542,7 +543,7 @@ impl PictureRenderer {
         };
         let wanted = Ingredients {
             serial: picture.serial,
-            preset: Rc::clone(&loaded.preset),
+            preset: Arc::clone(&loaded.preset),
             format: window_params.format,
             color: target.color,
             white,
@@ -697,7 +698,7 @@ impl Drop for PictureRenderer {
 
 /// A preset ready to draw with: its user shaders are loaded on this GPU.
 pub struct LoadedPreset {
-    pub preset: Rc<Preset>,
+    pub preset: Arc<Preset>,
     hooks: Vec<*const pl::pl_hook>,
     /// Each hook's signature and its file's name.
     names: Vec<(u64, String)>,
@@ -708,7 +709,7 @@ pub struct LoadedPreset {
 impl LoadedPreset {
     /// Also returns what is wrong with the shaders. One that does not load is
     /// left out.
-    pub fn new(placebo: &Rc<Placebo>, preset: Rc<Preset>) -> (Self, Vec<String>) {
+    pub fn new(placebo: &Rc<Placebo>, preset: Arc<Preset>) -> (Self, Vec<String>) {
         let mut hooks = Vec::new();
         let mut names = Vec::new();
         let mut problems = Vec::new();
@@ -830,6 +831,12 @@ fn set_parameter(hook: *const pl::pl_hook, name: &str, value: f32) -> Result<(),
 /// Needs no GPU, so a preset file is checked where it is read.
 pub struct Options(pl::pl_options);
 
+// SAFETY: plain memory of ours, which libplacebo ties to no thread.
+unsafe impl Send for Options {}
+// SAFETY: only `set` writes to it, and takes it exclusively. (`get` does too, and
+// is for tests, which keep their options to one thread.)
+unsafe impl Sync for Options {}
+
 impl Options {
     /// Everything off.
     pub fn new() -> Self {
@@ -840,7 +847,7 @@ impl Options {
 
     /// Sets one option, and returns whether libplacebo knows it and accepts
     /// the value.
-    pub fn set(&self, key: &str, value: &str) -> bool {
+    pub fn set(&mut self, key: &str, value: &str) -> bool {
         let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) else {
             return false;
         };

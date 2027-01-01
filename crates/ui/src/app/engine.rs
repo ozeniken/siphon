@@ -1,5 +1,6 @@
 //! The watch tick: opens, steers and closes the streams on the wall.
 
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use siphon_shared::settings::Speed;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
 use zgui::reactive::RwSignal;
+use zgui::view::Timers;
 
 use super::Mode;
 use super::catch_up::CATCH_UP_AUTO_WITHIN;
@@ -36,10 +38,12 @@ use super::vods::PastBroadcast;
 use super::wall::Browse;
 use super::wall::Wall;
 use super::wall::audible_ids;
+use super::wall::video_rect;
 use super::watch::Playback;
 use super::watch::Readout;
 use crate::riffle::IntentSender;
 use crate::riffle::UiState;
+use crate::window_renderer::Stage;
 
 /// Everything the watched lanes need from the window, shared by the tick and
 /// the controls.
@@ -48,10 +52,14 @@ pub(super) struct WatchContext {
     pub(super) intents: Rc<IntentSender>,
     pub(super) watch: Rc<RefCell<Option<WatchState>>>,
     pub(super) video_slot: Arc<Mutex<FewMap<StreamKey, Arc<crate::decode::VideoSlot>>>>,
-    pub(super) video_rect: Arc<Mutex<FewMap<u64, crate::renderer::VideoRect>>>,
     pub(super) mode: RwSignal<Mode, LocalStorage>,
     pub(super) wall: Wall,
     pub(super) device: Rc<RefCell<Option<Arc<crate::decode::HwDevice>>>>,
+    pub(super) screen: Stage,
+    /// How many frames had been shown at the last tick.
+    pub(super) drawn: Cell<u64>,
+    /// Whether the last tick asked for the next one within a frame or so.
+    pub(super) hurry: Cell<bool>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -512,8 +520,8 @@ impl WatchContext {
         }
     }
 
-    /// One watch tick (every 250 ms idle, every 16 ms while a lane is
-    /// watched, the cadence that paces presented frames, see `arm_watch`):
+    /// One watch tick (every 250 ms idle, every 50 ms while a lane is
+    /// watched; frames do not wait for it, see [`Stage`]):
     /// publishes the tile rects for the renderer, opens and closes tiles to
     /// match the wall, applies a seek's `StreamStarted`, steers catch-up,
     /// sends the playback heartbeat and refreshes what each tile's controls show.
@@ -541,11 +549,12 @@ impl WatchContext {
             return;
         };
         self.reconcile(&mut current, &look);
-        let mut waiting = false;
+        let mut drawn = 0;
         for (key, tile) in &mut current.tiles {
             self.tend(key, tile, &look);
-            waiting |= tile.player.slot().is_waiting();
+            drawn += tile.player.slot().presented_count();
         }
+        let moved = self.drawn.replace(drawn) != drawn;
         self.wall
             .run_sync(&self.state.channels.get_untracked(), |id| {
                 let mut tiles = current.tiles.iter();
@@ -553,12 +562,10 @@ impl WatchContext {
                     .find(|(key, _)| key.channel == id)
                     .map(|(_, tile)| tile.is_steady())
             });
-        self.report(&mut current, &look, waiting);
-        // Only a draw takes a frame from its slot, and only a change on screen
-        // makes ZGUI draw.
-        if waiting && self.mode.get_untracked() == Mode::Watch {
-            self.wall.frame_pulse.update(|pulse| *pulse = !*pulse);
-        }
+        self.report(&mut current, &look, moved);
+        self.screen
+            .play(!current.tiles.is_empty() && self.mode.get_untracked() == Mode::Watch);
+        self.hurry.set(self.screen.follow());
         *self.watch.borrow_mut() = Some(current);
     }
 
@@ -588,19 +595,11 @@ impl WatchContext {
                 if live.contains(&id)
                     && let Some(bounds) = node.window_bounds()
                 {
-                    rects.insert(
-                        id,
-                        (
-                            bounds.origin.x.0,
-                            bounds.origin.y.0,
-                            bounds.size.width.0,
-                            bounds.size.height.0,
-                        ),
-                    );
+                    rects.insert(id, video_rect(bounds));
                 }
             }
         }
-        *lock(&self.video_rect) = rects;
+        *lock(&self.wall.video_rect) = rects;
     }
 
     /// Matches the players to the wall: every live member gets one, and one whose
@@ -1154,32 +1153,38 @@ fn jumped(sent: Option<i64>, position: Option<i64>, elapsed: Duration, speed: f3
 
 /// Runs the watch tick, then arms the next one.
 ///
-/// While a lane is watched the tick is the frame pacer: it flips
-/// `Wall::frame_pulse` while a slot has a frame, which is the damage that makes
-/// the (otherwise damage-driven) UI draw, and only a draw maps the slot's next
-/// frame. At the idle 250 ms cadence a 60 fps stream presents at ~4 fps no
-/// matter how fast the decoder puts. Each tick is timed from when the last one
-/// was due and not from its end: a tick that takes 1 ms would otherwise make it
-/// 59 a second, too few for a 60 fps stream.
+/// Each tick is timed from when the last one was due and not from its end, so that
+/// what it steers by keeps its pace.
 ///
 /// The timer only borrows the slot its handle is in. ZGUI drops a closing
 /// window's timers while it holds their list, so a timer that owned a handle
 /// would cancel into that list and panic.
+///
+/// Not the free `set_timeout`: every call of that leaves a cleanup with the
+/// window, which keeps the timer's memory until the window closes.
 pub(super) fn arm_watch(
     context: Rc<WatchContext>,
     slot: &Rc<RefCell<Option<zgui::view::TimeoutHandle>>>,
     due: std::time::Instant,
 ) {
+    let Some(timers) = Timers::current() else {
+        tracing::error!(target: "ui", "the watch tick has no window to run in");
+        return;
+    };
     let next = Rc::downgrade(slot);
     let delay = due.saturating_duration_since(std::time::Instant::now());
-    let handle = set_timeout(delay, move || {
+    let handle = timers.set_timeout(delay, move || {
         context.tick();
         let playing = context
             .watch
             .borrow()
             .as_ref()
             .is_some_and(|current| !current.tiles.is_empty());
-        let every = if playing { FRAME_TICK } else { IDLE_TICK };
+        let every = match (playing, context.hurry.get()) {
+            (true, true) => HELD_TICK,
+            (true, false) => PLAY_TICK,
+            (false, _) => IDLE_TICK,
+        };
         if let Some(slot) = next.upgrade() {
             arm_watch(
                 context,
@@ -1192,7 +1197,11 @@ pub(super) fn arm_watch(
 }
 
 /// How often the watch tick runs while a stream plays, and while none does.
-const FRAME_TICK: Duration = Duration::from_millis(16);
+const PLAY_TICK: Duration = Duration::from_millis(50);
+
+/// The same while a border is held: the ticks then show the video, as each frame of
+/// the window may belong to a size step. See [`Stage::follow`].
+const HELD_TICK: Duration = Duration::from_millis(8);
 
 pub(super) const IDLE_TICK: Duration = Duration::from_millis(250);
 
@@ -1219,10 +1228,10 @@ mod tests {
         let start = std::time::Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         // One that ran late or took a while does not move the next.
-        assert_eq!(next_tick(at(0), FRAME_TICK, at(3)), at(16));
+        assert_eq!(next_tick(at(0), PLAY_TICK, at(3)), at(50));
         // After a stall it goes on from there.
-        assert_eq!(next_tick(at(16), FRAME_TICK, at(500)), at(500));
-        assert_eq!(next_tick(at(500), FRAME_TICK, at(501)), at(516));
+        assert_eq!(next_tick(at(50), PLAY_TICK, at(500)), at(500));
+        assert_eq!(next_tick(at(500), PLAY_TICK, at(501)), at(550));
     }
 
     #[test]

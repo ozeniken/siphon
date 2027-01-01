@@ -14,7 +14,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -79,7 +78,7 @@ pub struct Library {
     revision: RwSignal<u64, LocalStorage>,
     entries: RefCell<Vec<Entry>>,
     /// The presets in use, built on first use and dropped on a reload.
-    built: RefCell<HashMap<PresetRef, Rc<Preset>>>,
+    built: RefCell<HashMap<PresetRef, Arc<Preset>>>,
     /// What the GPU made of a preset's shaders, which only the renderer finds
     /// out, and whether there is news in it.
     shader_problems: RefCell<HashMap<PresetRef, Vec<String>>>,
@@ -175,18 +174,18 @@ impl Library {
         problems
     }
 
-    /// The preset to draw with. The same `Rc` until its file changes.
-    pub fn get(&self, preset: &PresetRef) -> Rc<Preset> {
+    /// The preset to draw with. The same `Arc` until its file changes.
+    pub fn get(&self, preset: &PresetRef) -> Arc<Preset> {
         if let Some(built) = self.built.borrow().get(preset) {
-            return Rc::clone(built);
+            return Arc::clone(built);
         }
-        let built = Rc::new(Builder::build(self.directory.as_deref(), preset));
+        let built = Arc::new(Builder::build(self.directory.as_deref(), preset));
         for problem in &built.problems {
             tracing::warn!(target: "presets", "{}: {problem}", preset.name());
         }
         self.built
             .borrow_mut()
-            .insert(preset.clone(), Rc::clone(&built));
+            .insert(preset.clone(), Arc::clone(&built));
         built
     }
 
@@ -238,9 +237,9 @@ impl Library {
         self.auxiliary.replace(channels);
     }
 
-    /// Whether `channel` is a stream that gets the main preset.
-    pub fn is_main(&self, channel: u64) -> bool {
-        !self.auxiliary.borrow().contains(&channel)
+    /// The auxiliary streams.
+    pub fn auxiliary(&self) -> Vec<u64> {
+        self.auxiliary.borrow().clone()
     }
 
     /// Writes a copy of `preset` as a new file, and returns which one it is.
@@ -571,7 +570,7 @@ impl<'a> Builder<'a> {
     }
 
     /// Sets one of libplacebo's own options.
-    fn set(&self, key: &str, value: &str) -> Result<(), String> {
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
         if self.options.set(key, value) {
             Ok(())
         } else {
@@ -876,7 +875,7 @@ impl<'a> Builder<'a> {
                 (None, Some(scale)) if !scaler.changes.is_empty() => scale,
                 _ => "none",
             };
-            self.settle_scaler(prefix, filter, &scaler.changes);
+            Self::settle_scaler(&mut self.options, prefix, filter, &scaler.changes);
         }
         let kernel = if self.error_diffusion {
             self.diffusion_kernel.as_str()
@@ -929,22 +928,27 @@ impl<'a> Builder<'a> {
     }
 
     /// Everything here was accepted line by line, so nothing is reported again.
-    fn settle_scaler(&self, prefix: &str, filter: &str, changes: &[(&'static str, String)]) {
+    fn settle_scaler(
+        options: &mut Options,
+        prefix: &str,
+        filter: &str,
+        changes: &[(&'static str, String)],
+    ) {
         // These are sampled by the GPU itself and have nothing to change, which
         // is how mpv has them too.
         let fixed = ["none", "bilinear", "nearest", "oversample"];
-        if (fixed.contains(&filter) || changes.is_empty()) && self.options.set(prefix, filter) {
+        if (fixed.contains(&filter) || changes.is_empty()) && options.set(prefix, filter) {
             return;
         }
         // A filter's own values replace whatever a line set before it.
-        if !self.options.set(&format!("{prefix}_preset"), filter) {
-            let _ = self.options.set(&format!("{prefix}_preset"), "none");
-            let _ = self.options.set(&format!("{prefix}_kernel"), filter);
+        if !options.set(&format!("{prefix}_preset"), filter) {
+            let _ = options.set(&format!("{prefix}_preset"), "none");
+            let _ = options.set(&format!("{prefix}_kernel"), filter);
         }
         for (suffix, value) in changes {
-            let _ = self.options.set(&format!("{prefix}_{suffix}"), value);
+            let _ = options.set(&format!("{prefix}_{suffix}"), value);
         }
-        let _ = self.options.set(prefix, "custom");
+        let _ = options.set(prefix, "custom");
     }
 }
 
@@ -1279,10 +1283,10 @@ mod tests {
         assert_eq!(entries[3].description, "For a big screen");
 
         let before = library.get(&sharp);
-        assert!(Rc::ptr_eq(&before, &library.get(&sharp)));
+        assert!(Arc::ptr_eq(&before, &library.get(&sharp)));
         folder.write("sharp", "scale=nearest\n");
         let saved = std::time::Instant::now();
-        while Rc::ptr_eq(&before, &library.get(&sharp)) {
+        while Arc::ptr_eq(&before, &library.get(&sharp)) {
             assert!(saved.elapsed().as_secs() < 10, "the change was not noticed");
             std::thread::sleep(std::time::Duration::from_millis(10));
             library.refresh();
