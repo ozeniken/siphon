@@ -4,6 +4,7 @@
 //! Each is a list of pieces of media in time order. Only where the bytes of one
 //! come from differs.
 
+use std::cell::RefCell;
 use std::io;
 
 use siphon_shared::riffle::StreamStarted;
@@ -41,6 +42,9 @@ pub struct Past {
     store: Store,
     /// Never empty.
     pieces: Vec<Piece>,
+    /// The piece that a seek was last answered from, with its media. The lane
+    /// that starts there takes it instead of reading it again.
+    sought: RefCell<Option<(usize, Vec<u8>)>>,
 }
 
 impl Past {
@@ -80,7 +84,11 @@ impl Past {
         if pieces.is_empty() {
             return Err(io::ErrorKind::NotFound.into());
         }
-        Ok(Self { store, pieces })
+        Ok(Self {
+            store,
+            pieces,
+            sought: RefCell::default(),
+        })
     }
 
     pub fn pieces(&self) -> &[Piece] {
@@ -95,6 +103,15 @@ impl Past {
             Store::Aired(aired) => aired.media(piece).await,
             #[cfg(test)]
             Store::Memory(media) => Ok(media[piece].clone()),
+        }
+    }
+
+    /// [`Self::read_media`], for playing it after a seek.
+    pub async fn play_media(&self, piece: usize) -> io::Result<Vec<u8>> {
+        let sought = self.sought.borrow_mut().take();
+        match sought {
+            Some((at, media)) if at == piece => Ok(media),
+            _ => self.read_media(piece).await,
         }
     }
 
@@ -168,7 +185,7 @@ impl Past {
     pub async fn seek_point(&self, target_ms: u64) -> io::Result<StreamStarted> {
         let at = self.piece_at(target_ms);
         let piece = &self.pieces[at];
-        let media = self.read_media(at).await?;
+        let media = self.play_media(at).await?;
         let init = match piece.init {
             Some(init) if Container::detect(&media) == Some(Container::Fmp4) => {
                 Some(self.read_init(init).await?)
@@ -179,6 +196,7 @@ impl Past {
             .ok()
             .and_then(|source| source.seek_keyframe(piece.start_ms, target_ms));
         let start_pts_ms = keyframe.unwrap_or(piece.start_ms);
+        *self.sought.borrow_mut() = Some((at, media));
         Ok(StreamStarted {
             start_pts_ms,
             start_sequence: at as u64,

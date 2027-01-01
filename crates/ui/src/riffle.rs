@@ -138,10 +138,10 @@ pub enum UiEvent {
         result: Result<Box<ChannelView>, String>,
     },
     /// The daemon's answer to a `StreamSeek`: where it will actually start,
-    /// which is not the target the client asked for.
+    /// which is not the target the client asked for. `None` when it refused.
     Started {
         key: StreamKey,
-        started: StreamStarted,
+        started: Option<StreamStarted>,
     },
     /// The recordings on the daemon's disk that can be played, newest first.
     Recordings(Vec<RecordingView>),
@@ -978,9 +978,10 @@ impl Worker {
                             let answer = client.request(request).await;
                             let Some(key) = opened else { return };
                             let event = match answer {
-                                Ok(Response::StreamStarted(started)) => {
-                                    UiEvent::Started { key, started }
-                                }
+                                Ok(Response::StreamStarted(started)) => UiEvent::Started {
+                                    key,
+                                    started: Some(started),
+                                },
                                 Ok(_) | Err(RpcError::Disconnected) => return,
                                 Err(error) => UiEvent::Unplayable {
                                     key,
@@ -1004,10 +1005,15 @@ impl Worker {
                             };
                             match client.request(request).await {
                                 Ok(Response::StreamStarted(started)) => {
-                                    let _ = events.try_send(UiEvent::Started { key, started });
+                                    let _ = events.try_send(UiEvent::Started {
+                                        key,
+                                        started: Some(started),
+                                    });
                                 }
                                 Ok(_) => {}
                                 Err(error) => {
+                                    let _ =
+                                        events.try_send(UiEvent::Started { key, started: None });
                                     let _ = events.try_send(UiEvent::Update(Box::new(
                                         Update::Error(Some(error.to_string())),
                                     )));
@@ -1326,8 +1332,9 @@ pub struct UiState {
     /// them straight to this connection, so the list is per window.
     pub lanes: RwSignal<Rc<Vec<RwSignal<LaneView, LocalStorage>>>, LocalStorage>,
     /// The last `StreamStarted` the daemon answered each lane with. Its real
-    /// start is the daemon's to decide, not the target the client asked for.
-    pub started: Rc<RefCell<FewMap<StreamKey, StreamStarted>>>,
+    /// start is the daemon's to decide, not the target the client asked for. `None`
+    /// when it refused.
+    pub started: Rc<RefCell<FewMap<StreamKey, Option<StreamStarted>>>>,
     /// The recordings that can be played, newest first; `None` until the daemon
     /// has said.
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,

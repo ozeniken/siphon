@@ -780,6 +780,25 @@ pub struct Vod {
     pub downloaders: AsyncSender<FetchRequest>,
     /// Held while the lane plays from the VOD.
     pub following: Option<Following>,
+    pub sought: Rc<SoughtChunk>,
+}
+
+/// The chunk that a seek was last answered from. The lane that starts there plays
+/// it instead of downloading it again.
+#[derive(Default)]
+pub struct SoughtChunk(RefCell<Option<(Box<str>, Reader)>>);
+
+impl SoughtChunk {
+    pub fn set(&self, url: &str, reader: Reader) {
+        *self.0.borrow_mut() = Some((url.into(), reader));
+    }
+
+    /// The chunk from `url`, if it is that one.
+    #[must_use]
+    pub fn take(&self, url: &str) -> Option<Reader> {
+        let (held, reader) = self.0.borrow_mut().take()?;
+        (*held == *url && !reader.is_failed()).then_some(reader)
+    }
 }
 
 impl Vod {
@@ -1163,7 +1182,7 @@ const VOD_SEAM_MS: u64 = 500;
 /// The least a VOD replay keeps ahead of the playhead at normal speed, and no more
 /// for a client that asked for no buffer. Faster playback uses it up sooner, and
 /// keeps as many times more.
-const VOD_AHEAD_MS: u32 = 5_000;
+const VOD_AHEAD_MS: u32 = 12_000;
 
 /// How long a new lane waits for the segment being broadcast to begin to arrive,
 /// before it starts with the one before. Measured on live channels: it began at
@@ -1517,7 +1536,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
                 init = piece.init;
             }
-            match or_stop(&self.stop, past.read_media(at)).await {
+            match or_stop(&self.stop, past.play_media(at)).await {
                 Some(Ok(bytes)) => self.segment = bytes,
                 // The rest may still be readable.
                 Some(Err(error)) => {
@@ -1983,22 +2002,28 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 }
             }
             map.clone_from(&chunk.map);
-            let Ok((writer, reader)) = Spool::open_with_cap(&vod.arena, &vod.wakes, DVR_SLOTS_MAX)
-            else {
-                warn!("media: VOD spool allocation failed");
-                break;
+            let reader = if let Some(reader) = vod.sought.take(&chunk.url) {
+                reader
+            } else {
+                let Ok((writer, reader)) =
+                    Spool::open_with_cap(&vod.arena, &vod.wakes, DVR_SLOTS_MAX)
+                else {
+                    warn!("media: VOD spool allocation failed");
+                    break;
+                };
+                let fetch = FetchRequest {
+                    url: chunk.url.into(),
+                    map: chunk.map,
+                    writer,
+                    span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
+                    done: None,
+                };
+                let queued = or_stop(&self.stop, vod.downloaders.send(fetch)).await;
+                if !matches!(queued, Some(Ok(()))) {
+                    break;
+                }
+                reader
             };
-            let fetch = FetchRequest {
-                url: chunk.url.into(),
-                map: chunk.map,
-                writer,
-                span: debug_span!("vod chunk", sequence = chunk.meta.sequence),
-                done: None,
-            };
-            let queued = or_stop(&self.stop, vod.downloaders.send(fetch)).await;
-            if !matches!(queued, Some(Ok(()))) {
-                break;
-            }
             // Only now does the lane change: a replay that cannot start leaves
             // it to go on with the live window.
             if !self.replaying {
@@ -3402,6 +3427,19 @@ mod tests {
         });
     }
 
+    #[test]
+    fn the_chunk_of_a_seek_is_played_once_and_only_as_itself() {
+        let arena = Rc::new(ArenaSet::new());
+        let chunk = || Spool::filled(&arena, &WakeSet::new(), b"bytes").expect("spool");
+        let sought = SoughtChunk::default();
+        sought.set("a", chunk());
+        assert!(sought.take("a").is_some());
+        assert!(sought.take("a").is_none());
+        sought.set("a", chunk());
+        assert!(sought.take("b").is_none());
+        assert_eq!(arena.live_slots(), 0, "another chunk frees it");
+    }
+
     /// The archive ends before the live window starts. The lane plays what there
     /// is of it once, and goes on with the window.
     #[test]
@@ -3431,6 +3469,7 @@ mod tests {
                 wakes: WakeSet::new(),
                 downloaders: downloaders.to_async(),
                 following: None,
+                sought: Rc::default(),
             };
             let mut harness = Harness::with_vod(1_000, 1.0, 0, 1_182, Some(vod));
             let handle = harness.handle();

@@ -544,6 +544,23 @@ a stream takes no place among the four that get a video decoder.
 
 As built:
 
+- **The window seeks by itself where it can.** `decode/tape.rs` keeps the packets that
+  arrived: all that are still to play, and 30 s behind the playhead (48 MiB at most).
+  Smaller streams beside a primary one keep nothing behind it. A seek to a moment on the
+  tape decodes again from the keyframe before it, and the daemon only learns the new
+  position from the next report. The tape holds one quality, and a seek to the daemon
+  clears it. A seek to live goes 3 s behind the newest media, when that is near the
+  edge the daemon reports. All other seeks go to the daemon, the first one at once and
+  those right after it once no key was pressed for 250 ms.
+- After a seek the sound starts at the target too. The picture goes by the clock of the
+  sound, so sound from the keyframe on would hold it back by up to a GOP. The origin in
+  the lane's configuration anchors the clock before the first packet.
+- Measured in the cloud on one live stream, with software decoding, the same eight seeks
+  took 1.2 s on average from key press to picture before this, and 0.17 s after. On the
+  tape they took 0.02 to 0.07 s.
+- The lane plays the archive chunk that the daemon downloaded to find the keyframe
+  (`SoughtChunk`, `Past::play_media`), so it is downloaded once. A replay stays 12 s
+  ahead of the playhead, which keeps a seek of 5 or 10 s forward on the tape.
 - A seek reads the pipeline's live window (the scheduler's `Segments` snapshot).
   A target before it is looked up in the DVR archive: that chunk is downloaded to
   find the keyframe, in a task and not in the loop. Only a target neither holds is

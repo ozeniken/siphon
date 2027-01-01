@@ -79,6 +79,8 @@ pub(super) struct Tile {
     pub(super) wanted_seek: Option<WantedSeek>,
     /// A seek sent, awaiting its `StreamStarted`.
     pub(super) pending_seek: Option<PendingSeek>,
+    /// When the daemon was last asked to seek.
+    pub(super) asked_at: Option<std::time::Instant>,
     /// Whether the last seek went to a place behind the live edge.
     pub(super) sought_back: bool,
     /// Whether it opened to go on from a place, and its seek there is not sent
@@ -122,6 +124,7 @@ impl Tile {
             saw_lane: false,
             wanted_seek: None,
             pending_seek: None,
+            asked_at: None,
             sought_back: false,
             arriving: false,
             edge: LiveEdge::default(),
@@ -192,6 +195,17 @@ impl Tile {
             .position()
             .and_then(|ms| u64::try_from(ms).ok())
             .or_else(|| self.player.last_put_pts())
+    }
+
+    /// Where in what was received a seek goes, if it can do without the daemon.
+    /// `edge_ms` is the live edge that the daemon reports.
+    pub(super) fn here(&self, seek: PendingSeek, edge_ms: Option<u64>) -> Option<u64> {
+        // A parked stream gets nothing new until it is sought.
+        if self.pending_seek.is_some() || self.pause.is_some_and(|pause| pause.parked) {
+            return None;
+        }
+        let (from_ms, to_ms) = self.player.reach()?;
+        within_reach(seek, edge_ms, from_ms..=to_ms, self.position_ms()?)
     }
 
     /// The seek that puts this stream's successor where it was. Live needs
@@ -266,6 +280,10 @@ const OPEN_GRACE: Duration = Duration::from_secs(15);
 /// How long a seek waits for the first media of a stream that just opened.
 pub(super) const FIRST_MEDIA: Duration = Duration::from_secs(5);
 
+/// How long the daemon may take to answer a seek. The player goes on with what
+/// arrives after as long.
+pub(super) const SEEK_ANSWER: Duration = Duration::from_secs(10);
+
 /// How long a stream that failed waits before it is opened again.
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
 
@@ -336,7 +354,8 @@ pub(super) struct Wish {
     pub(super) parked: bool,
 }
 
-/// A seek the user asked for, sent once no further key press moved it.
+/// A seek the user asked for. One after another to the daemon waits until no
+/// further key press moved it.
 #[derive(Clone, Copy)]
 pub(super) struct WantedSeek {
     pub(super) target: PendingSeek,
@@ -352,10 +371,54 @@ pub(super) enum PendingSeek {
     LiveEdge,
 }
 
+/// How much received media the live edge leaves to play. Most streams arrive two
+/// seconds at a time.
+const LIVE_RESERVE_MS: u64 = 3_000;
+
+/// Where `seek` goes in what was `received`, for a stream that is at
+/// `position_ms`.
+fn within_reach(
+    seek: PendingSeek,
+    edge_ms: Option<u64>,
+    received: std::ops::RangeInclusive<u64>,
+    position_ms: u64,
+) -> Option<u64> {
+    let target = match seek {
+        PendingSeek::Precise(target) => target,
+        PendingSeek::LiveEdge => {
+            let newest = *received.end();
+            if newest.saturating_add(LIVE_RESERVE_MS) < edge_ms? {
+                return None;
+            }
+            // It may be closer to live already.
+            newest.saturating_sub(LIVE_RESERVE_MS).max(position_ms)
+        }
+    };
+    received.contains(&target).then_some(target)
+}
+
 #[cfg(test)]
 mod tests {
 
     use super::*;
+
+    #[test]
+    fn a_seek_goes_to_what_was_received() {
+        let received = 60_000..=100_000;
+        let here = |seek, edge| within_reach(seek, edge, received.clone(), 80_000);
+        assert_eq!(here(PendingSeek::Precise(60_000), None), Some(60_000));
+        assert_eq!(here(PendingSeek::Precise(59_999), None), None);
+        assert_eq!(here(PendingSeek::Precise(100_001), None), None);
+        let live = PendingSeek::LiveEdge;
+        assert_eq!(here(live, Some(102_000)), Some(97_000));
+        assert_eq!(here(live, Some(110_000)), None, "the rest is not here");
+        assert_eq!(here(live, None), None);
+        assert_eq!(
+            within_reach(live, Some(100_000), received, 98_000),
+            Some(98_000),
+            "never back"
+        );
+    }
 
     #[test]
     fn the_live_edge_moves_between_its_reports() {

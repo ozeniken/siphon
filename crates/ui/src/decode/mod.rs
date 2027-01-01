@@ -23,6 +23,7 @@ mod player;
 mod slot;
 mod sys;
 mod tap;
+mod tape;
 mod tempo;
 pub use backend::HwDevice;
 pub use backend::Mapper;
@@ -56,6 +57,10 @@ pub enum PlayerCmd {
     /// keyframe, from its `StreamStarted` reply); the first frame after
     /// the seek anchors the broadcast offset against it.
     Seek { target_ms: u64, start_pts_ms: u64 },
+    /// The daemon refused the seek: plays what arrives.
+    SeekRefused,
+    /// Goes to this broadcast millisecond in what the player still has.
+    SeekHere(u64),
     /// Sets the playback tempo (catch-up). 1.0 is normal speed; WSOLA
     /// stretches audio without shifting pitch while video is paced off
     /// the same accelerated clock.

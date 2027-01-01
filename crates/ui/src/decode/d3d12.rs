@@ -856,7 +856,7 @@ mod tests {
             let packet = crate::media::Packet {
                 lane: 0,
                 class: siphon_shared::riffle::Class::Video,
-                bytes: unit.to_vec(),
+                bytes: unit.into(),
                 pts,
                 dts: pts,
                 keyframe: index % 15 == 0,

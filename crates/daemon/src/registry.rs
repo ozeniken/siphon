@@ -65,6 +65,7 @@ use crate::media::dvr;
 use crate::media::dvr::Dvr;
 use crate::media::dvr::DvrChunk;
 use crate::media::lane::LaneConsumer;
+use crate::media::lane::SoughtChunk;
 use crate::media::lane::Vod;
 use crate::media::past::Past;
 use crate::media::wire::Container;
@@ -333,6 +334,7 @@ pub struct StreamRuntime {
     dvr_spawned: Cell<bool>,
     /// For a lane reading the VOD: its chunk pool and the fetch workers.
     vod_arena: Rc<ArenaSet>,
+    sought: Rc<SoughtChunk>,
     downloaders: AsyncSender<FetchRequest>,
     /// `STABLE-VARIANT-ID` of the variant this runtime serves; names its
     /// recording directory.
@@ -429,6 +431,7 @@ impl StreamRuntime {
                 wakes: Rc::clone(&self.wakes),
                 downloaders: self.downloaders.clone(),
                 following: None,
+                sought: Rc::clone(&self.sought),
             }),
         })
     }
@@ -469,16 +472,22 @@ impl StreamRuntime {
             }
             None => None,
         };
-        let (writer, reader) =
-            Spool::open_with_cap(&self.vod_arena, &self.wakes, DVR_SLOTS_MAX).ok()?;
-        let fetch = FetchRequest {
-            url: chunk.url.into(),
-            map: chunk.map,
-            writer,
-            span: debug_span!("vod seek", sequence = chunk.meta.sequence),
-            done: None,
+        let reader = if let Some(reader) = self.sought.take(&chunk.url) {
+            reader
+        } else {
+            let (writer, reader) =
+                Spool::open_with_cap(&self.vod_arena, &self.wakes, DVR_SLOTS_MAX).ok()?;
+            let fetch = FetchRequest {
+                url: chunk.url.as_str().into(),
+                map: chunk.map,
+                writer,
+                span: debug_span!("vod seek", sequence = chunk.meta.sequence),
+                done: None,
+            };
+            self.downloaders.send(fetch).await.ok()?;
+            reader
         };
-        self.downloaders.send(fetch).await.ok()?;
+        self.sought.set(&chunk.url, reader.clone());
         // `seek_point` only reads finished spools, so wait for the last byte.
         let wake = ConsumerWake::new();
         self.wakes.register(&wake);
@@ -1304,6 +1313,7 @@ impl Registry {
             consumers: RefCell::new(Consumers::default()),
             dvr_spawned: Cell::new(false),
             vod_arena: Rc::new(ArenaSet::new()),
+            sought: Rc::default(),
             downloaders: self.downloaders.clone(),
             variant: variant.id.clone(),
             variant_kind: variant.kind.clone(),

@@ -97,14 +97,15 @@ pub trait Sink {
 /// One access unit, owned: the copy [`FeedSink`] makes before handing a unit
 /// to the decoder, because the unit only borrows the reassembler's buffer
 /// for the length of the call.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Packet {
     pub lane: u16,
     pub class: Class,
     pub pts: i64,
     pub dts: i64,
     pub keyframe: bool,
-    pub bytes: Vec<u8>,
+    /// Shared with what the player keeps to seek in.
+    pub bytes: Arc<[u8]>,
 }
 
 /// What the media task hands the decoder: a lane's configuration and its
@@ -453,7 +454,7 @@ impl Sink for FeedSink {
             pts: unit.pts,
             dts: unit.dts,
             keyframe: unit.keyframe,
-            bytes: unit.bytes.to_vec(),
+            bytes: unit.bytes.into(),
         };
         if self
             .lanes
@@ -1211,7 +1212,7 @@ mod tests {
                 assert_eq!(packet.lane, 4);
                 assert_eq!(packet.pts, 90_001);
                 assert!(packet.keyframe);
-                assert_eq!(packet.bytes, vec![0xAB; 40]);
+                assert_eq!(*packet.bytes, [0xAB; 40]);
             }
             other => panic!("then the held packet, got {other:?}"),
         }
@@ -1347,7 +1348,7 @@ mod tests {
                 pts: 0,
                 dts: 0,
                 keyframe: true,
-                bytes: Vec::new(),
+                bytes: [].into(),
             };
             assert!(matches!(
                 sender.try_send(&mut Some(FeedMsg::Packet(packet))),
