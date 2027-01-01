@@ -919,12 +919,23 @@ impl SegmentStream {
         }
     }
 
-    /// Whether what was pulled goes up to `sequence`, or right before it.
-    fn reaches(&self, sequence: u64) -> bool {
+    /// Waits for one more message to be looked at. `false` when none can come.
+    async fn arrives(&mut self) -> bool {
+        let Ok(message) = self.messages.recv().await else {
+            return false;
+        };
+        self.held.push_back(message);
+        true
+    }
+
+    /// Whether what was pulled goes up to `sequence`. Segments that are still
+    /// downloading count when they can be fed `growing`.
+    fn reaches(&self, sequence: u64, growing: bool) -> bool {
         self.held
             .iter()
+            .filter(|message| growing || !matches!(message, SegmentMessage::Prefetch(_)))
             .filter_map(sequence_of)
-            .any(|held| held + 1 >= sequence)
+            .any(|held| held >= sequence)
     }
 
     /// Drops the pulled segments before `sequence`.
@@ -1012,6 +1023,8 @@ struct Incoming {
     ids: Rc<Cell<u64>>,
     config: ConfigSink,
     urgent: bool,
+    /// How many segments it had too late to go on with.
+    missed: u32,
 }
 
 /// Where the old quality of a lane ended, until the first segment of the new
@@ -1157,6 +1170,16 @@ const VOD_AHEAD_MS: u32 = 5_000;
 /// most 200 ms after the one before was whole.
 const JOIN_WAIT: Duration = Duration::from_millis(500);
 
+/// How long a segment waits at most for its copy in a new quality.
+const SWITCH_WAIT: Duration = Duration::from_secs(1);
+
+/// What the client has left to play at least when that wait ends.
+const SPARE_MS: u64 = 200;
+
+/// After this many segments that a new quality had too late it is taken anyway:
+/// it may always be later than the old one.
+const MISSED_MAX: u32 = 3;
+
 /// Prefetches held for their turn; a playlist announces two at a time.
 const AHEAD_MAX: usize = 4;
 
@@ -1205,6 +1228,11 @@ struct Demux {
 impl Demux {
     /// Forget the source and its clock, keeping the init.
     fn reset(&mut self) {
+        self.close_source();
+        self.carried = None;
+    }
+
+    fn close_source(&mut self) {
         self.source = None;
         self.anchor = [None; 2];
         self.shared_anchor = None;
@@ -1213,7 +1241,11 @@ impl Demux {
     /// The next segment is of another quality, whose clocks are the same.
     fn change_quality(&mut self) {
         let container = self.source.as_ref().map(SegmentSource::container);
-        self.carried = container.map(|container| (container, self.anchor, self.shared_anchor));
+        // Without a source this is the next change in a row, and the clock is still
+        // the one that was carried to the last.
+        if let Some(container) = container {
+            self.carried = Some((container, self.anchor, self.shared_anchor));
+        }
         self.source = None;
         self.init = None;
         // MPEG-TS needs nothing first, and a segment that is still downloading
@@ -1224,10 +1256,14 @@ impl Demux {
     }
 
     /// A new init segment: the container's framing changed, so everything
-    /// derived from it is stale.
+    /// derived from it is stale. Each registration repeats the one in use, which
+    /// changes nothing.
     fn set_init(&mut self, init: Vec<u8>) {
+        if self.init.as_ref() == Some(&init) {
+            return;
+        }
         self.init = Some(init);
-        self.reset();
+        self.close_source();
     }
 
     /// A source for a different container: its clock has nothing to do with
@@ -1593,6 +1629,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
                     if resume_seq.is_some_and(|seq| segment.meta.sequence < seq) {
                         continue;
                     }
+                    if align.is_none() && self.takes_over(sequence).await {
+                        continue;
+                    }
                     match self.feed(segment, align).await {
                         Outcome::Done => self.fed_through = Some(sequence),
                         Outcome::Closed => break,
@@ -1652,6 +1691,7 @@ impl<S: Sink + 'static> LaneProducer<S> {
                 ids: order.ids,
                 config: order.config,
                 urgent: order.urgent,
+                missed: 0,
             });
         }
         if let Some(incoming) = &mut self.incoming {
@@ -1662,12 +1702,45 @@ impl<S: Sink + 'static> LaneProducer<S> {
 
     /// Whether the new quality can go on at `sequence`.
     fn can_switch(&mut self, sequence: Option<u64>) -> bool {
-        self.follow_orders()
-            && self.incoming.as_ref().is_some_and(|incoming| {
-                sequence.map_or(!incoming.stream.held.is_empty(), |sequence| {
-                    incoming.stream.reaches(sequence)
-                })
-            })
+        if !self.follow_orders() {
+            return false;
+        }
+        let Some(incoming) = &self.incoming else {
+            return false;
+        };
+        let Some(sequence) = sequence else {
+            return !incoming.stream.held.is_empty();
+        };
+        if incoming.urgent || incoming.missed > MISSED_MAX {
+            return incoming.stream.reaches(sequence.saturating_sub(1), true);
+        }
+        let growing = self.demux.shared_anchor.is_some();
+        incoming.stream.reaches(sequence, growing)
+    }
+
+    /// Goes on with the new quality at `sequence`, which the old one has now. The
+    /// new one may have it a moment later, and is waited for as long as the client
+    /// has enough to play. `false` when the old one has to go on.
+    async fn takes_over(&mut self, sequence: u64) -> bool {
+        if self.start.is_some() || self.next_sequence() != Some(sequence) || !self.follow_orders() {
+            return false;
+        }
+        let now = Instant::now();
+        let spare = self.handle.buffered_ahead_ms(now).saturating_sub(SPARE_MS);
+        let until = now + Duration::from_millis(spare).min(SWITCH_WAIT);
+        while !self.can_switch(Some(sequence)) {
+            let Some(incoming) = self.incoming.as_mut().filter(|next| !next.urgent) else {
+                return false;
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            let arrives = compio::time::timeout(left, incoming.stream.arrives());
+            if !matches!(or_stop(&self.stop, arrives).await, Some(Ok(true))) {
+                incoming.missed += 1;
+                return false;
+            }
+        }
+        self.switch();
+        true
     }
 
     /// Whether the new quality's archive can go on at `cursor`.
@@ -1784,6 +1857,9 @@ impl<S: Sink + 'static> LaneProducer<S> {
             else {
                 return;
             };
+            if self.takes_over(next).await {
+                return;
+            }
             let Some(reader) = segment.data.open() else {
                 return;
             };
@@ -3450,16 +3526,19 @@ mod tests {
             let registrations = harness.order(false);
             harness.half_seconds(&harness.feed, &[2]);
             let next = registered(&registrations).await;
+            // It has this one too late, and the old quality goes on.
+            harness.half_seconds(&next, &[1]);
+            until(|| handle.sent_ms() == 1_400).await;
             assert_eq!(harness.state(), SwitchState::Waiting);
-            harness.half_seconds(&next, &[1, 2, 3]);
             harness.half_seconds(&harness.feed, &[3]);
+            harness.half_seconds(&next, &[2, 3]);
             until(|| harness.state() == SwitchState::Done).await;
             assert!(harness.feed.is_closed(), "the old pipeline is let go of");
 
             harness.half_seconds(&next, &[4]);
             until(|| handle.sent_ms() == 2_400).await;
-            let before: Vec<i64> = (5..20).map(|tenth| tenth * 100).collect();
-            let after: Vec<i64> = (20..25).map(|tenth| tenth * 100).collect();
+            let before: Vec<i64> = (5..15).map(|tenth| tenth * 100).collect();
+            let after: Vec<i64> = (15..25).map(|tenth| tenth * 100).collect();
             assert_eq!(harness.collector.sent_ms(0), before);
             assert_eq!(harness.collector.sent_ms(7), after);
             let lanes: Vec<u16> = harness
@@ -3500,6 +3579,30 @@ mod tests {
             assert_eq!(handle.debt(Instant::now()), Duration::ZERO);
             harness.stop();
         });
+    }
+
+    /// A pause registers again, and that repeats the init segment. The clock has to
+    /// be there still when the quality changes right after it.
+    #[test]
+    fn a_repeated_init_segment_keeps_the_clock_for_the_next_quality() {
+        let source = || SegmentSource::new(Container::Ts, None).expect("needs no init segment");
+        let mut demux = Demux::default();
+        demux.set_init(vec![1]);
+        assert!(!demux.set_source(source()), "the first clock");
+        demux.shared_anchor = Some(5);
+        demux.set_init(vec![1]);
+        assert!(demux.source.is_some());
+        demux.change_quality();
+        demux.source = None;
+        // Called off before a segment of it arrived.
+        demux.change_quality();
+        demux.set_init(vec![2]);
+        assert!(demux.set_source(source()));
+        assert_eq!(demux.shared_anchor, Some(5));
+
+        demux.change_quality();
+        demux.reset();
+        assert!(!demux.set_source(source()), "the timeline started over");
     }
 
     /// Half seconds of a past broadcast, beginning with the one of this number.
