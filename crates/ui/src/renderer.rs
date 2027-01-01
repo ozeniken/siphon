@@ -102,6 +102,8 @@ pub struct UiRenderer {
     problems: Vec<(bool, Vec<String>)>,
     /// The refresh ZGUI's next frame is for.
     refresh: Refresh,
+    /// When the interface last drew a frame.
+    interface_at: Instant,
     /// Whether a new picture is mapped that has not been on screen.
     owed: bool,
     /// The frame currently mapped for presenting, per stream.
@@ -322,6 +324,7 @@ impl UiRenderer {
                 shown_at: Instant::now(),
                 interval: Duration::ZERO,
             },
+            interface_at: Instant::now(),
             owed: false,
             mapped: FewMap::new(),
             mapped_slots: FewMap::new(),
@@ -728,8 +731,12 @@ impl UiRenderer {
     }
 
     /// Whether the size of the window is being dragged.
-    pub fn is_resizing(&self) -> bool {
+    fn is_resizing(&self) -> bool {
         self.chain.as_ref().is_some_and(Chain::is_resizing)
+    }
+
+    fn is_stepping(&self) -> bool {
+        self.chain.as_ref().is_some_and(Chain::is_stepping)
     }
 
     /// Whether the chain waits for a frame of the interface.
@@ -745,21 +752,20 @@ impl UiRenderer {
     /// it was last drawn. Does nothing when there are no new ones,
     /// and draws nothing while the window is minimized.
     ///
-    /// `own_thread` says whether this is the window's thread.
-    pub fn present_video(&mut self, refresh: Refresh, own_thread: bool) {
-        // Every frame then belongs to a size step, which that thread answers.
-        if self.is_resizing() && !own_thread {
+    /// Not while a step of a resize is under way: the window's thread answers that
+    /// with a frame of its own, which has the video too. Nor right after one, when
+    /// it would only take a buffer from the next. In a pause of the drag nothing but
+    /// this shows the video.
+    pub fn present_video(&mut self, refresh: Refresh) {
+        let just_drawn = self.interface_at.elapsed() < refresh.interval;
+        if self.is_stepping() || (self.is_resizing() && just_drawn) {
             return;
         }
         // The pictures are taken all the same, or they would pile up.
         self.update_mapped_all(refresh);
         if self.owed && !self.is_minimized() {
             self.update_renderers();
-            self.compose(if own_thread {
-                Wait::Compositor
-            } else {
-                Wait::No
-            });
+            self.compose(Wait::No);
         }
     }
 
@@ -910,6 +916,7 @@ impl UiRenderer {
 
     /// What became of a frame of ZGUI's.
     fn present(&mut self, outcome: FrameOutcome) -> FrameOutcome {
+        self.interface_at = Instant::now();
         self.follow();
         self.update_mapped_all(self.refresh);
         self.update_renderers();

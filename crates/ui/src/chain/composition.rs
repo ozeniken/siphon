@@ -284,9 +284,9 @@ impl Channel {
 /// The subclass slot this chain owns on the window.
 const SUBCLASS_ID: usize = 0x5152;
 
-/// What the window procedure and the chain tell each other. Everything but the two
+/// What the window procedure and the chain tell each other. Everything but the
 /// flags is for the window's thread alone. Video is presented from another one, and
-/// never while `sizing`.
+/// never while `stepping`.
 struct Drag {
     layout: Layout,
     /// Layout synchronization only starts for a window that has a child with it
@@ -297,6 +297,8 @@ struct Drag {
     active: AtomicBool,
     /// From the first border move of a drag to its end.
     sizing: AtomicBool,
+    /// From a step's `WM_SIZE` until DWM is let go of it.
+    stepping: AtomicBool,
     /// The size the window waits for a frame of.
     awaited: Cell<Option<(u32, u32)>>,
     /// The size of the last step.
@@ -340,6 +342,7 @@ impl Drag {
             surface: Arc::clone(surface),
             active: AtomicBool::new(false),
             sizing: AtomicBool::new(false),
+            stepping: AtomicBool::new(false),
             awaited: Cell::new(None),
             size: Cell::new((0, 0)),
             object: Cell::new(HANDLE::default()),
@@ -399,6 +402,7 @@ impl Drag {
             // SAFETY: our window, on its own thread.
             unsafe { (self.layout.completed)(hwnd) };
         }
+        self.stepping.store(false, Ordering::Relaxed);
     }
 
     /// One size step of a drag: returns once a frame of the new size has been
@@ -406,6 +410,7 @@ impl Drag {
     /// says whether there should be one.
     fn resized(&self, hwnd: HWND, wparam: WPARAM, lparam: LPARAM, synced: bool) -> LRESULT {
         self.complete(hwnd);
+        self.stepping.store(true, Ordering::Relaxed);
         self.close_object();
         let mut object = HANDLE::default();
         // SAFETY: our window, on its own thread.
@@ -433,6 +438,7 @@ impl Drag {
         if object.is_invalid() {
             // DWM holds nothing back. A release that is still on its way would end
             // the next step before its frame is there.
+            self.stepping.store(false, Ordering::Relaxed);
             return result;
         }
         self.held.set(true);
@@ -1169,6 +1175,11 @@ impl Composition {
     pub const fn configure(&mut self, ui: (u32, u32)) -> (u32, u32) {
         (self.width, self.height) = ui;
         ui
+    }
+
+    /// Whether a step of a resize is not on screen yet.
+    pub fn is_stepping(&self) -> bool {
+        self.drag.stepping.load(Ordering::Relaxed)
     }
 
     /// Whether a border is being dragged.

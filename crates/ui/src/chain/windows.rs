@@ -233,6 +233,12 @@ impl Chain {
             .is_some_and(|window| unsafe { IsIconic(window) }.as_bool())
     }
 
+    /// Whether a step of a resize is not on screen yet. No other frame may come
+    /// between.
+    pub fn is_stepping(&self) -> bool {
+        matches!(&self.backend, Backend::Composition(chain) if chain.is_stepping())
+    }
+
     /// Whether the size of the window is being dragged.
     pub fn is_resizing(&self) -> bool {
         match &self.backend {
