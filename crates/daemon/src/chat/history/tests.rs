@@ -33,6 +33,8 @@ use crate::chat::sets::SetAnswer;
 use crate::chat::sets::SetKey;
 use crate::chat::twitch_art::Badge;
 
+mod upgrades;
+
 /// The pictures that were put back into the cache.
 static RESTORED: Mutex<BTreeSet<u128>> = Mutex::new(BTreeSet::new());
 
@@ -68,6 +70,13 @@ impl Drop for Folder {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Starts saving, and gives what the thread reports too.
+fn start(folder: &Folder, before: Thread) -> (History, kanal::Receiver<String>) {
+    let (problems, found) = kanal::unbounded();
+    let history = History::open_with(folder.db(), FAKE, before, problems);
+    (history, found)
 }
 
 fn json(text: &str) -> sonic_rs::Value {
@@ -778,7 +787,7 @@ fn compare_found(folder: &Folder, seen: &BTreeMap<i64, ChatRoomSnapshot>) {
 fn play(seed: u64) {
     in_runtime(async {
         let folder = Folder::new();
-        let history = History::open_with(folder.db(), FAKE, Thread::default());
+        let history = start(&folder, Thread::default()).0;
         let mut stage = Stage::new(Some(history), seed);
         stage.change_art();
         stage.land();
@@ -825,7 +834,7 @@ fn saving_can_start_and_stop_at_any_time() {
                 stage.step();
             }
             stage.past = true;
-            stage.app.chat_history = Some(History::open_with(folder.db(), FAKE, Thread::default()));
+            stage.app.chat_history = Some(start(&folder, Thread::default()).0);
             stage.app.record_everything();
             for _ in 0..150 {
                 stage.look();
@@ -848,9 +857,9 @@ fn turning_saving_off_and_on_does_not_wait() {
     let busy = Thread(Some(std::thread::spawn(move || {
         let _ = held.recv();
     })));
-    let first = History::open_with(folder.db(), FAKE, busy);
+    let first = start(&folder, busy).0;
     first.tell(Event::Opened(ROOM));
-    let second = History::open_with(folder.db(), FAKE, first.stop());
+    let second = start(&folder, first.stop()).0;
     second.tell(Event::Closed(ROOM));
     assert!(!folder.db().exists(), "the first is still waiting");
     go.send(()).expect("still waiting");
@@ -949,33 +958,6 @@ fn messages_are_found_by_their_words_and_their_sender() {
     for nobody in ["nobody", "hatter20", "c", "chatter_"] {
         assert_eq!(from(name(nobody), None, ""), [""; 0], "{nobody}");
     }
-}
-
-/// Chat that was saved in another form is neither read nor changed.
-#[test]
-fn another_version_is_left_alone() {
-    #[derive(QueryableByName)]
-    struct Left {
-        #[diesel(sql_type = diesel::sql_types::BigInt)]
-        tables: i64,
-    }
-
-    let folder = Folder::new();
-    std::fs::create_dir_all(&folder.0).expect("a folder");
-    let path = folder.db();
-    let name = path.to_str().expect("text").to_owned();
-    let mut old = SqliteConnection::establish(&name).expect("it opens");
-    old.batch_execute("PRAGMA user_version = 4; CREATE TABLE message (id);")
-        .expect("the old form");
-    drop(old);
-    let history = History::open_with(path, FAKE, Thread::default());
-    history.tell(Event::Opened(ROOM));
-    drop(history);
-    let mut old = SqliteConnection::establish(&name).expect("it opens");
-    let left: Left = diesel::sql_query("SELECT count(*) AS tables FROM sqlite_schema")
-        .get_result(&mut old)
-        .expect("a count");
-    assert_eq!(left.tables, 1);
 }
 
 /// What is written twice, or was there before a crash, is not saved again.
