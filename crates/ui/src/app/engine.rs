@@ -33,6 +33,7 @@ use super::tile::PAUSE_HOLD;
 use super::tile::Pause;
 use super::tile::PendingSeek;
 use super::tile::RESAMPLED;
+use super::tile::SEEK_ANSWER;
 use super::tile::Tile;
 use super::tile::WantedSeek;
 use super::tile::WatchState;
@@ -71,12 +72,16 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// How long a seek waits for the next key press. Each one sent makes the daemon
-/// download a piece of the archive.
+/// How long a seek waits for the next key press, when one was just sent to the
+/// daemon. Each makes that download a piece of the archive.
 const SEEK_SETTLE: Duration = Duration::from_millis(250);
 
 /// How long after a heartbeat a new speed may cause the next one.
 const RATE_REST: Duration = Duration::from_millis(250);
+
+/// How much of a stream is kept to go back in without the daemon. It is some
+/// 30 MB at source quality, so the smaller streams go without.
+const KEPT_BEHIND: Duration = Duration::from_secs(30);
 
 /// A seek this close to the live edge goes to it.
 const LIVE_SNAP_MS: u64 = 4_000;
@@ -433,6 +438,12 @@ impl WatchContext {
             if std::mem::take(&mut tile.finished) {
                 self.wall.set_paused(id, false);
             }
+            let now = std::time::Instant::now();
+            let asked = tile.pending_seek.is_some()
+                || tile
+                    .asked_at
+                    .is_some_and(|at| now.duration_since(at) < SEEK_SETTLE);
+            let settle = if asked { SEEK_SETTLE } else { Duration::ZERO };
             tile.wanted_seek = Some(WantedSeek {
                 target: recording.map_or(target, |recording| {
                     let target_ms = match target {
@@ -441,12 +452,13 @@ impl WatchContext {
                     };
                     PendingSeek::Precise(within(&recording, target_ms))
                 }),
-                due: std::time::Instant::now() + SEEK_SETTLE,
+                due: now + settle,
             });
             if !key.is_past() {
                 let wish = self.wall.catch_up_wish(id);
                 self.wall.ask_catch_up(id, wish.sought(target));
             }
+            self.send_seek(key, tile, &self.look());
         }
     }
 
@@ -483,10 +495,22 @@ impl WatchContext {
         if tile.player.newest_pts().is_none() && tile.opened_at.elapsed() < FIRST_MEDIA {
             return;
         }
-        let due = |wanted: &mut WantedSeek| wanted.due <= std::time::Instant::now();
-        let Some(WantedSeek { target: seek, .. }) = tile.wanted_seek.take_if(due) else {
+        if tile.wanted_seek.is_none() {
+            tile.wanted_seek = tile.player.take_missed().map(|target| WantedSeek {
+                target: PendingSeek::Precise(target),
+                due: std::time::Instant::now(),
+            });
+        }
+        let Some(wanted) = tile.wanted_seek else {
             return;
         };
+        let edge = look.edges.get(&key.channel).copied();
+        let here = tile.here(wanted.target, edge);
+        if here.is_none() && wanted.due > std::time::Instant::now() {
+            return;
+        }
+        let seek = wanted.target;
+        tile.wanted_seek = None;
         tile.sought_back = seek != PendingSeek::LiveEdge;
         tile.arriving = false;
         if let Some(pause) = &mut tile.pause {
@@ -496,6 +520,14 @@ impl WatchContext {
                 self.heartbeat(key, tile, look);
             }
         }
+        if let Some(target_ms) = here {
+            // At the live edge there may be nowhere to go.
+            if seek != PendingSeek::LiveEdge || tile.position_ms() != Some(target_ms) {
+                tile.player.seek_here(target_ms);
+                self.wall.invalidate_member(key.channel);
+            }
+            return;
+        }
         let (discard, target) = match seek {
             PendingSeek::Precise(pts_ms) => (Some(pts_ms), PlaybackPosition::Absolute { pts_ms }),
             PendingSeek::LiveEdge => (None, PlaybackPosition::Live),
@@ -503,6 +535,7 @@ impl WatchContext {
         // The last seek's answer must not be taken for this one's.
         self.state.started.borrow_mut().remove(key);
         tile.pending_seek = Some(seek);
+        tile.asked_at = Some(std::time::Instant::now());
         tile.player.seek_sent(discard);
         // Its delay against the rest of a sync group was measured where it was.
         self.wall.invalidate_member(key.channel);
@@ -669,6 +702,7 @@ impl WatchContext {
         };
         let desired: Vec<StreamKey> = shown.iter().map(|id| key_of(current, *id)).collect();
         let audible = audible_ids(&self.wall, shown);
+        let auxiliary = self.wall.auxiliary(&self.wall.on_screen(shown));
         let lanes = self.state.lanes.get_untracked();
 
         let mut closing = Vec::new();
@@ -760,6 +794,12 @@ impl WatchContext {
                 tile.player.set_audible(audible && !tile.arriving);
                 tile.player.set_gain(self.wall.gain_for(key.channel));
                 tile.player.set_pan(self.wall.pan_for(key.channel));
+                tile.player
+                    .keep_behind(if auxiliary.contains(&key.channel) {
+                        Duration::ZERO
+                    } else {
+                        KEPT_BEHIND
+                    });
             }
         }
 
@@ -864,7 +904,19 @@ impl WatchContext {
         let Some(pending) = tile.pending_seek else {
             return;
         };
-        let Some(started) = self.state.started.borrow_mut().remove(key) else {
+        let answer = self.state.started.borrow_mut().remove(key);
+        let Some(answer) = answer else {
+            // One that opens has no lane yet, and is not asked about here.
+            let late = tile.asked_at.is_some_and(|at| at.elapsed() > SEEK_ANSWER);
+            if late && tile.saw_lane {
+                tile.pending_seek = None;
+                tile.player.seek_refused();
+            }
+            return;
+        };
+        let Some(started) = answer else {
+            tile.pending_seek = None;
+            tile.player.seek_refused();
             return;
         };
         let target = match pending {

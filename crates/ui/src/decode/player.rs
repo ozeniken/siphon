@@ -517,6 +517,8 @@ mod tests {
             config: None,
             origin_ms: None,
             discard_before_ms: i64::MIN,
+            silent_before_ms: i64::MIN,
+            tape: Tape::default(),
             pending_anchor_ms: None,
             newest_frame_ms: i64::MIN,
             shown_ms: i64::MIN,
@@ -559,7 +561,7 @@ mod tests {
             pts,
             dts: pts,
             keyframe: pts % 2_000 == 0,
-            bytes: Vec::new(),
+            bytes: [].into(),
         }
     }
 
@@ -628,6 +630,96 @@ mod tests {
         assert_eq!(runner.config, Some(video_config(720)));
     }
 
+    fn origin_config(origin_ms: i64) -> StreamConfig {
+        let mut config = video_config(720);
+        config.audio = Some(siphon_shared::riffle::AudioConfig {
+            extradata: Vec::new(),
+            timescale: 1_000,
+            sample_rate: 1_000,
+            channels: 1,
+            origin_ms: None,
+        });
+        config.set_origin_ms(Some(origin_ms));
+        config
+    }
+
+    fn sound(pts: i64) -> Packet {
+        Packet {
+            class: Class::Audio,
+            ..picture(1, pts)
+        }
+    }
+
+    #[test]
+    fn the_sound_before_the_target_of_a_seek_is_left_out() {
+        let mut runner = dark_runner();
+        runner.config = Some(origin_config(0));
+        runner.on_seek(61_500, 60_000);
+        // The origin anchors it before any frame does.
+        runner.on_config(origin_config(60_000));
+        assert_eq!(runner.clock.offset_ms(), Some(60_000));
+        assert!(!runner.sound_is_due(&sound(0)));
+        assert!(!runner.sound_is_due(&sound(1_479)));
+        assert!(runner.sound_is_due(&sound(1_480)), "it holds the target");
+        assert!(runner.sound_is_due(&sound(1_000)), "only until the first");
+    }
+
+    #[test]
+    fn the_target_of_a_seek_is_gone_with_the_next_one() {
+        let mut runner = dark_runner();
+        runner.on_seek(61_500, 60_000);
+        runner.flush_for_seek();
+        assert_eq!(runner.pending_anchor_ms, None);
+        assert_eq!(runner.discard_before_ms, i64::MIN);
+        assert_eq!(runner.silent_before_ms, i64::MIN);
+    }
+
+    #[test]
+    fn a_seek_in_what_was_received_plays_from_its_keyframe() {
+        let mut runner = dark_runner();
+        runner.config = None;
+        let (sender, _commands) = kanal::unbounded();
+        let bell = Arc::default();
+        let mut output = Output::new(None, Commands { sender, bell });
+        let feed = |runner: &mut Runner, output: &mut Output, message| {
+            runner.handle(InMsg::Feed(message), output);
+        };
+        let config = FeedMsg::Config {
+            lane: 1,
+            key: runner.key.clone(),
+            config: origin_config(60_000),
+            seamless: false,
+        };
+        feed(&mut runner, &mut output, config);
+        for pts in (0..10_000).step_by(500) {
+            feed(&mut runner, &mut output, FeedMsg::Packet(picture(1, pts)));
+            feed(&mut runner, &mut output, FeedMsg::Packet(sound(pts)));
+        }
+        let reach = |runner: &Runner| {
+            let load = |of: &AtomicI64| of.load(Ordering::Relaxed);
+            let counters = &runner.counters;
+            (load(&counters.reach_from), load(&counters.reach_to))
+        };
+        assert_eq!(reach(&runner), (60_000, 69_500));
+
+        let go = |runner: &mut Runner, output: &mut Output, target: u64| {
+            let counters = &runner.counters;
+            counters.seeking_to.store(target as i64, Ordering::Relaxed);
+            runner.handle(InMsg::Cmd(PlayerCmd::SeekHere(target)), output);
+        };
+        go(&mut runner, &mut output, 65_200);
+        assert_eq!(kept(&runner).first(), Some(&4_000));
+        assert_eq!(runner.discard_before_ms, 65_200);
+        assert_eq!(reach(&runner), (60_000, 69_500), "nothing is lost");
+        assert_eq!(runner.counters.newest_ms.load(Ordering::Relaxed), 69_500);
+
+        go(&mut runner, &mut output, 80_000);
+        assert_eq!(runner.discard_before_ms, 65_200, "it plays on");
+        assert_eq!(runner.counters.missed.load(Ordering::Relaxed), 80_000);
+        let seeking = runner.counters.seeking_to.load(Ordering::Relaxed);
+        assert_eq!(seeking, i64::MIN);
+    }
+
     #[test]
     fn a_seek_without_a_picture_is_anchored_by_its_keyframe() {
         let mut runner = dark_runner();
@@ -662,6 +754,7 @@ use super::slot::Reading;
 use super::slot::SlotFrame;
 use super::slot::VideoSlot;
 use super::tap::AudioTap;
+use super::tape::Tape;
 use super::tempo::TempoStretcher;
 use crate::media::Bell;
 use crate::media::Feed;
@@ -705,6 +798,15 @@ struct Counters {
     /// `i64::MIN`. The playhead still shows the old position until then, and
     /// the daemon would take that for the client being ahead of the replay.
     seeking_to: AtomicI64,
+    /// The first and the last broadcast ms to seek to without the daemon, else
+    /// `i64::MIN`.
+    reach_from: AtomicI64,
+    reach_to: AtomicI64,
+    /// How far behind the playhead packets are kept, in ms.
+    back_ms: AtomicI64,
+    /// Where [`Player::seek_here`] was to go, when that was gone by then, else
+    /// `i64::MIN`.
+    missed: AtomicI64,
 }
 
 impl Default for Counters {
@@ -728,6 +830,10 @@ impl Default for Counters {
             sound_origin_ms: AtomicI64::new(i64::MIN),
             heard_origin_ms: AtomicI64::new(i64::MIN),
             seeking_to: AtomicI64::new(i64::MIN),
+            reach_from: AtomicI64::new(i64::MIN),
+            reach_to: AtomicI64::new(i64::MIN),
+            back_ms: AtomicI64::new(0),
+            missed: AtomicI64::new(i64::MIN),
         }
     }
 }
@@ -856,6 +962,8 @@ impl Player {
             config: None,
             origin_ms: None,
             discard_before_ms: i64::MIN,
+            silent_before_ms: i64::MIN,
+            tape: Tape::default(),
             pending_anchor_ms: None,
             newest_frame_ms: i64::MIN,
             shown_ms: i64::MIN,
@@ -941,6 +1049,40 @@ impl Player {
             target_ms,
             start_pts_ms,
         });
+    }
+
+    /// The daemon refused the seek that was sent.
+    pub fn seek_refused(&self) {
+        self.send(PlayerCmd::SeekRefused);
+    }
+
+    /// The first and the last broadcast millisecond that [`Self::seek_here`] can
+    /// go to.
+    #[must_use]
+    pub fn reach(&self) -> Option<(u64, u64)> {
+        let from = u64::try_from(self.counters.reach_from.load(Ordering::Relaxed)).ok()?;
+        let to = u64::try_from(self.counters.reach_to.load(Ordering::Relaxed)).ok()?;
+        Some((from, to))
+    }
+
+    /// Seeks in what was received, which takes no answer of the daemon. Check
+    /// [`Self::reach`] first, and [`Self::take_missed`] later.
+    pub fn seek_here(&self, target_ms: u64) {
+        let target = i64::try_from(target_ms).unwrap_or(i64::MAX);
+        self.counters.seeking_to.store(target, Ordering::Relaxed);
+        self.send(PlayerCmd::SeekHere(target_ms));
+    }
+
+    /// The target of a [`Self::seek_here`] that came too late, once.
+    #[must_use]
+    pub fn take_missed(&self) -> Option<u64> {
+        u64::try_from(self.counters.missed.swap(i64::MIN, Ordering::Relaxed)).ok()
+    }
+
+    /// Keeps this much of what has played, to seek back in.
+    pub fn keep_behind(&self, back: Duration) {
+        let back_ms = i64::try_from(back.as_millis()).unwrap_or(i64::MAX);
+        self.counters.back_ms.store(back_ms, Ordering::Relaxed);
     }
 
     fn send(&self, cmd: PlayerCmd) {
@@ -1397,6 +1539,10 @@ struct Runner {
     origin_ms: Option<i64>,
     /// Discard decoded video before this broadcast-ms position (a seek).
     discard_before_ms: i64,
+    /// The same for sound that is not decoded yet.
+    silent_before_ms: i64,
+    /// What was received, to seek in.
+    tape: Tape,
     /// A seek's start, to anchor the clock offset on the next frame.
     pending_anchor_ms: Option<i64>,
     /// The newest frame decoded, in milliseconds as `SlotFrame` has them. After a
@@ -1843,12 +1989,20 @@ impl Runner {
             InMsg::Cmd(PlayerCmd::SetPicture(device)) => self.set_picture(device),
             InMsg::Cmd(PlayerCmd::SeekSent) => {
                 self.flush_for_seek();
+                self.tape.clear();
+                self.note_reach();
                 if self.flow == Flow::Paused {
                     self.flow = Flow::Previewing;
                 }
                 self.holding = Some(Instant::now());
                 self.pause_output(output);
             }
+            InMsg::Cmd(PlayerCmd::SeekRefused) => {
+                if self.holding.is_some() {
+                    self.release_held(output);
+                }
+            }
+            InMsg::Cmd(PlayerCmd::SeekHere(target_ms)) => self.seek_here(target_ms, output),
             InMsg::Cmd(PlayerCmd::Seek {
                 target_ms,
                 start_pts_ms,
@@ -1857,6 +2011,7 @@ impl Runner {
                 // Without the announcement there is still the old position to drop.
                 if !announced {
                     self.flush_for_seek();
+                    self.tape.clear();
                 }
                 self.on_seek(target_ms, start_pts_ms);
                 if announced {
@@ -1864,16 +2019,18 @@ impl Runner {
                 }
                 self.release_held(output);
             }
-            InMsg::Feed(message) => match self.holding {
-                Some(since) => {
+            InMsg::Feed(message) => {
+                if let Some(since) = self.holding {
                     self.held.push_back(message);
                     // A seek the daemon never answered must not hold for good.
                     if self.held.len() > HELD_MAX || since.elapsed() > HELD_FOR {
                         self.release_held(output);
                     }
+                } else {
+                    self.record(&message);
+                    self.take_feed(message, output);
                 }
-                None => self.take_feed(message, output),
-            },
+            }
         }
         true
     }
@@ -1966,11 +2123,10 @@ impl Runner {
         let origin_ms = config.origin_ms();
         // An origin-only re-send (the producer's anchor correction, once per
         // segment on TS lanes) must not flush the decoders.
-        let same = self.config.as_ref().is_some_and(|old| {
-            let mut old = old.clone();
-            old.set_origin_ms(origin_ms);
-            old == config
-        });
+        let same = self
+            .config
+            .as_ref()
+            .is_some_and(|old| old.same_media(&config));
         if self.config.as_ref() != Some(&config) {
             // Computed from the origin that just changed.
             self.counters.newest_ms.store(0, Ordering::Relaxed);
@@ -2002,13 +2158,20 @@ impl Runner {
                 }
                 self.origin_ms = origin_ms;
             }
+            self.anchor_by_origin();
             return;
         }
         self.origin_ms = origin_ms;
-        // A seek's target is in broadcast time, which the clock loses here
-        // unless that seek is still to be anchored.
+        // A seek's target is in broadcast time. The clock loses that here, unless
+        // the origin brings it back or that seek is still to be anchored.
+        let sought = self.clock.offset_ms();
         if self.pending_anchor_ms.is_none() {
-            self.discard_before_ms = i64::MIN;
+            if sought.is_some() && origin_ms.is_some() {
+                self.pending_anchor_ms = sought;
+            } else {
+                self.discard_before_ms = i64::MIN;
+                self.silent_before_ms = i64::MIN;
+            }
         }
         self.clock.clear();
         self.ring.discard_all();
@@ -2019,6 +2182,15 @@ impl Runner {
         self.video_reopens = 0;
         self.open_video();
         self.open_audio();
+        self.anchor_by_origin();
+    }
+
+    /// Anchors a seek before its first frame, when the configuration says where
+    /// the container's clock starts. Sound before the target is then known.
+    fn anchor_by_origin(&mut self) {
+        if self.origin_ms.is_some() {
+            self.anchor(0);
+        }
     }
 
     /// The timeline that `shown_ms` is on is over.
@@ -2302,6 +2474,10 @@ impl Runner {
         self.forget_shown();
         self.clock.clear();
         self.origin_ms = None;
+        // One that is not through yet must not count for the next.
+        self.pending_anchor_ms = None;
+        self.discard_before_ms = i64::MIN;
+        self.silent_before_ms = i64::MIN;
         // A decoder given up on gets another chance.
         self.video_reopens = 0;
         self.overrun_at = None;
@@ -2328,23 +2504,92 @@ impl Runner {
     fn on_seek(&mut self, target_ms: u64, start_pts_ms: u64) {
         self.discard_before_ms = i64::try_from(target_ms).unwrap_or(i64::MAX);
         let start_ms = i64::try_from(start_pts_ms).unwrap_or(i64::MAX);
+        self.silent_before_ms = self.discard_before_ms;
         self.pending_anchor_ms = Some(start_ms);
-        // Until the first new frame, the start is where playback is. While paused
-        // that is the only frame, and it is the target.
-        let at_ms = if self.flow == Flow::Playing {
-            start_ms
-        } else {
-            self.discard_before_ms
+        // Until the first new frame, the target is where playback is.
+        self.counters
+            .last_put_pts
+            .store(self.discard_before_ms, Ordering::Relaxed);
+    }
+
+    /// Notes what arrived on the tape.
+    fn record(&mut self, message: &FeedMsg) {
+        match message {
+            FeedMsg::Config {
+                lane,
+                key,
+                config,
+                seamless,
+            } if *key == self.key && !(*seamless && self.awaiting_config) => {
+                self.tape.configure(*lane, config.clone());
+            }
+            FeedMsg::Config { .. } => {}
+            FeedMsg::Packet(_) if self.awaiting_config => {}
+            FeedMsg::Packet(packet) => {
+                let now_ms = self.origin_ms.or_else(|| self.clock.offset_ms());
+                let now_ms =
+                    now_ms.and_then(|origin_ms| self.clock.position_ms(&self.ring, origin_ms));
+                let back_ms = self.counters.back_ms.load(Ordering::Relaxed);
+                self.tape.push(packet, now_ms, back_ms);
+            }
+        }
+        self.note_reach();
+    }
+
+    fn note_reach(&self) {
+        let (from_ms, to_ms) = self.tape.reach().unwrap_or((i64::MIN, i64::MIN));
+        self.counters.reach_from.store(from_ms, Ordering::Relaxed);
+        self.counters.reach_to.store(to_ms, Ordering::Relaxed);
+    }
+
+    /// Goes to `target_ms` on the tape. When that was let go meanwhile, playback
+    /// goes on and the window hears of it.
+    fn seek_here(&mut self, target_ms: u64, output: &mut Output) {
+        let target = i64::try_from(target_ms).unwrap_or(i64::MAX);
+        let counters = Arc::clone(&self.counters);
+        // With the key held down, only the last one counts.
+        if counters.seeking_to.load(Ordering::Relaxed) != target {
+            return;
+        }
+        let arrive = || {
+            let _ = counters.seeking_to.compare_exchange(
+                target,
+                i64::MIN,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
         };
-        self.counters.last_put_pts.store(at_ms, Ordering::Relaxed);
+        let Some(messages) = self.tape.play_from(&self.key, target) else {
+            counters.missed.store(target, Ordering::Relaxed);
+            arrive();
+            return;
+        };
+        let newest_ms = counters.newest_ms.load(Ordering::Relaxed);
+        self.flush_for_seek();
+        self.holding = None;
+        if self.flow == Flow::Paused {
+            self.flow = Flow::Previewing;
+        }
+        self.pause_output(output);
+        // The configuration that comes first has the origin that anchors it.
+        self.on_seek(target_ms, target_ms);
+        for message in messages {
+            self.take_feed(message, output);
+        }
+        counters.newest_ms.fetch_max(newest_ms, Ordering::Relaxed);
+        arrive();
     }
 
     /// Plays what a seek or a pause held back, in arrival order.
     fn release_held(&mut self, output: &mut Output) {
-        self.holding = None;
+        let sought = self.holding.take().is_some();
         // Also without an answer: the playhead is what plays now.
         self.counters.seeking_to.store(i64::MIN, Ordering::Relaxed);
         for message in std::mem::take(&mut self.held) {
+            // What a pause held back is on the tape already.
+            if sought {
+                self.record(&message);
+            }
             self.take_feed(message, output);
         }
     }
@@ -2533,25 +2778,29 @@ impl Runner {
         }
     }
 
-    /// Without a picture the sound does what the frames do for a seek: the first
-    /// packet anchors the clock, and those before the target are left out.
+    /// Leaves out the sound before a seek's target. The picture goes by the sound,
+    /// so it would stand still until that has played. Without a picture the first
+    /// packet anchors the clock.
     fn sound_is_due(&mut self, packet: &Packet) -> bool {
-        let Some(audio) = self
-            .config
-            .as_ref()
-            .filter(|config| config.is_sound_only())
-            .and_then(|config| config.audio.as_ref())
-        else {
+        let Some(config) = &self.config else {
             return true;
         };
+        let Some(audio) = &config.audio else {
+            return true;
+        };
+        let sound_only = config.is_sound_only();
         let container_ms = ticks_to_ms(packet.pts, audio.timescale);
-        self.anchor(container_ms);
+        if sound_only {
+            self.anchor(container_ms);
+        } else if self.pending_anchor_ms.is_some() {
+            return true;
+        }
         let pts_ms = container_ms.saturating_add(self.clock.offset_ms().unwrap_or(0));
         // The one before the target holds it.
-        if pts_ms.saturating_add(AUDIO_PACKET_MS) <= self.discard_before_ms {
+        if pts_ms.saturating_add(AUDIO_PACKET_MS) <= self.silent_before_ms {
             return false;
         }
-        self.discard_before_ms = i64::MIN;
+        self.silent_before_ms = i64::MIN;
         true
     }
 

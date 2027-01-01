@@ -348,6 +348,14 @@ impl StreamConfig {
         }
     }
 
+    /// Whether `other` needs the same decoders: only the origin may differ.
+    #[must_use]
+    pub fn same_media(&self, other: &Self) -> bool {
+        let mut this = self.clone();
+        this.set_origin_ms(other.origin_ms());
+        this == *other
+    }
+
     /// Whether there is sound and no picture.
     #[must_use]
     pub const fn is_sound_only(&self) -> bool {
