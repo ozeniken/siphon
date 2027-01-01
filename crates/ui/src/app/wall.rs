@@ -76,7 +76,7 @@ pub(super) enum Browse {
 pub(super) enum DragAction {
     /// They trade places.
     Swap,
-    /// They play in sync, with the groups they are in.
+    /// They play in sync, with the groups they are in, or stop if they do already.
     Sync,
 }
 

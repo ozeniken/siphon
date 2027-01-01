@@ -871,14 +871,14 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             (None, _) => name(drag.id),
             (Some(over), DragAction::Swap) => format!("Swap with {}", name(over)),
             (Some(over), DragAction::Sync) => groups.with(|groups| {
-                match sync::link_of(groups, drag.id, over) {
-                    Link::Joins(_) => {
-                        let more = sync::linked(groups, drag.id, over).len() - 2;
-                        let more = if more == 0 { String::new() } else { format!(" and {more} more") };
-                        format!("Sync with {}{more}", name(over))
-                    }
-                    Link::Linked => "Already in sync".to_owned(),
-                    Link::NoColor => "All four sync colors are in use".to_owned(),
+                let what = match sync::link_of(groups, drag.id, over) {
+                    Link::Joins(_) => "Sync with",
+                    Link::Leaves => "Unsync from",
+                    Link::NoColor => return "All four sync colors are in use".to_owned(),
+                };
+                match sync::linked(groups, drag.id, over).len() - 2 {
+                    0 => format!("{what} {}", name(over)),
+                    more => format!("{what} {} and {more} more", name(over)),
                 }
             }),
         }
@@ -886,12 +886,10 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     // The color that the two streams get.
     let ghost_color = Signal::derive_local(move || {
         let drag = drag.get().filter(|drag| drag.action == DragAction::Sync)?;
-        let color = groups.with(|groups| match sync::link_of(groups, drag.id, drag.over?) {
-            Link::Joins(color) => Some(color),
-            Link::Linked => sync::sync_color_of(groups, drag.id),
-            Link::NoColor => None,
-        })?;
-        Some(sync::SYNC_COLORS[color].1.to_owned())
+        match groups.with(|groups| Some(sync::link_of(groups, drag.id, drag.over?)))? {
+            Link::Joins(color) => Some(sync::SYNC_COLORS[color].1.to_owned()),
+            Link::Leaves | Link::NoColor => None,
+        }
     });
 
     view! {

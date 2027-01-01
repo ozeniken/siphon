@@ -265,13 +265,13 @@ fn move_to(groups: &mut [SyncGroup], id: u64, color: Option<usize>, now: Instant
     true
 }
 
-/// What linking two streams does.
+/// What dragging a stream onto another with the right button does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Link {
     /// Both groups become the one of this color.
     Joins(usize),
-    /// They are in one group already.
-    Linked,
+    /// They are in one group already, and the dragged one leaves it.
+    Leaves,
     /// Every color has streams in sync.
     NoColor,
 }
@@ -281,7 +281,7 @@ pub(super) enum Link {
 /// a single stream waits in.
 pub(super) fn link_of(groups: &[SyncGroup], from: u64, to: u64) -> Link {
     match (sync_color_of(groups, from), sync_color_of(groups, to)) {
-        (Some(from), Some(to)) if from == to => Link::Linked,
+        (Some(from), Some(to)) if from == to => Link::Leaves,
         (_, Some(color)) | (Some(color), None) => Link::Joins(color),
         (None, None) => (0..2)
             .find_map(|count| groups.iter().position(|group| group.members.len() == count))
@@ -304,11 +304,20 @@ pub(super) fn linked(groups: &[SyncGroup], from: u64, to: u64) -> Vec<u64> {
     linked
 }
 
-/// Puts two streams, and all that are in a group with them, in one group. Returns
-/// whether anything changed.
+/// Puts two streams, and all that are in a group with them, in one group. Takes
+/// `from` out if they are in one already. Returns whether anything changed.
 fn link(groups: &mut [SyncGroup], from: u64, to: u64, now: Instant) -> bool {
-    let Link::Joins(color) = link_of(groups, from, to) else {
-        return false;
+    let color = match link_of(groups, from, to) {
+        Link::Joins(color) => color,
+        Link::Leaves => {
+            move_to(groups, from, None, now);
+            // Nothing is left to sync a single stream with.
+            if linked(groups, to, to).len() == 1 {
+                move_to(groups, to, None, now);
+            }
+            return true;
+        }
+        Link::NoColor => return false,
     };
     let together = linked(groups, from, to);
     let waiting = groups[color].members.iter().copied();
@@ -365,7 +374,8 @@ impl Wall {
             .maybe_update(|groups| move_to(groups, id, color, Instant::now()));
     }
 
-    /// Puts two streams and the groups they are in together.
+    /// Puts two streams and the groups they are in together, or takes `from` out of the
+    /// one they share.
     pub(super) fn link_sync(&self, from: u64, to: u64) {
         self.groups
             .maybe_update(|groups| link(groups, from, to, Instant::now()));
@@ -561,13 +571,26 @@ mod tests {
         // Two others get a color of their own.
         assert!(link(&mut groups, 5, 6, now));
         assert_eq!(groups[1].members, [5, 6]);
-        assert_eq!(link_of(&groups, 6, 5), Link::Linked);
-        assert!(!link(&mut groups, 6, 5, now));
         // Two groups become one, in the color of the second stream.
         assert!(link(&mut groups, 2, 5, now));
         assert_eq!(groups[0].members, NOBODY);
         assert_eq!(groups[1].members, [5, 6, 1, 2, 3, 4]);
         assert_eq!(groups[1].status(), SyncStatus::Syncing);
+    }
+
+    #[test]
+    fn linking_again_takes_the_dragged_stream_out() {
+        let now = Instant::now();
+        let mut groups = lined_up(3, now);
+        assert_eq!(link_of(&groups, 1, 3), Link::Leaves);
+        assert!(link(&mut groups, 1, 3, now));
+        assert_eq!(groups[0].members, [2, 3]);
+        assert_eq!(groups[0].status(), SyncStatus::Synced);
+        // Of two, none stays behind in the color.
+        assert!(link(&mut groups, 3, 2, now));
+        assert_eq!(groups[0].members, NOBODY);
+        assert!(link(&mut groups, 3, 2, now));
+        assert_eq!(groups[0].members, [2, 3]);
     }
 
     #[test]
