@@ -1398,7 +1398,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "daemon"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "clap",
@@ -4949,7 +4949,7 @@ checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "siphon-shared"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "aws-lc-rs",
  "compio",
@@ -4970,7 +4970,7 @@ dependencies = [
 
 [[package]]
 name = "siphon-ui"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "accesskit",
  "app-single-instance",
