@@ -215,6 +215,18 @@ pub struct Image {
 }
 
 impl Image {
+    /// In place of an import, for a test that does without Vulkan.
+    #[cfg(test)]
+    pub const fn none() -> Self {
+        Self {
+            raw: vk::Image::null(),
+            memory: vk::DeviceMemory::null(),
+            format: vk::Format::UNDEFINED,
+            width: 0,
+            height: 0,
+        }
+    }
+
     /// Imports `texture`, which has these dimensions and this format.
     pub fn import(
         placebo: &Placebo,
@@ -253,8 +265,12 @@ impl Image {
             .context("query the shared texture's memory")?;
             // SAFETY: `image` is live.
             let needs = unsafe { device.get_image_memory_requirements(image) };
-            let types = properties.memory_type_bits & needs.memory_type_bits;
-            eros::ensure!(types != 0, "no memory type can import the shared texture");
+            let (offered, needed) = (properties.memory_type_bits, needs.memory_type_bits);
+            let types = offered & needed;
+            eros::ensure!(
+                types != 0,
+                "no memory type can import the shared texture: {offered:#b} of {needed:#b}"
+            );
             let mut import = vk::ImportMemoryWin32HandleInfoKHR::default()
                 .handle_type(handle_type)
                 .handle(handle);

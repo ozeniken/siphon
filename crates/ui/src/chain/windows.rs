@@ -112,7 +112,7 @@ impl Chain {
                     return Ok(this);
                 }
                 Err(error) => {
-                    info!(target: "ui", "no composition swapchain, using Vulkan's: {error}");
+                    info!(target: "ui", "no composition swapchain, using Vulkan's: {error:?}");
                     note_stand_in(StandIn::Now);
                 }
             }
