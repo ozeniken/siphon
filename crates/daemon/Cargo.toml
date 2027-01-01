@@ -32,7 +32,7 @@ httparse = "1"
 kanal = { workspace = true }
 libsqlite3-sys = { version = "0.40", features = ["bundled"] }
 memchr = "2.8"
-mimalloc = "0.1.52"
+mimalloc = "3.7.3"
 rand = "0.10.2"
 rustls = { workspace = true, features = [
     "aws-lc-rs",

@@ -25,7 +25,7 @@ kanal = { workspace = true }
 libplacebo-sys = { path = "../libplacebo-sys" }
 # Preset files are reloaded when they are saved: inotify, ReadDirectoryChangesW.
 notify = { version = "9", default-features = false }
-pollster = "0.4"
+pollster = "1"
 rand = "0.10.2"
 raw-window-handle = "0.6"
 realfft = "3.5"
@@ -55,7 +55,7 @@ libc = "0.2"
 app-single-instance = "0.1"
 # OS toasts: the window decides and raises them, the daemon only publishes the
 # transition. `winreg` writes the per-user AUMID.
-tauri-winrt-notification = "0.8"
+tauri-winrt-notification = "0.9"
 winreg = { workspace = true }
 windows = { version = "0.101.0", features = [
   "Foundation",
