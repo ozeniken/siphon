@@ -1015,7 +1015,7 @@ neither does a recording.
   a full link costs the picture. If it fits, the lane goes one quality up at the
   end of a segment. If not, or if the step has to be taken back within 30 s,
   the wait doubles, up to 5 minutes.
-- **The change itself** (`media/lane.rs`, "Another quality"): the producer
+- **The change itself** (`media/lane/quality.rs`): the producer
   registers with the other quality's pipeline beside the old one, and goes on
   from there once the segment it needs has arrived. That is often a little later
   than the old quality has it, so the producer waits for as long as the client has

@@ -203,11 +203,17 @@ Not in a separate crate: the spike is gone (`notes/linux-port.md`). It lands in
 | `Mapper::map` | `pl_map_avframe_ex` (+ libplacebo's DRM derivation) | NT handle per plane → `pl_vulkan_wrap` |
 | `Mapper::unmap` | `pl_unmap_avframe` | destroy the two wrapped textures |
 
-Above the seam: demuxer, decoder, the stream clock from `player.rs`, and the
+Above the seam: demuxer, decoder, the stream clock (`clock.rs`), and the
 container-color fix-up (`player.rs` — HEVC overwrites `avctx->color_*` from a VUI
 that says nothing while the container says BT.2020/PQ). Audio decode plus
 `cpal` output lives in the same module (`AudioDecoder`, the ring and the
-audio-master clock in `player.rs`); `output.rs` finds the device it plays on.
+audio-master clock in `clock.rs`, the way from a packet to the ring in
+`sound.rs`); `output.rs` finds the device it plays on.
+
+The decode thread (`Runner` in `player.rs`) has one value for each thing that
+changes: `Flow` says whether it plays, `Seek` (`seek.rs`) how far a seek is, and
+`Picture` and `Sound` hold the two tracks. What the window reads is in `Shared`
+(`shared.rs`).
 
 ## Measured live (2026-12-14)
 
