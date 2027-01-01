@@ -207,10 +207,11 @@ impl VideoSlot {
         *self.lock() = Queue::new();
     }
 
-    /// How many frames are queued.
+    /// How many frames wait to be shown. None while nobody draws this stream: the
+    /// next [`Self::put`] drops them, and has to come for the stream to go on.
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.lock().frames.len()
+    pub fn waiting(&self) -> usize {
+        self.lock().waiting(Instant::now())
     }
 
     /// Takes the frame that belongs to `refresh`, and drops the ones before it.
@@ -233,11 +234,25 @@ impl Queue {
         }
     }
 
+    /// Whether nobody draws this stream, see [`UNSEEN_AFTER`].
+    fn is_unseen(&self, now: Instant) -> bool {
+        self.waiting_since
+            .is_some_and(|since| now.duration_since(since) > UNSEEN_AFTER)
+    }
+
+    fn waiting(&self, now: Instant) -> usize {
+        if self.is_unseen(now) {
+            0
+        } else {
+            self.frames.len()
+        }
+    }
+
     fn put(&mut self, frame: SlotFrame, now: Instant) {
-        let since = *self.waiting_since.get_or_insert(now);
-        if now.duration_since(since) > UNSEEN_AFTER {
+        if self.is_unseen(now) {
             self.frames.clear();
         }
+        self.waiting_since.get_or_insert(now);
         self.frames.push_back(frame);
         while self.frames.len() > SLOT_BOUND {
             self.frames.pop_front();
@@ -406,6 +421,30 @@ mod tests {
             assert!(queue.frames.len() <= 17, "{} frames", queue.frames.len());
         }
         assert_eq!(drain(&queue), [59 * 16]);
+    }
+
+    /// The player stops decoding at a number of frames held, and only its next
+    /// frame has the slot drop the ones that nobody draws.
+    #[test]
+    fn a_stream_nobody_draws_plays_on() {
+        for fps in [30, 60, 120] {
+            let (mut queue, start) = (Queue::new(), Instant::now());
+            let mut pending = VecDeque::new();
+            let (mut decoded, mut shown) = (0, 0);
+            for clock in (0..5_000).step_by(4) {
+                let now = start + Duration::from_millis(clock);
+                let clock = clock as i64;
+                while pending.len() + queue.waiting(now) < crate::decode::player::DEFER_BOUND {
+                    pending.push_back(decoded * 1000 / fps);
+                    decoded += 1;
+                }
+                while let Some(pts) = pending.pop_front_if(|pts| *pts <= clock + 50) {
+                    queue.put(frame(pts), now);
+                    shown = pts;
+                }
+                assert!(shown > clock - 200, "{fps} fps: {shown} at {clock}");
+            }
+        }
     }
 
     #[test]

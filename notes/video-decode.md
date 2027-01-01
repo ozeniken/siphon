@@ -138,6 +138,10 @@ A stream that is not drawn (Settings is open, the window is hidden) used to fill
 the slot, which more than doubled that for good. The slot now keeps only the
 newest frame once nothing was drawn for 250 ms, and the pool lets go of a pair
 that 240 frames went by without.
+From then on its frames also no longer count towards `DEFER_BOUND`. Until 2027-01-01
+they did. At 60 fps and more the bound was reached before the 250 ms were over, so
+no frame was decoded and none could clear the slot. The position stood still, and
+catch-up sped the sound up until it ran dry.
 
 The decoder reuses surfaces as references on its own queue, so `push` waits for
 outstanding copies before sending the next packet. At live pace they are long
