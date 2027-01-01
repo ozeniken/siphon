@@ -73,7 +73,7 @@ fn tally(votes: u64, total: u64) -> String {
 #[component]
 #[allow(clippy::needless_pass_by_value, clippy::redundant_clone)]
 pub(super) fn ChatPoll(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoView {
-    let pick = view.wall.poll_pick;
+    let pick = view.wall.room.poll_pick;
     let intents = Rc::clone(&view.intents);
     let auth = state.auth;
     let channels = state.channels;

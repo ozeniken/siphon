@@ -4972,6 +4972,7 @@ dependencies = [
 name = "siphon-ui"
 version = "1.0.1"
 dependencies = [
+ "accesskit",
  "app-single-instance",
  "ash",
  "bindgen",

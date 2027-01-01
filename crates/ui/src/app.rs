@@ -70,6 +70,8 @@ mod drops;
 mod emotes;
 mod engine;
 mod follow;
+#[cfg(test)]
+mod headless;
 mod home;
 mod hover;
 mod icons;
@@ -640,8 +642,8 @@ fn App(
     let _restore_effect = StoredValue::new_local(restore_effect);
     let record_dir_draft = RwSignal::new_local(String::new());
     let wall = Wall::new(state.settings, video_rect);
-    let gpu_stuck = wall.gpu_stuck;
-    let stand_in = wall.stand_in;
+    let gpu_stuck = wall.tiles.gpu_stuck;
+    let stand_in = wall.tiles.stand_in;
 
     // Watching.
     // The signals and callbacks live here with the wall; `WatchContext` does
@@ -660,9 +662,9 @@ fn App(
         move |previous: Option<bool>| {
             let now_immersive = immersive.get();
             if previous == Some(true) && !now_immersive {
-                wall.filled.set(None);
-                wall.chat_open.set(false);
-                wall.controls_idle.set(false);
+                wall.screen.filled.set(None);
+                wall.chat.open.set(false);
+                wall.controls.idle.set(false);
             }
             now_immersive
         }
@@ -670,7 +672,7 @@ fn App(
     let _reset_effect = StoredValue::new_local(reset_effect);
 
     // Dragged to the top of the screen, the desktop would maximize it.
-    let mini_on = wall.mini.on();
+    let mini_on = wall.screen.mini.on();
     let snap_effect = RenderEffect::new({
         let window = window.clone();
         move |_previous: Option<()>| {
@@ -683,7 +685,7 @@ fn App(
 
     let shape_effect = RenderEffect::new({
         let window = window.clone();
-        let mini = wall.mini.clone();
+        let mini = wall.screen.mini.clone();
         move |_previous: Option<()>| {
             let size = window.size().get();
             mini.resized(&window, (size.width.0, size.height.0));
@@ -691,7 +693,7 @@ fn App(
     });
     let _shape_effect = StoredValue::new_local(shape_effect);
 
-    let app_ref = wall.page;
+    let app_ref = wall.controls.page;
     let shortcut = RenderEffect::new(move |previous: Option<Option<WindowShortcut>>| {
         drop(previous);
         app_ref.get();
@@ -717,8 +719,8 @@ fn App(
     on_cleanup_local({
         let wall = wall.clone();
         move || {
-            wall.save_volumes();
-            wall.note_place();
+            wall.sound.save_volumes();
+            wall.past.note();
         }
     });
     let start_watch = UnsyncCallback::new({
@@ -766,7 +768,7 @@ fn App(
     });
     let _vod_effect = StoredValue::new_local(vod_effect);
     let silent_effect = state.vods.follow_silent(Rc::clone(&intents), {
-        let past_at = Rc::clone(&wall.past_at);
+        let past_at = Rc::clone(&wall.past.at);
         move || past_at.get()
     });
     let _silent_effect = StoredValue::new_local(silent_effect);
@@ -793,7 +795,7 @@ fn App(
         let state = state.clone();
         let wall = wall.clone();
         move |channel: ChannelRef| {
-            wall.chat_wanted.set(false);
+            wall.chat.wanted.set(false);
             if let Some(id) = state.open_already(&channel) {
                 state.opening.set(None);
                 open_draft.set(String::new());
@@ -812,7 +814,7 @@ fn App(
                 open_draft.set(String::new());
                 wall.open_chat(&state.channels.get_untracked(), id);
             } else {
-                wall.chat_wanted.set(true);
+                wall.chat.wanted.set(true);
                 state.visit(channel);
             }
         }
@@ -825,9 +827,9 @@ fn App(
             TrayAction::Watch(id) => open_channel.run(ChannelRef::Id(id)),
             TrayAction::Chat(id) => {
                 // The mini player has no chat, and full screen hides it.
-                wall.mini.leave(&window);
+                wall.screen.mini.leave(&window);
                 if window.fullscreen().get_untracked().is_some() {
-                    wall.chat_open.set(true);
+                    wall.chat.open.set(true);
                 }
                 open_chat.run(ChannelRef::Id(id));
                 mode.set(Mode::Watch);
@@ -846,7 +848,7 @@ fn App(
                     state.opening.set(None);
                     return;
                 }
-                if wall.chat_wanted.take() {
+                if wall.chat.wanted.take() {
                     wall.open_chat(&channels, id);
                 } else {
                     start_watch.run(id);
@@ -860,7 +862,7 @@ fn App(
     let _opened_effect = StoredValue::new_local(opened_effect);
     let left_effect = RenderEffect::new({
         let state = state.clone();
-        let (order, chats) = (wall.order, wall.chats);
+        let (order, chats) = (wall.order, wall.chat.only);
         move |_previous: Option<()>| {
             let mut open = order.get();
             open.extend(chats.get());
@@ -928,11 +930,11 @@ fn App(
     let first_window = window.clone();
     let first_state = state.clone();
     let first_view = view_state.clone();
-    let clicked = Rc::clone(&view_state.wall.tabbed);
+    let clicked = Rc::clone(&view_state.wall.controls.tabbed);
     // Whether any video shows: the page behind it paints nothing then, so the
     // picture under the interface comes through.
     let over_video = Signal::derive_local({
-        let playback = view_state.wall.playback;
+        let playback = view_state.wall.tiles.playback;
         let mode = view_state.mode;
         move || {
             mode.get() == Mode::Watch
@@ -960,15 +962,15 @@ fn App(
             class = "app",
             class:immersive = move || immersive.get(),
             class:mini = move || mini_on.get(),
-            class:chat-open = move || view_state.wall.chat_open.get(),
-            class:chat-closed = move || view_state.wall.chat_closed.get(),
-            class:controls-idle = move || view_state.wall.controls_idle.get(),
+            class:chat-open = move || view_state.wall.chat.open.get(),
+            class:chat-closed = move || view_state.wall.chat.closed.get(),
+            class:controls-idle = move || view_state.wall.controls.idle.get(),
             class:over-video = move || over_video.get(),
             node_ref = app_ref,
             on:pointer_down:capture = move |_| clicked.set(false),
             on:key_down:capture = move |ev: &mut EventCx<'_, events::KeyDown>| {
                 if matches!(ev.key, Key::Named(NamedKey::Tab)) {
-                    first_view.wall.tabbed.set(true);
+                    first_view.wall.controls.tabbed.set(true);
                 } else if first_view.mode.get_untracked() == Mode::Watch
                     && watch::clicked_control_key(&ev.key, &first_view.wall)
                     && watch::player_key(ev, &first_window, &first_state, &first_view, first_toasts.as_ref())
@@ -984,7 +986,7 @@ fn App(
                     watch::leave_fullscreen(&key_window, &key_view.wall);
                     ev.prevent_default();
                 } else if matches!(ev.key, Key::Named(NamedKey::Escape)) && mini_on.get_untracked() {
-                    key_view.wall.mini.leave(&key_window);
+                    key_view.wall.screen.mini.leave(&key_window);
                     ev.prevent_default();
                 } else if key_view.mode.get_untracked() == Mode::Watch
                     && !watch::search_key(ev, &key_window, &key_view.wall)

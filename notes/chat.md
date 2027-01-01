@@ -764,8 +764,9 @@ State in `crates/ui/src/riffle.rs` (`UiState`): one
 `ChatRooms` (`chat_rooms.rs`), where each room has its rows apart from the rest
 of its view and shares each row, so a new message copies and compares no other
 one, plus the `Pictures` that everything drawn shares. Wall-local state stays on
-`Wall` in `app/wall.rs`:
-`reply_draft`, `open_thread`, per-channel unread counts, hidden pin id.
+`Wall` in `app/wall.rs`: `chat` has what the chat column shows and the unread
+counts per channel; `room` has the draft, the reply, the open thread and the
+hidden pin of the room that shows.
 
 Rendering (Watch dock, `app/chat*.rs` + `css.rs` SHEET additions):
 

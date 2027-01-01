@@ -173,8 +173,18 @@ plain tool labels, no explanatory narration.
 
 ## Watch
 
-The code is `crates/ui/src/app/watch.rs`; the wall's state and the chat views are
-in `app/wall.rs` and `app/chat*.rs`.
+The code, in `crates/ui/src`:
+
+- `app/watch.rs` is the page. Each part of it has a file in `app/watch/`: a tile
+  (`tile.rs`, with its two strips in `tile/`), the chat column (`dock.rs`), which
+  streams show and where (`streams.rs`), dragging (`drag.rs`), keys (`keys.rs`).
+- `app/wall.rs` holds the state, `Wall`. Each part of the state is a struct that
+  `Wall` owns, with a file in `app/wall/`: sound, chat, past broadcast, controls,
+  screen, tiles. The functions of a part change only that part. `Wall` has what changes
+  more than one part.
+- The chat views are in `app/chat*.rs`.
+- `app/watch/tests.rs` opens the page in a window without a screen
+  (`app/headless.rs`), then points, clicks and presses keys.
 
 - Two columns: the wall, and a 340px chat dock (in flow, never an overlay). There
   is no bar: what is about one stream is on its picture, and what is about the
@@ -335,7 +345,7 @@ in `app/wall.rs` and `app/chat*.rs`.
   The emote picker opens above the box and takes room from the message list, so
   chat stays readable while picking. Reply puts the cursor in the box.
 - There are two full screens. The button on a video has that video fill the screen
-  (`Wall.filled`), with only its sound; the one in the top bar has the whole wall
+  (`Wall.screen.filled`), with only its sound; the one in the top bar has the whole wall
   fill it. From the wall, the button on a video goes to that video and back.
   Escape goes one step back. The chat opens beside both.
 - Full screen uses `window.set_fullscreen(Some(FullscreenMode::Borderless))`

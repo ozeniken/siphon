@@ -45,7 +45,7 @@ fn ChatPinCard(
     room: ActiveRoom,
     account_id: Signal<Option<u64>, LocalStorage>,
 ) -> impl IntoView {
-    let hidden_pin = view.wall.hidden_pin;
+    let hidden_pin = view.wall.room.hidden_pin;
     let pinned = Memo::new(move |_| {
         room.with(|room| {
             let pinned = room.pinned.as_ref()?;
@@ -78,7 +78,7 @@ fn ChatPinCardBody(
     room: ActiveRoom,
     account_id: Signal<Option<u64>, LocalStorage>,
 ) -> impl IntoView {
-    let hidden_pin = view.wall.hidden_pin;
+    let hidden_pin = view.wall.room.hidden_pin;
     let intents = Rc::clone(&view.intents);
     let pinned = Signal::derive_local(move || room.with(|room| room.pinned.clone()).flatten());
     let can_pin = Signal::derive_local(move || {
@@ -177,7 +177,7 @@ fn ChatPredictionCardBody(
     signed_in: Signal<bool, LocalStorage>,
 ) -> impl IntoView {
     let wall = view.wall.clone();
-    let bet_outcome_sig = wall.bet_outcome;
+    let bet_outcome_sig = wall.room.bet_outcome;
     let prediction =
         Signal::derive_local(move || room.with(|room| room.prediction.clone()).flatten());
     let outcome_ids = Signal::derive_local({
@@ -258,17 +258,17 @@ fn ChatBetForm(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVi
             .find(|row| row.with(|channel| channel.id) == id)?
             .with(|channel| channel.points?.balance)
     });
-    let bet_amount_sig = wall.bet_amount;
+    let bet_amount_sig = wall.room.bet_amount;
     let place = {
         let wall = wall.clone();
         move |_: &mut EventCx<'_, events::Click>| {
-            let Some((prediction_id, outcome_id)) = wall.bet_outcome.get_untracked() else {
+            let Some((prediction_id, outcome_id)) = wall.room.bet_outcome.get_untracked() else {
                 return;
             };
             let Some(channel) = room.with_untracked(|room| room.channel) else {
                 return;
             };
-            let Ok(points) = wall.bet_amount.get_untracked().trim().parse::<u64>() else {
+            let Ok(points) = wall.room.bet_amount.get_untracked().trim().parse::<u64>() else {
                 return;
             };
             state.clear_chat_notice(channel);
@@ -278,8 +278,8 @@ fn ChatBetForm(state: UiState, view: ViewState, room: ActiveRoom) -> impl IntoVi
                 outcome_id,
                 points,
             });
-            wall.bet_outcome.set(None);
-            wall.bet_amount.set(String::new());
+            wall.room.bet_outcome.set(None);
+            wall.room.bet_amount.set(String::new());
         }
     };
 
@@ -370,7 +370,8 @@ fn ChatOutcomeRow(
                 .flatten()
                 && prediction.status == PredictionStatus::Active
             {
-                wall.bet_outcome
+                wall.room
+                    .bet_outcome
                     .set(Some((prediction.id, outcome_id.clone())));
             }
         }
@@ -431,9 +432,9 @@ pub(super) fn ChatHighlights(
     let settings = wall.settings;
     let hidden =
         Signal::derive_local(move || settings.with(|settings| settings.chat.bar_collapsed));
-    let hidden_pin = wall.hidden_pin;
-    let bet_outcome = wall.bet_outcome;
-    let poll_pick = wall.poll_pick;
+    let hidden_pin = wall.room.hidden_pin;
+    let bet_outcome = wall.room.bet_outcome;
+    let poll_pick = wall.room.poll_pick;
     let voting = move || {
         poll_pick.with_untracked(|pick| {
             pick.as_ref().is_some_and(|(picked, _)| {
