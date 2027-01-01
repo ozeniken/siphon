@@ -147,7 +147,7 @@ let
 
   # The Windows prefix is cross-built from this checkout; the Linux build uses
   # nixpkgs'.
-  libplaceboRev = "b785229836d6879249ecb21551ba098ed549b5f6";
+  libplaceboRev = "8c3c0579afd1fdc42dddc7fc403de715e0b8da68";
 
   libplacebo = pkgs.fetchgit {
     url = "https://github.com/haasn/libplacebo";
@@ -155,7 +155,7 @@ let
     # Submodules included: libplacebo vendors Vulkan-Headers, fast_float and its
     # code-generator dependencies, and fetching them here is what keeps the
     # meson build offline.
-    hash = "sha256-Lmv8sryqHmWwOIztXg+JR+Pw7TlrK5vANayZXbZ4PXU=";
+    hash = "sha256-G8R/SaIEizxtYg9nuN/ifnJoMr+vdJhQXlG9fybEWLg=";
   };
 
   # shaderc has no release that carries its third_party checkouts, and its CMake
