@@ -147,16 +147,22 @@ let
 
   # The UI's brand face, Chillax. Its license allows embedding the font in the
   # application but not redistributing the file from a repository, so
-  # `crates/ui/build.rs` fetches it from Fontshare. The endpoint hands out a zip
-  # generated per request (its entry timestamps move), so this is a `fetchzip`:
-  # the hash covers the unpacked tree, not the archive bytes.
+  # `crates/ui/build.rs` fetches it from Fontshare. The endpoint makes the zip per
+  # request, and its servers hand out different builds of the other files. The
+  # hash covers only the file that Siphon uses.
   #
-  # If Fontshare revises the family the hash changes; update it by building with
+  # If Fontshare revises this file the hash changes; update it by building with
   # `lib.fakeHash` and copying the hash the mismatch reports.
   chillax = pkgs.fetchzip {
+    name = "chillax";
     url = "https://api.fontshare.com/v2/fonts/download/chillax";
     extension = "zip";
-    hash = "sha256-MUxvpgRE42wQQKa54oMjIZt9WmQNjBuK7DbS0DxtkXk=";
+    postFetch = ''
+      mv $out/Fonts/TTF/Chillax-Variable.ttf $TMPDIR/
+      rm -r $out
+      install -Dm444 -t $out $TMPDIR/Chillax-Variable.ttf
+    '';
+    hash = "sha256-bKFKX0+y9osKqkc9nkIifYhMDcjA+Rz9uOHIr0YFP0E=";
   };
 
   # Headers, import libraries, DLLs and `LICENSE.txt`.
@@ -248,5 +254,5 @@ in
 
   # The one path the three cargo builds name; `crates/ui/build.rs` reads it as
   # `SIPHON_CHILLAX_TTF`.
-  chillaxTtf = "${chillax}/Fonts/TTF/Chillax-Variable.ttf";
+  chillaxTtf = "${chillax}/Chillax-Variable.ttf";
 }
