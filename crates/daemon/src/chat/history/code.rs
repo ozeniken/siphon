@@ -11,10 +11,12 @@ use siphon_shared::riffle::ChatKind;
 use siphon_shared::riffle::Delivery;
 use siphon_shared::riffle::EmoteProvider;
 use siphon_shared::riffle::FollowersOnly;
+use siphon_shared::riffle::GiftRecipient;
 use siphon_shared::riffle::MessageEffect;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::RewardId;
 
+use super::replay::user;
 use crate::chat::image::ImageKey;
 use crate::chat::image::TwitchEmoteId;
 
@@ -369,12 +371,15 @@ pub const fn kind(kind: &ChatKind) -> (i64, Option<i64>) {
     }
 }
 
+/// What Twitch said, and the id and the name of who got a gift.
+pub type StoredNotice = (String, Option<i64>, Option<String>);
+
 /// The kind a message was stored as. `notice` and `reward` read the tables that
 /// only some have a row in.
 pub fn read_kind(
     kind: i64,
     detail: Option<i64>,
-    notice: impl FnOnce() -> QueryResult<(String, Option<String>)>,
+    notice: impl FnOnce() -> QueryResult<StoredNotice>,
     reward: impl FnOnce() -> QueryResult<RewardId>,
 ) -> QueryResult<ChatKind> {
     let detail = || detail.ok_or_else(|| unknown("kind of message"));
@@ -386,7 +391,11 @@ pub fn read_kind(
         },
         3 => ChatKind::Notice(notice()?.0),
         4 => {
-            let (text, recipient) = notice()?;
+            let (text, id, name) = notice()?;
+            let recipient = name.map(|display_name| GiftRecipient {
+                id: user(id),
+                display_name,
+            });
             ChatKind::Gift { text, recipient }
         }
         5 => ChatKind::Redeemed {
@@ -416,6 +425,8 @@ pub fn read_kind(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU64;
+
     use super::*;
 
     #[test]
@@ -483,7 +494,10 @@ mod tests {
             ChatKind::Notice("words".to_owned()),
             ChatKind::Gift {
                 text: "words".to_owned(),
-                recipient: Some("bo".to_owned()),
+                recipient: Some(GiftRecipient {
+                    id: NonZeroU64::new(5),
+                    display_name: "bo".to_owned(),
+                }),
             },
             ChatKind::Redeemed {
                 reward: id,
@@ -501,7 +515,7 @@ mod tests {
         }
         for known in kinds {
             let (code, detail) = kind(&known);
-            let notice = || Ok(("words".to_owned(), Some("bo".to_owned())));
+            let notice = || Ok(("words".to_owned(), Some(5), Some("bo".to_owned())));
             assert_eq!(
                 read_kind(code, detail, notice, || Ok(id)).expect("known"),
                 known

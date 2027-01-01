@@ -211,7 +211,8 @@ table! {
     message_notice (message) {
         message -> BigInt,
         words -> Text,
-        recipient -> Nullable<Text>,
+        recipient -> Nullable<BigInt>,
+        name -> Nullable<Text>,
     }
 }
 
@@ -312,6 +313,7 @@ table! {
         message -> BigInt,
         uuid -> Binary,
         ends -> Nullable<BigInt>,
+        pinner -> Nullable<BigInt>,
         name -> Text,
     }
 }
@@ -366,6 +368,7 @@ table! {
         position -> BigInt,
         points -> BigInt,
         won -> Nullable<BigInt>,
+        chatter -> Nullable<BigInt>,
         name -> Text,
     }
 }

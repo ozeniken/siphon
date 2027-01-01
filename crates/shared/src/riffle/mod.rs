@@ -94,6 +94,7 @@ pub use protocol::EmoteSource;
 pub use protocol::Followed;
 pub use protocol::FollowersOnly;
 pub use protocol::FoundMessage;
+pub use protocol::GiftRecipient;
 pub use protocol::HypeTrainView;
 pub use protocol::IdentityChange;
 pub use protocol::IdentityView;

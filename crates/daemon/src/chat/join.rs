@@ -48,7 +48,7 @@ query SiphonChatJoin($channelID: ID!, $userID: ID!, $history: Boolean!) {
   }
   channel(id: $channelID) {
     pinnedChatMessages(first: 1) {
-      edges { node { id endsAt pinnedMessage { ...Said } pinnedBy { displayName } } }
+      edges { node { id endsAt pinnedMessage { ...Said } pinnedBy { id displayName } } }
     }
     activePredictionEvents { ...Prediction }
     lockedPredictionEvents { ...Prediction }
@@ -78,7 +78,7 @@ fragment Prediction on PredictionEvent {
   winningOutcome { id }
   outcomes {
     id title color totalPoints totalUsers
-    topPredictors { points pointsWon user { displayName } }
+    topPredictors { points pointsWon user { id displayName } }
   }
   self { prediction { points pointsWon result outcome { id } } }
 }",
