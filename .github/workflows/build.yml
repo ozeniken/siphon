@@ -310,6 +310,8 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
+          # Not what the checks of a release leave behind.
+          pattern: siphon-*
           merge-multiple: true
           # The two zips are release files, not wrappers to unpack.
           skip-decompress: true

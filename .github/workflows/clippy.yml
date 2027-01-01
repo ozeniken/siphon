@@ -1,7 +1,7 @@
 name: clippy
 
 # Lint the whole workspace natively and for the Windows target, and run the
-# tests natively, on every branch push; `release.yml` calls this too, so a
+# tests on Linux and Windows, on every branch push; `release.yml` calls this too, so a
 # release waits for it. Every step builds a check from the flake, so the jobs use
 # the same rust toolchain, MSVC CRT/SDK and libplacebo prefix the packages build
 # with, and they reuse the dependency layer the binaries are built from instead
@@ -108,8 +108,60 @@ jobs:
       - name: lint
         run: nix build --keep-going --no-link ${{ matrix.lints }}
 
-      # Only natively: nothing here can run a Windows binary. A lint failure does
-      # not hide the test result.
+      # A lint failure does not hide the test result.
       - name: test
         if: ${{ !cancelled() && matrix.target == 'linux' }}
         run: nix build -L --no-link .#linux-tests
+
+      - name: build the Windows tests
+        id: tests
+        if: ${{ !cancelled() && matrix.target == 'windows' }}
+        run: nix build -L --out-link "$RUNNER_TEMP/tests" .#windows-tests
+
+      - name: hand the Windows tests over
+        if: ${{ !cancelled() && steps.tests.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-tests
+          path: ${{ runner.temp }}/tests/
+          retention-days: 1
+          compression-level: 1
+
+  windows:
+    name: ${{ matrix.name }}
+    needs: check
+    if: ${{ !cancelled() }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows tests
+            os: windows-2025
+          # The server has no private interfaces for the composition swapchain
+          # (`chain/composition.rs`). GitHub's only Windows 11 is this one, which
+          # emulates x64.
+          - name: Windows 11 swap chain
+            os: windows-11-arm
+            options: -SwapChainOnly
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-tests
+          path: windows-tests
+
+      - name: test
+        shell: pwsh
+        run: ./scripts/test-windows.ps1 -Payload windows-tests -Out out ${{ matrix.options }}
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: output-${{ matrix.os }}
+          path: out/
+          retention-days: 7

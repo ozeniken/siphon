@@ -251,7 +251,37 @@ has the captures. CI builds all of these; locally the same command works:
 nix build .#windows-clippy
 nix build .#linux-clippy
 nix build -L .#linux-tests
+nix build -L .#windows-tests # runs nothing
 ```
+
+`windows-tests` builds the same tests for Windows, and both programs beside
+them, in a profile of its own (`windows-tests` in `Cargo.toml`). The Windows
+layer holds the dependencies of that profile too. Nothing on Linux runs the
+result: CI hands it to two Windows machines.
+
+- `windows-2025` runs every test, and then uses Siphon itself
+  (`scripts/try-siphon.ps1`): it opens the window, drags its border, closes it to
+  the tray, brings it back with a second launch and quits. Screenshots and logs
+  are in the run's artifacts.
+- `windows-11-arm` runs the one test that presents through the composition
+  swapchain. A Windows Server lacks the private interfaces it needs, and this is
+  GitHub's only Windows 11. It emulates x64. The image follows Windows updates, so
+  an update that takes the interfaces away fails here.
+
+The machines have no GPU. `scripts/test-windows.ps1` installs two Vulkan drivers
+from Mesa that draw on the CPU: `dzn` for the tests, which shares an adapter with
+D3D12, and `lvp` for Siphon, because `dzn` cannot resize a window. These stay
+untested:
+
+- D3D12 video decoding, and Vulkan reading the decoded planes. `dzn` reads shared
+  textures wrongly.
+- Siphon's own window on the composition swapchain, and its resize steps. `dzn`
+  cannot import a window buffer on Windows 11, so the test presents buffers that
+  D3D12 filled.
+- HDR, several monitors, real sound output, and anything about timing.
+
+On a PC with a GPU and `ffmpeg`, `decoded_planes_reach_libplacebo_unchanged`
+covers the first of them.
 
 They are packages as well as checks: `nix build` only inserts the system for
 `packages`/`legacyPackages`, so `.#checks.linux-clippy` would need
