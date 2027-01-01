@@ -18,12 +18,14 @@ use zgui::platform::Surface;
 use zgui_render_wgpu::Gpu;
 
 use super::Acquired;
+use super::StandIn;
 use super::Wait;
 use super::composition::Composition;
 use super::corners::Corners;
 use super::display::Watch;
 use super::drags::Drags;
 use super::drags::dragging;
+use super::note_stand_in;
 use super::wsi;
 use crate::placebo::Placebo;
 
@@ -111,6 +113,7 @@ impl Chain {
                 }
                 Err(error) => {
                     info!(target: "ui", "no composition swapchain, using Vulkan's: {error}");
+                    note_stand_in(StandIn::Now);
                 }
             }
         }
@@ -160,6 +163,7 @@ impl Chain {
         }
         self.back_at = Some(Instant::now() + STAND_IN * (1 << self.failures.min(LONGEST)));
         self.failures += 1;
+        note_stand_in(StandIn::Now);
         // The window has to be free of the old chain first.
         self.backend = Backend::None;
         match self.vulkan() {
@@ -175,6 +179,9 @@ impl Chain {
             Ok(chain) => {
                 self.backend = chain;
                 self.working = Some(Instant::now());
+                if super::stand_in() == StandIn::Now {
+                    note_stand_in(StandIn::Over);
+                }
             }
             Err(error) => {
                 warn!(target: "ui", "composition swapchain: still not working: {error}");

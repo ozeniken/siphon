@@ -295,6 +295,8 @@ struct Drag {
     size: Cell<(u32, u32)>,
     /// The resize step's object, until a commit takes it.
     object: Cell<HANDLE>,
+    /// Whether the log has it that a step had no object.
+    warned: Cell<bool>,
     /// Whether the frame the window waits for has been committed.
     drawn: Cell<bool>,
     /// Whether DWM is still holding the last step back.
@@ -333,6 +335,7 @@ impl Drag {
             awaited: Cell::new(None),
             size: Cell::new((0, 0)),
             object: Cell::new(HANDLE::default()),
+            warned: Cell::new(false),
             drawn: Cell::new(false),
             held: Cell::new(false),
             // SAFETY: a plain registration of a constant name.
@@ -398,6 +401,9 @@ impl Drag {
         let mut object = HANDLE::default();
         // SAFETY: our window, on its own thread.
         unsafe { (self.layout.object)(hwnd, &mut object) };
+        if object.is_invalid() && !self.warned.replace(true) {
+            warn!(target: "ui", "Windows gives no synchronization object: resizes are out of sync");
+        }
         self.object.set(object);
         self.awaited.set(Some(self.size.get()));
         self.drawn.set(false);

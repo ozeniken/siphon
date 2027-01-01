@@ -538,6 +538,10 @@ impl WatchContext {
         if self.wall.gpu_stuck.get_untracked() != gpu_stuck {
             self.wall.gpu_stuck.set(gpu_stuck);
         }
+        let stand_in = crate::chain::stand_in();
+        if self.wall.stand_in.get_untracked() != stand_in {
+            self.wall.stand_in.set(stand_in);
+        }
         self.state.presets.refresh();
         self.state
             .presets
