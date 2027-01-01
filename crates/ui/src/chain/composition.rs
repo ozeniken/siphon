@@ -621,6 +621,11 @@ struct State {
     /// Vulkan side.
     rendered: ID3D12Fence,
     semaphore: vk::Semaphore,
+    /// Signalled by the queue once the presents before a frame have run, which
+    /// libplacebo waits for before it draws; `ready_semaphore` is its Vulkan side.
+    ready: ID3D12Fence,
+    ready_semaphore: vk::Semaphore,
+    /// The frame both fences are at.
     value: u64,
     idle: ID3D12Fence,
     idle_value: u64,
@@ -660,6 +665,9 @@ impl State {
             let rendered: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
                 .context("create the render fence")?;
+            let ready: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_SHARED)
+                .context("create the buffer fence")?;
             let idle: ID3D12Fence = device
                 .CreateFence(0, D3D12_FENCE_FLAG_NONE)
                 .context("create the idle fence")?;
@@ -701,7 +709,18 @@ impl State {
             composition.Commit().context("commit the visual")?;
 
             // Last, so that nothing above can leak it.
-            let semaphore = interop::import_fence(placebo, &Shared::new(&device, &rendered)?)?;
+            let (rendered_handle, ready_handle) = (
+                Shared::new(&device, &rendered)?,
+                Shared::new(&device, &ready)?,
+            );
+            let semaphore = interop::import_fence(placebo, &rendered_handle)?;
+            let ready_semaphore = match interop::import_fence(placebo, &ready_handle) {
+                Ok(ready_semaphore) => ready_semaphore,
+                Err(error) => {
+                    placebo.device().destroy_semaphore(semaphore, None);
+                    return Err(error);
+                }
+            };
             Ok(Self {
                 placebo: Rc::clone(placebo),
                 hwnd,
@@ -709,6 +728,8 @@ impl State {
                 queue,
                 rendered,
                 semaphore,
+                ready,
+                ready_semaphore,
                 value: 0,
                 idle,
                 idle_value: 0,
@@ -771,6 +792,13 @@ impl State {
     /// Waits until neither API has work left on the buffers. When this returns
     /// false the GPU may still use them, so they have to be leaked, not freed.
     fn drain(&mut self) -> bool {
+        // libplacebo waits for the presents before its last frame. One that is
+        // stuck would hold up everything on the Vulkan device for good.
+        if let Err(error) = interop::wait_fence(&self.ready, self.value, GPU_WAIT_MS) {
+            warn!(target: "ui", "composition swapchain: {error}");
+            // SAFETY: a live fence.
+            let _ = unsafe { self.ready.Signal(self.value) };
+        }
         self.placebo.finish();
         self.idle_value += 1;
         // SAFETY: live queue and fences. On a removed device the signal fails
@@ -932,18 +960,23 @@ impl State {
             return Ok(None);
         };
         self.starved = None;
+        self.value += 1;
+        // The event says the compositor let go of the buffer. What the queue still
+        // has to do for earlier presents has to come before the drawing as well.
+        // SAFETY: a live queue and fence.
+        unsafe { self.queue.Signal(&self.ready, self.value) }
+            .context("order the drawing after the presents")?;
         let texture = self.buffers[index].target.texture;
         self.acquired = Some(index);
         // The whole buffer is drawn, so what it held does not matter.
         self.placebo
-            .release(texture, pl::VkImageLayout::VK_IMAGE_LAYOUT_UNDEFINED);
+            .release_discarded(texture, self.ready_semaphore, self.value);
         Ok(Some(texture))
     }
 
     /// Shows the frame drawn into the acquired buffer.
     fn show(&mut self, drag: &Drag, size: (u32, u32), wait: Wait) -> eros::Result<()> {
         let index = self.acquired.take().context("no frame was acquired")?;
-        self.value += 1;
         eros::ensure!(
             self.placebo.hold_external(
                 self.buffers[index].target.texture,
@@ -1048,11 +1081,11 @@ impl Drop for State {
         }
         self.drop_buffers();
         if self.drain() {
-            // SAFETY: the GPU is idle, so nothing waits on the semaphore.
+            let device = self.placebo.device();
+            // SAFETY: the GPU is idle, so nothing waits on the semaphores.
             unsafe {
-                self.placebo
-                    .device()
-                    .destroy_semaphore(self.semaphore, None);
+                device.destroy_semaphore(self.semaphore, None);
+                device.destroy_semaphore(self.ready_semaphore, None);
             }
         }
     }
