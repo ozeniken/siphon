@@ -227,6 +227,10 @@ in `app/wall.rs` and `app/chat*.rs`.
   over another tile all but the two are dimmed. A double click on a stream trades it
   with the one made primary last, or makes it primary when none is; on the only
   stream it is full screen.
+- Dragging with the right button puts the two in sync (`Wall::link_sync`), with all
+  that are in sync with either. The label then says with whom, beside the color the
+  group gets, and the whole group stays bright. If they are in sync already, the
+  dragged one leaves the group.
 - Every stream is decoded. An auxiliary one, or one of more than four equal ones,
   tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
   Auto gets the lowest quality with as many (see `riffle.md`).
@@ -257,7 +261,8 @@ in `app/wall.rs` and `app/chat*.rs`.
   YouTube's: a row for each setting with its value (`MenuRow`), and a page of
   choices behind it (`MenuPage`, `MenuChoice`) that stays open after a choice, so
   that several can be compared. The controls stay on screen while it is open. It
-  holds the quality, the sync group (from two streams on), volume up to 150% and
+  holds the quality, the sync colors (from two streams on, in the row itself: a click
+  picks one and a second click leaves it), volume up to 150% and
   balance, and the sound output, which is the one from Settings and so the same for
   every stream. Quality lists what Twitch offers for this broadcast and lasts until the
   window closes. Its last entry is Audio only: the tile then shows the channel's
@@ -268,6 +273,8 @@ in `app/wall.rs` and `app/chat*.rs`.
 - Sync groups are four vivid colors. A stream is in one or none, its color shows
   in the settings menu, and picking the color is the whole gesture: the group lines
   itself up (see `riffle.md`).
+- A right-click on the time behind live opens the targets: as little as possible, or 2 to
+  30 s. With a target the time is black on white, as Solo is while it is on.
 - The seek bar runs from the start of the broadcast to the live edge. A drag
   shows the time it would land on and seeks once, when it is let go. Presses of
   the arrow keys add up for 250 ms before the seek is sent. A target within 4 s

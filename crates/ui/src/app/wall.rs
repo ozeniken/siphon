@@ -43,7 +43,8 @@ use super::save_part::Picked;
 use super::sound::Outputs;
 use super::sync::SYNC_COLORS;
 use super::sync::SyncGroup;
-use super::sync::in_sync_group;
+use super::sync::aligned_group;
+use super::sync::sync_color_of;
 use super::tray::TrayUi;
 use super::vods::PastBroadcast;
 use super::watch::Playback;
@@ -70,10 +71,20 @@ pub(super) enum Browse {
     Vods(u64),
 }
 
-/// A tile being dragged, and the one it would trade places with.
+/// What dragging a tile onto another does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DragAction {
+    /// They trade places.
+    Swap,
+    /// They play in sync, with the groups they are in, or stop if they do already.
+    Sync,
+}
+
+/// A tile being dragged, and the one under the pointer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TileDrag {
     pub(super) id: u64,
+    pub(super) action: DragAction,
     pub(super) over: Option<u64>,
 }
 
@@ -822,14 +833,66 @@ impl Wall {
         } else {
             CatchUpWish::At(speed)
         };
-        self.set_catch_up(id, wish);
+        self.ask_catch_up(id, wish);
     }
 
     pub(super) fn toggle_catch_up(&self, id: u64) {
-        let grouped = self
-            .groups
-            .with_untracked(|groups| in_sync_group(groups, id));
-        self.set_catch_up(id, self.catch_up_wish(id).toggled(grouped));
+        self.ask_catch_up(id, self.catch_up_wish(id).toggled());
+    }
+
+    /// What the user wants for a stream goes for its whole sync group, which
+    /// stays together.
+    pub(super) fn ask_catch_up(&self, id: u64, wish: CatchUpWish) {
+        self.set_catch_up(id, wish);
+        let members = self.groups.with_untracked(|groups| {
+            sync_color_of(groups, id).map(|color| groups[color].members().to_vec())
+        });
+        for member in members.unwrap_or_default() {
+            self.set_catch_up(member, wish);
+        }
+    }
+
+    /// Ends a catch-up that is over for a stream, and for those it is lined up
+    /// with: they are there with the first of them.
+    pub(super) fn settle_catch_up(&self, id: u64, wish: CatchUpWish) {
+        self.set_catch_up(id, wish);
+        let aligned = self.groups.with_untracked(|groups| {
+            aligned_group(groups, id).map(|group| group.aligned().to_vec())
+        });
+        for member in aligned.unwrap_or_default() {
+            self.set_catch_up(member, wish);
+        }
+    }
+
+    /// Gives streams that were just lined up one wish. One that is held holds the
+    /// others too.
+    pub(super) fn level_catch_up(&self, ids: &[u64]) {
+        let wishes = || ids.iter().map(|id| self.catch_up_wish(*id));
+        let held = wishes().find(|wish| !wish.runs());
+        let Some(wish) = held.or_else(|| wishes().max_by_key(|wish| *wish != CatchUpWish::Auto))
+        else {
+            return;
+        };
+        for id in ids {
+            self.set_catch_up(*id, wish);
+        }
+    }
+
+    /// How many seconds behind live the user wants a stream, or `None` for as
+    /// close as it gets.
+    pub(super) fn live_target(&self, id: u64) -> Option<u8> {
+        self.settings
+            .with_untracked(|settings| settings.channel(id).live_target)
+    }
+
+    /// Sets that, and goes there.
+    pub(super) fn set_live_target(&self, id: u64, seconds: Option<u8>) {
+        crate::settings::update(self.settings, |settings| {
+            let mut prefs = settings.channel(id);
+            prefs.live_target = seconds;
+            settings.set_channel(id, prefs);
+        });
+        self.ask_catch_up(id, CatchUpWish::On);
     }
 
     pub(super) fn catch_up_wish(&self, id: u64) -> CatchUpWish {
@@ -852,10 +915,10 @@ impl Wall {
 
     /// Whether a stream is being kept at the live edge, for its controls.
     pub(super) fn catching_up(&self, id: u64) -> Signal<bool, LocalStorage> {
-        let (wishes, groups) = (self.catch_up, self.groups);
+        let wishes = self.catch_up;
         Signal::derive_local(move || {
             let wish = wishes.with(|wishes| wishes.get(&id).copied().unwrap_or_default());
-            wish.runs(groups.with(|groups| in_sync_group(groups, id)))
+            wish.runs()
         })
     }
 

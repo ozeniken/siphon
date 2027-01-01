@@ -4,7 +4,8 @@
 //! between a `begin_capture` and `take_capture` call, resampled to
 //! [`CAPTURE_RATE`] for the sync-group correlator, and holds an output delay
 //! that a group sync uses to line streams up without touching their
-//! decoders. The callback feeds it a buffer at a time under a short mutex
+//! decoders: silence for a large one, and slower playback for a small one. The
+//! callback feeds it a buffer at a time under a short mutex
 //! hold; `begin_capture` reserves the samples, so the real-time callback
 //! never allocates.
 
@@ -12,6 +13,7 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::PoisonError;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -19,6 +21,13 @@ use std::time::Instant;
 
 /// Rate of captured samples in hertz.
 pub const CAPTURE_RATE: u32 = 8_000;
+
+/// The longest delay made by playing slower. A longer one is silence.
+const GLIDE_WITHIN: Duration = Duration::from_millis(150);
+
+/// How much slower a stream plays while it is delayed without silence. The
+/// stretcher only resamples at this speed.
+const GLIDE: f32 = 0.03;
 
 #[derive(Default)]
 struct Capture {
@@ -91,6 +100,8 @@ pub struct AudioTap {
     capturing: AtomicBool,
     /// Frames of silence still to play.
     delay: AtomicUsize,
+    /// Microseconds still to fall back by playing slower.
+    glide: AtomicU64,
     device_rate: u32,
 }
 
@@ -101,6 +112,7 @@ impl AudioTap {
             capture: Mutex::default(),
             capturing: AtomicBool::new(false),
             delay: AtomicUsize::new(0),
+            glide: AtomicU64::new(0),
             device_rate: device_rate.max(1),
         }
     }
@@ -153,15 +165,46 @@ impl AudioTap {
         }
     }
 
-    /// Plays `delay` of silence before the rest of the stream. Used by group
-    /// sync to delay an early stream onto the group's latest one.
+    /// Plays the rest of the stream `delay` later. Used by group sync to delay
+    /// an early stream onto the group's latest one.
     pub fn delay_by(&self, delay: Duration) {
+        if delay <= GLIDE_WITHIN {
+            let micros = u64::try_from(delay.as_micros()).unwrap_or(0);
+            self.glide.store(micros, Ordering::Relaxed);
+            return;
+        }
         let frames = delay.as_secs_f64() * f64::from(self.device_rate);
         self.delay.store(frames.round() as usize, Ordering::Relaxed);
     }
 
     pub fn clear_delay(&self) {
         self.delay.store(0, Ordering::Relaxed);
+        self.glide.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the last delay is over.
+    #[must_use]
+    pub fn is_settled(&self) -> bool {
+        self.delay.load(Ordering::Relaxed) == 0 && self.glide.load(Ordering::Relaxed) == 0
+    }
+
+    /// What the speed is multiplied by until [`AudioTap::glided`] ends the delay.
+    pub(crate) fn glide(&self) -> f32 {
+        if self.glide.load(Ordering::Relaxed) == 0 {
+            1.0
+        } else {
+            1.0 - GLIDE
+        }
+    }
+
+    /// Counts `seconds` of output that played at the speed of
+    /// [`AudioTap::glide`].
+    pub(crate) fn glided(&self, seconds: f64) {
+        let micros = (seconds * f64::from(GLIDE) * 1e6).round() as u64;
+        self.glide
+            .update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.saturating_sub(micros)
+            });
     }
 
     /// Takes up to `frames` of the silence still to play.
@@ -238,7 +281,24 @@ mod tests {
     #[test]
     fn a_delay_ends_inside_a_buffer() {
         let tap = AudioTap::new(8_000);
-        tap.delay_by(Duration::from_millis(3));
-        assert_eq!([(); 3].map(|()| tap.take_delay(16)), [16, 8, 0]);
+        tap.delay_by(Duration::from_millis(253));
+        assert!(!tap.is_settled());
+        assert_eq!([(); 3].map(|()| tap.take_delay(2_000)), [2_000, 24, 0]);
+        assert!(tap.is_settled());
+    }
+
+    #[test]
+    fn a_small_delay_is_played_slower_and_not_as_silence() {
+        let (tap, chunk) = (AudioTap::new(48_000), 0.006);
+        tap.delay_by(Duration::from_millis(30));
+        assert_eq!(tap.take_delay(1_000), 0);
+        let (mut played, mut source) = (0.0, 0.0);
+        while !tap.is_settled() {
+            source = f64::from(tap.glide()).mul_add(chunk, source);
+            tap.glided(chunk);
+            played += chunk;
+        }
+        assert!((played - source - 0.03f64).abs() < 0.001);
+        assert!((tap.glide() - 1.0).abs() < f32::EPSILON);
     }
 }

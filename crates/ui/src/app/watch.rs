@@ -65,6 +65,8 @@ use super::recordings::RecordingListProps;
 use super::recordings::any_recorded;
 use super::recordings::keep_recordings_listed;
 use super::settings_page::preset_options;
+use super::sync;
+use super::sync::Link;
 use super::tabs::TabPill;
 use super::tile::PendingSeek;
 use super::vods::PastBroadcast;
@@ -74,6 +76,7 @@ use super::vods::VodPageProps;
 use super::vods::What;
 use super::vods::past_name;
 use super::wall::Browse;
+use super::wall::DragAction;
 use super::wall::TileDrag;
 use super::wall::WALL_CAP;
 use super::wall::Wall;
@@ -264,6 +267,25 @@ impl Readout {
         let since =
             |ms: Option<u64>| format_duration_ms(ms.unwrap_or(start_ms).saturating_sub(start_ms));
         format!("{} / {}", since(self.position_ms), since(self.edge_ms))
+    }
+}
+
+/// The controls on a video that are filled while they are on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Toggle {
+    Primary,
+    Solo,
+    CatchUp,
+}
+
+/// How many seconds behind live a stream can be kept. 0 is as close as it gets.
+const LIVE_TARGETS: [u8; 9] = [0, 2, 3, 5, 8, 10, 15, 20, 30];
+
+fn target_label(seconds: u8) -> String {
+    if seconds == 0 {
+        "As little as possible".to_owned()
+    } else {
+        format!("{seconds} seconds")
     }
 }
 
@@ -824,6 +846,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
     let adding = RwSignal::new_local(false);
     let drag_at = wall.drag_at;
+    let groups = wall.groups;
     let ghost_at = Signal::derive_local(move || {
         let (x, y) = drag_at.get();
         let origin = wall_ref.window_bounds().map_or((0.0, 0.0), |bounds| {
@@ -841,10 +864,32 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             find_channel(channels, id)
                 .map_or_else(String::new, |row| row.with(channel_display_name))
         };
-        drag.get().map_or_else(String::new, |drag| {
-            drag.over
-                .map_or_else(|| name(drag.id), |over| format!("Swap with {}", name(over)))
-        })
+        let Some(drag) = drag.get() else {
+            return String::new();
+        };
+        match (drag.over, drag.action) {
+            (None, _) => name(drag.id),
+            (Some(over), DragAction::Swap) => format!("Swap with {}", name(over)),
+            (Some(over), DragAction::Sync) => groups.with(|groups| {
+                let what = match sync::link_of(groups, drag.id, over) {
+                    Link::Joins(_) => "Sync with",
+                    Link::Leaves => "Unsync from",
+                    Link::NoColor => return "All four sync colors are in use".to_owned(),
+                };
+                match sync::linked(groups, drag.id, over).len() - 2 {
+                    0 => format!("{what} {}", name(over)),
+                    more => format!("{what} {} and {more} more", name(over)),
+                }
+            }),
+        }
+    });
+    // The color that the two streams get.
+    let ghost_color = Signal::derive_local(move || {
+        let drag = drag.get().filter(|drag| drag.action == DragAction::Sync)?;
+        match groups.with(|groups| Some(sync::link_of(groups, drag.id, drag.over?)))? {
+            Link::Joins(color) => Some(sync::SYNC_COLORS[color].1.to_owned()),
+            Link::Leaves | Link::NoColor => None,
+        }
     });
 
     view! {
@@ -885,6 +930,9 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                                 style:top = move || Some(format!("{:.0}px", ghost_at.get().1))
                             ) {
                                 ChannelAvatar(state = row_state.get_value(), channel = channel)
+                                if move || ghost_color.get().is_some() {
+                                    box(class = "menu-dot", style:background-color = move || ghost_color.get()) {}
+                                }
                                 text {{move || ghost_label.get()}}
                             }
                         }
@@ -1154,6 +1202,21 @@ fn WallTile(
     let hovered = RwSignal::new_local(false);
     let pointed = wall.pointed;
     let menu_open = RwSignal::new_local(false);
+    // The menu of the time behind live.
+    let target_open = RwSignal::new_local(false);
+    let settings = wall.settings;
+    let live_target =
+        Signal::derive_local(move || settings.with(|settings| settings.channel(id).live_target));
+    let target_choice = Binding::controlled(
+        Signal::derive_local(move || live_target.get().unwrap_or(0).to_string()),
+        {
+            let wall = wall.clone();
+            move |seconds: String| {
+                let seconds = seconds.parse().ok().filter(|seconds| *seconds > 0);
+                wall.set_live_target(id, seconds);
+            }
+        },
+    );
     let mini_on = wall.mini.on();
     // The narrower the picture, the fewer and smaller the controls, so that the
     // whole row always fits.
@@ -1170,7 +1233,7 @@ fn WallTile(
             if drag.get().is_some() {
                 return false;
             }
-            (menu_open.get() || paused.get()) && !offline.get()
+            (menu_open.get() || target_open.get() || paused.get()) && !offline.get()
                 || !idle.get() && (hovered.get() || (keys.get() && focus.get() == Some(id)))
         }
     });
@@ -1218,12 +1281,17 @@ fn WallTile(
         move |_: &mut EventCx<'_, events::Click>| wall.toggle_paused(id)
     };
     let stored_wall = StoredValue::new_local(wall.clone());
+    // The button that was clicked and that the pointer is still on. Once it is off it
+    // shows no highlight for the pointer, which would look like it is half on.
+    let clicked = RwSignal::new_local(None::<Toggle>);
     let toggle_solo = move |_: &mut EventCx<'_, events::Click>| {
+        clicked.set(Some(Toggle::Solo));
         stored_wall.with_value(|wall| wall.toggle_solo(id));
     };
     // Shared, because a tooltip's content is made by a closure of its own.
     let catch_up_wall = StoredValue::new_local(wall.clone());
     let toggle_catch_up = move |_: &mut EventCx<'_, events::Click>| {
+        clicked.set(Some(Toggle::CatchUp));
         catch_up_wall.with_value(|wall| wall.toggle_catch_up(id));
     };
     let immersive = Signal::derive_local({
@@ -1244,15 +1312,29 @@ fn WallTile(
         }
     });
     let toggle_primary = move |_: &mut EventCx<'_, events::Click>| {
+        clicked.set(Some(Toggle::Primary));
         stored_wall.with_value(|wall| wall.toggle_primary(&channels.get_untracked(), id));
     };
     // The pointer can still move over a tile in the frame that takes it away, so its
     // handlers may find these gone.
-    // A press on the picture, until it becomes a drag or a click.
-    let pressed = StoredValue::new_local(None::<(f32, f32)>);
+    // A press on the picture, until it becomes a drag or a click, and the button.
+    let pressed = StoredValue::new_local(None::<(PointerButton, (f32, f32))>);
     let was_dragged = StoredValue::new_local(false);
     let drag_sig = wall.drag;
     let drag_at = wall.drag_at;
+    let groups = wall.groups;
+    // Whether a tile is dragged over another, and this one has no part in it.
+    let dimmed = Signal::derive_local(move || {
+        let Some((drag, over)) = drag_sig.get().and_then(|drag| Some((drag, drag.over?))) else {
+            return false;
+        };
+        match drag.action {
+            DragAction::Swap => drag.id != id && over != id,
+            DragAction::Sync => {
+                groups.with(|groups| !sync::linked(groups, drag.id, over).contains(&id))
+            }
+        }
+    });
     let mini = StoredValue::new_local(wall.mini.clone());
     let drag_window = window.clone();
     let mini_button = {
@@ -1316,17 +1398,26 @@ fn WallTile(
                 class = "wall-body",
                 a11y:label = move || display_name.get(),
                 on:pointer_down = move |ev: &mut EventCx<'_, events::PointerDown>| {
+                    // A press of the other button ends a drag.
+                    if pressed.get_value().is_some_and(|(button, _)| ev.button != Some(button)) {
+                        ev.release_pointer();
+                        pressed.set_value(None);
+                        drag_sig.set(None);
+                        return;
+                    }
                     was_dragged.set_value(false);
-                    let primary = ev.button == Some(PointerButton::Primary) && ev.primary;
-                    if primary && !alone.get_untracked() {
-                        pressed.set_value(Some((ev.position.x.0, ev.position.y.0)));
+                    let button = ev.button.filter(|button| {
+                        ev.primary && matches!(button, PointerButton::Primary | PointerButton::Secondary)
+                    });
+                    if let Some(button) = button.filter(|_| !alone.get_untracked()) {
+                        pressed.set_value(Some((button, (ev.position.x.0, ev.position.y.0))));
                         // At once: a fast drag is past the tile by its first move.
                         ev.capture_pointer();
                     }
                 },
                 on:pointer_move = move |ev: &mut EventCx<'_, events::PointerMove>| {
                     let at = (ev.position.x.0, ev.position.y.0);
-                    let Some(from) = pressed.try_get_value().flatten() else {
+                    let Some((button, from)) = pressed.try_get_value().flatten() else {
                         return;
                     };
                     if !was_dragged.get_value() {
@@ -1339,7 +1430,12 @@ fn WallTile(
                     let over = stored_wall
                         .with_value(|wall| tile_at(wall, at))
                         .filter(|over| *over != id);
-                    let drag = Some(TileDrag { id, over });
+                    let action = if button == PointerButton::Secondary {
+                        DragAction::Sync
+                    } else {
+                        DragAction::Swap
+                    };
+                    let drag = Some(TileDrag { id, action, over });
                     if drag_sig.get_untracked() != drag {
                         drag_sig.set(drag);
                     }
@@ -1351,11 +1447,12 @@ fn WallTile(
                     ev.release_pointer();
                     pressed.set_value(None);
                     if was_dragged.get_value() {
-                        let over = drag_sig.get_untracked().and_then(|drag| drag.over);
+                        let drag = drag_sig.get_untracked();
                         drag_sig.set(None);
-                        if let Some(over) = over {
-                            stored_wall.with_value(|wall| {
-                                wall.swap(&channels.get_untracked(), id, over);
+                        if let Some((action, over)) = drag.and_then(|drag| Some((drag.action, drag.over?))) {
+                            stored_wall.with_value(|wall| match action {
+                                DragAction::Swap => wall.swap(&channels.get_untracked(), id, over),
+                                DragAction::Sync => wall.link_sync(id, over),
                             });
                         }
                     }
@@ -1425,12 +1522,14 @@ fn WallTile(
                     control(
                         class = "text-btn tile-primary",
                         class:on = move || primary.get(),
+                        class:clicked = move || clicked.get() == Some(Toggle::Primary),
                         tabindex = Focus::Sequential,
                         a11y:label = move || if primary.get() {
                             format!("Make {} the same size as the others", display_name.get())
                         } else {
                             format!("Make {} primary, larger than the others", display_name.get())
                         },
+                        on:pointer_leave = move |_| clicked.set(None),
                         on:click = toggle_primary
                     ) {
                         vector(class = "icon", prop:svg = ICON_PRIMARY)
@@ -1509,8 +1608,10 @@ fn WallTile(
                         control(
                             class = "text-btn tile-solo",
                             class:on = move || soloed.get(),
+                            class:clicked = move || clicked.get() == Some(Toggle::Solo),
                             tabindex = Focus::Sequential,
                             a11y:label = move || if soloed.get() { "Hear every stream" } else { "Hear only this stream" },
+                            on:pointer_leave = move |_| clicked.set(None),
                             on:click = toggle_solo
                         ) {"Solo"}
                     }
@@ -1529,8 +1630,18 @@ fn WallTile(
                         }
                     }
                     if move || playing.get() && has_lag.get() {
-                        text(class = "tile-behind") {
-                            {move || readout.get().lag_ms.map_or_else(String::new, lag_label)}
+                        ContextMenu(open = target_open) {
+                            ContextMenuTrigger(class = "text-btn tile-behind tile-lag", class:on = move || live_target.get().is_some()) {
+                                text {{move || readout.get().lag_ms.map_or_else(String::new, lag_label)}}
+                            }
+                            ContextMenuContent {
+                                MenuLabel {"Stay behind live by"}
+                                MenuRadioGroup(value = target_choice, label = "Stay behind live by") {
+                                    for seconds in move || LIVE_TARGETS, key = |seconds: &u8| *seconds {
+                                        MenuRadioItem(value = seconds.to_string()) {{target_label(seconds)}}
+                                    }
+                                }
+                            }
                         }
                     }
                     if move || !recorded.get() && (behind.get().is_some() || paused.get()) {
@@ -1554,8 +1665,10 @@ fn WallTile(
                                 control(
                                     class = "text-btn tile-catch-up",
                                     class:on = move || catching_up.get(),
+                                    class:clicked = move || clicked.get() == Some(Toggle::CatchUp),
                                     tabindex = Focus::Sequential,
                                     a11y:label = "Catch up: play faster to stay at the live edge",
+                                    on:pointer_leave = move |_| clicked.set(None),
                                     on:click = toggle_catch_up
                                 ) {
                                     if move || compact.get() {
@@ -1595,7 +1708,7 @@ fn WallTile(
                     }
                 }
             }
-            if move || drag_sig.get().is_some_and(|drag| drag.over.is_some_and(|over| over != id) && drag.id != id) {
+            if move || dimmed.get() {
                 box(class = "tile-drop") {}
             }
         }
