@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -206,7 +207,7 @@ impl Drop for Thread {
 /// far is on the disk. [`History::stop`] does not wait for that.
 pub struct History {
     /// Before `thread`, which ends when this is gone.
-    jobs: kanal::Sender<Job>,
+    jobs: mpsc::Sender<Job>,
     thread: Thread,
     /// The pictures already told, so that each is told once.
     told: HashSet<ImageKey>,
@@ -222,7 +223,7 @@ impl History {
     }
 
     fn open_with(path: PathBuf, pictures: Pictures, before: Thread) -> Self {
-        let (jobs, todo) = kanal::unbounded();
+        let (jobs, todo) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("chat-history".to_owned())
             .spawn(move || {
@@ -283,7 +284,7 @@ fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
     Ok(db)
 }
 
-fn run(path: &Path, pictures: Pictures, jobs: &kanal::Receiver<Job>) {
+fn run(path: &Path, pictures: Pictures, jobs: &mpsc::Receiver<Job>) {
     let opened = open(path).and_then(|db| Ok(Writer::new(db, pictures.read)?));
     let mut writer = match opened {
         Ok(writer) => writer,
@@ -314,7 +315,7 @@ fn gather(
     writer: &mut Writer,
     pictures: Pictures,
     first: Job,
-    jobs: &kanal::Receiver<Job>,
+    jobs: &mpsc::Receiver<Job>,
 ) -> QueryResult<()> {
     let until = Instant::now() + GATHER;
     let mut result = Ok(());
@@ -345,6 +346,7 @@ fn gather(
                 let _ = answer.send(found.map_err(|error| error.to_string()));
             }
         }
+        // `kanal` has this too, and keeps a core busy for as long as it waits.
         next = jobs
             .recv_timeout(until.saturating_duration_since(Instant::now()))
             .ok();

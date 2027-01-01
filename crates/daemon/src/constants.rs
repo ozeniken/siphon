@@ -91,6 +91,11 @@ pub const DOWNLOAD_TASKS: usize = 96;
 /// the individual message instead, so this only bites a strict consumer.
 pub const MAX_CONSUMER_LAG: usize = 20;
 
+/// How much of a broadcast before its newest segment stays in memory. A viewer at
+/// the live edge plays a few seconds behind it; older segments are downloaded
+/// again when somebody wants them (`segment_data.rs`).
+pub const EDGE_KEPT_MS: u64 = 8_000;
+
 /// Bytes per slot: `188 * 1024`.
 ///
 /// 188 is the mpegts packet size, so a slot boundary never splits a packet; 1024

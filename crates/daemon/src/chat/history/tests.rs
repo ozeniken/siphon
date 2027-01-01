@@ -840,7 +840,7 @@ fn saving_can_start_and_stop_at_any_time() {
 #[test]
 fn turning_saving_off_and_on_does_not_wait() {
     let folder = Folder::new();
-    let (go, held) = std::sync::mpsc::channel::<()>();
+    let (go, held) = mpsc::channel::<()>();
     let busy = Thread(Some(std::thread::spawn(move || {
         let _ = held.recv();
     })));

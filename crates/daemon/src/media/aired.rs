@@ -50,7 +50,7 @@ pub fn open(
     client: Rc<Client>,
     wakes: Rc<WakeSet>,
     archive: &DvrTimeline,
-    window: Vec<LiveSegment>,
+    window: &[LiveSegment],
     init: Option<Reader>,
     span: Range<u64>,
 ) -> io::Result<Past> {
@@ -107,9 +107,10 @@ pub fn open(
             minutes % 60
         )));
     }
+    let segments: Option<Vec<Reader>> = window.iter().map(|segment| segment.data.open()).collect();
     let aired = Aired {
         chunks: Chunks::new(client, &needed),
-        segments: window.into_iter().map(|segment| segment.reader).collect(),
+        segments: segments.ok_or(io::ErrorKind::OutOfMemory)?,
         archive_inits: archive.maps.len(),
         init,
         sources,
@@ -210,7 +211,7 @@ mod tests {
         );
         let open = |span| {
             let client = Rc::new(Client::new());
-            open(client, WakeSet::new(), &archive, Vec::new(), None, span)
+            open(client, WakeSet::new(), &archive, &[], None, span)
         };
         let error = open(3_600_000..3_705_000).err().expect("refused");
         assert!(error.to_string().ends_with("before 1:01:40."), "{error}");

@@ -1965,7 +1965,7 @@ mod tests {
                 duration_ms: 2_000,
                 pdt_ms: None,
             },
-            reader,
+            data: reader.into(),
         }
     }
 
