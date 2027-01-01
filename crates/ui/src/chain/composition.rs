@@ -430,6 +430,11 @@ impl Drag {
         }
         self.awaited.set(None);
         self.close_object();
+        if object.is_invalid() {
+            // DWM holds nothing back. A release that is still on its way would end
+            // the next step before its frame is there.
+            return result;
+        }
         self.held.set(true);
         // Not from in here: this window has a redirection bitmap, and for such a
         // window a step completed inside `WM_SIZE` leaves its timeout running.
@@ -504,8 +509,9 @@ unsafe extern "system" fn drag_proc(
         WM_EXITSIZEMOVE => {
             drag.complete(hwnd);
             drag.active.store(false, Ordering::Relaxed);
-            drag.sizing.store(false, Ordering::Relaxed);
-            frame_changed(hwnd);
+            if drag.sizing.swap(false, Ordering::Relaxed) {
+                frame_changed(hwnd);
+            }
             // The frame that goes back to buffers of the window's size.
             drag.surface.request_redraw();
         }
