@@ -331,8 +331,8 @@ moment they are asked for, and a bet is on the prediction card at once. What
 Twitch last said is kept as it is and what is on its way is laid over it where
 it is shown, so a refusal has nothing to undo. A `points-spent` or
 `predictions-user-v1` push that comes before the answer takes its place in the
-overlay. "Claim bonus" goes away when it is pressed and comes back if the claim
-fails.
+overlay. "Claim bonus" goes away and pays when it is pressed; if the claim fails,
+it comes back and its points go.
 
 ### Pins
 
@@ -356,8 +356,10 @@ The join query reads the pin a room starts with from
 carries live changes.
 
 Actions are Twitch's own mutations, sent through `query.rs` (job-run, result
-lands as `JobDone::ChatPinDone`). Each takes one `input` and answers
-`error { code }` when it refuses:
+lands as `JobDone::ChatPinActionDone`). The card shows the change at once
+(`Room::pin_asked`, over the pin Twitch sent last). Twitch's push takes its place,
+and a refusal takes it away. Until then there is no second change. Each takes one
+`input` and answers `error { code }` when it refuses:
 
 - `PinChatMessage` `{channelID, messageID, type: MOD, durationSeconds?}` — pin
   (replaces any current pin; 30..1800, or left out for until the stream ends).

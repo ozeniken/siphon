@@ -185,7 +185,7 @@ impl Viewer<'_> {
     /// The room's pin card. The room's own copy of the message says more than
     /// the pin's does: badges, emotes, whether it was deleted.
     pub(super) fn pin_view(&self, channel: u64, room: &Room) -> Option<PinnedChatView> {
-        let pin = room.pinned.as_ref()?;
+        let pin = room.shown_pin()?;
         let msg = room.messages.get(&pin.message.id).unwrap_or(&pin.message);
         Some(PinnedChatView {
             message: self.view_of(channel, room, msg),

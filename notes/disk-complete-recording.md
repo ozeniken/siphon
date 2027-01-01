@@ -372,8 +372,8 @@ may be on another machine.
 
 ## Deleting a recording
 
-The window asks (`DeleteRecording`), after the user confirmed it, and the daemon deletes
-one after another (`storage.rs`). `Update::RecordingsChanged` then has every window ask for
+The window asks (`DeleteRecording`), after the user confirmed it, and takes the recording
+out of its list; after a refusal it reads the list again. The daemon deletes one after another (`storage.rs`). `Update::RecordingsChanged` then has every window ask for
 the list again.
 
 - Deleting takes one quality, and the broadcast's folder with the last one. Only the

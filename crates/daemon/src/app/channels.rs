@@ -112,6 +112,18 @@ impl App {
     /// Follows a channel by its id, under whatever login it has now.
     pub(super) fn request_add_channel(&mut self, id: u64) {
         self.clear_error();
+        if let Some(open) = self.channels_state.by_id.get(&id).cloned() {
+            self.follow(open);
+            return;
+        }
+        if let Some(removed) = self.channels_state.removed.remove(&id) {
+            // Its broadcast was announced before.
+            self.channels_state.by_id.insert(id, removed.clone());
+            self.follow(removed);
+            // Nothing was heard of it in between.
+            self.start_baseline_refresh();
+            return;
+        }
         let client = Rc::clone(&self.client);
         let client_id = self.client_id.clone();
         self.spawn_job(async move {
@@ -238,6 +250,9 @@ impl App {
             format!("removed {} ({})", removed.login, removed.id),
         );
         self.channels_state.unseen.drop_item(&channel);
+        if let Some(row) = self.channels_state.by_id.get(&channel) {
+            self.channels_state.removed.insert(channel, row.clone());
+        }
         let removed = self.drop_channel(channel);
         self.hermes_state.pending_unsubscribes.extend(removed);
         self.publish_config();
@@ -274,9 +289,10 @@ impl App {
 
     pub(super) fn apply_record_once(
         &self,
+        asker: super::Asker,
         channel: u64,
         quality: Option<siphon_shared::riffle::QualityRef>,
-    ) -> Result<Response, RpcError> {
+    ) -> Result<(), RpcError> {
         if !self.config.channels.iter().any(|known| known.id == channel) {
             return Err(RpcError::NotFound);
         }
@@ -285,8 +301,9 @@ impl App {
                 "recording needs an output directory".to_owned(),
             ));
         }
-        self.registry.record_once(StreamKey::new(channel, quality));
-        Ok(Response::Ack)
+        self.registry
+            .record_once(asker, StreamKey::new(channel, quality));
+        Ok(())
     }
 
     /// Mirrors the followed and the visited channels onto the registry's table.

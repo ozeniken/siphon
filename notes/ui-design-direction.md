@@ -104,7 +104,7 @@ plain tool labels, no explanatory narration.
     stream (`Request::SetRecord`) and its notification switches are;
   - live rows show `▶ Watch` (promotes the stream to the Watch anchor and
     switches mode); offline/error rows show the status word; `×` removes with
-    an 8s Undo toast (a real re-add; pref switches are kept, and `Record` is
+    an 8s Undo toast (a real re-add, at once from the row it had; pref switches are kept, and `Record` is
     sent again);
   - pin control on hover/focus (amber when pinned, adds a `Pinned` tag) plus a
     right-click ContextMenu accelerator for Pin/Settings/Remove.

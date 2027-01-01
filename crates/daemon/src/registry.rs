@@ -34,6 +34,7 @@ use siphon_shared::riffle::LogSource;
 use siphon_shared::riffle::PipelineState;
 use siphon_shared::riffle::PipelineView;
 use siphon_shared::riffle::QualityRef;
+use siphon_shared::riffle::Response;
 use siphon_shared::riffle::RpcError;
 use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamStarted;
@@ -46,6 +47,7 @@ use tracing::info;
 use tracing::info_span;
 use tracing::warn;
 
+use crate::app::Asker;
 use crate::app::JobDone;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
@@ -142,9 +144,10 @@ pub struct Recording {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordRequest {
     key: StreamKey,
-    /// Asked for this broadcast only. Otherwise it follows from the channel's
-    /// persisted preference, for which an offline channel is the expected state.
-    once: bool,
+    /// Who asked for this broadcast only, and waits for the answer. Otherwise it
+    /// follows from the channel's persisted preference, for which an offline
+    /// channel is the expected state.
+    once: Option<Asker>,
     /// How many times this request has been resolved again.
     attempt: u32,
 }
@@ -1502,17 +1505,17 @@ impl Registry {
         }
         self.resolve_and_record(RecordRequest {
             key,
-            once: false,
+            once: None,
             attempt: 0,
         });
     }
 
     /// Record the broadcast that is live right now, without persisting
     /// anything.
-    pub fn record_once(&self, key: StreamKey) {
+    pub fn record_once(&self, asker: Asker, key: StreamKey) {
         self.resolve_and_record(RecordRequest {
             key,
-            once: true,
+            once: Some(asker),
             attempt: 0,
         });
     }
@@ -1553,9 +1556,9 @@ impl Registry {
     fn resolve_and_record(&self, request: RecordRequest) {
         let channel = request.key.channel;
         let Some(row) = self.channel_row(channel) else {
-            return;
+            return self.answer(&request, Err(RpcError::NotFound));
         };
-        if !request.once && (!row.record || self.records_already(row.id)) {
+        if request.once.is_none() && (!row.record || self.records_already(row.id)) {
             return;
         }
         if let Some(runtime) = self.joinable(&request.key) {
@@ -1576,8 +1579,20 @@ impl Registry {
     }
 
     fn record_runtime(&self, request: &RecordRequest, row: &Channel, runtime: &Rc<StreamRuntime>) {
-        if request.once || row.stopped != Some(runtime.data.broadcast_id) {
+        if request.once.is_some() || row.stopped != Some(runtime.data.broadcast_id) {
             self.record(runtime, request.key.quality.as_ref());
+        }
+        self.answer(request, Ok(Response::Ack));
+    }
+
+    /// Tells who asked for a recording of one broadcast what came of it.
+    fn answer(&self, request: &RecordRequest, result: Result<Response, RpcError>) {
+        if let Some(Asker { conn, request }) = request.once {
+            let _ = self.jobs.send(Box::new(JobDone::Answer {
+                conn,
+                request,
+                result,
+            }));
         }
     }
 
@@ -1589,29 +1604,31 @@ impl Registry {
         resolved: Result<Rc<ChannelData>, ResolveError>,
     ) {
         let Some(row) = self.channel_row(request.key.channel) else {
-            return;
+            return self.answer(&request, Err(RpcError::NotFound));
         };
-        if !request.once && (!row.record || self.records_already(row.id)) {
+        if request.once.is_none() && (!row.record || self.records_already(row.id)) {
             return;
         }
         let fail = |message: String| {
-            self.bus.publish(Update::Error(Some(format!(
-                "recording {}: {message}",
-                row.login
-            ))));
+            let message = format!("recording {}: {message}", row.login);
+            if request.once.is_some() {
+                self.answer(&request, Err(RpcError::Failed(message)));
+            } else {
+                self.bus.publish(Update::Error(Some(message)));
+            }
         };
         let data = match resolved {
             Ok(data) => data,
             // The preference waits for the next stream-up; only a one-shot
             // request fails because nothing is live.
-            Err(ResolveError::Offline) if !request.once => return,
+            Err(ResolveError::Offline) if request.once.is_none() => return,
             Err(error) => return fail(error.describe(&row.login)),
         };
         if let Some(runtime) = self.joinable(&request.key) {
             self.record_runtime(&request, &row, &runtime);
             return;
         }
-        if !request.once && row.stopped == Some(data.broadcast_id) {
+        if request.once.is_none() && row.stopped == Some(data.broadcast_id) {
             return;
         }
         // Around a restream the edge still names the broadcast that ended, and
@@ -1622,7 +1639,7 @@ impl Registry {
             return;
         }
         if over {
-            if request.once {
+            if request.once.is_some() {
                 fail(ResolveError::Offline.describe(&row.login));
             }
             return;
@@ -1635,6 +1652,7 @@ impl Registry {
         };
         let runtime = self.spawn_runtime(&request.key, &data, variant);
         self.record(&runtime, request.key.quality.as_ref());
+        self.answer(&request, Ok(Response::Ack));
     }
 
     fn retry(&self, mut request: RecordRequest) {
@@ -1868,7 +1886,7 @@ impl Registry {
         };
         self.resolve_and_record(RecordRequest {
             key: self.monitor_key(&row),
-            once: false,
+            once: None,
             attempt: 0,
         });
     }
@@ -2245,7 +2263,10 @@ mod tests {
             self.registry.apply(Job::Resolved {
                 request: RecordRequest {
                     key: StreamKey::new(7, None),
-                    once,
+                    once: once.then_some(Asker {
+                        conn: 3,
+                        request: 4,
+                    }),
                     attempt: 0,
                 },
                 resolved: Resolved {
@@ -2326,7 +2347,17 @@ mod tests {
             assert_eq!(harness.errors(), Vec::<String>::new());
 
             harness.resolved(true, Err(ResolveError::Offline));
-            assert_eq!(harness.errors(), ["recording sunnys: sunnys is offline"]);
+            assert_eq!(harness.errors(), Vec::<String>::new());
+            let told = harness.jobs.try_recv().expect("open").expect("an answer");
+            let JobDone::Answer {
+                conn: 3,
+                request: 4,
+                result: Err(RpcError::Failed(why)),
+            } = *told
+            else {
+                panic!("not an answer");
+            };
+            assert_eq!(why, "recording sunnys: sunnys is offline");
 
             // A failure to ask is worth saying either way.
             harness.resolved(false, Err(ResolveError::Unavailable));
@@ -2608,7 +2639,7 @@ mod tests {
             let answer = |attempt| Job::Resolved {
                 request: RecordRequest {
                     key: StreamKey::new(7, None),
-                    once: false,
+                    once: None,
                     attempt,
                 },
                 resolved: Resolved {

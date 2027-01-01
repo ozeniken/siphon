@@ -271,7 +271,9 @@ while signed in. A push for a reward that took a message adds no row of its own.
   ordinary message and costs nothing.
 - `identity.rs`: `ChatSettings_Badges` and `ChatSettings_CurrentUser` read the
   account's look in one channel, and five mutations change its name color and
-  badges. Everything is read again after a change.
+  badges. The windows show a change at once (`apply`). Changes go to Twitch one
+  after another, and everything is read again after each, so a refused one goes
+  away.
 - `follows.rs`: `FollowButton_User` reads whether the account follows a channel
   on Twitch, `FollowButton_FollowUser` and `FollowButton_UnfollowUser` change
   it. The button is on the bar under the video, for the focused stream, and is
@@ -329,7 +331,9 @@ the loop tick. One 20 s cycle:
    on its attempt and persist.
 
 A channel whose `rules.claimChests` is off keeps its bonus chests unclaimed,
-until the user claims one from its row.
+until the user claims one beside the chat box. That click is shown at once: the
+chest goes and its points are on the balance (`claimPoints` with the account's
+multipliers, both from the points context). A refused claim brings both back.
 
 Segment-dispatch evidence: the scheduler already dispatches live segments
 for pipeline channels; the watcher only needs "segments flowed for this

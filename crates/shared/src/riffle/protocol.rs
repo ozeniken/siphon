@@ -2370,7 +2370,8 @@ pub enum Request {
         force: bool,
     },
     /// Record this stream only; nothing is persisted and it ends at
-    /// `stream-down`.
+    /// `stream-down`. Answered once Twitch has said whether there is a stream to
+    /// record.
     RecordOnce {
         channel: u64,
         quality: Option<QualityRef>,

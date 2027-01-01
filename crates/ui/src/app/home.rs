@@ -266,8 +266,10 @@ fn ChannelRow(
     let login = Signal::derive_local(move || channel.with(|c| c.login.clone()));
     let edge_color = Signal::derive_local(move || chat_css_color(channel.with(|c| c.chat_color)));
     let live = Signal::derive_local(move || channel.with(|c| c.live));
-    let recording =
-        Signal::derive_local(move || !recording_keys(&state.pipelines.get(), id).is_empty());
+    let recording = Signal::derive_local(move || {
+        state.record_asked.with(|asked| asked.contains(&id))
+            || !recording_keys(&state.pipelines.get(), id).is_empty()
+    });
     let error =
         Signal::derive_local(move || channel.with(|c| channel_error(c, &state.pipelines.get())));
     let resolve_error = Signal::derive_local(move || channel.with(|c| c.error.clone()));
@@ -338,13 +340,16 @@ fn ChannelRow(
         let intents = Rc::clone(&view.intents);
         let pipelines = state.pipelines;
         let settings = state.settings;
+        let asked = state.record_asked;
+        let state = state.clone();
         move |()| {
             let keys = recording_keys(&pipelines.get_untracked(), id);
             if keys.is_empty() {
-                intents.send(Request::RecordOnce {
-                    channel: id,
-                    quality: settings.get_untracked().preferred_quality.quality_ref(),
-                });
+                // Until it runs there is nothing to stop.
+                if !asked.with_untracked(|asked| asked.contains(&id)) {
+                    let quality = settings.get_untracked().preferred_quality.quality_ref();
+                    state.record_once(id, quality);
+                }
             }
             for key in keys {
                 intents.send(Request::PipelineStop { key, force: false });

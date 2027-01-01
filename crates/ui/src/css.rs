@@ -3251,10 +3251,6 @@ pub const SHEET: &str = css!(
     gap: 8px;
     font-size: 13px;
 }
-.identity.waiting .badge-grid,
-.identity.waiting .identity-colors {
-    opacity: 0.5;
-}
 .chat-menu-top {
     display: flex;
     align-items: center;

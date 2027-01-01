@@ -47,7 +47,7 @@ pub(super) fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView 
     let toasts = use_toaster();
     let record_once: Rc<dyn Fn()> = {
         let channels = state.channels;
-        let intents = Rc::clone(&view.intents);
+        let state = state.clone();
         let settings = state.settings;
         let login_draft = view.once_login;
         let quality_draft = view.once_quality;
@@ -72,7 +72,7 @@ pub(super) fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView 
             } else {
                 Some(QualityRef::exact(&typed))
             };
-            intents.send(Request::RecordOnce { channel, quality });
+            state.record_once(channel, quality);
             login_draft.set(String::new());
         })
     };
@@ -89,6 +89,8 @@ pub(super) fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView 
     let quality_draft = view.once_quality;
     let row_state = state.clone();
     let row_view = view.clone();
+    let starting_state = state.clone();
+    let asked = state.record_asked;
 
     view! {
         column(class = "right-tab-panel") {
@@ -104,7 +106,10 @@ pub(super) fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView 
                             pipeline = pipeline
                         )
                     }
-                    if move || recordings(&pipelines.get()).is_empty() {
+                    for id in move || asked.get(), key = |id: &u64| *id {
+                        StartingRow(state = starting_state.clone(), id = id)
+                    }
+                    if move || recordings(&pipelines.get()).is_empty() && asked.get().is_empty() {
                         text(class = "empty-row") {
                             "Nothing is recording. Press Record on a live channel, or turn on Record when live in its settings. The Watch page plays what was recorded before."
                         }
@@ -134,6 +139,26 @@ pub(super) fn RecordingsPanel(state: UiState, view: ViewState) -> impl IntoView 
                     tabindex = Focus::Sequential,
                     on:click = move |_| record_once()
                 ) {"Record"}
+            }
+        }
+    }
+}
+
+/// A recording that was asked for and does not run yet.
+#[component]
+#[allow(clippy::needless_pass_by_value)]
+fn StartingRow(state: UiState, id: u64) -> impl IntoView {
+    let name = name_signal(state.channels, id);
+    view! {
+        column(class = "recording") {
+            row(class = "rec-row") {
+                AvatarOf(state = state, id = id, name = name, class = "avatar rec-avatar")
+                column(class = "rec-main") {
+                    text(class = "rec-title") {{move || name.get()}}
+                }
+                row(class = "rec-status writing") {
+                    text {"Recording"}
+                }
             }
         }
     }

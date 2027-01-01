@@ -24,6 +24,7 @@ use super::emote;
 use super::message::ChatMsg;
 use super::outbox;
 use super::pins::Pin;
+use super::pins::PinAsked;
 use super::send::same_words;
 use crate::constants::CHAT_RING_CAP;
 
@@ -60,6 +61,7 @@ pub struct Room {
     /// The first messages of the threads followed here.
     pub(super) followed: Vec<MessageId>,
     pub(super) pinned: Option<Pin>,
+    pub(super) pin_asked: Option<PinAsked>,
     /// The title and price of the custom rewards redeemed with a message here,
     /// by their id.
     pub(super) redeemed: Vec<(u128, (String, u64))>,
@@ -117,6 +119,7 @@ impl Room {
             shared_with: Vec::new(),
             followed: Vec::new(),
             pinned: None,
+            pin_asked: None,
             redeemed: Vec::new(),
             prediction: None,
             poll: None,

@@ -110,7 +110,8 @@ fn DropRow(state: UiState, view: ViewState, drop: DropView) -> impl IntoView {
     let can_claim = claimable(&drop);
     let status = match &drop.state {
         DropState::Locked => "Locked".to_owned(),
-        DropState::Claiming => "Claiming…".to_owned(),
+        // Said at once. A refusal takes its place.
+        DropState::Claiming => "Claimed".to_owned(),
         DropState::InProgress => percent(&drop),
         DropState::Claimable | DropState::Refused(_) => String::new(),
     };
