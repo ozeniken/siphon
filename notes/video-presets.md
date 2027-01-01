@@ -73,9 +73,11 @@ when it gets another `Rc`, so a save and a menu choice take the same path.
 
 ## Drawing
 
-- Every stream has its own `pl_renderer`. Scaler tables and the measured peak live
-  in it, and tiles of different sizes would rebuild each other's every frame. The
-  interface keeps one of its own, without a preset.
+- Scaler tables, intermediate textures, shaders and the measured peak live in a
+  `pl_renderer`, and tiles of different sizes would rebuild each other's every
+  frame. SDR streams with the same preset, formats, colors, source size and tile
+  size share one (`Filter` in `placebo.rs`); every other stream has its own. The
+  interface keeps one too, without a preset.
 - On an HDR target, SDR video is given the interface's white level. Without one
   libplacebo assumes 203 nits, whatever the Windows brightness slider says.
 - libplacebo turns a step off for good when it fails once, so the errors are
