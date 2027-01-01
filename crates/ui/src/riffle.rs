@@ -16,6 +16,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::Few as _;
 use siphon_shared::few::FewMap;
 use siphon_shared::riffle::AuthView;
 use siphon_shared::riffle::ChannelRef;
@@ -44,6 +45,7 @@ use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::MessageId;
 use siphon_shared::riffle::PictureId;
 use siphon_shared::riffle::PipelineView;
+use siphon_shared::riffle::QualityRef;
 use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::ReplyRef;
 pub use siphon_shared::riffle::Request;
@@ -103,6 +105,11 @@ pub enum UiEvent {
     /// updates were dropped. Its lanes and their players are untouched.
     Snapshot(Box<Snapshot>),
     Update(Box<Update>),
+    /// Whether a recording of one broadcast starts, or why not.
+    RecordAnswered {
+        channel: u64,
+        refused: Option<String>,
+    },
     /// A recording is still there, and this is why.
     NotDeleted(String),
     /// A message this window already shows was not taken by the daemon.
@@ -413,6 +420,9 @@ pub struct UiState {
     pub recordings: RwSignal<Option<Rc<Vec<RecordingView>>>, LocalStorage>,
     /// Counts how often the daemon said that the list is another one now.
     pub recordings_changed: RwSignal<u64, LocalStorage>,
+    /// The channels whose stream is to be recorded, until the recording runs. It
+    /// is shown as running.
+    pub record_asked: RwSignal<Vec<u64>, LocalStorage>,
     /// The part of a recording that is being saved, until somebody was told how it
     /// ended.
     pub saving: RwSignal<Option<Saving>, LocalStorage>,
@@ -1241,6 +1251,7 @@ impl UiState {
             started: Rc::default(),
             recordings: RwSignal::new_local(None),
             recordings_changed: RwSignal::new_local(0),
+            record_asked: RwSignal::new_local(Vec::new()),
             saving: RwSignal::new_local(None),
             vods: Vods::new(),
             user_card: UserCard::new(intents.clone()),
@@ -1275,6 +1286,7 @@ impl UiState {
     fn forget_connection(&self) {
         // Another daemon may know other emotes.
         self.chat_emotes.update(FewMap::clear);
+        self.record_asked.set(Vec::new());
         // And another disk has other recordings.
         self.recordings.set(None);
         self.unplayable.borrow_mut().clear();
@@ -1324,6 +1336,33 @@ impl UiState {
         update_map(self.follow_changes, |all| {
             all.insert(channel, how);
         });
+    }
+
+    pub fn record_once(&self, channel: u64, quality: Option<QualityRef>) {
+        let sent = self.intents.send(Request::RecordOnce { channel, quality });
+        if sent && !self.records(channel) {
+            self.record_asked.update(|asked| {
+                asked.add(channel);
+            });
+        }
+    }
+
+    fn records(&self, channel: u64) -> bool {
+        self.pipelines.with_untracked(|rows| {
+            rows.iter()
+                .any(|row| row.with_untracked(|view| view.recording && view.key.channel == channel))
+        })
+    }
+
+    fn record_settled(&self, channel: u64) {
+        if self
+            .record_asked
+            .with_untracked(|asked| asked.contains(&channel))
+        {
+            self.record_asked.update(|asked| {
+                asked.drop_item(&channel);
+            });
+        }
     }
 
     pub fn redemption_sent(&self, channel: u64, reward: RewardId) {
@@ -1841,6 +1880,9 @@ impl UiState {
                 self.config.set(config);
             }
             Update::PipelineUpsert(view) => {
+                if view.recording {
+                    self.record_settled(view.key.channel);
+                }
                 let recorded = view.recording || view.disk.is_some();
                 let was = self
                     .pipelines
@@ -1859,6 +1901,7 @@ impl UiState {
                 }
             }
             Update::PipelineRemove(key) => {
+                self.record_settled(key.channel);
                 retain_rows(self.pipelines, |pipeline| pipeline.key != key);
             }
             // A lane arrives as a complete row; upserting by key is the same
@@ -2035,6 +2078,15 @@ impl UiState {
                 self.started.borrow_mut().insert(key, started.ok());
             }
             UiEvent::Recordings(recordings) => self.recordings.set(Some(Rc::new(recordings))),
+            UiEvent::RecordAnswered { channel, refused } => {
+                // One that starts is in the list of pipelines before long.
+                if refused.is_some() || self.records(channel) {
+                    self.record_settled(channel);
+                }
+                if refused.is_some() {
+                    self.error.set(refused);
+                }
+            }
             UiEvent::NotDeleted(error) => {
                 self.error.set(Some(error));
                 // The window took it out of the list already.

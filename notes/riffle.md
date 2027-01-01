@@ -1195,7 +1195,9 @@ There is no monitor set. The key is `(channel id, quality)`, the same pair `Stre
   fetched variant data. `set_record` writes the bool; `monitor_live` is what
   Hermes `stream-up` and the reconnect baseline call.
 - A one-shot recording is a pipeline started now and not persisted:
-  `RecordOnce` resolves the channel and records the live broadcast.
+  `RecordOnce` resolves the channel and records the live broadcast. It is
+  answered then. The window shows the recording from the click on
+  (`record_asked`), and takes it back after a refusal.
 - Stop writes the current broadcast id into `stopped`. A restream has a new id,
   so it is not suppressed; `stream-down` clears the latch and the fetched
   variant data.

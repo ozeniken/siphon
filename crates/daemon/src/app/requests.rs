@@ -27,7 +27,7 @@ use crate::storage::blocking;
 use crate::vods;
 
 /// The request a lane's work belongs to: the connection and the request's id.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Asker {
     pub conn: usize,
     pub request: u64,
@@ -162,7 +162,10 @@ impl App {
                 self.registry.stop_pipeline(&key, force);
                 Ok(Response::Ack)
             }
-            Request::RecordOnce { channel, quality } => self.apply_record_once(channel, quality),
+            Request::RecordOnce { channel, quality } => {
+                self.apply_record_once(asker, channel, quality)?;
+                return Ok(None);
+            }
             Request::StreamOpen { key, playback } => {
                 return self.lane_request(conn, asker, key, LaneRequest::Open(playback));
             }

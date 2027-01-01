@@ -289,9 +289,10 @@ impl App {
 
     pub(super) fn apply_record_once(
         &self,
+        asker: super::Asker,
         channel: u64,
         quality: Option<siphon_shared::riffle::QualityRef>,
-    ) -> Result<Response, RpcError> {
+    ) -> Result<(), RpcError> {
         if !self.config.channels.iter().any(|known| known.id == channel) {
             return Err(RpcError::NotFound);
         }
@@ -300,8 +301,9 @@ impl App {
                 "recording needs an output directory".to_owned(),
             ));
         }
-        self.registry.record_once(StreamKey::new(channel, quality));
-        Ok(Response::Ack)
+        self.registry
+            .record_once(asker, StreamKey::new(channel, quality));
+        Ok(())
     }
 
     /// Mirrors the followed and the visited channels onto the registry's table.
