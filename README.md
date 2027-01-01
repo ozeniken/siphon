@@ -81,6 +81,8 @@ line the streams up, so that you see and hear the same moment in all of them.
 
 - Right-click and drag one stream onto another to sync them. Drag more streams in to
   add them. If both already have a group, the two groups become one.
+- Do the same with two streams that are already in sync to take out the one you drag. The
+  others stay in sync.
 - Or open the settings menu (gear) of each stream and pick the same color under
   **Audio sync**. Click the color again to take the stream out.
 
@@ -139,7 +141,7 @@ primary stream.
 | Mouse | Action |
 |---|---|
 | Drag a stream onto another | Swap the two |
-| Right-click and drag a stream onto another | Sync their audio |
+| Right-click and drag a stream onto another | Sync their audio, or take the dragged one out of their group |
 | Double-click a stream | Swap it with a primary stream, or make it primary. With only one stream: full screen |
 | Right-click the time behind live | Choose how far behind live to stay |
 | Right-click a found chat message | Watch that moment |
