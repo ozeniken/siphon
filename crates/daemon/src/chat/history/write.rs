@@ -203,7 +203,7 @@ impl Writer {
     }
 
     fn image(&mut self, key: &ImageKey) -> QueryResult<i64> {
-        let (source, key) = code::image(key);
+        let (source, key, text) = code::image(key);
         let known = image::table
             .filter(image::source.eq(source).and(image::key.eq(&key)))
             .select(image::id)
@@ -212,7 +212,11 @@ impl Writer {
         known.map_or_else(
             || {
                 diesel::insert_into(image::table)
-                    .values((image::source.eq(source), image::key.eq(&key)))
+                    .values((
+                        image::source.eq(source),
+                        image::key.eq(&key),
+                        image::text.eq(text),
+                    ))
                     .returning(image::id)
                     .get_result(&mut self.db)
             },

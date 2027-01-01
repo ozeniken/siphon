@@ -145,22 +145,10 @@ const URL: i64 = 99;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
-/// A number without its leading zero bytes.
-fn short(number: u64) -> Vec<u8> {
-    let zeros = usize::try_from(number.leading_zeros() / 8).unwrap_or(0);
-    number.to_be_bytes()[zeros..].to_vec()
-}
-
-fn read_short(bytes: &[u8]) -> u64 {
-    bytes
-        .iter()
-        .fold(0, |number, &byte| number << 8 | u64::from(byte))
-}
-
 impl Spelling {
-    fn pack(self, id: &str) -> Option<Vec<u8>> {
+    fn read(self, id: &str) -> Option<u128> {
         match self {
-            Self::Number => id.parse().ok().map(short),
+            Self::Number => id.parse::<u64>().ok().map(u128::from),
             Self::Ulid => {
                 if id.len() != 26 || id.as_bytes()[0] > b'7' {
                     return None;
@@ -170,69 +158,73 @@ impl Spelling {
                     let digit = CROCKFORD.iter().position(|&known| known == byte)?;
                     value = value << 5 | u128::try_from(digit).ok()?;
                 }
-                Some(value.to_be_bytes().to_vec())
+                Some(value)
             }
-            Self::ObjectId => {
-                let value = u128::from_str_radix(id, 16).ok()?;
-                (id.len() == 24).then(|| value.to_be_bytes()[4..].to_vec())
-            }
+            Self::ObjectId if id.len() == 24 => u128::from_str_radix(id, 16).ok(),
+            Self::ObjectId => None,
         }
     }
 
-    fn spell(self, key: &[u8]) -> Option<String> {
-        Some(match self {
-            Self::Number => read_short(key).to_string(),
+    fn write(self, id: u128) -> String {
+        match self {
+            Self::Number => id.to_string(),
             Self::Ulid => {
-                let value = u128::from_be_bytes(key.try_into().ok()?);
-                let digits = (0..26).rev().map(|at| (value >> (at * 5)) & 31);
+                let digits = (0..26).rev().map(|at| (id >> (at * 5)) & 31);
                 digits
                     .filter_map(|digit| CROCKFORD.get(usize::try_from(digit).ok()?))
                     .map(|&digit| char::from(digit))
                     .collect()
             }
-            Self::ObjectId => {
-                let mut value = [0; 16];
-                value
-                    .get_mut(4..)?
-                    .copy_from_slice(key.first_chunk::<12>()?);
-                format!("{:024x}", u128::from_be_bytes(value))
-            }
-        })
+            Self::ObjectId => format!("{id:024x}"),
+        }
     }
 }
 
-/// `image.source` and `image.key`.
-pub fn image(image: &ImageKey) -> (i64, Vec<u8>) {
+/// `image.source`, `image.key` and `image.text`.
+pub type StoredImage = (i64, Vec<u8>, Option<String>);
+
+pub fn image(image: &ImageKey) -> StoredImage {
+    let known = |source, id: u128| (source, id.to_be_bytes().to_vec(), None);
+    let spelled = |source, text: &str| {
+        let hash = xxhash_rust::xxh3::xxh3_128(text.as_bytes());
+        (source, hash.to_be_bytes().to_vec(), Some(text.to_owned()))
+    };
     match image {
-        ImageKey::TwitchEmote(TwitchEmoteId::Number(id)) => (TWITCH_NUMBER, short(*id)),
-        ImageKey::TwitchEmote(TwitchEmoteId::V2(id)) => (TWITCH_V2, id.to_be_bytes().to_vec()),
-        ImageKey::TwitchEmote(TwitchEmoteId::Other(id)) => (TWITCH_OTHER, id.as_bytes().to_vec()),
-        ImageKey::TwitchBadge(id) => (TWITCH_BADGE, id.to_be_bytes().to_vec()),
+        ImageKey::TwitchEmote(TwitchEmoteId::Number(id)) => known(TWITCH_NUMBER, u128::from(*id)),
+        ImageKey::TwitchEmote(TwitchEmoteId::V2(id)) => known(TWITCH_V2, *id),
+        ImageKey::TwitchEmote(TwitchEmoteId::Other(id)) => spelled(TWITCH_OTHER, id),
+        ImageKey::TwitchBadge(id) => known(TWITCH_BADGE, *id),
         ImageKey::Url(url) => URLS
             .iter()
             .find_map(|&(source, before, after, spelling)| {
                 let id = url.strip_prefix(before)?.strip_suffix(after)?;
-                let key = spelling.pack(id)?;
+                let value = spelling.read(id)?;
                 // Only what comes back as it was spelled.
-                (spelling.spell(&key)? == id).then_some((source, key))
+                (spelling.write(value) == id).then(|| known(source, value))
             })
-            .unwrap_or_else(|| (URL, url.as_bytes().to_vec())),
+            .unwrap_or_else(|| spelled(URL, url)),
     }
 }
 
-pub fn read_image(source: i64, key: &[u8]) -> QueryResult<ImageKey> {
-    let text = || std::str::from_utf8(key).map_err(|_| unknown("picture"));
-    Ok(match source {
-        TWITCH_NUMBER => ImageKey::TwitchEmote(TwitchEmoteId::Number(read_short(key))),
-        TWITCH_V2 => ImageKey::TwitchEmote(TwitchEmoteId::V2(read_u128(key)?)),
+pub fn read_image((source, key, text): &StoredImage) -> QueryResult<ImageKey> {
+    let id = read_u128(key)?;
+    let text = || text.as_deref().ok_or_else(|| unknown("picture"));
+    Ok(match *source {
+        TWITCH_NUMBER => {
+            let id = id.try_into().map_err(|_| unknown("picture"))?;
+            ImageKey::TwitchEmote(TwitchEmoteId::Number(id))
+        }
+        TWITCH_V2 => ImageKey::TwitchEmote(TwitchEmoteId::V2(id)),
         TWITCH_OTHER => ImageKey::TwitchEmote(TwitchEmoteId::Other(text()?.into())),
-        TWITCH_BADGE => ImageKey::TwitchBadge(read_u128(key)?),
+        TWITCH_BADGE => ImageKey::TwitchBadge(id),
         URL => text()?.into(),
-        _ => URLS
+        source => URLS
             .iter()
             .find(|known| known.0 == source)
-            .and_then(|(_, before, after, spelling)| {
-                Some(format!("{before}{}{after}", spelling.spell(key)?).into())
+            .map(|(_, before, after, spelling)| {
+                format!("{before}{}{after}", spelling.write(id))
+                    .as_str()
+                    .into()
             })
             .ok_or_else(|| unknown("picture"))?,
     })
@@ -437,29 +429,30 @@ mod tests {
 
     #[test]
     fn a_picture_is_stored_by_its_id_and_comes_back_as_it_was() {
-        for (url, source, size) in [
+        for (url, source) in [
             (
                 "https://cdn.7tv.app/emote/01F6MZGCNG000255K4X1K7NTHR/2x.webp",
                 10,
-                16,
             ),
             (
                 "https://cdn.7tv.app/badge/01F6MZGCNG000255K4X1K7NTHR/2x.webp",
                 13,
-                16,
             ),
             (
                 "https://cdn.betterttv.net/emote/61f013ba06fd6a9f5be219f3/2x.webp",
                 20,
-                12,
             ),
-            ("https://cdn.frankerfacez.com/emote/720508/2", 30, 3),
-            ("https://cdn.frankerfacez.com/emote/9/animated/2", 31, 1),
+            ("https://cdn.frankerfacez.com/emote/720508/2", 30),
+            ("https://cdn.frankerfacez.com/emote/9/animated/2", 31),
         ] {
             let key = ImageKey::from(url);
-            let (stored, bytes) = image(&key);
-            assert_eq!((stored, bytes.len()), (source, size), "{url}");
-            assert_eq!(read_image(stored, &bytes).expect("known"), key);
+            let stored = image(&key);
+            assert_eq!(
+                (stored.0, stored.1.len(), &stored.2),
+                (source, 16, &None),
+                "{url}"
+            );
+            assert_eq!(read_image(&stored).expect("known"), key);
         }
         for key in [
             ImageKey::from("https://cdn.7tv.app/emote/01f6mzgcng000255k4x1k7nthr/2x.webp"),
@@ -472,8 +465,9 @@ mod tests {
             ImageKey::TwitchEmote("25_HF".into()),
             ImageKey::TwitchBadge(7),
         ] {
-            let (source, bytes) = image(&key);
-            assert_eq!(read_image(source, &bytes).expect("known"), key);
+            let stored = image(&key);
+            assert_eq!(stored.1.len(), 16);
+            assert_eq!(read_image(&stored).expect("known"), key);
         }
     }
 

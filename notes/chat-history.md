@@ -41,7 +41,8 @@ three bytes for its badges, and what somebody wore then stays known.
 **Cards** are a row of what does not change (the title, the choices) and a row
 each time a number did. A prediction and a poll are the same tables.
 
-**Pictures** go by their provider's id, not by URL, and the bytes are kept once,
+**Pictures** go by their provider's id. One that is only known by its URL goes by
+the hash of it, with the URL beside it. Either is 16 bytes. The bytes are kept once,
 by their hash. Only pictures that something drew are kept. When the picture cache
 has lost one, reading a moment that draws it puts it back.
 
@@ -85,7 +86,10 @@ closed, so that second can be lost. The next start ends the visits that were ope
 
 ## Changing the schema
 
-`PRAGMA user_version` is the version: how many of the files in `STEPS`
-(`history.rs`) the database has been through. A change is a new file at the end
-of that list, and never an edit of one that people already have. A database from a newer version is
-left alone, and chat is not saved.
+Every table is `STRICT`. An id is an INTEGER or a BLOB of 16 bytes, never text. A
+badge's name and version are text, because that is all Twitch says of a badge; other
+rows name the badge by number.
+
+`PRAGMA user_version` is the version, `VERSION` in `history.rs`. Raise it with every
+change. There is no upgrade code: a database with another version is left alone, and
+chat is not saved until somebody has converted it.

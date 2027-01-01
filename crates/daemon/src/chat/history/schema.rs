@@ -19,6 +19,7 @@ table! {
         source -> BigInt,
         key -> Binary,
         picture -> Nullable<BigInt>,
+        text -> Nullable<Text>,
     }
 }
 
