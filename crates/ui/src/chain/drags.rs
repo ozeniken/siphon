@@ -21,6 +21,7 @@ use windows::Win32::UI::Shell::DefSubclassProc;
 use windows::Win32::UI::Shell::RemoveWindowSubclass;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE;
 use windows::Win32::UI::WindowsAndMessaging::WM_NCLBUTTONDOWN;
 use windows::Win32::UI::WindowsAndMessaging::WM_SIZING;
@@ -42,6 +43,12 @@ thread_local! {
     /// Whether a drag has ended since the last press that asked for one. Only
     /// the window's thread has a use for it.
     static ENDED: Cell<bool> = const { Cell::new(false) };
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the window is being moved or resized by hand.
+pub fn dragging() -> bool {
+    DRAGGING.get()
 }
 
 /// Makes every resize by hand keep the window 16:9, or stops that.
@@ -82,7 +89,11 @@ unsafe extern "system" fn drags_proc(
 ) -> LRESULT {
     match message {
         WM_NCLBUTTONDOWN => ENDED.set(false),
-        WM_EXITSIZEMOVE => ENDED.set(true),
+        WM_ENTERSIZEMOVE => DRAGGING.set(true),
+        WM_EXITSIZEMOVE => {
+            ENDED.set(true);
+            DRAGGING.set(false);
+        }
         _ => {}
     }
     // SAFETY: chained to the next procedure in the subclass chain.

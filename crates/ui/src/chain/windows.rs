@@ -1,9 +1,11 @@
 //! Which chain a Windows window presents with: the composition swapchain, or
-//! the Vulkan one where that is unavailable or has failed.
+//! the Vulkan one where that is unavailable, and for a while after it has failed.
 
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use raw_window_handle::HasWindowHandle as _;
 use raw_window_handle::RawWindowHandle;
@@ -21,8 +23,14 @@ use super::composition::Composition;
 use super::corners::Corners;
 use super::display::Watch;
 use super::drags::Drags;
+use super::drags::dragging;
 use super::wsi;
 use crate::placebo::Placebo;
+
+/// How long the Vulkan chain stands in after the first failure of the composition
+/// swapchain. Every further one doubles it, [`LONGEST`] times at most.
+const STAND_IN: Duration = Duration::from_secs(1);
+const LONGEST: u32 = 9;
 
 fn window(gpu_surface: &Arc<dyn GpuSurface>) -> Option<HWND> {
     let RawWindowHandle::Win32(window) = gpu_surface.window_handle().ok()?.as_raw() else {
@@ -46,6 +54,10 @@ pub struct Chain {
     gpu_surface: Arc<dyn GpuSurface>,
     display: Rc<crate::settings::Display>,
     size: (u32, u32),
+    /// How often the composition swapchain has failed.
+    failures: u32,
+    /// When to go back to it.
+    back_at: Option<Instant>,
     window: Option<HWND>,
     /// The window's own, so they outlive a change of backend.
     _corners: Option<Corners>,
@@ -75,6 +87,8 @@ impl Chain {
             gpu_surface: Arc::clone(gpu_surface),
             display: Rc::clone(display),
             size: (width, height),
+            failures: 0,
+            back_at: None,
             window,
             _corners: window.map(Corners::round),
             _drags: window.map(Drags::watch),
@@ -83,9 +97,9 @@ impl Chain {
         };
         // SIPHON_PRESENT=vulkan: the Vulkan chain, to compare the two.
         if std::env::var_os("SIPHON_PRESENT").is_none_or(|value| value != "vulkan") {
-            match Composition::new(placebo, surface, gpu_surface, width, height, display) {
+            match this.composition() {
                 Ok(chain) => {
-                    this.backend = Backend::Composition(Box::new(chain));
+                    this.backend = chain;
                     return Ok(this);
                 }
                 Err(error) => {
@@ -95,6 +109,18 @@ impl Chain {
         }
         this.backend = Backend::Vulkan(this.vulkan()?);
         Ok(this)
+    }
+
+    fn composition(&self) -> eros::Result<Backend> {
+        Composition::new(
+            &self.placebo,
+            &self.surface,
+            &self.gpu_surface,
+            self.size.0,
+            self.size.1,
+            &self.display,
+        )
+        .map(|chain| Backend::Composition(Box::new(chain)))
     }
 
     fn vulkan(&self) -> eros::Result<wsi::Chain> {
@@ -117,16 +143,42 @@ impl Chain {
         }
     }
 
-    /// Follows the display before a frame is acquired, and replaces a
-    /// composition swapchain that has failed.
+    /// Puts the Vulkan chain in the place of a composition swapchain that has
+    /// failed. Resizes are only in step with the window on the latter, so it comes
+    /// back after a while.
+    fn stand_in(&mut self) {
+        self.back_at = Some(Instant::now() + STAND_IN * (1 << self.failures.min(LONGEST)));
+        self.failures += 1;
+        // The window has to be free of the old chain first.
+        self.backend = Backend::None;
+        match self.vulkan() {
+            Ok(chain) => self.backend = Backend::Vulkan(chain),
+            Err(error) => warn!(target: "ui", "no Vulkan swapchain either: {error:?}"),
+        }
+    }
+
+    fn come_back(&mut self) {
+        self.back_at = None;
+        self.backend = Backend::None;
+        match self.composition() {
+            Ok(chain) => self.backend = chain,
+            Err(error) => {
+                warn!(target: "ui", "composition swapchain: still not working: {error}");
+                self.stand_in();
+            }
+        }
+    }
+
+    /// Follows the display before a frame is acquired, and changes the chain when
+    /// the composition swapchain has failed or is to be tried again.
     pub fn apply_display(&mut self) {
         if matches!(&self.backend, Backend::Composition(chain) if chain.failed()) {
-            // The window has to be free of the old chain first.
-            self.backend = Backend::None;
-            match self.vulkan() {
-                Ok(chain) => self.backend = Backend::Vulkan(chain),
-                Err(error) => warn!(target: "ui", "no Vulkan swapchain either: {error:?}"),
-            }
+            self.stand_in();
+        } else if self.back_at.is_some_and(|at| Instant::now() >= at)
+            && !dragging()
+            && !self.is_minimized()
+        {
+            self.come_back();
         }
         match &mut self.backend {
             Backend::Composition(chain) => chain.apply_display(),

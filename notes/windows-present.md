@@ -92,8 +92,12 @@ that may use them: 26100, where they were tested, and 26200, which shares its
 system files but was not tested. Every other build gets the Vulkan chain. To add
 one, check those ordinals and slots against its symbols first.
 
-A composition swapchain that fails while running, or whose buffers stop coming
-back in a drag, is replaced by the Vulkan chain for the life of the window.
+A composition swapchain that fails while running, or that gives no buffer back for
+half a second in a drag, is replaced by the Vulkan chain. That one has no step of a
+resize in sync, so it only stands in: the first frame after a second, outside a
+drag, goes back to a new composition swapchain. Each further failure doubles the
+wait, up to about nine minutes. Until 2027-01-01 it stayed for the life of the
+window, and one hitch in a drag made every later resize lag until a restart.
 
 ## HDR and SDR brightness
 

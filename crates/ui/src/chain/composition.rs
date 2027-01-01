@@ -130,9 +130,10 @@ const CLEAN_WIDTH: u32 = 4096;
 const GROWTH: u32 = 256;
 /// How long to wait for the compositor to give a buffer back.
 const BUFFER_WAIT_MS: u32 = 100;
-/// Buffers failing to come back this many times in a row, in a drag, means the
-/// presents are stuck, which once froze the display until a restart.
-const STUCK: u32 = 5;
+/// No buffer coming back for this long, in a drag, means the presents are stuck,
+/// which once froze the display until a restart. This is time and not a count of
+/// attempts: the video thread makes one at every refresh, without waiting.
+const STUCK: Duration = Duration::from_millis(500);
 /// How long the GPU may take over a frame before the chain is given up on.
 const GPU_WAIT_MS: u32 = 2000;
 /// How long the window waits for a frame of its new size. The toolkit answers
@@ -574,7 +575,8 @@ struct State {
     /// Whether that was a drag, with room to grow in.
     roomy: bool,
     acquired: Option<usize>,
-    stuck: u32,
+    /// Since when a drag has found no free buffer.
+    starved: Option<Instant>,
 }
 
 impl State {
@@ -657,7 +659,7 @@ impl State {
                 shape: None,
                 roomy: false,
                 acquired: None,
-                stuck: 0,
+                starved: None,
             })
         }
     }
@@ -856,11 +858,14 @@ impl State {
         self.ensure(shape, sizing)?;
         let Some(index) = self.free(wait) else {
             // Outside a drag the display may just be asleep.
-            self.stuck += u32::from(dragging);
-            eros::ensure!(self.stuck < STUCK, "the compositor stopped taking frames");
+            self.starved = dragging.then(|| self.starved.unwrap_or_else(Instant::now));
+            eros::ensure!(
+                self.starved.is_none_or(|since| since.elapsed() < STUCK),
+                "the compositor stopped taking frames"
+            );
             return Ok(None);
         };
-        self.stuck = 0;
+        self.starved = None;
         let texture = self.buffers[index].target.texture;
         self.acquired = Some(index);
         // The whole buffer is drawn, so what it held does not matter.
