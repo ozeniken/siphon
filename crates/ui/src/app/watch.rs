@@ -54,7 +54,11 @@ use super::icons::ICON_PLAY;
 use super::icons::ICON_SEARCH;
 use super::icons::ICON_SPEAKER;
 use super::icons::ICON_SPEAKER_MUTED;
+use super::layout::CHAT_WIDTH;
 use super::layout::Place;
+use super::layout::Room;
+use super::layout::Stream;
+use super::layout::WIDE;
 use super::layout::arrange;
 use super::layout::lines;
 use super::mini::ICON_MINI;
@@ -91,9 +95,6 @@ use crate::format::now_ms;
 use crate::riffle::Opening;
 use crate::riffle::UiState;
 use crate::riffle::followed_rows;
-
-/// The chat beside the wall, as in `.chat-dock`.
-const CHAT_WIDTH: f32 = 340.0;
 
 /// How far behind the live edge still reads as live. Twitch lists segments in
 /// steps of two seconds, so a stream that was just opened is a few behind.
@@ -605,7 +606,8 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
 
     let wall_ref = wall.area;
-    let wall_size = wall_ref.observe_border_size();
+    let page_ref = NodeRef::new();
+    let page_size = page_ref.observe_border_size();
     let window_size = {
         let window = window.clone();
         Signal::derive_local(move || window.size().get())
@@ -614,28 +616,39 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
         let window = window.clone();
         Signal::derive_local(move || window.scale().get())
     };
-    let area = Signal::derive_local(move || {
-        let measured = wall_size.get().map(|size| {
-            let scale = wall_ref.scale();
+    let chat_here = {
+        let (open, closed) = (wall.chat_open, wall.chat_closed);
+        let window = window.clone();
+        Signal::derive_local(move || {
+            let immersive = window.fullscreen().get().is_some();
+            !mini_on.get() && if immersive { open.get() } else { !closed.get() }
+        })
+    };
+    let room = Signal::derive_local(move || {
+        let measured = page_size.get().map(|size| {
+            let scale = page_ref.scale();
             let scale = if scale > 0.0 { scale } else { 1.0 };
             (size.width.0 / scale, size.height.0 / scale)
         });
         // A freshly remounted Watch view has not received its border size
         // yet (and may not until the next resize); fall back to the window
-        // size minus the fixed top bar and chat dock instead of collapsing
-        // every tile.
-        match measured {
+        // size minus the fixed top bar instead of collapsing every tile.
+        let (width, height) = match measured {
             Some((width, height)) if width > 1.0 && height > 1.0 => (width, height),
             _ => {
                 let size = window_size.get();
-                (
-                    (size.width.0 - CHAT_WIDTH).max(0.0),
-                    (size.height.0 - 44.0).max(0.0),
-                )
+                (size.width.0, (size.height.0 - 44.0).max(0.0))
             }
+        };
+        Room {
+            width,
+            height,
+            chat: chat_here.get(),
         }
     });
+    let chat_width = RwSignal::new_local(CHAT_WIDTH);
     let layout = RwSignal::new_local(FewMap::<u64, Place>::new());
+    let shapes = wall.shapes;
     let layout_effect = RenderEffect::new({
         let wall = wall.clone();
         move |_previous: Option<()>| {
@@ -643,16 +656,26 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
             let primary = wall.primary.get();
             let auxiliary = auxiliary(&tiles, &primary);
             let any_primary = !auxiliary.is_empty();
-            let kinds: Vec<bool> = tiles.iter().map(|id| primary.contains(id)).collect();
-            // The wall is as wide as the window only while the chat is closed.
-            let area = area.get();
-            let closed = window_size.get().width.0 - area.0 < CHAT_WIDTH / 2.0;
-            let chat = if closed { CHAT_WIDTH } else { 0.0 };
-            let places: FewMap<u64, Place> = tiles
-                .iter()
-                .copied()
-                .zip(arrange(&kinds, area, chat))
-                .collect();
+            let streams: Vec<Stream> = shapes.with(|shapes| {
+                tiles
+                    .iter()
+                    .map(|id| Stream {
+                        primary: primary.contains(id),
+                        shape: shapes.get(id).copied().unwrap_or(WIDE),
+                    })
+                    .collect()
+            });
+            let room = room.get();
+            let (places, used) = arrange(&streams, room);
+            let places: FewMap<u64, Place> = tiles.iter().copied().zip(places).collect();
+            let chat = if room.chat && !places.is_empty() && browsing.get().is_none() {
+                room.width - used
+            } else {
+                CHAT_WIDTH
+            };
+            if chat_width.get_untracked().to_bits() != chat.to_bits() {
+                chat_width.set(chat);
+            }
             let scale = scale.get();
             let mut wanted = wall.lines.borrow_mut();
             for (id, place) in &places {
@@ -855,7 +878,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
     });
 
     view! {
-        row(class = "watch-wrap", class:picking = move || empty.get() && rooms.get().is_empty(), on:pointer_move = poke) {
+        row(class = "watch-wrap", node_ref = page_ref, class:picking = move || empty.get() && rooms.get().is_empty(), on:pointer_move = poke) {
             column(class = "video-col") {
                 if move || browsing.get().is_some() {
                     if move || mini_on.get() {
@@ -924,7 +947,7 @@ pub(super) fn WatchView(state: UiState, view: ViewState) -> impl IntoView {
                 }
             }
 
-            column(class = "chat-dock", a11y:label = "Chat") {
+            column(class = "chat-dock", style:width = move || Some(format!("{:.0}px", chat_width.get())), a11y:label = "Chat") {
                 row(class = "chat-head") {
                     if move || past_plays.get() && rooms.get().is_empty() {
                         text(class = "chat-title") {"Chat back then"}
