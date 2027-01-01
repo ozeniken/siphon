@@ -69,7 +69,7 @@ pub(super) fn ChatSearchPanel(
     let findings = state.search.findings;
     let field = NodeRef::new();
     // One opens this to type.
-    let asked_for = view.wall.search_again;
+    let asked_for = view.wall.chat.search_again;
     let focusing = RenderEffect::new(move |_previous: Option<()>| {
         asked_for.track();
         if field.get().is_some() {
@@ -154,7 +154,7 @@ pub(super) fn ChatSearchPanel(
     provide_local_context(hover);
     let dock = NodeRef::new();
     let row_state = StoredValue::new_local(state.clone());
-    let searching = view.wall.searching;
+    let searching = view.wall.chat.searching;
     let card = state.user_card;
     let row_view = StoredValue::new_local(view);
 

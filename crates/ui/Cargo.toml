@@ -93,6 +93,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
+accesskit = "0.24"
 zgui-platform-headless = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
 
 [build-dependencies]

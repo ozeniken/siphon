@@ -228,7 +228,7 @@ fn PastRecording(
 ) -> impl IntoView {
     let channels = state.channels;
     let now = view.now;
-    let playing_sig = view.wall.past;
+    let playing_sig = view.wall.past.playing;
     let title = recording
         .source
         .as_ref()
@@ -236,7 +236,7 @@ fn PastRecording(
     let title = StoredValue::new_local(title);
     let row = StoredValue::new_local(Rc::clone(&recording));
     let name = Signal::derive_local(move || recording_name(channels, &row.get_value()));
-    let places = view.wall.places;
+    let places = view.wall.past.places;
     let deleting = view.deleting;
     let facts = Signal::derive_local(move || {
         let recording = row.get_value();
@@ -304,7 +304,7 @@ pub(super) fn DeleteRecording(state: UiState, view: ViewState) -> impl IntoView 
             }
         },
     );
-    let past = view.wall.past;
+    let past = view.wall.past.playing;
     let close = view.remove_stream;
     let intents = Rc::clone(&view.intents);
     let delete = UnsyncCallback::new(move |()| {

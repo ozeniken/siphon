@@ -2,9 +2,14 @@
 //! same moment. A group listens all the time while two of its streams play, and
 //! corrects what it finds. Streams that are lined up also catch up as one.
 
+use std::cell::Cell;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use siphon_shared::few::FewMap;
 use siphon_shared::riffle::ChannelView;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -12,6 +17,7 @@ use zgui::reactive::RwSignal;
 
 use super::channels::display_name_for;
 use super::wall::Wall;
+use crate::decode::AudioTap;
 use crate::decode::CAPTURE_RATE;
 use crate::decode::align;
 
@@ -367,24 +373,47 @@ fn delays(captures: &[(u64, Vec<f32>)]) -> (Delays, Vec<u64>) {
     (delays, strangers)
 }
 
+/// What the window keeps to play streams in sync.
+#[derive(Clone)]
+pub(super) struct SyncUi {
+    /// The groups, one for each color.
+    pub(super) groups: RwSignal<[SyncGroup; SYNC_COLORS.len()], LocalStorage>,
+    /// Per-stream audio output taps, for listening and delays.
+    pub(super) taps: Rc<RefCell<FewMap<u64, Arc<AudioTap>>>>,
+    /// The number of the last listening pass.
+    listen_seq: Rc<Cell<u64>>,
+}
+
+impl SyncUi {
+    pub(super) fn new() -> Self {
+        Self {
+            groups: RwSignal::new_local(Default::default()),
+            taps: Rc::default(),
+            listen_seq: Rc::default(),
+        }
+    }
+}
+
 impl Wall {
     /// Puts a stream in the group of a color, or in none.
     pub(super) fn set_sync_color(&self, id: u64, color: Option<usize>) {
-        self.groups
+        self.sync
+            .groups
             .maybe_update(|groups| move_to(groups, id, color, Instant::now()));
     }
 
     /// Puts two streams and the groups they are in together, or takes `from` out of the
     /// one they share.
     pub(super) fn link_sync(&self, from: u64, to: u64) {
-        self.groups
+        self.sync
+            .groups
             .maybe_update(|groups| link(groups, from, to, Instant::now()));
     }
 
     /// Makes a stream's group line it up anew: it went to another place, or its
     /// player came or went.
     pub(super) fn invalidate_member(&self, id: u64) {
-        if let Some(tap) = self.taps.borrow().get(&id) {
+        if let Some(tap) = self.sync.taps.borrow().get(&id) {
             tap.clear_delay();
         }
         self.change_group(id, |group| group.restart(id, Instant::now()));
@@ -404,7 +433,7 @@ impl Wall {
     }
 
     fn change_group(&self, id: u64, change: impl FnOnce(&mut SyncGroup) -> bool) {
-        self.groups.maybe_update(|groups| {
+        self.sync.groups.maybe_update(|groups| {
             sync_color_of(groups, id)
                 .and_then(|color| groups.get_mut(color))
                 .is_some_and(change)
@@ -421,7 +450,7 @@ impl Wall {
     ) {
         let now = Instant::now();
         for color in 0..SYNC_COLORS.len() {
-            let Some(mut group) = self.groups.with_untracked(|groups| {
+            let Some(mut group) = self.sync.groups.with_untracked(|groups| {
                 groups.get(color).filter(|group| group.is_due(now)).cloned()
             }) else {
                 continue;
@@ -440,7 +469,7 @@ impl Wall {
                 if !delays.is_empty() {
                     tracing::debug!(target: "media", color, ?delays, "sync group lined up");
                 }
-                let taps = self.taps.borrow();
+                let taps = self.sync.taps.borrow();
                 for (member, delay) in delays {
                     if let Some(tap) = taps.get(&member) {
                         tap.delay_by(delay);
@@ -472,7 +501,7 @@ impl Wall {
                 };
             }
             let shows = before != (group.status(), group.aligned.clone());
-            self.groups.maybe_update(|groups| {
+            self.sync.groups.maybe_update(|groups| {
                 if let Some(slot) = groups.get_mut(color) {
                     *slot = group;
                 }
@@ -483,10 +512,10 @@ impl Wall {
 
     /// Starts recording what `streams` play. Returns the number of the pass.
     fn listen(&self, streams: &[u64], seconds: f64, now: Instant) -> u64 {
-        let pass = self.listen_seq.get() + 1;
-        self.listen_seq.set(pass);
+        let pass = self.sync.listen_seq.get() + 1;
+        self.sync.listen_seq.set(pass);
         let samples = (f64::from(CAPTURE_RATE) * seconds).ceil() as usize;
-        let taps = self.taps.borrow();
+        let taps = self.sync.taps.borrow();
         for tap in streams.iter().filter_map(|stream| taps.get(stream)) {
             tap.begin_capture(pass, samples, now);
         }
@@ -512,7 +541,7 @@ impl Wall {
         let mut captures = Vec::new();
         let mut broken = Vec::new();
         {
-            let taps = self.taps.borrow();
+            let taps = self.sync.taps.borrow();
             for stream in streams {
                 match taps.get(stream).and_then(|tap| tap.take_capture(pass)) {
                     Some(audio) if audio.len() >= needed => captures.push((*stream, audio)),
