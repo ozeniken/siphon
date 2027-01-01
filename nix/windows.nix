@@ -84,7 +84,15 @@ let
     };
   };
 
-  deps = cargoLib.mkDeps { inherit commonArgs; };
+  # The tests and the two programs, in a profile of their own. In one `cargo
+  # build`, because Cargo unifies features per invocation.
+  buildTests = "cargo build --profile windows-tests --workspace --all-targets ${commonArgs.cargoExtraArgs}";
+
+  deps = cargoLib.mkDeps {
+    commonArgs = commonArgs // {
+      postBuild = buildTests;
+    };
+  };
 
   # The install is spelled out instead of crane's log-driven default: the PDB
   # has to be normalized beside the executable and then moved out of `bin/`.
@@ -165,5 +173,22 @@ in
   # workspace root is what gets linted, not one package.
   clippy = cargoLib.mkClippy {
     inherit commonArgs deps pname;
+  };
+
+  # Every test program in `tests/`, and Siphon itself beside them, for
+  # `scripts/test-windows.ps1` to run on a Windows machine.
+  tests = cargoLib.mkTestPrograms {
+    inherit commonArgs deps;
+    pname = "${pname}-tests";
+    command = buildTests;
+    installPhaseCommand = ''
+      mkdir -p $out/tests
+      cp target/x86_64-pc-windows-msvc/windows-tests/{siphon,siphon-daemon}.exe $out/
+      jq -r 'select(.profile.test == true) | .executable // empty' messages.json \
+        | xargs -I{} cp {} $out/tests/
+      for dir in $out $out/tests; do
+        cp ${sources.ffmpegWindows}/bin/{avcodec,avutil,swresample}-*.dll $dir/
+      done
+    '';
   };
 }

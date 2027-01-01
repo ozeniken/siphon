@@ -7,6 +7,7 @@
 # inputs, environment and target — plus, on Windows, an install hook.
 {
   lib,
+  jq,
   craneLib,
   cargoHashes,
   depsSrc,
@@ -100,6 +101,28 @@ in
       // {
         inherit pname;
         cargoArtifacts = deps;
+      }
+    );
+
+  # The workspace's tests, built and not run: `command` is the `cargo build` that
+  # the layer ran too, and the install phase reads what it made from
+  # `messages.json`.
+  mkTestPrograms =
+    {
+      commonArgs,
+      deps,
+      pname,
+      command,
+      installPhaseCommand,
+    }:
+    craneLib.mkCargoDerivation (
+      commonArgs
+      // {
+        inherit pname installPhaseCommand;
+        nativeBuildInputs = commonArgs.nativeBuildInputs ++ [ jq ];
+        cargoArtifacts = deps;
+        buildPhaseCargoCommand = "${command} --message-format json-render-diagnostics > messages.json";
+        doInstallCargoArtifacts = false;
       }
     );
 

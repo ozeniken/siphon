@@ -700,10 +700,29 @@ impl Mapper {
 mod tests {
     use std::process::Command;
 
+    use windows::Win32::Graphics::Direct3D12::D3D12_FENCE_FLAG_NONE;
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES;
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE;
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_READBACK;
+    use windows::Win32::Graphics::Direct3D12::D3D12_HEAP_TYPE_UPLOAD;
+    use windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_BUFFER;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_NONE;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_GENERIC_READ;
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
     use super::*;
 
     const WIDTH: u32 = 854;
     const HEIGHT: u32 = 480;
+    /// A decoder rounds up to whole blocks.
+    const CODED: (u32, u32) = (864, 496);
 
     /// Runs the `ffmpeg` program, `None` when there is none to run.
     fn ffmpeg(args: &[&str]) -> Option<Vec<u8>> {
@@ -816,6 +835,250 @@ mod tests {
             check(&device, &placebo, &mut mapper, &clip);
         }
         mapper.destroy(&placebo);
+    }
+
+    /// A buffer the CPU can reach.
+    fn buffer(device: &ID3D12Device, heap: D3D12_HEAP_TYPE, size: u64) -> ID3D12Resource {
+        let state = if heap == D3D12_HEAP_TYPE_UPLOAD {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        } else {
+            D3D12_RESOURCE_STATE_COPY_DEST
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: valid descriptions and out-pointer.
+        unsafe {
+            device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: heap,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                state,
+                None,
+                &mut buffer,
+            )
+        }
+        .expect("create a buffer");
+        buffer.expect("a buffer")
+    }
+
+    /// Where each plane of `texture` goes in a buffer, and the size of that.
+    fn layouts(
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        planes: usize,
+    ) -> (Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>, u64) {
+        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); planes];
+        let mut size = 0;
+        // SAFETY: the texture has that many planes, and `layouts` room for them.
+        unsafe {
+            device.GetCopyableFootprints(
+                &texture.GetDesc(),
+                0,
+                planes as u32,
+                0,
+                Some(layouts.as_mut_ptr()),
+                None,
+                None,
+                Some(&mut size),
+            );
+        }
+        (layouts, size)
+    }
+
+    /// Copies each plane of `texture` from or to `buffer`, and returns the fence
+    /// that says so, which has reached 1.
+    fn transfer(
+        device: &ID3D12Device,
+        texture: &ID3D12Resource,
+        buffer: &ID3D12Resource,
+        layouts: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT],
+        upload: bool,
+    ) -> ID3D12Fence {
+        // SAFETY: recording on live objects, which outlive the wait at the end.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .expect("create a queue");
+            let (allocator, list) =
+                interop::command_list(device, D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("list");
+            list.Reset(&allocator, None).expect("reset");
+            for (plane, layout) in layouts.iter().enumerate() {
+                let image = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        SubresourceIndex: plane as u32,
+                    },
+                };
+                let bytes = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(buffer),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: *layout,
+                    },
+                };
+                let (to, from) = if upload {
+                    (&image, &bytes)
+                } else {
+                    (&bytes, &image)
+                };
+                list.CopyTextureRegion(to, 0, 0, 0, from, None);
+            }
+            list.Close().expect("close");
+            queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
+            let fence: ID3D12Fence = device
+                .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                .expect("create a fence");
+            queue.Signal(&fence, 1).expect("signal");
+            interop::wait_fence(&fence, 1, 10_000).expect("copy");
+            fence
+        }
+    }
+
+    /// The byte at `x` of row `y` in a plane of the test picture. P010 keeps its
+    /// ten bits at the top of a sample.
+    const fn sample(plane: usize, x: usize, y: usize, wide: bool) -> u8 {
+        let byte = (x * 7 + y * 13 + plane * 101) as u8;
+        if wide && x.is_multiple_of(2) {
+            byte & 0xc0
+        } else {
+            byte
+        }
+    }
+
+    /// A decoder's surface without a decoder, and the fence that says it is
+    /// written.
+    fn surface(
+        device: &ID3D12Device,
+        format: DXGI_FORMAT,
+        wide: bool,
+    ) -> (ID3D12Resource, ID3D12Fence) {
+        let texture = interop::shared_texture(
+            device,
+            format,
+            CODED,
+            D3D12_HEAP_FLAG_NONE,
+            D3D12_RESOURCE_FLAG_NONE,
+        )
+        .expect("create a surface");
+        let (layouts, size) = layouts(device, &texture, 2);
+        let upload = buffer(device, D3D12_HEAP_TYPE_UPLOAD, size);
+        let mut start = std::ptr::null_mut();
+        // SAFETY: the buffer is as large as the footprints ask for.
+        unsafe { upload.Map(0, None, Some(&mut start)) }.expect("map");
+        let row = CODED.0 as usize * if wide { 2 } else { 1 };
+        for (plane, layout) in layouts.iter().enumerate() {
+            for y in 0..CODED.1 as usize >> plane {
+                let at = layout.Offset as usize + y * layout.Footprint.RowPitch as usize;
+                for x in 0..row {
+                    // SAFETY: inside the footprint of this plane.
+                    unsafe {
+                        start
+                            .cast::<u8>()
+                            .add(at + x)
+                            .write(sample(plane, x, y, wide));
+                    }
+                }
+            }
+        }
+        // SAFETY: mapped above.
+        unsafe { upload.Unmap(0, None) };
+        let fence = transfer(device, &texture, &upload, &layouts, true);
+        (texture, fence)
+    }
+
+    /// The copy of a decoded picture, which needs no video hardware. The surface
+    /// is larger than its picture, as a decoder's is. What Vulkan reads is left to
+    /// `decoded_planes_reach_libplacebo_unchanged`: the software driver
+    /// in CI reads a shared texture wrongly.
+    #[test]
+    fn a_surface_is_split_into_its_planes() {
+        let Ok((_gpu, _)) = crate::gpu::create() else {
+            eprintln!("skipped: no Vulkan device");
+            return;
+        };
+        let device = interop::open_device().expect("open D3D12 on the Vulkan adapter");
+        let mut copier = Copier::new(&device).expect("open the copier");
+        // SAFETY: allocates a device context, which is never initialized: that
+        // needs video hardware, and the frames only name their format with it.
+        let mut context =
+            unsafe { sys::av_hwdevice_ctx_alloc(sys::AVHWDeviceType::AV_HWDEVICE_TYPE_D3D12VA) };
+        assert!(!context.is_null());
+
+        for (sw_format, format, wide) in [
+            (sys::AVPixelFormat::AV_PIX_FMT_NV12, DXGI_FORMAT_NV12, false),
+            (
+                sys::AVPixelFormat::AV_PIX_FMT_P010LE,
+                DXGI_FORMAT_P010,
+                true,
+            ),
+        ] {
+            let (texture, fence) = surface(&device, format, wide);
+            let mut descriptor = AvFrameDescriptor {
+                texture: texture.as_raw(),
+                subresource_index: 0,
+                fence: fence.as_raw(),
+                event: HANDLE::default(),
+                fence_value: 1,
+            };
+            let frame = Frame::alloc().expect("a frame");
+            // SAFETY: `frame` is fresh and takes over the two references. The
+            // descriptor outlives its use. The empty buffer is there because only
+            // a frame with one can be referenced.
+            unsafe {
+                let raw = &mut *frame.ptr();
+                raw.width = WIDTH as c_int;
+                raw.height = HEIGHT as c_int;
+                raw.format = sys::AVPixelFormat::AV_PIX_FMT_D3D12 as c_int;
+                raw.data[0] = (&raw mut descriptor).cast();
+                raw.buf[0] = sys::av_buffer_alloc(1);
+                raw.hw_frames_ctx = sys::av_hwframe_ctx_alloc(context);
+                assert!(!raw.hw_frames_ctx.is_null());
+                let frames = (*raw.hw_frames_ctx).data.cast::<sys::AVHWFramesContext>();
+                (*frames).sw_format = sw_format;
+            }
+
+            let picture = copier.copy(&frame).expect("copy");
+            copier.wait_idle().expect("finish the copy");
+            let planes = [&picture.planes.luma, &picture.planes.chroma];
+            for (plane, target) in planes.into_iter().enumerate() {
+                let (layouts, size) = layouts(&device, &target.texture, 1);
+                let readback = buffer(&device, D3D12_HEAP_TYPE_READBACK, size);
+                transfer(&device, &target.texture, &readback, &layouts, false);
+                let mut start = std::ptr::null_mut();
+                // SAFETY: nothing writes to the buffer any more.
+                unsafe { readback.Map(0, None, Some(&mut start)) }.expect("map");
+                let row = WIDTH as usize * if wide { 2 } else { 1 };
+                for y in 0..HEIGHT as usize >> plane {
+                    let at = y * layouts[0].Footprint.RowPitch as usize;
+                    // SAFETY: a row inside the footprint.
+                    let got = unsafe {
+                        std::slice::from_raw_parts(start.cast::<u8>().add(at).cast_const(), row)
+                    };
+                    let same = (0..row).all(|x| got[x] == sample(plane, x, y, wide));
+                    assert!(same, "{sw_format:?} plane {plane} row {y}");
+                }
+            }
+        }
+        // SAFETY: allocated above, and the frames held references of their own.
+        unsafe { sys::av_buffer_unref(&mut context) };
     }
 
     fn check(device: &HwDevice, placebo: &Placebo, mapper: &mut Mapper, clip: &Clip) {

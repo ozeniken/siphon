@@ -91,6 +91,9 @@ fn win32_support(adapter: &wgpu::hal::vulkan::Adapter) -> Vec<&'static CStr> {
 pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
     let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     instance_descriptor.backends = wgpu::Backends::VULKAN;
+    // `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` lets CI draw with Mesa's
+    // Vulkan on D3D12, which has no conformance certificate.
+    instance_descriptor.flags = instance_descriptor.flags.with_env();
     let instance = wgpu::Instance::new(instance_descriptor);
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,

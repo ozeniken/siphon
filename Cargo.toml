@@ -75,6 +75,22 @@ codegen-units = 16
 panic = "abort"
 strip = true
 
+# The Windows tests, which are built on Linux and run on a Windows machine
+# (`nix/windows.nix`). One build holds the tests and the two programs, and a test
+# has to unwind, so the programs do too.
+[profile.windows-tests]
+inherits = "release"
+panic = "unwind"
+opt-level = 1
+lto = false
+codegen-units = 16
+debug = false
+debug-assertions = true
+
+[profile.windows-tests.package."*"]
+opt-level = 3
+debug-assertions = false
+
 [profile.dev]
 panic = "abort"
 # The dependencies do the UI's per-frame work — layout, painting, text shaping,

@@ -4,9 +4,11 @@
 (`chain/composition.rs`), or the Vulkan one Linux uses (`chain/wsi.rs`) where
 that is unavailable. `SIPHON_PRESENT=vulkan` forces the second, to compare.
 
-**Status: compiled, never run.** The design was measured in a prototype
+CI presents two frames through the private interfaces on Windows 11 at every push
+(`presented_frames_reach_the_window`). It does not run Siphon's window on them, or
+a resize (`nix-build.md`, "Checks"). The design was measured in a prototype
 (`vk-dxgi-fps --comp`, outside this repository) on one PC, Windows build 26100
-with an NVIDIA card. The port has not been on a screen yet.
+with an NVIDIA card, where Siphon now uses it too.
 
 ## Why not `IDXGISwapChain`
 

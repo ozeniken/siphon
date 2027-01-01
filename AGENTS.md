@@ -66,6 +66,10 @@ through `recordDir`; nothing records until a directory is configured.
   shell scripts to keep in sync. `notes/nix-build.md` has the pieces and pins.
 - Build: `cargo build --workspace`
 - Lint: `cargo clippy --workspace --all-targets` — Cargo.toml turns on the `all`, `pedantic` and `nursery` groups at deny plus the project's own list; keep it clean. Whole-workspace lints (what CI runs) are `nix build .#linux-clippy` and `.#windows-clippy`, which reuse the dependency layer.
+- Windows tests: CI builds `.#windows-tests` and runs it with
+  `scripts/test-windows.ps1` on GitHub's Windows machines. That script is for
+  throwaway machines only: it installs a Vulkan driver and moves the mouse.
+  `notes/nix-build.md` says what it cannot test.
 - **Always invoke cargo workspace-wide** (`--workspace --all-targets` for
   check/clippy — `--all-targets` is what keeps `#[cfg(test)]` code linted;
   plain `--workspace` for test/build; `--workspace --bin <name>` to build

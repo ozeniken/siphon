@@ -284,6 +284,8 @@
             linux-clippy = linux.clippy;
             windows-clippy = windows.clippy;
             linux-tests = linux.tests;
+            # Built here, run on Windows by `scripts/test-windows.ps1`.
+            windows-tests = windows.tests;
 
             # What the installer stages beside the executables; also buildable
             # on its own to inspect the text.
