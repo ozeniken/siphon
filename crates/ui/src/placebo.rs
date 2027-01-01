@@ -84,6 +84,9 @@ impl Placebo {
         let mut vk12 = vk::PhysicalDeviceVulkan12Features::default()
             .host_query_reset(true)
             .timeline_semaphore(true);
+        let mut barriers = vk::PhysicalDeviceSynchronization2Features::default()
+            .synchronization2(crate::gpu::synchronization2(&hal_adapter));
+        vk12.p_next = (&raw mut barriers).cast();
         let features = pl::VkPhysicalDeviceFeatures2 {
             sType: pl::VkStructureType::VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
             pNext: (&raw mut vk12).cast(),
