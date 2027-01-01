@@ -4,7 +4,8 @@
 //! The hal callback adds what wgpu never asks for:
 //!
 //! * the Vulkan 1.2 features libplacebo requires (`hostQueryReset`,
-//!   `timelineSemaphore`);
+//!   `timelineSemaphore`), and `synchronization2` where the driver has it, for
+//!   libplacebo's barriers;
 //! * the dmabuf import extensions (`VK_EXT_external_memory_dma_buf`,
 //!   `VK_EXT_image_drm_format_modifier`) VA-API frames reach libplacebo
 //!   through (`notes/video-decode.md`). They can only be enabled at device
@@ -130,19 +131,28 @@ pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
 
         #[cfg(windows)]
         extensions.extend(win32_support(&hal_adapter));
+        let synchronization2 = synchronization2(&hal_adapter);
 
         let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(move |args| {
             // The p_next chain points into this after the callback returns,
-            // so it has to outlive the device creation call. One tiny leak
-            // per device is cheaper than a vendored wgpu-hal.
+            // so it has to outlive the device creation call. Two tiny leaks
+            // per device are cheaper than a vendored wgpu-hal.
             let features: &'static mut vk::PhysicalDeviceVulkan12Features<'static> =
                 Box::leak(Box::new(
                     vk::PhysicalDeviceVulkan12Features::default()
                         .host_query_reset(true)
                         .timeline_semaphore(true),
                 ));
-            let info = std::mem::take(args.create_info);
-            *args.create_info = info.push_next(features);
+            let barriers: &'static mut vk::PhysicalDeviceSynchronization2Features<'static> =
+                Box::leak(Box::new(
+                    vk::PhysicalDeviceSynchronization2Features::default()
+                        .synchronization2(synchronization2),
+                ));
+            let mut info = std::mem::take(args.create_info).push_next(features);
+            if synchronization2 {
+                info = info.push_next(barriers);
+            }
+            *args.create_info = info;
 
             args.extensions.extend_from_slice(&extensions);
         });
@@ -170,6 +180,23 @@ pub fn create() -> eros::Result<(Arc<Gpu>, DmabufImport)> {
         Gpu::from_existing(instance, adapter, device, queue),
         imported,
     ))
+}
+
+/// Whether the device has `synchronization2` in its core version, for the
+/// barriers of libplacebo. [`create`] enables it whenever this is true.
+pub fn synchronization2(adapter: &wgpu::hal::vulkan::Adapter) -> bool {
+    let instance = adapter.shared_instance().raw_instance();
+    let device = adapter.raw_physical_device();
+    // SAFETY: the physical device belongs to `instance`.
+    let properties = unsafe { instance.get_physical_device_properties(device) };
+    if properties.api_version < vk::API_VERSION_1_3 {
+        return false;
+    }
+    let mut barriers = vk::PhysicalDeviceSynchronization2Features::default();
+    let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut barriers);
+    // SAFETY: as above, and the chain holds one structure that version 1.3 has.
+    unsafe { instance.get_physical_device_features2(device, &mut features) };
+    barriers.synchronization2 == vk::TRUE
 }
 
 /// Which of the dmabuf import extensions the physical device advertises.

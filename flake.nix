@@ -33,8 +33,8 @@
 
       # One Rust release for both payloads, with the Windows standard library
       # installed beside the host's. Keep `Cargo.toml`'s `rust-version` floor in
-      # mind when bumping; today's stable is 1.100.0.
-      rustVersion = "1.100.0";
+      # mind when bumping; today's stable is 1.101.0.
+      rustVersion = "1.101.0";
       windowsTarget = "x86_64-pc-windows-msvc";
 
       perSystem = lib.genAttrs systems (
