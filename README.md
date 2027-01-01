@@ -63,13 +63,15 @@ list. **Chat** opens only the chat of a channel.
 
 ### Many streams
 
-Siphon finds the best layout by itself, for up to 32 streams.
+Siphon finds the best layout by itself, for up to 32 streams, vertical ones too. The chat
+gets wider where the videos leave black.
 
 - **Primary** makes a stream larger than the others. You can have three primary
   streams.
 - Drag a stream onto another to swap their places.
 - Double-click a small stream to swap it with a primary one.
-- **Solo** lets you hear only that stream. Volume is remembered for each channel, and
+- **Solo** lets you hear only that stream. When you swap a primary stream that has Solo,
+  the new primary one gets it. Volume is remembered for each channel, and
   the settings menu of a stream goes up to 150% and has left and right balance.
 
 ### Audio sync
