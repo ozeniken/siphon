@@ -2855,6 +2855,10 @@ mod tests {
         /// Stops the producer and starts another, the way a seek does: the lane
         /// is placed at `start` and a fresh producer takes it from the handle.
         fn restart(&mut self, start: Start) {
+            self.restart_with(start, None);
+        }
+
+        fn restart_with(&mut self, start: Start, vod: Option<Vod>) {
             self.producer.take();
             let handle = self.handle();
             handle.begin_at(start, None, Instant::now());
@@ -2864,7 +2868,7 @@ mod tests {
                 &self.collector,
                 &self.config_out,
                 handle,
-                None,
+                vod,
             );
             self.feed = feed;
             self.producer = Some(producer);
@@ -3507,16 +3511,28 @@ mod tests {
         /// Tells the producer to go on as lane 7 with another quality, whose
         /// pipeline's registrations are returned.
         fn order(&self, urgent: bool) -> kanal::Receiver<ConsumerRegistration> {
+            self.order_with(urgent, None)
+        }
+
+        fn order_with(
+            &self,
+            urgent: bool,
+            vod: Option<Vod>,
+        ) -> kanal::Receiver<ConsumerRegistration> {
             let (slot, registrations) = kanal::unbounded();
+            let wake = ConsumerWake::new();
+            if let Some(vod) = &vod {
+                vod.wakes.register(&wake);
+            }
             let sink = Rc::clone(&self.config_out);
             let config = ConfigSink::new(sink, Rc::default(), StreamKey::new(1, None), 7);
             let producer = self.producer.as_ref().expect("running");
             producer.switch(SwitchOrder {
                 source: SwitchSource::Pipeline(LaneConsumer {
                     slot,
-                    wake: ConsumerWake::new(),
+                    wake,
                     reader_wake: ConsumerWake::new(),
-                    vod: None,
+                    vod,
                 }),
                 lane: 7,
                 ids: Rc::new(Cell::new(7 * LANE_ID_SPAN)),
@@ -3714,6 +3730,307 @@ mod tests {
             until(|| next.is_closed()).await;
             assert_eq!(harness.state(), SwitchState::Idle);
             assert_eq!(harness.collector.sent_ms(0).len(), 15);
+            harness.stop();
+        });
+    }
+
+    /// The milliseconds of ten pictures a second.
+    fn tenths(range: std::ops::Range<i64>) -> Vec<i64> {
+        range.map(|tenth| tenth * 100).collect()
+    }
+
+    /// An archive of two-second chunks that ends where `live` begins, and the
+    /// fetches it asks for.
+    fn archive(
+        arena: &Rc<ArenaSet>,
+        chunks: u64,
+        live: LiveSegment,
+    ) -> (Vod, kanal::Receiver<FetchRequest>) {
+        let dvr = Dvr::absent(&crate::variant::debug_variant("mock"));
+        let chunk = |sequence: u64| DvrChunk {
+            meta: SegmentMeta {
+                sequence,
+                start_ms: crate::media::BroadcastMs::new(sequence * 2_000),
+                duration_ms: 2_000,
+                ..SegmentMeta::default()
+            },
+            url: format!("http://mock/{sequence}.ts"),
+            map: None,
+        };
+        dvr.set_timeline(DvrTimeline {
+            segments: (0..chunks).map(chunk).collect(),
+            end_ms: chunks * 2_000,
+            ..DvrTimeline::default()
+        });
+        let (downloaders, fetches) = kanal::bounded(4);
+        let vod = Vod {
+            dvr,
+            live_window: Rc::new(RefCell::new(vec![live])),
+            client: Rc::new(Client::new()),
+            arena: Rc::clone(arena),
+            wakes: WakeSet::new(),
+            downloaders: downloaders.to_async(),
+            following: None,
+            sought: Rc::default(),
+        };
+        (vod, fetches)
+    }
+
+    /// Answers the next fetch with the chunk of this number.
+    async fn fetched(fetches: &kanal::Receiver<FetchRequest>, sequence: i64) {
+        let mut fetch = None;
+        until(|| {
+            fetch = fetches.try_recv().ok().flatten();
+            fetch.is_some()
+        })
+        .await;
+        let mut fetch = fetch.expect("fetched");
+        let url = format!("http://mock/{sequence}.ts");
+        assert_eq!(fetch.url.to_string(), url);
+        write(&mut fetch.writer, &ts_segment(sequence * 2_000, 20));
+        fetch.writer.finish();
+    }
+
+    /// A full client stops the lane inside a segment. The window is replayed
+    /// then, and nothing goes twice.
+    #[test]
+    fn a_pause_goes_on_where_it_stopped() {
+        run(async {
+            let mut harness = Harness::new(0, 4.0, 200, 1_182);
+            harness.half_seconds(&harness.feed, &[0, 1, 2, 3, 4, 5]);
+            let mut feed = harness.feed.clone();
+            let handle = harness.handle();
+            let all: Vec<u64> = (0..6).collect();
+            until(|| {
+                if let Ok(Some(again)) = harness.registrations.try_recv() {
+                    feed = again.tx;
+                    harness.half_seconds(&feed, &all);
+                }
+                handle.sent_ms() == 2_900
+            })
+            .await;
+            assert!(harness.feed.is_closed(), "it paused");
+            assert_eq!(harness.collector.sent_ms(0), tenths(0..30));
+            harness.stop();
+        });
+    }
+
+    /// The replayed window reaches back before the segment a seek picked, or no
+    /// longer holds it.
+    #[test]
+    fn a_seek_starts_at_its_keyframe_or_at_what_is_left() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+            harness.restart(Start {
+                sequence: 3,
+                pts_ms: 1_700,
+            });
+            harness.half_seconds(&harness.feed, &[1, 2, 3, 4]);
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 2_400).await;
+            assert_eq!(harness.collector.sent_ms(0), tenths(17..25));
+
+            harness.restart(Start {
+                sequence: 1,
+                pts_ms: 500,
+            });
+            harness.half_seconds(&harness.feed, &[3]);
+            until(|| handle.sent_ms() == 1_900).await;
+            assert_eq!(harness.collector.sent_ms(0)[8..], tenths(15..20));
+            let playback = handle.playback().expect("placed");
+            assert_eq!(playback.position_ms(), 500, "the seek placed it");
+            harness.stop();
+        });
+    }
+
+    /// Only a lane that nobody has placed takes its place from the first picture.
+    #[test]
+    fn a_lane_without_a_place_begins_at_the_first_picture() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 1_000, 1_182);
+            harness.half_seconds(&harness.feed, &[120]);
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 60_400).await;
+            let position = || handle.playback().map(|playback| playback.position_ms());
+            assert_eq!(position(), Some(60_000));
+
+            // A start that the window no longer holds, and that says nothing.
+            harness.restart(Start {
+                sequence: 1,
+                pts_ms: 0,
+            });
+            harness.half_seconds(&harness.feed, &[130]);
+            until(|| handle.sent_ms() == 65_400).await;
+            assert_eq!(position(), Some(65_000));
+            harness.stop();
+        });
+    }
+
+    /// A lane that is too late leaves out pictures up to the next keyframe, and
+    /// not only those that are over.
+    #[test]
+    fn what_is_over_is_dropped_up_to_a_keyframe() {
+        run(async {
+            let mut harness = Harness::new(2_650, 1.0, 10_000, 1_182);
+            harness.half_seconds(&harness.feed, &[3, 4]);
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 2_400).await;
+            assert_eq!(harness.collector.sent_ms(0), tenths(20..25));
+            assert_eq!(handle.dropped_video(), 5);
+            harness.stop();
+        });
+    }
+
+    /// After a discontinuity the container's clock and the sequence numbers say
+    /// nothing about those before.
+    #[test]
+    fn a_discontinuity_starts_another_clock() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+            harness.half_seconds(&harness.feed, &[4]);
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 2_400).await;
+            let _ = harness.feed.try_send(SegmentMessage::Discontinuity);
+            harness.segment_at(&ts_segment(0, 5), 1, 2_500);
+            until(|| handle.sent_ms() == 2_900).await;
+            let sent = harness.collector.sent_ms(0);
+            assert_eq!(sent, [tenths(20..25), tenths(0..5)].concat());
+            harness.stop();
+        });
+    }
+
+    /// A seek to before the window plays the archive from the keyframe, and goes
+    /// on with the window where that ends.
+    #[test]
+    fn a_seek_into_the_archive_goes_on_with_the_window() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+            let live = spooled_at(&harness.arena, &ts_segment(4_000, 5), 11, 4_000);
+            let (vod, fetches) = archive(&harness.arena, 2, live.clone());
+            let start = Start {
+                sequence: 1,
+                pts_ms: 300,
+            };
+            harness.restart_with(start, Some(vod));
+            // The window goes by meanwhile.
+            let _ = harness
+                .feed
+                .try_send(SegmentMessage::Segment(live.clone()));
+            fetched(&fetches, 0).await;
+            fetched(&fetches, 1).await;
+            let feed = registered(&harness.registrations).await;
+            let _ = feed.try_send(SegmentMessage::Segment(live));
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 4_400).await;
+            assert_eq!(harness.collector.sent_ms(0), tenths(3..45));
+            harness.stop();
+        });
+    }
+
+    /// Nothing can be fetched: the lane starts with the window.
+    #[test]
+    fn a_seek_without_its_archive_starts_with_the_window() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+            let live = spooled_at(&harness.arena, &ts_segment(4_000, 5), 11, 4_000);
+            let (vod, fetches) = archive(&harness.arena, 2, live.clone());
+            drop(fetches);
+            let start = Start {
+                sequence: 1,
+                pts_ms: 300,
+            };
+            harness.restart_with(start, Some(vod));
+            let _ = harness.feed.try_send(SegmentMessage::Segment(live));
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 4_400).await;
+            assert_eq!(harness.collector.sent_ms(0), tenths(40..45));
+            harness.stop();
+        });
+    }
+
+    /// The quality changes between two chunks of the archive, and the window that
+    /// follows is the new one's.
+    #[test]
+    fn an_archive_changes_its_quality_between_two_chunks() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+            let live = spooled_at(&harness.arena, &ts_segment(4_000, 5), 11, 4_000);
+            let (vod, fetches) = archive(&harness.arena, 2, live.clone());
+            let start = Start {
+                sequence: 1,
+                pts_ms: 0,
+            };
+            harness.restart_with(start, Some(vod));
+            let (vod, next_fetches) = archive(&harness.arena, 2, live.clone());
+            let registrations = harness.order_with(false, Some(vod));
+            fetched(&fetches, 0).await;
+            fetched(&next_fetches, 1).await;
+            registered(&registrations).await;
+            let feed = registered(&registrations).await;
+            let _ = feed.try_send(SegmentMessage::Segment(live));
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 4_400).await;
+            assert_eq!(harness.state(), SwitchState::Done);
+            assert_eq!(harness.collector.sent_ms(0), tenths(0..20));
+            assert_eq!(harness.collector.sent_ms(7), tenths(20..45));
+            harness.stop();
+        });
+    }
+
+    /// Plays `past` as the only producer of the harness.
+    fn play_past(harness: &mut Harness, past: Past) {
+        harness.stop();
+        let key = StreamKey::new(1, None);
+        let out = Rc::clone(&harness.config_out);
+        harness.producer = Some(LaneProducer::spawn_past(
+            key.clone(),
+            harness.handle(),
+            Rc::new(past),
+            Rc::clone(&harness.collector),
+            0,
+            Rc::default(),
+            ConfigSink::new(out, Rc::default(), key, 0),
+        ));
+    }
+
+    /// Nothing plays while the client crosses a gap, so the lane is paced without
+    /// it. The media may be on another clock behind it.
+    #[test]
+    fn a_gap_in_a_past_broadcast_takes_no_time() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 10_000, 1_182);
+            let media = vec![(0, ts_segment(0, 5)), (5_000, ts_segment(0, 5))];
+            play_past(&mut harness, Past::in_memory(media, 500));
+            let handle = harness.handle();
+            until(|| handle.sent_ms() == 900).await;
+            let sent = harness.collector.sent_ms(0);
+            assert_eq!(sent, [tenths(0..5), tenths(0..5)].concat());
+            let origins: Vec<Option<i64>> = harness
+                .sent_configs()
+                .iter()
+                .map(|(_, config)| config.origin_ms())
+                .collect();
+            assert_eq!(origins, [Some(0), Some(5_000)]);
+            harness.stop();
+        });
+    }
+
+    #[test]
+    fn a_past_broadcast_waits_for_a_full_client_and_goes_on() {
+        run(async {
+            let mut harness = Harness::new(0, 1.0, 1_000, 1_182);
+            let media = (0..15).map(|second| {
+                let start = second * 1_000;
+                (start as u64, ts_segment(start, 10))
+            });
+            play_past(&mut harness, Past::in_memory(media.collect(), 1_000));
+            let handle = harness.handle();
+            until(|| handle.sent_ms() >= 11_900).await;
+            compio::time::sleep(Duration::from_millis(50)).await;
+            assert!(handle.sent_ms() < 14_000, "the client is full");
+            handle.pace_from(10_000);
+            until(|| handle.sent_ms() == 14_900).await;
+            assert_eq!(harness.collector.sent_ms(0), tenths(0..150));
             harness.stop();
         });
     }
