@@ -947,29 +947,31 @@ fn messages_are_found_by_their_words_and_their_sender() {
     }
 }
 
-/// Somebody has saved chat from before it could be searched.
+/// Chat that was saved in another form is neither read nor changed.
 #[test]
-fn chat_from_before_can_be_searched() {
+fn another_version_is_left_alone() {
+    #[derive(QueryableByName)]
+    struct Left {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        tables: i64,
+    }
+
     let folder = Folder::new();
     std::fs::create_dir_all(&folder.0).expect("a folder");
     let path = folder.db();
-    let mut old = SqliteConnection::establish(path.to_str().expect("text")).expect("it opens");
-    for step in &STEPS[..2] {
-        old.batch_execute(step).expect("the step is made");
-    }
-    old.batch_execute(
-        "PRAGMA user_version = 2;
-         INSERT INTO look (id, room, chatter, name) VALUES (1, 1, 20, 'Someone');
-         INSERT INTO message (id, room, uuid, lag, look, flags, kind, text)
-         VALUES (1024, 1, zeroblob(16), 0, 1, 0, 0, 'from long ago');",
-    )
-    .expect("a message");
+    let name = path.to_str().expect("text").to_owned();
+    let mut old = SqliteConnection::establish(&name).expect("it opens");
+    old.batch_execute("PRAGMA user_version = 3; CREATE TABLE message (id);")
+        .expect("the old form");
     drop(old);
-    let query = ChatQuery {
-        text: "long".to_owned(),
-        ..EVERYTHING
-    };
-    assert_eq!(find(&folder, &query).found.len(), 1);
+    let history = History::open_with(path, FAKE, Thread::default());
+    history.tell(Event::Opened(ROOM));
+    drop(history);
+    let mut old = SqliteConnection::establish(&name).expect("it opens");
+    let left: Left = diesel::sql_query("SELECT count(*) AS tables FROM sqlite_schema")
+        .get_result(&mut old)
+        .expect("a count");
+    assert_eq!(left.tables, 1);
 }
 
 /// What is written twice, or was there before a crash, is not saved again.

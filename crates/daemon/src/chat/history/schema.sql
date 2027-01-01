@@ -18,13 +18,16 @@ CREATE TABLE picture (
   bytes  BLOB    NOT NULL
 ) STRICT;
 
--- What names a picture: whose it is (`source`, see `code.rs`) and its id there.
+-- What names a picture: whose it is (`source`, see `code.rs`) and its id there,
+-- or the XXH3-128 of `text` for one that has no id.
 CREATE TABLE image (
   id      INTEGER PRIMARY KEY,
   source  INTEGER NOT NULL,
-  key     BLOB    NOT NULL,
+  key     BLOB    NOT NULL CHECK (length(key) = 16),
   picture INTEGER REFERENCES picture, -- NULL until something drew it
-  UNIQUE (source, key)
+  text    TEXT,                       -- a URL, or an odd name of a Twitch emote
+  UNIQUE (source, key),
+  CHECK ((text IS NOT NULL) = (source IN (2, 99)))
 ) STRICT;
 
 -- Where emotes and badges hold: one room, one chatter, or (both NULL) everywhere.

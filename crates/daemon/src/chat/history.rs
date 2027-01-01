@@ -56,13 +56,15 @@ mod write;
 
 use write::Writer;
 
-/// What makes the database, one step for each version of it (`PRAGMA
-/// user_version`). One that people have is not changed any more.
-const STEPS: [&str; 3] = [
+/// What makes the database.
+const SCHEMA: [&str; 3] = [
     include_str!("history/schema.sql"),
     include_str!("history/cards.sql"),
     include_str!("history/search.sql"),
 ];
+
+/// `PRAGMA user_version` of what that makes. One higher for every change.
+const VERSION: i32 = 4;
 
 /// How long events gather before they are written to the disk together. What a
 /// crash can lose.
@@ -270,15 +272,13 @@ fn open(path: &Path) -> Result<SqliteConnection, Box<dyn std::error::Error>> {
         "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON;",
     )?;
     let made: Made = diesel::sql_query("PRAGMA user_version").get_result(&mut db)?;
-    let made = usize::try_from(made.user_version)?;
-    let missing = STEPS
-        .get(made..)
-        .ok_or_else(|| format!("version {made} is from a newer Siphon"))?;
-    for (version, step) in (made + 1..).zip(missing) {
-        db.transaction(|db| {
-            db.batch_execute(step)?;
-            db.batch_execute(&format!("PRAGMA user_version = {version}"))
-        })?;
+    match made.user_version {
+        0 => db.transaction(|db| {
+            db.batch_execute(&SCHEMA.concat())?;
+            db.batch_execute(&format!("PRAGMA user_version = {VERSION}"))
+        })?,
+        VERSION => {}
+        other => return Err(format!("it has version {other}, not {VERSION}").into()),
     }
     Ok(db)
 }

@@ -6,7 +6,6 @@ CREATE VIRTUAL TABLE message_text USING fts5 (
   -- Emoji (So) are words too.
   tokenize = "unicode61 categories 'L* N* Co So'"
 );
-INSERT INTO message_text (message_text) VALUES ('rebuild');
 CREATE TRIGGER message_said AFTER INSERT ON message BEGIN
   INSERT INTO message_text (rowid, text) VALUES (new.id, new.text);
 END;
