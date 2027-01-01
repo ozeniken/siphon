@@ -447,11 +447,15 @@ impl Wall {
             .unwrap_or_else(|| heights.values().flatten().min().copied())
     }
 
+    pub(super) fn small_transcodes(&self) -> bool {
+        self.settings
+            .with_untracked(|settings| settings.small_transcodes)
+    }
+
     /// Whether a stream may use transcodes: one of several that is not primary, when
     /// the setting allows it.
     pub(super) fn takes_transcodes(&self, id: u64) -> bool {
-        self.settings
-            .with_untracked(|settings| settings.small_transcodes)
+        self.small_transcodes()
             && self.several.get()
             && !self.primary.with_untracked(|primary| primary.contains(&id))
     }

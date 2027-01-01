@@ -604,6 +604,7 @@ impl WatchContext {
             })
             .collect();
         let mut strain = self.strain.borrow_mut();
+        strain.allow_transcodes(self.wall.small_transcodes());
         strain.look(std::time::Instant::now(), &signs);
         let strained = self.wall.strained;
         if strained.with_untracked(|known| known != strain.less()) {

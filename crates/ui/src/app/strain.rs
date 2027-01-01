@@ -50,6 +50,8 @@ pub(super) struct Strain {
     raise_at: Option<Instant>,
     raised_at: Option<Instant>,
     wait: Duration,
+    /// What the smaller streams may use: [`Self::allow_transcodes`].
+    transcodes: bool,
 }
 
 impl Default for Strain {
@@ -63,6 +65,7 @@ impl Default for Strain {
             raise_at: None,
             raised_at: None,
             wait: FIRST_WAIT,
+            transcodes: false,
         }
     }
 }
@@ -71,6 +74,17 @@ impl Strain {
     /// How many qualities each stream is to be lowered by from now on.
     pub(super) const fn less(&self) -> &FewMap<u64, u8> {
         &self.less
+    }
+
+    /// Whether the smaller streams may use transcodes. A change gives them other
+    /// qualities, and what was learned about the ones before is forgotten.
+    pub(super) fn allow_transcodes(&mut self, transcodes: bool) {
+        if self.transcodes != transcodes {
+            *self = Self {
+                transcodes,
+                ..Self::default()
+            };
+        }
     }
 
     /// Looks at the streams, at most once a second.
@@ -216,6 +230,17 @@ mod tests {
         assert_eq!(wall.play(7, 30), [0, 1, 0], "that takes a while to help");
         assert_eq!(wall.play(1, 30), [0, 1, 1]);
         assert_eq!(wall.play(200, 30), [MOST, MOST, MOST]);
+    }
+
+    #[test]
+    fn other_qualities_start_over() {
+        let mut wall = Wall::new();
+        wall.play(1, 0);
+        assert_eq!(wall.play(3, 30), [0, 1, 0]);
+        wall.strain.allow_transcodes(false);
+        assert_eq!(wall.play(1, 0), [0, 1, 0]);
+        wall.strain.allow_transcodes(true);
+        assert_eq!(wall.play(1, 0), [0, 0, 0]);
     }
 
     #[test]
