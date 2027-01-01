@@ -999,7 +999,9 @@ pub mod tests {
             rate: 1.0,
             buffer_ms: 30_000,
             adaptive: false,
-            lines: None,
+            height: None,
+            less: 0,
+            transcodes: false,
             focused: false,
         }
     }

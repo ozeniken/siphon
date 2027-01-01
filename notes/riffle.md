@@ -956,7 +956,7 @@ recorder's `disk` counters. It also carries `qualities`: the pictures a viewer c
 between, best first, of the orientation that plays by default.
 
 A viewer's quality is part of the `StreamKey` it opens, and `None` is the best
-one. Two keys that come to the same variant share a pipeline; any other quality
+one. Picking another later keeps the key and the lane (`StreamQuality`, below). Two keys that come to the same variant share a pipeline; any other quality
 gets its own, so what is watched never changes what is recorded. A recording
 that joins a viewer's pipeline keeps the quality it was asked for
 (`Consumers::recorded_as`), which its vertical copy is found by.
@@ -972,11 +972,20 @@ neither does a recording.
   is the one being looked at. The quality in its `StreamKey` stays what was
   asked for and is the most it gets; `LaneView::lowered` names what it is
   served in when that is less.
-- **Size**: `StreamPlayback::lines` says how many lines of picture the client has a
-  use for, because many small streams are bounded by what it can decode. An
-  adaptive lane opens in, and moves to, the lowest quality with that many, over the
-  pipe too. When the number grows it goes up at once. That quality is then the
-  most the connection's rules give it. `LaneView::slow` tells a lane that is lower
+- **Size**: `StreamPlayback::height` says how high the picture is drawn. Where the
+  broadcaster encoded the lower qualities too (`IVS-VARIANT-SOURCE="source"`, an
+  enhanced broadcast), an adaptive lane opens in, and moves to, the lowest one with
+  at least that many lines, over the pipe too. Transcodes reach the viewer later
+  (`hls-transport-probe.md`), so only a picture under 200 pixels gets one. With
+  "Transcodes for smaller streams" on, those that are not primary get them by the
+  same rule as source qualities (`StreamPlayback::transcodes`). When the
+  height grows the lane goes up at the next segment. That quality is then the most
+  the connection's rules give it.
+- **A slow PC**: the client counts the frames that came too late to be shown. With
+  one in ten late for three seconds, it lowers the streams beside the main one, and
+  then the main one, by `StreamPlayback::less` qualities, one at a time
+  (`crates/ui/src/app/strain.rs`). It tries a better one after a minute without late
+  frames, and waits longer each time that fails. `LaneView::slow` tells a lane that is lower
   because of the connection from one that is lower because it is small.
 - **Down**: a lane that needs longer to send its media than the media plays
   builds up debt. Past one second, the lanes share what the connection was
@@ -991,12 +1000,18 @@ neither does a recording.
   the wait doubles, up to 5 minutes.
 - **The change itself** (`media/lane.rs`, "Another quality"): the producer
   registers with the other quality's pipeline beside the old one, and goes on
-  from there once the segment it needs has arrived. That works because all of a
+  from there once the segment it needs has arrived. That is often a little later
+  than the old quality has it, so the producer waits for as long as the client has
+  enough to play, and sends the old one's after that. That works because all of a
   broadcast's qualities share segment numbers and timestamps, and each segment
   starts on a keyframe. The new quality has a lane number of its own,
   announced by a `StreamConfig` with `seamless` set, and the client moves each
   track at its first packet under that number (`decode/lanes.rs`). The sound
   and the clock go on.
+- **Picking a quality** by hand, and back to Auto, makes the same change
+  (`Request::StreamQuality`), and the lane keeps its key. A VOD changes at its next
+  chunk, which can be 10 s later. A change to or from sound alone still opens another
+  lane, and has a gap.
 
 A lost video datagram is still not sent again, so a link that is too slow smears
 the picture until the lane is lower and a keyframe has arrived.
@@ -1394,7 +1409,7 @@ renderers genuinely differ.
   use `Weak` subscribers.
 - `StreamKey` is `{ channel, stream_id, quality }` and names no login: the UI
   resolves that for display from its channel list.
-- Quality is part of `StreamKey`; a quality change is remove + add, with
+- Quality is part of `StreamKey`. A change to or from sound alone is remove + add, with
   `force` if the old viewer must go.
 - The UI never writes config; the daemon acks an intent and publishes the
   resulting config update.

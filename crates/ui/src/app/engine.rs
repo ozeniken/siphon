@@ -22,6 +22,8 @@ use super::catch_up::CATCH_UP_AUTO_WITHIN;
 use super::catch_up::CATCH_UP_ON_ITS_WAY;
 use super::catch_up::CatchUpWish;
 use super::channels::find_channel;
+use super::strain::Sign;
+use super::strain::Strain;
 use super::sync::aligned_group;
 use super::sync::awaits_pass;
 use super::tile::FIRST_MEDIA;
@@ -60,6 +62,7 @@ pub(super) struct WatchContext {
     pub(super) screen: Stage,
     /// How many frames had been shown at the last tick.
     pub(super) drawn: Cell<u64>,
+    pub(super) strain: RefCell<Strain>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -124,7 +127,7 @@ impl WatchContext {
             .insert(key.channel, player.tap());
         self.wall.invalidate_member(key.channel);
         let wish = self.wish(key.channel, main);
-        let mut tile = Tile::new(player, wish);
+        let mut tile = Tile::new(player, key.quality.clone(), wish);
         let position = if key.is_past() {
             let pts_ms = self.wall.past_at.get();
             // Its open is answered as a seek is.
@@ -150,7 +153,12 @@ impl WatchContext {
                     .quality
                     .with_untracked(|picked| !picked.contains_key(&id)),
             focused: main == Some(id),
-            lines: self.wall.lines_of(id),
+            transcodes: self.wall.takes_transcodes(id),
+            height: self.wall.height_of(id),
+            less: self
+                .wall
+                .strained
+                .with_untracked(|strained| strained.get(&id).copied().unwrap_or(0)),
             parked: false,
         }
     }
@@ -552,6 +560,7 @@ impl WatchContext {
             return;
         };
         self.reconcile(&mut current, &look);
+        self.ease(&current, &look);
         let mut drawn = 0;
         for (key, tile) in &mut current.tiles {
             self.tend(key, tile, &look);
@@ -575,6 +584,33 @@ impl WatchContext {
             .play(!current.tiles.is_empty() && self.mode.get_untracked() == Mode::Watch);
         self.screen.follow();
         *self.watch.borrow_mut() = Some(current);
+    }
+
+    /// Lowers streams that this PC cannot keep up with (see [`Strain`]).
+    fn ease(&self, current: &WatchState, look: &Look) {
+        let signs: Vec<Sign> = current
+            .tiles
+            .iter()
+            .map(|(key, tile)| {
+                let stats = tile.player.stats();
+                Sign {
+                    id: key.channel,
+                    drawn: stats.video_presented,
+                    late: stats.video_dropped_late,
+                    steady: tile.pause.is_none() && (tile.speed - 1.0).abs() <= RESAMPLED,
+                    adaptive: tile.wish.adaptive,
+                    main: look.main == Some(key.channel),
+                }
+            })
+            .collect();
+        let mut strain = self.strain.borrow_mut();
+        strain.allow_transcodes(self.wall.small_transcodes());
+        strain.look(std::time::Instant::now(), &signs);
+        let strained = self.wall.strained;
+        if strained.with_untracked(|known| known != strain.less()) {
+            tracing::info!(target: "media", less = ?strain.less(), "streams lowered for this PC");
+            strained.set(strain.less().clone());
+        }
     }
 
     /// What one open stream needs at every tick.
@@ -613,10 +649,10 @@ impl WatchContext {
     /// Matches the players to the wall: every live member gets one, and one whose
     /// channel left the wall or whose lane ended is closed. An ended lane is opened again after
     /// [`REOPEN_DELAY`] for as long as its channel stays on the wall. A stream
-    /// whose quality was changed is opened in the new one before the old one
-    /// closes: the daemon forgets a channel nobody watches. A paused stream keeps
-    /// its quality until it plays on, and one that closed while paused stays
-    /// closed until then.
+    /// whose quality was changed goes on in the new one. To or from sound alone, it
+    /// is opened anew before the old one closes: the daemon forgets a channel nobody
+    /// watches. A paused stream keeps its quality until it plays on, and one that
+    /// closed while paused stays closed until then.
     fn reconcile(&self, current: &mut WatchState, look: &Look) {
         let now = std::time::Instant::now();
         let shown = look.shown.as_slice();
@@ -626,13 +662,10 @@ impl WatchContext {
         current.paused_at.retain(|id, _| kept(id));
         let key_of = |current: &WatchState, id: u64| {
             let paused = self.wall.is_paused(id);
-            let mut open = current
-                .tiles
-                .keys()
-                .filter(|key| paused && key.channel == id);
-            open.next()
-                .cloned()
-                .unwrap_or_else(|| self.wall.stream_key(id))
+            let wanted = self.wall.stream_key(id);
+            let mut open = current.tiles.iter().filter(|(key, _)| key.channel == id);
+            open.find(|(key, tile)| paused || tile.goes_on_as(key, &wanted))
+                .map_or(wanted, |(key, _)| key.clone())
         };
         let desired: Vec<StreamKey> = shown.iter().map(|id| key_of(current, *id)).collect();
         let audible = audible_ids(&self.wall, shown);
@@ -649,6 +682,15 @@ impl WatchContext {
                 .or_else(|| refused.then_some("it could not be opened"));
             if ended.is_some() || !desired.contains(key) {
                 closing.push((key.clone(), ended));
+            } else if tile.saw_lane && tile.pause.is_none() && !self.wall.is_paused(key.channel) {
+                let quality = self.wall.stream_key(key.channel).quality;
+                if tile.quality != quality {
+                    tile.quality.clone_from(&quality);
+                    self.intents.send(Request::StreamQuality {
+                        key: key.clone(),
+                        quality,
+                    });
+                }
             }
         }
         let mut replaced = Vec::new();

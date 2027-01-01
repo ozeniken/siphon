@@ -110,7 +110,7 @@ for the stream under the pointer. On Windows it stays above all other windows.
 
 ### Picture and sound
 
-- **Quality** is automatic, or the one you pick. **Audio only** downloads no video.
+- **Quality** is automatic, or the one you pick. Automatic is source quality: the smallest one that fills the picture, when the channel has more than one. With **Transcodes for smaller streams** on, streams that are not primary may use a transcode too. **Audio only** downloads no video.
 - **Sound output** selects the device for Siphon's sound.
 - **HDR** works on Windows, on a display that is in HDR.
 - **Presets** control scaling, debanding and tone mapping. There are three: `fast`,

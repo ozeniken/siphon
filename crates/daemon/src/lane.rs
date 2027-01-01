@@ -21,7 +21,6 @@
 //! [`riffle::Conn`]: crate::riffle::Conn
 
 use std::cell::Cell;
-use std::num::NonZeroU16;
 use std::rc::Rc;
 use std::time::Duration;
 use std::time::Instant;
@@ -33,6 +32,7 @@ use siphon_shared::riffle::StreamKey;
 use siphon_shared::riffle::StreamPlayback;
 
 use crate::adapt::Load;
+use crate::adapt::Need;
 use crate::adapt::Rung;
 use crate::adapt::best_needed;
 use crate::media::wire::Track;
@@ -440,15 +440,26 @@ pub struct Lane {
     handle: LaneHandle,
     adaptive: bool,
     focused: bool,
-    /// How many lines the client has a use for.
-    lines: Option<NonZeroU16>,
+    need: Need,
     /// Whether the connection is why it is served less than that.
     slow: bool,
-    /// The qualities an adaptive lane can be served in, best first. Empty until
+    /// The qualities of the broadcast, best first. Empty until
     /// [`Lanes::set_ladder`].
     ladder: Rc<[Rung]>,
+    /// The one that was asked for, which is the most the lane gets.
+    top: usize,
     served: Served,
     next: Option<Next>,
+}
+
+/// What a lane can be served in.
+pub struct Ladder {
+    /// Best first.
+    pub rungs: Rc<[Rung]>,
+    /// The place of what was asked for.
+    pub asked: usize,
+    /// The place of what it is served now.
+    pub served: usize,
 }
 
 /// The pipeline that feeds a lane. The lane keeps its key when it changes.
@@ -467,7 +478,7 @@ struct Next {
 impl Lane {
     /// The best rung the client has a use for.
     fn best(&self) -> usize {
-        best_needed(&self.ladder, self.lines)
+        best_needed(&self.ladder, self.top, self.need)
     }
 
     /// The client's position as it last reported it.
@@ -501,7 +512,7 @@ impl Lane {
             state: self.state(now, window_start_ms),
             position_ms: self.position_ms(),
             dropped_video: self.handle.dropped_video(),
-            lowered: (self.served.rung > 0)
+            lowered: (self.served.rung > self.top)
                 .then(|| self.ladder.get(self.served.rung))
                 .flatten()
                 .map(|rung| rung.id.clone()),
@@ -540,11 +551,16 @@ impl Lanes {
             buffer_ms: playback.buffer_ms.clamp(MIN_BUFFER_MS, MAX_BUFFER_MS),
             at: now,
         };
+        let need = Need {
+            height: playback.height,
+            less: playback.less,
+            transcodes: playback.transcodes,
+        };
         if let Some(lane) = self.lanes.get_mut(&key) {
             lane.handle.write(state, live_edge_ms);
             lane.adaptive = playback.adaptive;
             lane.focused = playback.focused;
-            lane.lines = playback.lines;
+            lane.need = need;
             return false;
         }
         let handle = LaneHandle::default();
@@ -560,9 +576,10 @@ impl Lanes {
                 handle,
                 adaptive: playback.adaptive,
                 focused: playback.focused,
-                lines: playback.lines,
+                need,
                 slow: false,
                 ladder: Rc::default(),
+                top: 0,
                 served,
                 next: None,
             },
@@ -570,10 +587,13 @@ impl Lanes {
         true
     }
 
-    /// Says what a lane can be served in, best first.
-    pub fn set_ladder(&mut self, key: &StreamKey, ladder: Rc<[Rung]>) {
+    /// Says what a lane can be served in, which of that was asked for, and which
+    /// it is served now.
+    pub fn set_ladder(&mut self, key: &StreamKey, ladder: Ladder) {
         if let Some(lane) = self.lanes.get_mut(key) {
-            lane.ladder = ladder;
+            lane.ladder = ladder.rungs;
+            lane.top = ladder.asked;
+            lane.served.rung = ladder.served;
         }
     }
 
@@ -594,7 +614,7 @@ impl Lanes {
     #[must_use]
     pub fn needs_less(&self, key: &StreamKey) -> Option<usize> {
         let lane = self.lanes.get(key).filter(|lane| lane.adaptive)?;
-        Some(lane.best()).filter(|best| *best > 0)
+        Some(lane.best()).filter(|best| *best > lane.top)
     }
 
     /// The pipeline that feeds a lane. A lane that is not attached would be fed
@@ -656,7 +676,7 @@ impl Lanes {
     pub fn adapts(&self) -> bool {
         self.lanes
             .values()
-            .any(|lane| lane.adaptive || lane.served.rung > 0 || lane.next.is_some())
+            .any(|lane| lane.adaptive || lane.served.rung != lane.top || lane.next.is_some())
     }
 
     /// Every lane as the choice of qualities sees it.
@@ -665,6 +685,7 @@ impl Lanes {
         let load = |lane: &Lane| Load {
             key: lane.key.clone(),
             ladder: Rc::clone(&lane.ladder),
+            top: lane.top,
             rung: lane.served.rung,
             best: lane.best(),
             moving: lane.next.is_some(),
@@ -783,7 +804,9 @@ mod tests {
             rate,
             buffer_ms,
             adaptive: false,
-            lines: None,
+            height: None,
+            less: 0,
+            transcodes: false,
             focused: false,
         }
     }

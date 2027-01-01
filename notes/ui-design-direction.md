@@ -236,9 +236,8 @@ in `app/wall.rs` and `app/chat*.rs`.
   that are in sync with either. The label then says with whom, beside the color the
   group gets, and the whole group stays bright. If they are in sync already, the
   dragged one leaves the group.
-- Every stream is decoded. An auxiliary one, or one of more than four equal ones,
-  tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
-  Auto gets the lowest quality with as many (see `riffle.md`).
+- Every stream is decoded. Each tells the daemon how high its tile is, and its
+  quality on Auto goes by that (see `riffle.md`).
 - Everything that belongs to one stream is on that stream's picture, shown while
   the pointer is there: profile picture, title, name, game, viewers and uptime,
   Follow, `Primary` and remove on top; seek bar, pause, mute, volume, Solo,

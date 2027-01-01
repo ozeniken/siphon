@@ -46,7 +46,6 @@ use tracing::info;
 use tracing::info_span;
 use tracing::warn;
 
-use crate::adapt::Rung;
 use crate::app::JobDone;
 use crate::arena::ArenaSet;
 use crate::bus::Bus;
@@ -60,6 +59,7 @@ use crate::downloader::FetchRequest;
 use crate::gql::fetch_renamed;
 use crate::http::Client;
 use crate::http::timeout;
+use crate::lane::Ladder;
 use crate::media::aired;
 use crate::media::dvr;
 use crate::media::dvr::Dvr;
@@ -1711,17 +1711,33 @@ impl Registry {
         Ok(runtime)
     }
 
-    /// What a lane on `key`'s pipeline can be served in, best first and
-    /// beginning with what it is served now.
+    /// What a lane that `source`'s pipeline feeds can be served in.
     #[must_use]
-    pub fn ladder(&self, key: &StreamKey) -> Rc<[Rung]> {
-        let runtime = self.runtime(key);
-        let rungs = runtime.and_then(|runtime| {
-            let variants = &runtime.data.variants;
-            let best = variants.iter().find(|one| one.id == runtime.variant)?;
-            Some(ladder(variants, best))
-        });
-        rungs.unwrap_or_default().into()
+    pub fn ladder(&self, source: &StreamKey) -> Option<Ladder> {
+        let runtime = self.runtime(source)?;
+        let asked = QualityRef::Exact(runtime.variant.clone());
+        Self::ladder_of(&runtime, Some(&asked))
+    }
+
+    /// [`Self::ladder`] for a lane that is to get `quality` from now on. `None`
+    /// when a lane cannot go on in that.
+    #[must_use]
+    pub fn ladder_to(&self, source: &StreamKey, quality: Option<&QualityRef>) -> Option<Ladder> {
+        let runtime = self.runtime(source)?;
+        Self::ladder_of(&runtime, quality)
+    }
+
+    fn ladder_of(runtime: &StreamRuntime, asked: Option<&QualityRef>) -> Option<Ladder> {
+        let variants = &runtime.data.variants;
+        let asked = choose_variant(variants, asked)?;
+        let rungs = ladder(variants, asked);
+        let place = |id: &str| rungs.iter().position(|rung| *rung.id == *id);
+        let (asked, served) = (place(&asked.id)?, place(&runtime.variant)?);
+        Some(Ladder {
+            rungs: rungs.into(),
+            asked,
+            served,
+        })
     }
 
     /// Claims the pipeline that has the broadcast behind `source` as the variant
