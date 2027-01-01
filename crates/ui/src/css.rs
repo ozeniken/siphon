@@ -1897,7 +1897,8 @@ pub const SHEET: &str = css!(
     object-fit: cover;
     filter: blur(32px);
 }
-/* While a tile is dragged over another, only those two stay bright. */
+/* While a tile is dragged over another, only those two stay bright, and the ones
+   in sync with them if that is what the drag does. */
 .tile-drop {
     position: absolute;
     left: 0;
@@ -1925,6 +1926,9 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     white-space: nowrap;
+}
+.drag-ghost .menu-dot {
+    margin-left: 2px;
 }
 .drag-ghost .avatar {
     width: 28px;

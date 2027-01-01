@@ -227,6 +227,9 @@ in `app/wall.rs` and `app/chat*.rs`.
   over another tile all but the two are dimmed. A double click on a stream trades it
   with the one made primary last, or makes it primary when none is; on the only
   stream it is full screen.
+- Dragging with the right button puts the two in sync (`Wall::link_sync`), with all
+  that are in sync with either. The label then says with whom, beside the color the
+  group gets, and the whole group stays bright.
 - Every stream is decoded. An auxiliary one, or one of more than four equal ones,
   tells the daemon how many lines its tile has (`StreamPlayback::lines`), and on
   Auto gets the lowest quality with as many (see `riffle.md`).

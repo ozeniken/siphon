@@ -430,8 +430,10 @@ reads them.
 
 A sync group is a set of wall streams that carry shared audio (co-streams,
 watch-party feeds) and should play that audio together. There are four, each a
-color, and a stream is in one or none (`app/sync.rs`). Picking the color in a
-stream's settings menu is all the user does. While two members play, the group listens
+color, and a stream is in one or none (`app/sync.rs`). The user picks the color in a
+stream's settings menu, or drags one stream onto another with the right button. Such a
+link joins both groups in the color of the stream it ends on, or else in the one of the
+other. Two streams without a color get a free one. While two members play, the group listens
 all the time, one pass after another, and corrects what each pass finds. A pass
 starts 1.5 s after anything that moved one. It hears the members that play at normal
 speed with no seek or delay on their way, and waits for those that were lined up. Those

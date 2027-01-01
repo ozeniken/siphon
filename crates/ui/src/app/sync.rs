@@ -265,6 +265,63 @@ fn move_to(groups: &mut [SyncGroup], id: u64, color: Option<usize>, now: Instant
     true
 }
 
+/// What linking two streams does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Link {
+    /// Both groups become the one of this color.
+    Joins(usize),
+    /// They are in one group already.
+    Linked,
+    /// Every color has streams in sync.
+    NoColor,
+}
+
+/// The color in which two streams come together: the one that they have, and that
+/// of `to` when both have one. Otherwise a color without streams, or else one that
+/// a single stream waits in.
+pub(super) fn link_of(groups: &[SyncGroup], from: u64, to: u64) -> Link {
+    match (sync_color_of(groups, from), sync_color_of(groups, to)) {
+        (Some(from), Some(to)) if from == to => Link::Linked,
+        (_, Some(color)) | (Some(color), None) => Link::Joins(color),
+        (None, None) => (0..2)
+            .find_map(|count| groups.iter().position(|group| group.members.len() == count))
+            .map_or(Link::NoColor, Link::Joins),
+    }
+}
+
+/// The streams that come together when `from` and `to` are linked, with the ones
+/// that are in a group with them.
+pub(super) fn linked(groups: &[SyncGroup], from: u64, to: u64) -> Vec<u64> {
+    let mut linked = Vec::new();
+    for id in [from, to] {
+        match sync_color_of(groups, id) {
+            Some(color) => linked.extend_from_slice(&groups[color].members),
+            None => linked.push(id),
+        }
+    }
+    linked.sort_unstable();
+    linked.dedup();
+    linked
+}
+
+/// Puts two streams, and all that are in a group with them, in one group. Returns
+/// whether anything changed.
+fn link(groups: &mut [SyncGroup], from: u64, to: u64, now: Instant) -> bool {
+    let Link::Joins(color) = link_of(groups, from, to) else {
+        return false;
+    };
+    let together = linked(groups, from, to);
+    let waiting = groups[color].members.iter().copied();
+    let waiting: Vec<u64> = waiting.filter(|id| !together.contains(id)).collect();
+    for id in waiting {
+        move_to(groups, id, None, now);
+    }
+    for id in together {
+        move_to(groups, id, Some(color), now);
+    }
+    true
+}
+
 /// How long to hold each stream back so that all play what the latest one
 /// plays, and the streams that share no audio with the first. When that is all
 /// others, there are no delays.
@@ -306,6 +363,12 @@ impl Wall {
     pub(super) fn set_sync_color(&self, id: u64, color: Option<usize>) {
         self.groups
             .maybe_update(|groups| move_to(groups, id, color, Instant::now()));
+    }
+
+    /// Puts two streams and the groups they are in together.
+    pub(super) fn link_sync(&self, from: u64, to: u64) {
+        self.groups
+            .maybe_update(|groups| link(groups, from, to, Instant::now()));
     }
 
     /// Makes a stream's group line it up anew: it went to another place, or its
@@ -485,6 +548,52 @@ mod tests {
         assert_eq!(sync_color_of(&groups, 1), Some(2));
         assert!(move_to(&mut groups, 1, None, now));
         assert_eq!(sync_color_of(&groups, 1), None);
+    }
+
+    #[test]
+    fn links_chain_and_pick_a_color_by_themselves() {
+        let now = Instant::now();
+        let mut groups = groups();
+        assert!(link(&mut groups, 1, 2, now));
+        assert!(link(&mut groups, 2, 3, now));
+        assert!(link(&mut groups, 4, 1, now));
+        assert_eq!(groups[0].members, [1, 2, 3, 4]);
+        // Two others get a color of their own.
+        assert!(link(&mut groups, 5, 6, now));
+        assert_eq!(groups[1].members, [5, 6]);
+        assert_eq!(link_of(&groups, 6, 5), Link::Linked);
+        assert!(!link(&mut groups, 6, 5, now));
+        // Two groups become one, in the color of the second stream.
+        assert!(link(&mut groups, 2, 5, now));
+        assert_eq!(groups[0].members, NOBODY);
+        assert_eq!(groups[1].members, [5, 6, 1, 2, 3, 4]);
+        assert_eq!(groups[1].status(), SyncStatus::Syncing);
+    }
+
+    #[test]
+    fn a_link_takes_the_color_of_a_lone_stream_when_no_other_is_left() {
+        let now = Instant::now();
+        let mut groups = groups();
+        for color in 0..4 {
+            move_to(&mut groups, color, Some(color as usize), now);
+        }
+        move_to(&mut groups, 10, Some(0), now);
+        assert!(link(&mut groups, 20, 21, now));
+        assert_eq!(groups[1].members, [20, 21]);
+        for color in 0..4 {
+            move_to(&mut groups, 30 + color, Some(color as usize), now);
+        }
+        assert_eq!(link_of(&groups, 40, 41), Link::NoColor);
+        assert!(!link(&mut groups, 40, 41, now));
+    }
+
+    #[test]
+    fn a_stream_that_joins_leaves_the_others_lined_up() {
+        let now = Instant::now();
+        let mut groups = lined_up(2, now);
+        assert!(link(&mut groups, 9, 2, now));
+        assert_eq!(groups[0].aligned(), [1, 2]);
+        assert!(awaits_pass(&groups, 9));
     }
 
     #[test]

@@ -70,10 +70,20 @@ pub(super) enum Browse {
     Vods(u64),
 }
 
-/// A tile being dragged, and the one it would trade places with.
+/// What dragging a tile onto another does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DragAction {
+    /// They trade places.
+    Swap,
+    /// They play in sync, with the groups they are in.
+    Sync,
+}
+
+/// A tile being dragged, and the one under the pointer.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct TileDrag {
     pub(super) id: u64,
+    pub(super) action: DragAction,
     pub(super) over: Option<u64>,
 }
 
