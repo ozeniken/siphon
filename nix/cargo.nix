@@ -32,13 +32,6 @@ in
         drv.overrideAttrs { patches = [ ./patches/vello-buffer-sizes.patch ]; }
       else
         drv;
-    # ZGUI decodes a 26 pixel emote at 64 pixels, and keeps every frame.
-    overrideVendorGitCheckout =
-      packages: drv:
-      if lib.any (p: p.name == "zgui-runtime") packages then
-        drv.overrideAttrs { patches = [ ./patches/zgui-small-pictures.patch ]; }
-      else
-        drv;
   };
 
   # The dependency layer. Built from `depsSrc` at a fixed version, so it is

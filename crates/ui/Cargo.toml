@@ -31,12 +31,12 @@ raw-window-handle = "0.6"
 realfft = "3.5"
 siphon-shared = { path = "../shared" }
 tracing = { workspace = true }
-zgui = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
-zgui-ui = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
-zgui-ui-primitives = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
-zgui-ui-tokens = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
-zgui-render-wgpu = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
-zgui-render-vector-vello = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
+zgui = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
+zgui-ui = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
+zgui-ui-primitives = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
+zgui-ui-tokens = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
+zgui-render-wgpu = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
+zgui-render-vector-vello = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
 
 # Audio output: WASAPI, or on Linux the sound server
 # (PipeWire answers as one too), which names its devices for people, and else ALSA.
@@ -93,7 +93,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [dev-dependencies]
-zgui-platform-headless = { git = "https://github.com/sheoiken/zgui", rev = "05c18f38ecf74dfd4df70fe4d003bad52c92ad8e" }
+zgui-platform-headless = { git = "https://github.com/ikenoclasts/zgui", rev = "551af3a43cbcebb1c3ab31eb3db19bd8da65ddb5" }
 
 [build-dependencies]
 # Same bindgen the libplacebo bindings use, for the libav bindings
