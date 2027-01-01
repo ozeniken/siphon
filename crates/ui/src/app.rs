@@ -40,6 +40,7 @@ use zgui::vocab::NamedKey;
 use zgui_ui::prelude::*;
 use zgui_ui_tokens::prelude::*;
 
+use crate::chain::StandIn;
 use crate::css::SHEET;
 use crate::css::THEME_CSS;
 use crate::riffle::IntentSender;
@@ -639,6 +640,7 @@ fn App(
     let record_dir_draft = RwSignal::new_local(String::new());
     let wall = Wall::new(state.settings, video_rect);
     let gpu_stuck = wall.gpu_stuck;
+    let stand_in = wall.stand_in;
 
     // Watching.
     // The signals and callbacks live here with the wall; `WatchContext` does
@@ -706,7 +708,6 @@ fn App(
         device: watch_device,
         screen,
         drawn: Cell::new(0),
-        hurry: Cell::new(false),
     });
     #[cfg(windows)]
     let _ = tray_watch.set(Rc::clone(&watch));
@@ -1001,6 +1002,26 @@ fn App(
                     text(class = "error__text") {
                         "The graphics card stopped answering. The videos go on when it does. If they don't, restart Siphon."
                     }
+                }
+            }
+            if move || stand_in.get() != StandIn::No {
+                row(class = "error") {
+                    text(class = "error__text") {
+                        {move || if stand_in.get() == StandIn::Over {
+                            "Siphon's Windows swap chain stopped working for a while, and Vulkan stood in. It is back, and resizing is in sync again."
+                        } else {
+                            "Siphon's Windows swap chain is not working, so it switched to Vulkan. Resizing is out of sync until it is back."
+                        }}
+                    }
+                    spacer()
+                    control(
+                        class = "btn",
+                        tabindex = Focus::Sequential,
+                        on:click = move |_| {
+                            crate::chain::note_stand_in(StandIn::No);
+                            stand_in.set(StandIn::No);
+                        }
+                    ) {"Dismiss"}
                 }
             }
             if move || error_sig.get().is_some() {

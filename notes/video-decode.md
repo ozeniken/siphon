@@ -291,9 +291,12 @@ above:
   * Settings, presets and tile places are the window thread's.
     `UiRenderer::follow` copies them over, for every frame of ZGUI's and at every
     watch tick. A tile that moves takes its picture along in the same frame.
-  * While a border is dragged on Windows every frame belongs to a size step, so the
-    window's thread presents, video included. The watch tick does it, every 8 ms
-    then. A minimized window takes its frames but draws none.
+  * While a border is dragged on Windows, a size step is answered by the window's
+    thread, video included, and the video thread keeps out of its way until DWM has
+    it. Between steps it goes on at every refresh, at the size of the last one, as
+    ikenaim's render thread does. Until 2027-01-01 the watch tick showed the video in
+    a drag, but Windows' own loop hardly runs the tick while the pointer rests.
+    A minimized window takes its frames but draws none.
   * On Windows the refreshes are those of the monitor the window is on
     (`IDXGIOutput::WaitForVBlank`), asked anew at every refresh, as a full screen
     window is shown at exactly those. `DCompositionWaitForCompositorClock` follows
