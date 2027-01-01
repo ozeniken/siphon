@@ -133,7 +133,7 @@ pub fn compose(segments: Vec<ChatSegment>) -> Vec<Piece> {
                     }
                 } else {
                     pieces.push(
-                        picture.map_or_else(|| Piece::Plain(ChatSegment::Text(code)), Piece::emote),
+                        picture.map_or(Piece::Plain(ChatSegment::Text(code)), Piece::emote),
                     );
                 }
             }

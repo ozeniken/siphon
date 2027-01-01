@@ -28,7 +28,7 @@
 let
   # The MSVC STL in the pinned toolset refuses anything older than clang 22
   # (`error STL1000: Unexpected compiler version, expected Clang 22 or newer`),
-  # which is newer than nixpkgs' default `llvmPackages`, so pin the latest.
+  # so pin the release instead of following nixpkgs' default `llvmPackages`.
   inherit (llvmPackages_23)
     clang-unwrapped
     libclang

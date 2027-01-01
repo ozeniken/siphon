@@ -162,7 +162,7 @@ struct LaneFeed {
 
 impl LaneFeed {
     /// Whether one more packet fits under the pending bounds.
-    fn has_room(&self, bytes: usize) -> bool {
+    const fn has_room(&self, bytes: usize) -> bool {
         self.pending.len() < PENDING_PACKETS
             && self.pending_bytes.saturating_add(bytes) <= PENDING_BYTES
     }

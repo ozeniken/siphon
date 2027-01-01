@@ -349,6 +349,10 @@ const fn sanitize_speed(speed: f32) -> f32 {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::items_after_test_module,
+    reason = "the decode thread below has its own imports"
+)]
 mod tests {
     use super::*;
 

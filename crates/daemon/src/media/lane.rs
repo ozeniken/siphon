@@ -2659,7 +2659,7 @@ mod tests {
                 .filter_map(|(_, datagram)| {
                     let object = Object::decode_datagram(datagram).expect("an object");
                     let pts = object.payload[..8].try_into().expect("a timestamp");
-                    (object.lane == lane).then(|| i64::from_be_bytes(pts) / 90)
+                    (object.lane == lane).then_some(i64::from_be_bytes(pts) / 90)
                 })
                 .collect()
         }
