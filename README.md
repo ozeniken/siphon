@@ -137,6 +137,8 @@ primary stream.
 | <kbd>Esc</kbd> | Leave full screen or the mini player |
 | <kbd>Shift</kbd>+<kbd>P</kbd> | Next video preset |
 | <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search saved chat |
+| <kbd>Ctrl</kbd>+<kbd>+</kbd> or <kbd>-</kbd> | Larger or smaller text, also in Settings > Appearance |
+| <kbd>Ctrl</kbd>+<kbd>0</kbd> | Normal text size |
 
 | Mouse | Action |
 |---|---|

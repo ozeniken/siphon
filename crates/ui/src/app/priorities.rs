@@ -12,6 +12,7 @@ use siphon_shared::riffle::Config;
 use siphon_shared::riffle::Priorities;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::ranked;
+use siphon_shared::settings::TextSize;
 use zgui::geom::DevicePx;
 use zgui::geom::Point;
 use zgui::prelude::*;
@@ -32,11 +33,17 @@ use super::icons::ICON_GRIP;
 use super::settings_page::Place;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
+use super::text_size::room;
 use crate::riffle::IntentSender;
 use crate::riffle::UiState;
 
-/// Row height in `.prio-row`, which a drag divides its travel by.
+/// Height of `.prio-row` at the normal text size.
 const ROW_HEIGHT: f32 = 44.0;
+
+/// How tall a row is, as `.prio-row` has it: it holds two lines.
+fn row_height(size: TextSize) -> f32 {
+    room(size).mul_add(2.0, ROW_HEIGHT)
+}
 
 /// How close to the edge of the list a held row starts to scroll it, and how
 /// far each tick scrolls.
@@ -94,6 +101,8 @@ fn followed(config: &Config) -> Vec<u64> {
 struct Drag {
     id: u64,
     from: usize,
+    /// How tall a row is.
+    row: f32,
     /// Where the pointer took hold, and where it is.
     start: f32,
     pointer: f32,
@@ -106,7 +115,7 @@ impl Drag {
     /// How far the row is from its own place, kept inside the list.
     fn travel(&self, count: usize) -> f32 {
         #[allow(clippy::cast_precision_loss)]
-        let rows = |rows: usize| rows as f32 * ROW_HEIGHT;
+        let rows = |rows: usize| rows as f32 * self.row;
         let below = count.saturating_sub(self.from + 1);
         (self.pointer - self.start + self.scroll - self.scroll_start)
             .clamp(-rows(self.from), rows(below))
@@ -115,7 +124,7 @@ impl Drag {
     /// The position the row would take if it were let go now.
     fn to(&self, count: usize) -> usize {
         #[allow(clippy::cast_possible_truncation)]
-        let rows = (self.travel(count) / ROW_HEIGHT).round() as isize;
+        let rows = (self.travel(count) / self.row).round() as isize;
         self.from.saturating_add_signed(rows)
     }
 
@@ -125,9 +134,9 @@ impl Drag {
         if at == self.from {
             self.travel(count)
         } else if (self.from..=to).contains(&at) {
-            -ROW_HEIGHT
+            -self.row
         } else if (to..self.from).contains(&at) {
-            ROW_HEIGHT
+            self.row
         } else {
             0.0
         }
@@ -369,6 +378,7 @@ fn PriorityRow(
     let timers = Timers::current();
     let id = channel.with_untracked(|c| c.id);
     let config = state.config;
+    let settings = state.settings;
     let name = Signal::derive_local(move || channel.with(channel_display_name));
     let live = Signal::derive_local(move || channel.with(|c| c.live));
     let position =
@@ -451,6 +461,7 @@ fn PriorityRow(
                 drag.set(Some(Drag {
                     id,
                     from,
+                    row: settings.with_untracked(|settings| row_height(settings.text_size)),
                     start: pointer,
                     pointer,
                     scroll_start: scroll,
@@ -525,6 +536,7 @@ mod tests {
         Drag {
             id: 1,
             from,
+            row: ROW_HEIGHT,
             start: 100.0,
             pointer: 100.0 + travel,
             scroll_start: 0.0,

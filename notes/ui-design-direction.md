@@ -53,6 +53,13 @@ plain tool labels, no explanatory narration.
   `crates/ui/build.rs` downloads it into `OUT_DIR`; `SIPHON_CHILLAX_TTF`
   overrides; it is never committed.
 
+**Text size.** One setting (Settings > Appearance, and Ctrl with +, - or 0) goes from
+80% to 200%. `app/text_size.rs` sets two variables on `:root`. In `css.rs`, write each
+length of text as `calc(13px * var(--text))`, for `font-size` and for a `line-height`
+in pixels. A box with a fixed height that holds text adds `var(--text-room)` for each
+line. Pictures, icons and the space between things keep their size, and so do the
+letters drawn in place of a missing picture.
+
 ## Top bar
 
 - 44px, paper background, one hairline bottom border. It holds only what is acted
@@ -137,7 +144,7 @@ plain tool labels, no explanatory narration.
 
 - A third page beside Home and Watch (`crates/ui/src/app/settings_page.rs`):
   a 150px list of sections on the left, one section on the right. Sections:
-  Priorities, Channels, then Recording, Notifications, Video and sound, Chat, then
+  Priorities, Channels, then Recording, Notifications, Appearance, Video and sound, Chat, then
   Connections (Twitch account and remote daemon pairing).
 - A setting that is not built yet has no row.
 - **Priorities** (`crates/ui/src/app/priorities.rs`): the channels that send

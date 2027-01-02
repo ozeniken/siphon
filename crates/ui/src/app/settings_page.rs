@@ -48,6 +48,7 @@ use super::sound::Outputs;
 use super::sound::SoundSelectProps;
 use super::tabs::Tab;
 use super::tabs::TabBarProps;
+use super::text_size::text_size_setting;
 use super::top_bar::AccountSignals;
 use super::top_bar::login_code;
 use crate::presets::Library;
@@ -63,17 +64,19 @@ pub(super) enum Page {
     Channels,
     Recording,
     Notifications,
+    Appearance,
     Video,
     Chat,
     Connections,
 }
 
 impl Page {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Priorities,
         Self::Channels,
         Self::Recording,
         Self::Notifications,
+        Self::Appearance,
         Self::Video,
         Self::Chat,
         Self::Connections,
@@ -85,6 +88,7 @@ impl Page {
             Self::Channels => "Channels",
             Self::Recording => "Recording",
             Self::Notifications => "Notifications",
+            Self::Appearance => "Appearance",
             Self::Video => "Video and sound",
             Self::Chat => "Chat",
             Self::Connections => "Connections",
@@ -94,7 +98,7 @@ impl Page {
     /// Who keeps the settings of this section, when one place keeps them all.
     const fn place(self) -> Option<Place> {
         match self {
-            Self::Notifications | Self::Video => Some(Place::ThisPc),
+            Self::Notifications | Self::Appearance | Self::Video => Some(Place::ThisPc),
             Self::Priorities
             | Self::Channels
             | Self::Recording
@@ -327,6 +331,7 @@ fn SettingsSection(page: Page, state: UiState, view: ViewState) -> impl IntoView
                     {match page {
                         Page::Recording => AnyView::new(view! { RecordingSettings(state = state, view = view) }),
                         Page::Notifications => AnyView::new(view! { NotificationSettings(state = state, view = view) }),
+                        Page::Appearance => AnyView::new(text_size_setting(state.settings)),
                         Page::Video => AnyView::new(video_settings(&state, view.wall.sound.outputs)),
                         Page::Chat => AnyView::new(view! { ChatSettings(state = state, view = view) }),
                         _ => AnyView::new(view! {
