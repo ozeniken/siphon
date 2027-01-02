@@ -39,6 +39,14 @@ pub const THEME_CSS: &str = r"
     --zui-radius-base: 0px;
     /* Menus and lists open outside `.app` and take their font from here. */
     --zui-type-family-sans: UIFont, Archivo, sans-serif;
+    --zui-type-size-xs: calc(12px * var(--text));
+    --zui-type-size-sm: calc(14px * var(--text));
+    --zui-type-size-md: calc(16px * var(--text));
+    --zui-type-size-lg: calc(18px * var(--text));
+    --zui-type-leading-xs: calc(16px * var(--text));
+    --zui-type-leading-sm: calc(20px * var(--text));
+    --zui-type-leading-md: calc(24px * var(--text));
+    --zui-type-leading-lg: calc(28px * var(--text));
     --zui-motion-ease-standard: ease;
     /* A slim bar in a permanently reserved right strip: the engine cannot do
        `scrollbar-gutter`, so the views that scroll reserve their own gutter. */
@@ -48,6 +56,12 @@ pub const THEME_CSS: &str = r"
 pub const SHEET: &str = css!(
     r####"
 :root {
+    /* The text size of the settings, which `app/text_size.rs` replaces: what
+       lengths of text are multiplied by, and what a box of a fixed height adds
+       for each line in it. */
+    --text: 1;
+    --text-room: 0px;
+    font-size: calc(16px * var(--text));
     /* The Twitch hinted-grey ramp, in OKLCH. Semantic colors and per-channel
        colors are the only other hues. */
     --ink: oklch(0.953 0.003 286.3);
@@ -86,7 +100,7 @@ pub const SHEET: &str = css!(
 /* ============ Top bar (client-side decorations) ============ */
 .topbar {
     flex: none;
-    height: 44px;
+    height: calc(44px + var(--text-room));
     display: flex;
     align-items: center;
     gap: 12px;
@@ -133,7 +147,7 @@ pub const SHEET: &str = css!(
     font-variation-settings: "wght" 700;
     font-weight: 700;
     letter-spacing: 0.01em;
-    font-size: 15px;
+    font-size: calc(15px * var(--text));
     color: var(--ink);
 }
 /* A connection is quick, so it is only told about after a while. */
@@ -142,7 +156,7 @@ pub const SHEET: &str = css!(
     display: flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-2);
     white-space: nowrap;
     animation: topbarConn 1ms linear 2s both;
@@ -153,7 +167,7 @@ pub const SHEET: &str = css!(
 }
 .topbar-rec {
     flex: none;
-    height: 28px;
+    height: calc(28px + var(--text-room));
     display: flex;
     align-items: center;
     gap: 5px;
@@ -161,7 +175,7 @@ pub const SHEET: &str = css!(
     border: 0;
     border-radius: 6px;
     background-color: transparent;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-2);
     white-space: nowrap;
 }
@@ -206,7 +220,7 @@ pub const SHEET: &str = css!(
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 600;
     font-weight: 600;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
     letter-spacing: 0.01em;
     display: flex;
     align-items: center;
@@ -264,7 +278,7 @@ pub const SHEET: &str = css!(
     flex: none;
 }
 .account-note {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
@@ -293,12 +307,12 @@ pub const SHEET: &str = css!(
     display: flex;
     align-items: stretch;
     flex: none;
-    height: 44px;
+    height: calc(44px + var(--text-room));
     margin-left: 2px;
 }
 .caption-btn {
     width: 46px;
-    height: 44px;
+    height: calc(44px + var(--text-room));
     border: 0;
     background-color: transparent;
     color: var(--ink);
@@ -335,21 +349,6 @@ pub const SHEET: &str = css!(
 .caption-btn.is-maximized .glyph-max {
     display: none;
 }
-/* Below this the buttons in the bar are only their icons. */
-@media (max-width: 1100px) {
-    .bar-label {
-        display: none;
-    }
-}
-@media (max-width: 1000px) {
-    .brand-name {
-        display: none;
-    }
-    .seg-btn {
-        padding: 6px 14px;
-    }
-}
-
 /* ============ Error strip and update banner ============ */
 .error {
     flex: none;
@@ -359,11 +358,11 @@ pub const SHEET: &str = css!(
     border-radius: 0;
     background-color: oklch(0.27 0.045 25);
     color: oklch(0.86 0.08 25);
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
 }
 .error__text {
     flex-grow: 1;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
 }
 .banner {
     flex: none;
@@ -373,38 +372,38 @@ pub const SHEET: &str = css!(
     border-radius: 0;
     background-color: oklch(0.25 0.035 155);
     color: oklch(0.84 0.09 155);
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
 }
 .banner__text {
     flex-grow: 1;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
 }
 
 /* ============ Shared controls ============ */
 .app .zui-input {
-    height: 32px;
+    height: calc(32px + var(--text-room));
     padding: 4px 9px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background-color: var(--dark-3);
     color: var(--ink);
     font-family: UIFont, Archivo, sans-serif;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     line-height: 1.3;
 }
 .app .zui-native-select {
-    height: 30px;
+    height: calc(30px + var(--text-room));
     padding: 4px 30px 4px 8px;
     border: 1px solid var(--line);
     border-radius: 7px;
     background-color: var(--dark-3);
     color: var(--ink);
     font-family: UIFont, Archivo, sans-serif;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     line-height: 1.3;
 }
 .zui-native-select__list .zui-native-select__option {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .app .zui-input:focus-visible,
 .app .zui-native-select:focus-visible {
@@ -416,14 +415,14 @@ pub const SHEET: &str = css!(
     align-items: center;
     justify-content: center;
     gap: 5px;
-    height: 32px;
+    height: calc(32px + var(--text-room));
     padding: 7px 13px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background-color: var(--raised);
     color: var(--ink);
     font-family: UIFont, Archivo, sans-serif;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     line-height: 1;
@@ -620,8 +619,8 @@ pub const SHEET: &str = css!(
     overflow: hidden;
 }
 .desk-right {
-    flex: 0 0 352px;
-    width: 352px;
+    flex: 0 0 calc(352px + 11 * var(--text-room));
+    width: calc(352px + 11 * var(--text-room));
     min-width: 0;
     min-height: 0;
     display: flex;
@@ -643,7 +642,7 @@ pub const SHEET: &str = css!(
     flex: 1 1 0;
     min-width: 0;
     padding: 6px 4px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .right-tab-panel {
     flex: 1 1 auto;
@@ -663,13 +662,13 @@ pub const SHEET: &str = css!(
     border-bottom: 1px solid var(--line-2);
 }
 .panel-title {
-    font-size: 14.5px;
+    font-size: calc(14.5px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink);
 }
 .head-note {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
     font-weight: 400;
 }
@@ -753,7 +752,7 @@ pub const SHEET: &str = css!(
 }
 .ch-missing__text {
     flex: 1 1 200px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-2);
 }
 .avatar {
@@ -823,13 +822,13 @@ pub const SHEET: &str = css!(
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     color: var(--ink);
     white-space: nowrap;
 }
 .ch-login {
     color: var(--ink-3);
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     font-weight: 400;
     white-space: nowrap;
 }
@@ -857,7 +856,7 @@ pub const SHEET: &str = css!(
     opacity: 0.9;
 }
 .tag {
-    font-size: 10.5px;
+    font-size: calc(10.5px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     letter-spacing: 0.05em;
@@ -878,7 +877,7 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     text-overflow: ellipsis;
     color: var(--ink-2);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     margin-top: 1px;
 }
 .ch-title.err-title {
@@ -889,7 +888,7 @@ pub const SHEET: &str = css!(
 }
 .ch-meta {
     color: var(--ink-3);
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     margin-top: 1px;
     white-space: nowrap;
     overflow: hidden;
@@ -920,11 +919,11 @@ pub const SHEET: &str = css!(
     border-radius: 8px;
     padding: 7px 12px;
     font-family: UIFont, Archivo, sans-serif;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     min-width: 86px;
-    height: 32px;
+    height: calc(32px + var(--text-room));
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -942,7 +941,7 @@ pub const SHEET: &str = css!(
     flex: none;
     min-width: 86px;
     text-align: center;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
 }
 .row-remove-btn {
@@ -975,7 +974,7 @@ pub const SHEET: &str = css!(
     padding: 22px 16px;
     text-align: center;
     color: var(--ink-3);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 
 /* ============ Right rail contents ============ */
@@ -985,7 +984,7 @@ pub const SHEET: &str = css!(
     gap: 10px;
     padding: 9px 12px 7px;
     border-bottom: 1px solid var(--line-2);
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     letter-spacing: 0.09em;
@@ -993,7 +992,7 @@ pub const SHEET: &str = css!(
     text-transform: uppercase;
 }
 .merged-subhead .head-note {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 400, "wdth" 92;
     font-weight: 400;
     letter-spacing: 0;
@@ -1030,8 +1029,9 @@ pub const SHEET: &str = css!(
 }
 .rec-facts {
     display: flex;
-    gap: 8px;
-    font-size: 12px;
+    flex-wrap: wrap;
+    gap: 0 8px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-2);
     white-space: nowrap;
 }
@@ -1055,14 +1055,14 @@ pub const SHEET: &str = css!(
 .rec-title {
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     color: var(--ink);
 }
 .rec-meta {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
     margin-top: 1px;
     white-space: nowrap;
@@ -1070,7 +1070,7 @@ pub const SHEET: &str = css!(
     text-overflow: ellipsis;
 }
 .rec-status {
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     flex: none;
@@ -1090,7 +1090,7 @@ pub const SHEET: &str = css!(
     color: var(--ink-3);
 }
 .rec-error {
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     color: var(--error-fg);
     margin-top: 2px;
     white-space: nowrap;
@@ -1104,10 +1104,10 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     border-radius: 4px;
     padding: 3px 9px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
-    height: 24px;
+    height: calc(24px + var(--text-room));
     display: inline-flex;
     align-items: center;
 }
@@ -1128,7 +1128,7 @@ pub const SHEET: &str = css!(
     border-radius: 999px;
     background-color: var(--raised);
     color: var(--ink);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .past-channel:hover,
 .past-channel.on {
@@ -1198,7 +1198,7 @@ pub const SHEET: &str = css!(
     border: 0;
     background-color: transparent;
     color: var(--ink-2);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .past-more:hover {
     color: var(--ink);
@@ -1248,13 +1248,13 @@ pub const SHEET: &str = css!(
 .app .adhoc-quality-input {
     flex: 0 1 92px;
     min-width: 60px;
-    width: 92px;
+    width: calc(92px * var(--text));
 }
 .adhoc-portrait {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
@@ -1297,25 +1297,25 @@ pub const SHEET: &str = css!(
     gap: 1px;
 }
 .notif-summary {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink);
 }
 .notif-body {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-2);
     line-height: 1.35;
 }
 .notif-time {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-3);
     flex: none;
     padding-top: 2px;
 }
 .notif-empty {
     padding: 9px 12px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
     text-align: center;
 }
@@ -1326,7 +1326,7 @@ pub const SHEET: &str = css!(
 }
 .filter-sub-inline {
     padding-bottom: 10px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
 }
 .chips {
@@ -1343,13 +1343,13 @@ pub const SHEET: &str = css!(
     border: 1px solid var(--line);
     border-radius: 999px;
     padding: 4px 6px 4px 11px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
 }
 .chip__text {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink);
 }
 .chip__x {
@@ -1383,7 +1383,7 @@ pub const SHEET: &str = css!(
 }
 .log-line {
     font-family: monospace;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     line-height: 1.75;
     color: var(--ink-2);
     white-space: nowrap;
@@ -1399,7 +1399,7 @@ pub const SHEET: &str = css!(
     gap: 10px;
     padding: 5px 0;
     border-bottom: 1px solid var(--line-2);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .setting-row.last {
     border-bottom: 0;
@@ -1409,30 +1409,43 @@ pub const SHEET: &str = css!(
     flex: none;
 }
 .setting-amount {
-    width: 40px;
+    width: calc(40px * var(--text));
     flex: none;
     text-align: right;
     color: var(--ink-2);
+}
+.btn.text-step {
+    width: calc(32px + var(--text-room));
+    flex: none;
+    padding: 0;
+    font-size: calc(16px * var(--text));
+}
+.text-step__now {
+    width: calc(40px * var(--text));
+    flex: none;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    font-size: calc(13px * var(--text));
 }
 .s-label {
     flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink);
 }
 .s-label__name {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink);
 }
 .s-sub {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-3);
     font-weight: 400;
 }
 .s-problem {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--warn-fg);
     font-weight: 400;
 }
@@ -1447,7 +1460,7 @@ pub const SHEET: &str = css!(
     flex: 1;
     min-width: 0;
     width: auto;
-    height: 30px;
+    height: calc(30px + var(--text-room));
 }
 .setting-edit.last {
     border-bottom: 0;
@@ -1457,7 +1470,7 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 8px;
     padding: 10px 0 2px;
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     letter-spacing: 0.09em;
@@ -1479,13 +1492,13 @@ pub const SHEET: &str = css!(
     flex: 1 1 130px;
     min-width: 0;
     width: auto;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .app .remote-field--code {
     flex: 0 1 112px;
 }
 .remote-status {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
 }
 .remote-status.bad {
@@ -1510,7 +1523,7 @@ pub const SHEET: &str = css!(
     flex-direction: column;
 }
 .account-row__name {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
@@ -1519,7 +1532,7 @@ pub const SHEET: &str = css!(
     text-overflow: ellipsis;
 }
 .account-row__sub {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-3);
     white-space: nowrap;
     overflow: hidden;
@@ -1539,10 +1552,12 @@ pub const SHEET: &str = css!(
     gap: 14px;
 }
 .settings-nav {
-    flex: 0 0 150px;
-    width: 150px;
+    flex: 0 0 calc(150px * var(--text));
+    width: calc(150px * var(--text));
     display: flex;
     flex-direction: column;
+    min-height: 0;
+    overflow-y: auto;
     gap: 2px;
 }
 .settings-tabs {
@@ -1557,11 +1572,11 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     color: var(--ink-2);
     border-radius: 8px;
-    height: 32px;
+    height: calc(32px + var(--text-room));
     padding: 0 10px;
     display: flex;
     align-items: center;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .settings-nav__item.starts-group {
     margin-top: 14px;
@@ -1582,7 +1597,7 @@ pub const SHEET: &str = css!(
     min-height: 0;
 }
 .settings-body {
-    max-width: 680px;
+    max-width: calc(680px + 10 * var(--text-room));
     padding: 4px 18px 18px 4px;
     display: flex;
     flex-direction: column;
@@ -1591,7 +1606,7 @@ pub const SHEET: &str = css!(
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
-    font-size: 16px;
+    font-size: calc(16px * var(--text));
     color: var(--ink);
 }
 .settings-title-line {
@@ -1604,7 +1619,7 @@ pub const SHEET: &str = css!(
     background-color: transparent;
     color: var(--ink-3);
     border: 1px solid var(--line);
-    font-size: 10px;
+    font-size: calc(10px * var(--text));
     letter-spacing: 0.02em;
     padding: 1px 6px;
     text-transform: none;
@@ -1651,7 +1666,8 @@ pub const SHEET: &str = css!(
     flex: none;
     display: flex;
     align-items: center;
-    gap: 18px;
+    flex-wrap: wrap;
+    gap: 0 18px;
     min-height: 50px;
     padding: 0 14px 0 12px;
 }
@@ -1672,10 +1688,10 @@ pub const SHEET: &str = css!(
     align-items: center;
     justify-content: space-between;
     gap: 14px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .earning__title {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
@@ -1711,7 +1727,7 @@ pub const SHEET: &str = css!(
     position: relative;
     box-sizing: border-box;
     width: 100%;
-    height: 44px;
+    height: calc(44px + 2 * var(--text-room));
     border: 0;
     border-radius: 0;
     color: var(--ink);
@@ -1749,7 +1765,7 @@ pub const SHEET: &str = css!(
     flex: none;
     width: 18px;
     text-align: right;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
@@ -1765,8 +1781,8 @@ pub const SHEET: &str = css!(
     gap: 10px;
 }
 .chan-list {
-    flex: 0 0 230px;
-    width: 230px;
+    flex: 0 0 calc(230px + 6 * var(--text-room));
+    width: calc(230px + 6 * var(--text-room));
     min-height: 0;
     display: flex;
     flex-direction: column;
@@ -1806,7 +1822,7 @@ pub const SHEET: &str = css!(
     border-bottom: 1px solid var(--line-2);
 }
 .chan-body {
-    max-width: 680px;
+    max-width: calc(680px + 10 * var(--text-room));
     padding: 2px 18px 14px 14px;
     display: flex;
     flex-direction: column;
@@ -1922,7 +1938,7 @@ pub const SHEET: &str = css!(
     border-radius: 99px;
     background-color: var(--raised);
     color: var(--ink);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     white-space: nowrap;
@@ -1973,7 +1989,7 @@ pub const SHEET: &str = css!(
 }
 .tile-note {
     position: relative;
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     color: var(--ink);
     padding: 6px 12px;
     border-radius: 6px;
@@ -2059,8 +2075,8 @@ pub const SHEET: &str = css!(
     font-variant-numeric: tabular-nums;
 }
 .tile-behind {
-    font-size: 13px;
-    line-height: 14px;
+    font-size: calc(13px * var(--text));
+    line-height: calc(14px * var(--text));
     color: var(--ink);
     margin: 0 4px;
     white-space: nowrap;
@@ -2077,7 +2093,7 @@ pub const SHEET: &str = css!(
     align-items: center;
     gap: 6px;
     margin: 0 6px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink);
@@ -2114,7 +2130,7 @@ pub const SHEET: &str = css!(
     background-color: oklch(1 0 0 / 0.18);
 }
 .text-btn {
-    height: 28px;
+    height: calc(28px + var(--text-room));
     flex: none;
     display: inline-flex;
     align-items: center;
@@ -2123,10 +2139,10 @@ pub const SHEET: &str = css!(
     border-radius: 6px;
     background-color: transparent;
     color: var(--ink);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     /* Archivo's own line is 14.14px high. That fraction is rounded away twice, which
        put the text more than a pixel too high in the button. */
-    line-height: 14px;
+    line-height: calc(14px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     white-space: nowrap;
@@ -2178,7 +2194,7 @@ pub const SHEET: &str = css!(
     height: 26px;
 }
 .wall-tile.mite .tile-behind {
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     margin: 0 2px;
 }
 .wall-tile.mite .tile-primary .icon,
@@ -2266,7 +2282,7 @@ pub const SHEET: &str = css!(
     display: flex;
     justify-content: center;
     pointer-events: none;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
@@ -2289,13 +2305,13 @@ pub const SHEET: &str = css!(
     text-overflow: ellipsis;
 }
 .stream-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink);
 }
 .stream-meta {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-2);
 }
 .stream-name {
@@ -2316,13 +2332,13 @@ pub const SHEET: &str = css!(
 .bar-btn.bar-btn {
     flex: none;
     gap: 6px;
-    height: 32px;
+    height: calc(32px + var(--text-room));
     padding: 0 11px;
     border: 1px solid var(--line);
     border-radius: 8px;
     background-color: var(--raised);
     color: var(--ink);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .follow-btn {
     /* As wide as "Following", so that a click does not move it. A change of
@@ -2346,7 +2362,7 @@ pub const SHEET: &str = css!(
     height: 18px;
 }
 .player-menu.player-menu {
-    width: 300px;
+    width: calc(300px + 8 * var(--text-room));
     padding: 6px;
     border-radius: 10px;
 }
@@ -2367,13 +2383,13 @@ pub const SHEET: &str = css!(
     align-items: center;
     flex: none;
     gap: 10px;
-    height: 38px;
+    height: calc(38px + var(--text-room));
     padding: 0 10px;
     border: 0;
     border-radius: 6px;
     background-color: transparent;
     color: var(--ink);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
 }
 .menu-row:hover,
 .menu-back:hover,
@@ -2424,10 +2440,10 @@ pub const SHEET: &str = css!(
     align-items: center;
     flex: none;
     gap: 8px;
-    height: 38px;
+    height: calc(38px + var(--text-room));
     padding: 0 6px 0 10px;
     color: var(--ink);
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
 }
 .menu-colors {
     display: flex;
@@ -2462,7 +2478,7 @@ pub const SHEET: &str = css!(
 }
 .menu-note {
     padding: 8px 10px 6px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     line-height: 1.4;
     color: var(--ink-3);
 }
@@ -2473,13 +2489,13 @@ pub const SHEET: &str = css!(
     align-items: center;
     flex: none;
     gap: 10px;
-    height: 42px;
+    height: calc(42px + var(--text-room));
     padding: 0 10px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
 }
 .part-back .menu-label,
 .part-moment .menu-label {
-    width: 40px;
+    width: calc(40px * var(--text));
     flex: none;
 }
 .part-back {
@@ -2489,34 +2505,34 @@ pub const SHEET: &str = css!(
     flex: 1 1 0;
     min-width: 0;
     padding: 0;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .app .part-time,
 .part-time.part-time {
     flex: 1 1 0;
     min-width: 0;
     width: auto;
-    height: 30px;
+    height: calc(30px + var(--text-room));
 }
 .menu-note.s-problem {
     color: var(--warn-fg);
 }
 .menu-slider .menu-label {
-    width: 56px;
+    width: calc(56px * var(--text));
 }
 .menu-fader.menu-fader {
     flex: 1 1 0;
     min-width: 0;
 }
 .menu-amount {
-    width: 62px;
+    width: calc(62px * var(--text));
     flex: none;
     text-align: right;
     white-space: nowrap;
     color: var(--ink-3);
 }
 .add-pop.add-pop {
-    width: 380px;
+    width: calc(380px + 8 * var(--text-room));
     padding: 6px;
     border-radius: 10px;
 }
@@ -2566,18 +2582,18 @@ pub const SHEET: &str = css!(
     text-overflow: ellipsis;
 }
 .add-row__name {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .add-row__game,
 .add-row__viewers {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
 }
 .pop-empty {
     padding: 8px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-3);
 }
 
@@ -2602,7 +2618,7 @@ pub const SHEET: &str = css!(
     width: auto;
 }
 .open-channel__status {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-3);
 }
 
@@ -2625,10 +2641,10 @@ pub const SHEET: &str = css!(
     font-family: BrandFont, Chillax, sans-serif;
     font-variation-settings: "wght" 700;
     font-weight: 700;
-    font-size: 20px;
+    font-size: calc(20px * var(--text));
 }
 .live-picker-empty {
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
     color: var(--ink-3);
 }
 .live-picker-grid {
@@ -2696,7 +2712,7 @@ pub const SHEET: &str = css!(
     bottom: 8px;
     padding: 1px 6px;
     border-radius: 4px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     background-color: oklch(0 0 0 / 0.6);
 }
 .pick-watch {
@@ -2726,7 +2742,7 @@ pub const SHEET: &str = css!(
     top: 8px;
     padding: 1px 6px;
     border-radius: 4px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     background-color: oklch(0 0 0 / 0.6);
 }
 .vod-watched {
@@ -2747,7 +2763,7 @@ pub const SHEET: &str = css!(
     position: relative;
     padding: 4px 10px;
     border-radius: 4px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     background-color: oklch(0 0 0 / 0.7);
 }
 .vods-head {
@@ -2761,11 +2777,11 @@ pub const SHEET: &str = css!(
     gap: 12px;
 }
 .vods-problem {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--error-fg);
 }
 .vods-note {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-3);
 }
 .offline-list {
@@ -2787,7 +2803,7 @@ pub const SHEET: &str = css!(
     align-items: center;
     justify-content: space-between;
     padding: 6px 12px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-3);
     border-bottom: 1px solid var(--line);
 }
@@ -2797,7 +2813,7 @@ pub const SHEET: &str = css!(
     border-radius: 5px;
     background-color: transparent;
     color: var(--ink);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .chat-moment__switch:hover {
     background-color: oklch(1 0 0 / 0.12);
@@ -2824,8 +2840,8 @@ pub const SHEET: &str = css!(
 .app .search-input {
     flex: 3;
     min-width: 0;
-    height: 32px;
-    font-size: 13px;
+    height: calc(32px + var(--text-room));
+    font-size: calc(13px * var(--text));
 }
 .app .search-from {
     flex: 2;
@@ -2841,13 +2857,13 @@ pub const SHEET: &str = css!(
 }
 .found-day {
     padding: 6px 12px 2px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-3);
 }
 .found-step {
     display: block;
     padding: 0 12px 3px;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-2);
 }
 .pick-name,
@@ -2858,12 +2874,12 @@ pub const SHEET: &str = css!(
     text-overflow: ellipsis;
 }
 .pick-name {
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .pick-line {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     color: var(--ink-3);
 }
 
@@ -2939,7 +2955,7 @@ pub const SHEET: &str = css!(
     align-items: center;
     justify-content: center;
     gap: 12px;
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     color: var(--ink);
 }
 .app.immersive.controls-idle .wall-wrap,
@@ -2977,7 +2993,7 @@ pub const SHEET: &str = css!(
 .chat-title {
     flex: 1;
     line-height: 32px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink);
@@ -2993,13 +3009,13 @@ pub const SHEET: &str = css!(
     overflow-y: auto;
 }
 .chat-pill {
-    height: 28px;
+    height: calc(28px + var(--text-room));
     padding: 0 9px;
     border: 0;
     border-radius: 6px;
     background-color: transparent;
     color: var(--ink-3);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     display: inline-flex;
@@ -3077,9 +3093,9 @@ pub const SHEET: &str = css!(
     position: absolute;
     left: 50%;
     bottom: 8px;
-    width: 220px;
-    margin-left: -110px;
-    height: 30px;
+    width: calc(220px * var(--text));
+    margin-left: calc(-110px * var(--text));
+    height: calc(30px + var(--text-room));
     display: flex;
     align-items: center;
     justify-content: center;
@@ -3087,7 +3103,7 @@ pub const SHEET: &str = css!(
     border-radius: 8px;
     background-color: var(--raised);
     color: var(--ink);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
 }
@@ -3096,7 +3112,7 @@ pub const SHEET: &str = css!(
 }
 .chat-empty {
     padding: 18px 12px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-3);
     text-align: center;
 }
@@ -3109,20 +3125,20 @@ pub const SHEET: &str = css!(
 }
 .app .chat-input {
     width: 100%;
-    height: 38px;
+    height: calc(38px + var(--text-room));
     background-color: var(--dark-3);
     border: 1px solid var(--line);
     border-radius: 6px;
     color: var(--ink);
     padding: 8px 11px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
 }
 /* The message box: identity on the left, the text, Bits on the right. */
 .message-box {
     display: flex;
     align-items: center;
     gap: 2px;
-    height: 38px;
+    height: calc(38px + var(--text-room));
     padding: 0 4px;
     background-color: var(--dark-3);
     border: 1px solid var(--line);
@@ -3134,14 +3150,14 @@ pub const SHEET: &str = css!(
 .app .message-input {
     flex: 1 1 0;
     min-width: 0;
-    height: 34px;
+    height: calc(34px + var(--text-room));
     background-color: transparent;
     border: 0;
     box-shadow: none;
     outline: none;
     color: var(--ink);
     padding: 7px 5px;
-    font-size: 13.5px;
+    font-size: calc(13.5px * var(--text));
 }
 /* The box around it shows the focus. */
 .app .message-input.message-input:focus-visible {
@@ -3213,8 +3229,8 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
     gap: 1px;
-    font-size: 12.5px;
-    line-height: 17px;
+    font-size: calc(12.5px * var(--text));
+    line-height: calc(17px * var(--text));
 }
 .tray-line {
     display: flex;
@@ -3225,13 +3241,13 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .tray-cost {
     flex: none;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-2);
 }
 .tray-note,
@@ -3240,7 +3256,7 @@ pub const SHEET: &str = css!(
 }
 /* The menus that open over the message box. */
 .chat-menu.chat-menu {
-    width: 316px;
+    width: calc(316px + 4 * var(--text-room));
     padding: 12px;
     border-radius: 10px;
 }
@@ -3249,7 +3265,7 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
     gap: 8px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .chat-menu-top {
     display: flex;
@@ -3257,7 +3273,7 @@ pub const SHEET: &str = css!(
     gap: 6px;
 }
 .chat-menu-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
@@ -3269,7 +3285,7 @@ pub const SHEET: &str = css!(
 .chat-menu-label,
 .chat-menu-note {
     color: var(--ink-2);
-    line-height: 18px;
+    line-height: calc(18px * var(--text));
 }
 .identity-preview {
     display: flex;
@@ -3278,7 +3294,7 @@ pub const SHEET: &str = css!(
     padding: 9px 10px;
     border-radius: 6px;
     background-color: var(--dark-3);
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
 }
 .identity-worn {
     width: 18px;
@@ -3351,7 +3367,7 @@ pub const SHEET: &str = css!(
     border: 0;
     border-radius: 6px;
     background-color: var(--dark-3);
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .cheer-amount image {
     width: 34px;
@@ -3384,8 +3400,8 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     flex: 1 1 0;
     min-width: 0;
-    height: 32px;
-    font-size: 13px;
+    height: calc(32px + var(--text-room));
+    font-size: calc(13px * var(--text));
 }
 .cheer-theme-row {
     display: flex;
@@ -3408,7 +3424,7 @@ pub const SHEET: &str = css!(
     overflow-y: auto;
 }
 .cheer-theme {
-    width: 68px;
+    width: calc(68px * var(--text));
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -3429,7 +3445,7 @@ pub const SHEET: &str = css!(
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     color: var(--ink-2);
 }
 .effect-choices {
@@ -3539,7 +3555,7 @@ pub const SHEET: &str = css!(
     height: 18px;
 }
 .room-modes {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-3);
 }
 .suggestions {
@@ -3560,13 +3576,13 @@ pub const SHEET: &str = css!(
     display: flex;
     align-items: center;
     gap: 8px;
-    height: 32px;
+    height: calc(32px + var(--text-room));
     padding: 0 8px;
     border: 0;
     border-radius: 6px;
     background-color: transparent;
     color: var(--ink);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .suggestion:hover,
 .suggestion.on {
@@ -3578,8 +3594,8 @@ pub const SHEET: &str = css!(
     object-fit: contain;
 }
 .picker {
-    flex: none;
-    height: 320px;
+    flex: 0 1 320px;
+    min-height: 0;
     max-height: 60%;
     display: flex;
     flex-direction: column;
@@ -3591,8 +3607,8 @@ pub const SHEET: &str = css!(
 .app .picker-search {
     flex: none;
     width: 100%;
-    height: 34px;
-    font-size: 13px;
+    height: calc(34px + var(--text-room));
+    font-size: calc(13px * var(--text));
 }
 .picker-list {
     flex: 1;
@@ -3600,7 +3616,7 @@ pub const SHEET: &str = css!(
 }
 .picker-empty {
     padding: 6px 2px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-3);
 }
 .picker-row {
@@ -3608,10 +3624,10 @@ pub const SHEET: &str = css!(
     height: 42px;
 }
 .picker-row.picker-title {
-    height: 30px;
+    height: calc(30px + var(--text-room));
     align-items: center;
     font-family: BrandFont, Chillax, sans-serif;
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
@@ -3659,10 +3675,10 @@ pub const SHEET: &str = css!(
     border-radius: 6px;
     padding: 0 13px;
     font-family: UIFont, Archivo, sans-serif;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
-    height: 30px;
+    height: calc(30px + var(--text-room));
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -3680,11 +3696,11 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-wrap: wrap;
     align-content: flex-start;
-    height: 28px;
+    height: calc(28px + var(--text-room));
     min-width: 0;
     margin-left: -4px;
     overflow: hidden;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-3);
 }
 .pb-icon {
@@ -3707,7 +3723,7 @@ pub const SHEET: &str = css!(
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    height: 28px;
+    height: calc(28px + var(--text-room));
     padding: 0 4px;
     white-space: nowrap;
 }
@@ -3737,7 +3753,7 @@ pub const SHEET: &str = css!(
     padding: 8px 8px 6px 12px;
 }
 .rewards-title {
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
@@ -3756,7 +3772,7 @@ pub const SHEET: &str = css!(
 }
 .rewards-empty {
     padding: 6px 12px 12px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink-3);
 }
 .rewards-grid {
@@ -3800,21 +3816,21 @@ pub const SHEET: &str = css!(
     height: 30px;
 }
 .reward-cost {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .reward-name {
     display: block;
     width: 100%;
-    max-height: 48px;
+    max-height: calc(48px * var(--text));
     overflow: hidden;
-    font-size: 12px;
-    line-height: 16px;
+    font-size: calc(12px * var(--text));
+    line-height: calc(16px * var(--text));
     color: var(--ink-2);
 }
 .reward-why {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--warn-fg);
 }
 .reward-detail {
@@ -3837,13 +3853,13 @@ pub const SHEET: &str = css!(
     gap: 3px;
 }
 .reward-heading {
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
 .reward-prompt {
-    font-size: 13px;
-    line-height: 18px;
+    font-size: calc(13px * var(--text));
+    line-height: calc(18px * var(--text));
     color: var(--ink-2);
 }
 .reward-emotes {
@@ -3880,20 +3896,20 @@ pub const SHEET: &str = css!(
     color: var(--ink);
 }
 .reward-emote-name {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-2);
 }
 .reward-refused {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--error-fg);
 }
 .reward-done {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ok-fg);
 }
 .reward-redeem {
     justify-content: center;
-    height: 34px;
+    height: calc(34px + var(--text-room));
 }
 .pb-streak {
     color: var(--ink-2);
@@ -3980,7 +3996,7 @@ pub const SHEET: &str = css!(
 }
 .chat-notice {
     display: block;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
@@ -3988,8 +4004,8 @@ pub const SHEET: &str = css!(
 .chat-gift {
     display: flex;
     gap: 7px;
-    font-size: 12.5px;
-    line-height: 18px;
+    font-size: calc(12.5px * var(--text));
+    line-height: calc(18px * var(--text));
     color: var(--ink-2);
 }
 .gift-icon {
@@ -4010,7 +4026,7 @@ pub const SHEET: &str = css!(
     font-weight: 700;
 }
 .chat-gift.whole {
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     color: var(--ink);
 }
 .chat-gift.whole .gift-icon {
@@ -4032,8 +4048,8 @@ pub const SHEET: &str = css!(
 }
 .chat-undelivered {
     display: block;
-    font-size: 12px;
-    line-height: 18px;
+    font-size: calc(12px * var(--text));
+    line-height: calc(18px * var(--text));
     color: #ff8280;
 }
 .chat-undelivered.held {
@@ -4047,16 +4063,16 @@ pub const SHEET: &str = css!(
     display: block;
     user-select: text;
     overflow-wrap: anywhere;
-    font-size: 13px;
-    line-height: 20px;
+    font-size: calc(13px * var(--text));
+    line-height: calc(20px * var(--text));
 }
 .chat-time {
     color: var(--ink-3);
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     margin-right: 5px;
 }
 .chat-badge {
-    font-size: 8.5px;
+    font-size: calc(8.5px * var(--text));
     font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     letter-spacing: 0.03em;
@@ -4111,7 +4127,7 @@ pub const SHEET: &str = css!(
     height: 26px;
 }
 .chat-emote-fallback {
-    font-size: 10px;
+    font-size: calc(10px * var(--text));
     white-space: nowrap;
     color: var(--ink-3);
 }
@@ -4340,8 +4356,8 @@ pub const SHEET: &str = css!(
 }
 .chat-redeemed-line {
     display: block;
-    font-size: 13px;
-    line-height: 20px;
+    font-size: calc(13px * var(--text));
+    line-height: calc(20px * var(--text));
 }
 .chat-redeemed-line .chat-redeemed {
     margin-left: 0;
@@ -4415,7 +4431,7 @@ pub const SHEET: &str = css!(
     align-self: stretch;
 }
 .hover-plus {
-    font-size: 14px;
+    font-size: calc(14px * var(--text));
     color: var(--ink-3);
 }
 .hover-added-picture {
@@ -4427,7 +4443,7 @@ pub const SHEET: &str = css!(
     object-fit: contain;
 }
 .hover-name {
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink);
@@ -4442,8 +4458,8 @@ pub const SHEET: &str = css!(
 }
 .chat-reply-quote {
     display: block;
-    font-size: 12px;
-    line-height: 18px;
+    font-size: calc(12px * var(--text));
+    line-height: calc(18px * var(--text));
     color: var(--ink-3);
     overflow: hidden;
     white-space: nowrap;
@@ -4507,7 +4523,7 @@ pub const SHEET: &str = css!(
     flex: 1;
     min-width: 0;
     padding-left: 4px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
     font-variation-settings: "wght" 800, "wdth" 92;
     font-weight: 800;
     overflow: hidden;
@@ -4516,7 +4532,7 @@ pub const SHEET: &str = css!(
 }
 .highlight-status {
     flex: none;
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     color: var(--ink-3);
     white-space: nowrap;
 }
@@ -4546,7 +4562,7 @@ pub const SHEET: &str = css!(
     padding: 2px 10px 9px;
 }
 .highlight-note {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-2);
 }
 .chat-pin-card,
@@ -4564,8 +4580,8 @@ pub const SHEET: &str = css!(
     gap: 6px;
 }
 .card-btn {
-    height: 24px;
-    font-size: 12px;
+    height: calc(24px + var(--text-room));
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     color: var(--ink-2);
@@ -4582,8 +4598,8 @@ pub const SHEET: &str = css!(
 }
 .pin-body {
     display: block;
-    font-size: 13px;
-    line-height: 20px;
+    font-size: calc(13px * var(--text));
+    line-height: calc(20px * var(--text));
 }
 .pin-sender {
     margin-right: 4px;
@@ -4593,7 +4609,7 @@ pub const SHEET: &str = css!(
 .card-title {
     flex: 1 1 auto;
     min-width: 0;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
@@ -4611,12 +4627,12 @@ pub const SHEET: &str = css!(
 .outcome-btn {
     flex: 1;
     min-width: 0;
-    height: 30px;
+    height: calc(30px + var(--text-room));
     padding: 0;
     border: 0;
     background-color: transparent;
     color: var(--ink);
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
     font-variation-settings: "wght" 600, "wdth" 92;
     font-weight: 600;
     display: flex;
@@ -4633,10 +4649,10 @@ pub const SHEET: &str = css!(
     z-index: 1;
     min-height: 30px;
     padding: 0 9px;
-    font-size: 13px;
+    font-size: calc(13px * var(--text));
 }
 .outcome-stats {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-2);
     white-space: nowrap;
 }
@@ -4666,7 +4682,7 @@ pub const SHEET: &str = css!(
     color: var(--warn-fg);
 }
 .poll-yours {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: oklch(0.82 0.12 300);
@@ -4702,11 +4718,11 @@ pub const SHEET: &str = css!(
     position: relative;
     z-index: 1;
     padding: 0 9px 5px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-3);
 }
 .your-bet {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }
@@ -4717,17 +4733,17 @@ pub const SHEET: &str = css!(
     flex-wrap: wrap;
 }
 .app .bet-amount {
-    width: 84px;
-    height: 32px;
+    width: calc(84px * var(--text));
+    height: calc(32px + var(--text-room));
     background-color: var(--dark-3);
     border: 1px solid var(--line);
     border-radius: 7px;
     color: var(--ink);
     padding: 4px 8px;
-    font-size: 12.5px;
+    font-size: calc(12.5px * var(--text));
 }
 .bet-balance {
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     color: var(--ink-3);
 }
 .chat-thread {
@@ -4759,8 +4775,8 @@ pub const SHEET: &str = css!(
 }
 .user-card-nothing {
     padding: 0 10px;
-    font-size: 12.5px;
-    line-height: 18px;
+    font-size: calc(12.5px * var(--text));
+    line-height: calc(18px * var(--text));
     color: var(--ink-3);
 }
 .user-card > :last-child:not(.found-scroll) {
@@ -4784,14 +4800,14 @@ pub const SHEET: &str = css!(
     min-width: 0;
 }
 .user-card-name {
-    font-size: 15px;
-    line-height: 20px;
+    font-size: calc(15px * var(--text));
+    line-height: calc(20px * var(--text));
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;
 }
 .user-card-login {
-    font-size: 12px;
+    font-size: calc(12px * var(--text));
     color: var(--ink-2);
 }
 .user-card-close .icon {
@@ -4803,8 +4819,8 @@ pub const SHEET: &str = css!(
     display: flex;
     flex-direction: column;
     flex: none;
-    font-size: 12.5px;
-    line-height: 18px;
+    font-size: calc(12.5px * var(--text));
+    line-height: calc(18px * var(--text));
     color: var(--ink-2);
 }
 .thread-scroll {
@@ -4821,13 +4837,13 @@ pub const SHEET: &str = css!(
     flex: none;
 }
 .chat-reply-label {
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: var(--ink-2);
     flex: 1;
     min-width: 0;
 }
 .chat-reply-clear {
-    font-size: 11px;
+    font-size: calc(11px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
     color: var(--ink-2);
@@ -4836,7 +4852,7 @@ pub const SHEET: &str = css!(
 }
 .composer-notice {
     padding: 4px 12px;
-    font-size: 11.5px;
+    font-size: calc(11.5px * var(--text));
     color: oklch(0.72 0.13 35);
     flex: none;
 }
@@ -4862,6 +4878,7 @@ pub const SHEET: &str = css!(
     border: 1px solid var(--line);
     color: var(--ink);
     font-family: UIFont, Archivo, sans-serif;
+    font-size: calc(13px * var(--text));
     box-shadow: 0 6px 24px oklch(0 0 0 / 0.45);
     padding: 10px 12px;
     gap: 10px;
@@ -4875,8 +4892,8 @@ pub const SHEET: &str = css!(
     color: var(--ink);
     border-radius: 4px;
     padding: 0 10px;
-    height: 26px;
-    font-size: 12px;
+    height: calc(26px + var(--text-room));
+    font-size: calc(12px * var(--text));
     font-variation-settings: "wght" 700, "wdth" 92;
     font-weight: 700;
 }

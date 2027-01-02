@@ -93,6 +93,7 @@ mod sound;
 mod strain;
 mod sync;
 mod tabs;
+mod text_size;
 mod tile;
 mod top_bar;
 mod tray;
@@ -650,7 +651,11 @@ fn App(
     // the work, on the tick armed below.
     let narrow = Signal::derive_local({
         let window = window.clone();
-        move || window.size().get().width.0 < 1020.0
+        let settings = state.settings;
+        move || {
+            let size = settings.with(|settings| settings.text_size);
+            window.size().get().width.0 < text_size::width(1020.0, size)
+        }
     });
     let immersive = Signal::derive_local({
         let window = window.clone();
@@ -922,6 +927,8 @@ fn App(
     let _saved = StoredValue::new_local(save_part::tell_when_saved(&state));
     let _raids = StoredValue::new_local(raid::follow_joined(&state, &view_state));
 
+    text_size::follow(state.settings);
+
     let maximized = window.maximized();
     let fullscreen = window.fullscreen();
     let key_window = window.clone();
@@ -969,7 +976,9 @@ fn App(
             node_ref = app_ref,
             on:pointer_down:capture = move |_| clicked.set(false),
             on:key_down:capture = move |ev: &mut EventCx<'_, events::KeyDown>| {
-                if matches!(ev.key, Key::Named(NamedKey::Tab)) {
+                if text_size::key(ev, first_state.settings, first_toasts.as_ref()) {
+                    ev.stop_immediate_propagation();
+                } else if matches!(ev.key, Key::Named(NamedKey::Tab)) {
                     first_view.wall.controls.tabbed.set(true);
                 } else if first_view.mode.get_untracked() == Mode::Watch
                     && watch::clicked_control_key(&ev.key, &first_view.wall)

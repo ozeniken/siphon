@@ -20,6 +20,7 @@ use crate::app::layout::Stream;
 use crate::app::layout::WIDE;
 use crate::app::layout::arrange;
 use crate::app::layout::drawn_height;
+use crate::app::text_size::room;
 use crate::app::vods::PastBroadcast;
 use crate::app::wall::Browse;
 use crate::app::wall::Wall;
@@ -221,6 +222,7 @@ impl Arrangement {
 
 /// The room there is for the streams and the chat.
 fn room_for(wall: &Wall, page: NodeRef, window: &WindowHandle) -> Signal<Room, LocalStorage> {
+    let settings = wall.settings;
     let measured = page.observe_border_size();
     let window_size = {
         let window = window.clone();
@@ -243,12 +245,13 @@ fn room_for(wall: &Wall, page: NodeRef, window: &WindowHandle) -> Signal<Room, L
         });
         // A freshly remounted Watch view has not received its border size
         // yet (and may not until the next resize); fall back to the window
-        // size minus the fixed top bar instead of collapsing every tile.
+        // size minus the top bar instead of collapsing every tile.
         let (width, height) = match measured {
             Some((width, height)) if width > 1.0 && height > 1.0 => (width, height),
             _ => {
                 let size = window_size.get();
-                (size.width.0, (size.height.0 - 44.0).max(0.0))
+                let bar = 44.0 + room(settings.with(|settings| settings.text_size));
+                (size.width.0, (size.height.0 - bar).max(0.0))
             }
         };
         Room {

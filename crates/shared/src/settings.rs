@@ -527,6 +527,66 @@ impl std::fmt::Display for Speed {
     }
 }
 
+/// How large the window's text is, in percent of its normal size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(from = "u16", into = "u16")]
+pub struct TextSize(u16);
+
+impl TextSize {
+    pub const NORMAL: Self = Self(100);
+    /// Every size there is, smallest first.
+    pub const STEPS: [Self; 8] = [
+        Self(80),
+        Self(90),
+        Self::NORMAL,
+        Self(110),
+        Self(125),
+        Self(150),
+        Self(175),
+        Self(200),
+    ];
+
+    /// The next size up, or `None` at the largest.
+    #[must_use]
+    pub fn larger(self) -> Option<Self> {
+        Self::STEPS.into_iter().find(|step| *step > self)
+    }
+
+    /// The next size down, or `None` at the smallest.
+    #[must_use]
+    pub fn smaller(self) -> Option<Self> {
+        Self::STEPS.into_iter().rev().find(|step| *step < self)
+    }
+
+    /// What a length of text is multiplied by.
+    #[must_use]
+    pub fn factor(self) -> f32 {
+        f32::from(self.0) / 100.0
+    }
+}
+
+impl From<u16> for TextSize {
+    /// The nearest size there is.
+    fn from(percent: u16) -> Self {
+        Self::STEPS
+            .into_iter()
+            .min_by_key(|step| step.0.abs_diff(percent))
+            .unwrap_or(Self::NORMAL)
+    }
+}
+
+impl From<TextSize> for u16 {
+    fn from(size: TextSize) -> Self {
+        size.0
+    }
+}
+
+impl std::fmt::Display for TextSize {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}%", self.0)
+    }
+}
+
 /// A device that plays sound.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SoundOutput {
@@ -541,6 +601,8 @@ pub struct SoundOutput {
 #[serde(rename_all = "camelCase", default)]
 pub struct ClientSettings {
     pub version: u64,
+    /// How large the text of the window is.
+    pub text_size: TextSize,
     /// The display mode the chain asks for.
     pub hdr: HdrMode,
     /// Present without waiting for a vertical blank.
@@ -730,6 +792,7 @@ impl Default for ClientSettings {
         let local = Connection::default();
         Self {
             version: Self::VERSION,
+            text_size: TextSize::NORMAL,
             hdr: HdrMode::default(),
             tearing: false,
             preferred_quality: PreferredQuality::default(),
@@ -793,6 +856,15 @@ pub fn save(app_id: &str, settings: &ClientSettings) -> Result<(), store::StoreE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_sizes_step_up_and_down_and_stop_at_the_ends() {
+        let normal = TextSize::NORMAL;
+        assert_eq!(normal.larger().and_then(TextSize::smaller), Some(normal));
+        assert_eq!(TextSize::from(0).smaller(), None);
+        assert_eq!(TextSize::from(u16::MAX).larger(), None);
+        assert_eq!(TextSize::from(123).to_string(), "125%");
+    }
 
     #[test]
     fn select_labels_round_trip_through_their_tables() {
