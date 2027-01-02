@@ -523,7 +523,7 @@ impl App {
             lanes: lanes.views(Instant::now(), |key| self.registry.window_start_ms(key)),
             logs: self.bus.logs(),
             error: self.error.clone(),
-            update: self.updates.offer.as_ref().map(update::update_view),
+            update: self.updates.view(),
             auth: self.login_state.view.clone(),
             chat_rooms: self.chat_snapshot_rooms(),
             drops: self.drops.view(),

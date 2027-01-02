@@ -26,7 +26,7 @@ Download the installer or the portable zip from
 [Releases](https://github.com/ozeniken/siphon/releases).
 
 - The installer adds Siphon for your user only, and starts it in the tray when you
-  sign in to Windows. Siphon shows when there is an update and can install it.
+  sign in to Windows. Siphon tells you once about each new version and can install it.
 - The portable zip does not start by itself, and an update opens the release page.
 
 The Windows build uses the dynamic MSVC runtime: the UCRT is part of Windows

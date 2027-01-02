@@ -170,6 +170,7 @@ pub use protocol::StreamPlayback;
 pub use protocol::StreamStarted;
 pub use protocol::TopPredictor;
 pub use protocol::Update;
+pub use protocol::UpdateStep;
 pub use protocol::UpdateView;
 pub use protocol::UserCardView;
 pub use protocol::UserSubscription;

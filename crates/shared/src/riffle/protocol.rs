@@ -16,7 +16,7 @@ use crate::settings::PreferredQuality;
 
 /// Monotonic protocol revision. Both sides refuse a mismatch before decoding
 /// anything else, so a stale UI gets a typed error instead of a panic.
-pub const PROTOCOL_VERSION: u16 = 67; // Arbitrary until release.
+pub const PROTOCOL_VERSION: u16 = 68; // Arbitrary until release.
 
 /// First field of `Hello`; a cheap guard against a client that connected to
 /// the wrong endpoint or some unrelated local service.
@@ -1146,6 +1146,17 @@ pub struct UpdateView {
     pub page_url: String,
     /// True when `ApplyUpdate` downloads and runs the installer.
     pub installer: bool,
+    pub step: UpdateStep,
+}
+
+/// How far the update on offer is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateStep {
+    Offered,
+    /// How much of the installer is here, in percent.
+    Downloading(u8),
+    /// The installer runs. It closes Siphon and opens it again.
+    Installing,
 }
 
 /// One badge on a chat sender, as `{set}-{version}` from the IRC `badges`

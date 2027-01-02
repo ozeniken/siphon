@@ -172,7 +172,7 @@ pub const MAX_VOD_MANIFEST: usize = 8 * 1024 * 1024;
 pub const MAX_JSON: usize = 256 * 1024;
 
 /// Cap on one downloaded installer.
-pub const MAX_UPDATE: usize = 64 * 1024 * 1024;
+pub const MAX_UPDATE: usize = 256 * 1024 * 1024;
 
 /// The mock edge `--debug <base>` replays instead of Twitch, set once at
 /// startup. Dev builds only: a release binary has no such flag and no such
@@ -321,10 +321,20 @@ pub const TELEMETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Update check cadence, request timeout and the release feed.
 pub const UPDATE_CHECK_INTERVAL: Duration = Duration::from_hours(6);
+/// The waits after failed checks. The cadence goes on after the last one.
+pub const UPDATE_CHECK_RETRIES: [Duration; 3] = [
+    Duration::from_mins(15),
+    Duration::from_mins(30),
+    Duration::from_hours(1),
+];
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long the installer's body may take to download.
-pub const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(15);
+/// How often a download that breaks off goes on, and the first wait before it.
+pub const UPDATE_DOWNLOAD_ATTEMPTS: u32 = 8;
+pub const UPDATE_DOWNLOAD_RETRY: Duration = Duration::from_secs(2);
 pub const RELEASES_URL: &str = "https://api.github.com/repos/ozeniken/siphon/releases/latest";
+/// The release pages. The newest one answers at `/latest`, and GitHub does not
+/// count requests here against the limit of its API.
+pub const RELEASES_PAGE: &str = "https://github.com/ozeniken/siphon/releases";
 
 /// How often the QUIC verifier's trust snapshot is re-read from `peers.json`
 /// and `pairing.json`. The verifier itself never touches a file, so this is
