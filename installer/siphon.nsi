@@ -15,11 +15,20 @@
 ; %LOCALAPPDATA%\com.iken.siphon (com.iken.siphon.debug for Siphon Dev), which
 ; uninstall leaves alone.
 ;
-; Silent install (`/S`) is the update hand-off: it closes both processes and
-; lays the files down. The updater also passes `/RESTART`, and the section then
-; reopens the window once the files are in place. A bare `/S` stays headless.
+; Silent install (`/S`) is the update hand-off. The updater also passes
+; `/RESTART`, and Siphon is then open at the end, also when the install fails. A
+; bare `/S` stays headless.
+;
+; The new files are unpacked beside the old ones while Siphon still runs. Setup
+; then closes it and moves them into place, and moves the old ones back when that
+; fails. So an install that fails leaves the old version as it was.
 
 Unicode true
+; Whether the updater started this setup, whether setup closed the old version,
+; and whether files are being moved.
+Var Restart
+Var Closed
+Var Moving
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
@@ -63,6 +72,8 @@ Unicode true
 ; update.rs reads InstallDir from here to tell an install from a portable copy.
 !define REG_KEY "Software\Ozeniken\${APP_NAME}"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
+; The new files before they are moved, and the old ones in `old` until all are.
+!define STAGE "$INSTDIR\setup-files.tmp"
 ; MANIFEST_NAME is installed beside the payload, naming every file of it. Upgrades and the
 ; uninstaller delete what it lists and nothing else: the folder is the user's
 ; choice, so anything in it may be theirs.
@@ -192,6 +203,104 @@ Function RemoveStaleFiles
   FileClose $2
 FunctionEnd
 
+; Moves `from` to `to`, and tries for ten seconds: a scanner can hold a file. Leaves
+; 0 in $0 when it worked.
+!macro Move from to
+  StrCpy $1 0
+  ${Do}
+    StrCpy $0 0
+    ClearErrors
+    Rename "${from}" "${to}"
+    ${If} ${Errors}
+      StrCpy $0 1
+    ${EndIf}
+    ${If} $0 == 0
+    ${OrIf} $1 >= 50
+      ${Break}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    Sleep 200
+  ${Loop}
+!macroend
+
+; Moves the new files into place, and the old ones out of it. Leaves 0 in $0 when
+; all of it worked.
+Function MoveFiles
+  CreateDirectory "${STAGE}\old"
+  FileOpen $2 "$PLUGINSDIR\new-files.txt" r
+  ${Do}
+    !insertmacro ReadName $2 $3
+    StrCpy $0 0
+    ${If} $3 == ""
+      ${Break}
+    ${EndIf}
+    ${If} ${FileExists} "$INSTDIR\$3"
+      !insertmacro Move "$INSTDIR\$3" "${STAGE}\old\$3"
+      ${If} $0 != 0
+        ${Break}
+      ${EndIf}
+    ${EndIf}
+    !insertmacro Move "${STAGE}\$3" "$INSTDIR\$3"
+    ${If} $0 != 0
+      ${Break}
+    ${EndIf}
+  ${Loop}
+  FileClose $2
+FunctionEnd
+
+; Undoes what `MoveFiles` did so far.
+Function PutBack
+  FileOpen $2 "$PLUGINSDIR\new-files.txt" r
+  ${Do}
+    !insertmacro ReadName $2 $3
+    ${If} $3 == ""
+      ${Break}
+    ${EndIf}
+    ${If} ${FileExists} "${STAGE}\old\$3"
+      Delete "$INSTDIR\$3"
+      !insertmacro Move "${STAGE}\old\$3" "$INSTDIR\$3"
+    ${ElseIfNot} ${FileExists} "${STAGE}\$3"
+      Delete "$INSTDIR\$3"
+    ${EndIf}
+  ${Loop}
+  FileClose $2
+FunctionEnd
+
+; Runs after every failure, in this script or in NSIS itself (a full disk). The
+; old version is complete again after it, and open if the updater started this.
+Function .onInstFailed
+  SetOutPath "$TEMP"
+  ${If} $Moving == 1
+    Call PutBack
+  ${EndIf}
+  ; Files that could not go back stay where somebody can find them.
+  ${IfNot} ${FileExists} "${STAGE}\old\*.*"
+    RMDir /r "${STAGE}"
+  ${Else}
+    RMDir "${STAGE}\old"
+    ${IfNot} ${FileExists} "${STAGE}\old\*.*"
+      RMDir /r "${STAGE}"
+    ${EndIf}
+  ${EndIf}
+  ${If} $Restart == 1
+    ; A daemon that still runs is the updater's own, and it reports the failure.
+    ; The updater of versions up to 1.1.0 ended it, so open the window again,
+    ; which brings one back.
+    ${If} $Closed == 0
+      ClearErrors
+      FileOpen $2 "$INSTDIR\${DAEMON_EXE}" a
+      ${IfNot} ${Errors}
+        FileClose $2
+        !insertmacro CloseSiphon
+        StrCpy $Closed 1
+      ${EndIf}
+    ${EndIf}
+    ${If} $Closed == 1
+      Exec '"$INSTDIR\${APP_EXE}"'
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 ; A folder that already holds something other than this app gets a subfolder
 ; named after it, so a README.md in it is not replaced by ours. Any one of our files
 ; marks an install: a scanner may have taken one of the exes.
@@ -233,6 +342,10 @@ Function EnsureVCRuntime
   ${EndIf}
 
   DetailPrint "Visual C++ runtime install failed ($0)"
+  ; The old version works without it, and the new one may not.
+  ${If} $Restart == 1
+    Abort "${APP_NAME} needs a newer Visual C++ runtime."
+  ${EndIf}
   IfSilent +2
   MessageBox MB_ICONEXCLAMATION|MB_OK "${APP_NAME} needs the Microsoft Visual C++ v14 Redistributable (x64), 14.${VCRT_MINOR} or newer. Install it from https://aka.ms/vc14/vc_redist.x64.exe, then run this installer again."
 FunctionEnd
@@ -241,51 +354,58 @@ Section "${APP_NAME}" SecMain
   SetShellVarContext current
 
   ; The updater's hand-off. GetOptions sets the error flag when the switch is
-  ; absent, so latch the result before the section's file and registry work can
-  ; disturb it. A plain `/S` install must not start the app by itself.
+  ; absent. A plain `/S` install must not start the app by itself.
   ${GetParameters} $R0
+  ClearErrors
   ${GetOptions} $R0 "/RESTART" $R1
   ${If} ${Errors}
-    StrCpy $R1 0
+    StrCpy $Restart 0
   ${Else}
-    StrCpy $R1 1
+    StrCpy $Restart 1
   ${EndIf}
+  StrCpy $Closed 0
+  StrCpy $Moving 0
 
+  ; What can take long or fail comes first, while the old version still runs.
   Call PickInstallDir
-  !insertmacro CloseSiphon
-  Call WaitForFiles
-  ${If} $0 != 0
-    ; Nothing has been touched yet, so the old version still works.
-    ${If} $R1 == 1
-      Exec '"$INSTDIR\${APP_EXE}"'
-    ${EndIf}
-    Abort "${APP_NAME}'s files are in use. Close ${APP_NAME} and run this installer again."
-  ${EndIf}
   Call EnsureVCRuntime
-
   InitPluginsDir
-  ${If} ${FileExists} "$INSTDIR\${MANIFEST_NAME}"
-    CopyFiles /SILENT "$INSTDIR\${MANIFEST_NAME}" "$PLUGINSDIR\old-files.txt"
-  ${Else}
-    ; Versions up to 0.5.1 left no manifest. Only the FFmpeg DLLs carry a version
-    ; in their names; everything else is overwritten below.
-    ${If} ${FileExists} "$INSTDIR\${DAEMON_EXE}"
-      Delete "$INSTDIR\avcodec-*.dll"
-      Delete "$INSTDIR\avutil-*.dll"
-      Delete "$INSTDIR\swresample-*.dll"
-    ${EndIf}
-  ${EndIf}
-
-  ; The new files go down before anything stale is removed, and a failed write
-  ; stops here: past this point the registry says this version is installed.
-  SetOutPath "$INSTDIR"
+  RMDir /r "${STAGE}"
+  SetOutPath "${STAGE}"
   ClearErrors
   File /r "${PAYLOAD}/*"
   File "/oname=${MANIFEST_NAME}" "${MANIFEST}"
-  WriteUninstaller "$INSTDIR\uninstall.exe"
+  WriteUninstaller "${STAGE}\uninstall.exe"
+  CopyFiles /SILENT "${STAGE}\${MANIFEST_NAME}" "$PLUGINSDIR\new-files.txt"
+  FileOpen $2 "$PLUGINSDIR\new-files.txt" a
+  FileSeek $2 0 END
+  FileWrite $2 "${MANIFEST_NAME}$\r$\nuninstall.exe$\r$\n"
+  FileClose $2
+  ${If} ${FileExists} "$INSTDIR\${MANIFEST_NAME}"
+    CopyFiles /SILENT "$INSTDIR\${MANIFEST_NAME}" "$PLUGINSDIR\old-files.txt"
+  ${EndIf}
   ${If} ${Errors}
     Abort "Could not write ${APP_NAME}'s files to $INSTDIR. Free some disk space or check the folder, then run this installer again."
   ${EndIf}
+  ; Windows keeps a folder that is somebody's current one.
+  SetOutPath "$INSTDIR"
+
+  StrCpy $Closed 1
+  !insertmacro CloseSiphon
+  Call WaitForFiles
+  ${If} $0 != 0
+    Abort "${APP_NAME}'s files are in use. Close ${APP_NAME} and run this installer again."
+  ${EndIf}
+
+  ; The registry says further down that this version is installed, so a file that
+  ; cannot be moved stops here.
+  StrCpy $Moving 1
+  Call MoveFiles
+  ${If} $0 != 0
+    Abort "Could not replace ${APP_NAME}'s files in $INSTDIR. Close what uses them, then run this installer again."
+  ${EndIf}
+  StrCpy $Moving 0
+  RMDir /r "${STAGE}"
   Call RemoveStaleFiles
 
   ReadRegStr $R2 HKCU "${REG_KEY}" "InstallDir"
@@ -321,7 +441,7 @@ Section "${APP_NAME}" SecMain
 
   ; An interactive install already offers this on the finish page; in silent
   ; mode that page never runs, so the update hand-off does the reopen here.
-  ${If} $R1 == 1
+  ${If} $Restart == 1
     Exec '"$INSTDIR\${APP_EXE}"'
   ${EndIf}
 SectionEnd
@@ -353,6 +473,7 @@ Section "Uninstall"
   ${EndIf}
   Delete "$INSTDIR\${MANIFEST_NAME}"
   Delete "$INSTDIR\uninstall.exe"
+  RMDir /r "${STAGE}"
   RMDir "$INSTDIR"
 
   ; The toast registration and icon `notify::register_aumid` writes.

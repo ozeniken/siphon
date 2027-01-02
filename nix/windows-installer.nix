@@ -133,6 +133,14 @@ stdenvNoCC.mkDerivation {
       -DVCREDIST="$PWD/installer/vcredist.ps1" \
       -DOUTFILE="$dist/${base}-x64-setup.exe" "$PWD/installer/siphon.nsi"
 
+    # Siphon 1.0.0 to 1.1.0 download no setup above 64 MiB, so a larger one would
+    # keep them from updating. Later versions take 256 MiB.
+    size="$(stat -c %s "$dist/${base}-x64-setup.exe")"
+    if [ "$size" -gt $((64 * 1024 * 1024)) ]; then
+      echo "the setup has $size bytes, more than the 64 MiB the first releases download" >&2
+      exit 1
+    fi
+
     # The portable copy is the same payload zipped under its directory: there is
     # no single exe to ship any more. The name deliberately does not end in
     # `-setup.exe`, so the updater never mistakes it for an installer. `-X`

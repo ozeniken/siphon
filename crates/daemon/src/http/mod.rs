@@ -193,6 +193,11 @@ impl Client {
             return Ok(Response {
                 status: head.status,
                 redirected: redirects > 0,
+                length: match mode {
+                    Mode::Length(length) => Some(length),
+                    Mode::Chunked | Mode::Eof => None,
+                },
+                uri,
                 body: Body::new(conn, mode, head.leftover, lease, reusable),
             });
         }
@@ -223,6 +228,10 @@ pub struct Response {
     pub status: StatusCode,
     /// Whether it comes from another address than the one asked for.
     pub redirected: bool,
+    /// The address that answered, after any redirects.
+    pub uri: Uri,
+    /// The size of the body, when the server says it.
+    pub length: Option<u64>,
     pub body: Body,
 }
 
@@ -656,6 +665,8 @@ mod tests {
             let url = format!("http://{addr}/");
             let mut response = Client::new().get(&url).await.expect("response");
             assert!(response.redirected);
+            assert_eq!(response.uri.path(), "/final");
+            assert_eq!(response.length, Some(4));
             let body = response.body.read_to_end(4).await.expect("body");
             assert_eq!(body, b"done");
         });

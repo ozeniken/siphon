@@ -27,6 +27,7 @@ use siphon_shared::riffle::Request;
 use siphon_shared::riffle::Response;
 use siphon_shared::riffle::Snapshot;
 use siphon_shared::riffle::Update;
+use siphon_shared::riffle::UpdateStep;
 use siphon_shared::settings::Connection;
 
 use crate::media::LaneConfig;
@@ -575,6 +576,9 @@ impl<'a> Serving<'a> {
                 for channel in &snapshot.channels {
                     self.mentions.name(channel);
                 }
+                if let (Some(tx), Some(offer)) = (&self.worker.notify, &snapshot.update) {
+                    let _ = tx.try_send(NotifyEvent::Update(offer.clone()));
+                }
                 return;
             }
             ClientEvent::Update(update) => &**update,
@@ -588,6 +592,9 @@ impl<'a> Serving<'a> {
             // interruption.
             Update::Log(entry) if crate::notify::is_impossible(entry) => {
                 NotifyEvent::Impossible(entry.clone())
+            }
+            Update::Update(Some(offer)) if offer.step == UpdateStep::Offered => {
+                NotifyEvent::Update(offer.clone())
             }
             Update::ChatRow(row) => {
                 let ChatRow::Message(message) = &**row else {

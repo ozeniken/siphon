@@ -41,7 +41,7 @@ subset without extensions and without ICE validation.
 - **Silent install**: `siphon-<version>-x64-setup.exe /S`, per-user, no
   elevation (the installer is `RequestExecutionLevel user`).
 - **Install marker**: `HKCU\Software\Ozeniken\Siphon\InstallDir`, written by the
-  installer and read by `update::install_mode`. Without it the copy counts as
+  installer and read by `update::is_installed`. Without it the copy counts as
   portable and updates only open the release page.
 - **Autostart**: the installer writes
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Siphon` as
@@ -50,21 +50,41 @@ subset without extensions and without ICE validation.
   itself. It is written on a first install or when the folder moves, so an
   update does not restore a value the user deleted. `--minimized` hides the
   window after its first frame and the tray's Open shows it. A portable copy has no Run value and does not autostart.
-- **Processes**: the installer closes `siphon.exe` and `siphon-daemon.exe`
-  (`taskkill /F`) before replacing files, waits up to ten seconds for both exes
-  to become writable, and stops without touching anything if they do not. The
-  updater runs it as
-  `setup.exe /S /RESTART`; `/RESTART` makes the section start
-  `$INSTDIR\siphon.exe` once the files are down, and that window starts a
-  daemon of its own. A bare `/S` stays headless, so a manual silent install
-  does not pop the app. No PowerShell waiter sits between the daemon and the
-  setup: the NSIS script is ours, so the installer does the relaunch an MSI
-  could not, and `install_and_relaunch` is one `spawn`.
-- **Size**: `MAX_UPDATE` in `constants.rs` caps the downloaded installer at
-  64 MiB. The packaging script warns when the setup crosses it.
+- **Order**: setup unpacks the new files into `setup-files.tmp` in the install
+  folder while Siphon still runs. Then it closes `siphon.exe` and
+  `siphon-daemon.exe` (`taskkill /F`), waits up to ten seconds for both exes to
+  become writable, and moves the files into place. A move that fails puts the old
+  files back. A full disk, a held file or a stopped setup before the move leaves
+  the old version as it was.
+- **Hand-off**: the updater runs `setup.exe /S /RESTART`. Setup then starts
+  `$INSTDIR\siphon.exe` at the end, also after a failure that closed it, and that
+  window starts a daemon of its own. A bare `/S` stays headless, so a manual
+  silent install does not open the app.
+- **Failures**: the daemon waits for setup to close it. If setup ends first, the
+  daemon shows its exit code. The downloaded setup stays in the data folder's
+  `update` until it has run. A daemon that finds one there with a newer version
+  than its own says that the update did not install. Setup's exit code is 2 after
+  a failure.
+- **Versions up to 1.1.0** end their daemon as soon as setup starts, keep the setup in
+  `%TEMP%`, and download at most 64 MiB. Setup opens Siphon again for them when it
+  fails early. The packaging script fails when the setup is larger than that;
+  later versions take 256 MiB (`MAX_UPDATE`).
 - **Trust**: the installer is fetched over TLS from the GitHub release and run
   without an extra check; Authenticode signing is the layer that makes that
   visible to SmartScreen, not something the updater verifies.
+
+## Checking for updates
+
+The daemon checks when it starts and every 6 hours. After a failed check it tries
+again in 15 minutes, 30 minutes and 1 hour, and then goes back to 6 hours. It asks
+GitHub's API first. That allows 60 requests an hour for one address, so when it
+fails the daemon reads the version from where
+`github.com/ozeniken/siphon/releases/latest` redirects to. That path expects the
+asset name `siphon-<version>-x64-setup.exe`.
+
+Each version gets one notification, as a toast and in the notification list. The
+window remembers the version in `update-notified.json`. A download that breaks off
+goes on where it was, up to eight times. A portable copy never updates itself.
 
 ## Layout
 
@@ -174,8 +194,8 @@ they are. The Visual C++ runtime is the one thing the two have in common.
 
 There is no single exe to hand out any more, so the portable artifact is the
 same staged payload zipped as `siphon-<version>-x64-portable.zip`: extract it
-anywhere and run `siphon.exe`. It carries no install marker, so `install_mode`
-reports `Portable` and the updater only opens the release page. The name does
+anywhere and run `siphon.exe`. It carries no install marker, so `is_installed`
+is false and the updater only opens the release page. The name does
 not end in `-setup.exe`, so `parse_release` never mistakes it for an installer.
 
 ## Symbols
@@ -207,7 +227,10 @@ Nix:
 3. `nix build .#windows-installer` builds the rest. The pins live in
    `nix/sources.nix` and `flake.lock`, not in the workflow, and the shipped
    profile (fat LTO, one codegen unit) is the derivation's `env`.
-4. `softprops/action-gh-release` publishes the setup, the portable zip and the
+4. `scripts/test-update.ps1` installs the newest public release on a Windows
+   machine, runs the new setup over it as the updater does, and fails the release
+   if the new version does not run after it.
+5. `softprops/action-gh-release` publishes the setup, the portable zip and the
    symbols zip as a draft; manual and nightly runs upload the same three as
    workflow artifacts instead, since they never create a tag.
 

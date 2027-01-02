@@ -382,6 +382,8 @@ pub struct UiState {
     pub daemon_version: RwSignal<Option<String>, LocalStorage>,
     pub error: RwSignal<Option<String>, LocalStorage>,
     pub update: RwSignal<Option<UpdateView>, LocalStorage>,
+    /// The last version that got a notification.
+    noted_update: Rc<RefCell<Option<String>>>,
     /// The daemon's login state: who is signed in and where an
     /// enrollment stands. Authoritative over `config.account` for the
     /// account rows, because it follows the credential, not the file.
@@ -1236,6 +1238,7 @@ impl UiState {
             daemon_version: RwSignal::new_local(None),
             error: RwSignal::new_local(state.error),
             update: RwSignal::new_local(state.update),
+            noted_update: Rc::default(),
             drops: RwSignal::new_local(Rc::new(None)),
             auth: RwSignal::new_local(state.auth),
             config: RwSignal::new_local(state.config),
@@ -1379,7 +1382,7 @@ impl UiState {
     fn reset(&self, state: Snapshot) {
         self.conn.set(state.conn);
         self.error.set(state.error);
-        self.update.set(state.update);
+        self.set_update(state.update);
         self.auth.set(state.auth);
         self.set_drops(state.drops);
         self.config.set(state.config);
@@ -1755,6 +1758,22 @@ impl UiState {
         self.push_notice(event.at_ms, summary, body);
     }
 
+    /// Shows the offer of a new version, and puts each version in the
+    /// notification list once.
+    fn set_update(&self, update: Option<UpdateView>) {
+        if let Some(offer) = &update
+            && self
+                .noted_update
+                .replace(Some(offer.version.clone()))
+                .as_ref()
+                != Some(&offer.version)
+        {
+            let (summary, body) = crate::notify::update_notice(offer);
+            self.push_notice(crate::format::now_ms(), summary, body);
+        }
+        self.update.set(update);
+    }
+
     fn push_notice(&self, at_ms: i64, summary: String, body: String) {
         let id = self.notice_seq.get();
         self.notice_seq.set(id.wrapping_add(1));
@@ -1928,7 +1947,7 @@ impl UiState {
                 });
             }
             Update::Error(error) => self.error.set(error),
-            Update::Update(update) => self.update.set(update),
+            Update::Update(update) => self.set_update(update),
             Update::Auth(auth) => {
                 self.auth.set(auth);
             }
@@ -2194,6 +2213,7 @@ mod tests {
     use siphon_shared::riffle::DropGoal;
     use siphon_shared::riffle::LaneState;
     use siphon_shared::riffle::MessageId;
+    use siphon_shared::riffle::UpdateStep;
     use siphon_shared::settings::Connection;
     use zgui::reactive::Mounted;
     use zgui::reactive::install;
@@ -2519,6 +2539,28 @@ mod tests {
             assert_eq!(previews.source(7), shown);
             previews.refresh(&[7], &intents);
             assert!(!asked());
+        });
+    }
+
+    #[test]
+    fn a_new_version_is_news_once() {
+        mounted(|| {
+            let state = state();
+            let notices = || state.notices.with_untracked(|notices| notices.len());
+            let offer = |version: &str, step| {
+                state.apply(Update::Update(Some(UpdateView {
+                    version: version.to_owned(),
+                    page_url: String::new(),
+                    installer: true,
+                    step,
+                })));
+            };
+            offer("1.2.0", UpdateStep::Offered);
+            offer("1.2.0", UpdateStep::Downloading(40));
+            offer("1.2.0", UpdateStep::Offered);
+            assert_eq!(notices(), 1);
+            offer("1.3.0", UpdateStep::Offered);
+            assert_eq!(notices(), 2);
         });
     }
 

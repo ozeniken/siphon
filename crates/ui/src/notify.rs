@@ -26,6 +26,7 @@ use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::LogLevel;
 use siphon_shared::riffle::StreamEvent;
 use siphon_shared::riffle::StreamEventKind;
+use siphon_shared::riffle::UpdateView;
 use siphon_shared::settings::ClientSettings;
 #[cfg(windows)]
 use siphon_shared::settings::OpenIn;
@@ -126,6 +127,7 @@ pub fn decide(
 pub enum NotifyEvent {
     Stream(StreamEvent),
     Impossible(LogEntry),
+    Update(UpdateView),
     Mention {
         message: Box<ChatMessageView>,
         room: Room,
@@ -160,6 +162,16 @@ pub fn decide_mention(
             message.text.clone(),
         )
     })
+}
+
+/// The notification a new version becomes.
+pub fn update_notice(offer: &UpdateView) -> (String, String) {
+    let body = if offer.installer {
+        "Open Siphon to install it."
+    } else {
+        "Open Siphon to get to its release page."
+    };
+    (format!("Siphon {} is out", offer.version), body.to_owned())
 }
 
 /// Whether the person is in this program right now: the window shows a mention
@@ -201,6 +213,13 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
         .spawn(move || {
             let apartment = init_apartment();
             let mut muted: FewMap<u64, i64> = FewMap::new();
+            // The daemon repeats its offer, also after a restart, and a version
+            // gets one notification.
+            let offered_path = siphon_shared::riffle::state_dir(crate::service::APP_ID)
+                .join("update-notified.json");
+            let mut offered = siphon_shared::store::read::<String>(&offered_path)
+                .ok()
+                .flatten();
             while let Ok(event) = rx.recv() {
                 match event {
                     NotifyEvent::Stream(event) => {
@@ -220,7 +239,7 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                             &body,
                             settings.notifications.sound && settings.channel(event.view.id).sound,
                             image.as_deref(),
-                            Some(Click {
+                            Some(Click::Channel {
                                 login: event.view.login,
                                 action: TrayAction::Watch(event.view.id),
                             }),
@@ -239,12 +258,32 @@ pub fn spawn_worker() -> Option<kanal::Sender<NotifyEvent>> {
                                 settings.notifications.sound
                                     && settings.channel(message.channel).sound,
                                 None,
-                                Some(Click {
+                                Some(Click::Channel {
                                     login: room.login,
                                     action: TrayAction::Chat(message.channel),
                                 }),
                             );
                         }
+                    }
+                    NotifyEvent::Update(offer) => {
+                        if offered.as_ref() == Some(&offer.version) {
+                            continue;
+                        }
+                        let settings = siphon_shared::settings::load(crate::service::APP_ID);
+                        let (summary, body) = update_notice(&offer);
+                        show(
+                            &summary,
+                            &body,
+                            settings.notifications.sound,
+                            None,
+                            Some(Click::Window),
+                        );
+                        if let Err(error) =
+                            siphon_shared::store::write(&offered_path, &offer.version)
+                        {
+                            tracing::warn!(target: "notify", "could not save the version: {error}");
+                        }
+                        offered = Some(offer.version);
                     }
                     NotifyEvent::Impossible(entry) => {
                         let settings = siphon_shared::settings::load(crate::service::APP_ID);
@@ -337,21 +376,29 @@ pub fn register_aumid() {
 
 /// What a click on a toast opens.
 #[cfg(windows)]
-struct Click {
-    /// The channel's page, when it opens on Twitch.
-    login: String,
-    /// What the window does, when it opens in Siphon.
-    action: TrayAction,
+enum Click {
+    Channel {
+        /// The channel's page, when it opens on Twitch.
+        login: String,
+        /// What the window does, when it opens in Siphon.
+        action: TrayAction,
+    },
+    /// Siphon's window, as it was.
+    Window,
 }
 
 #[cfg(windows)]
 impl Click {
     /// Goes where the settings say now: a toast can wait for its click.
     fn open(&self) {
+        let Self::Channel { login, action } = self else {
+            crate::tray::dispatch(TrayAction::Show);
+            return;
+        };
         let settings = siphon_shared::settings::load(crate::service::APP_ID);
         match settings.notifications.open_in {
-            OpenIn::Twitch => open_url(&format!("https://www.twitch.tv/{}", self.login)),
-            OpenIn::Siphon => crate::tray::dispatch(self.action),
+            OpenIn::Twitch => open_url(&format!("https://www.twitch.tv/{login}")),
+            OpenIn::Siphon => crate::tray::dispatch(*action),
         }
     }
 }

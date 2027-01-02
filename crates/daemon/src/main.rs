@@ -292,6 +292,7 @@ async fn daemon(cfg: &Config, args: &Daemon) -> Result<(), Box<dyn std::error::E
     if let Some(problem) = config_problem {
         app.set_error(problem);
     }
+    app.look_for_unfinished_update();
     compio::runtime::spawn(app.run()).detach();
 
     // Nothing else owns the process now: the app loop and the downloaders run

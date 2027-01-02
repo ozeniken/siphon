@@ -23,6 +23,7 @@ use siphon_shared::riffle::LogEntry;
 use siphon_shared::riffle::RecordingView;
 use siphon_shared::riffle::Request;
 use siphon_shared::riffle::StreamKey;
+use siphon_shared::riffle::UpdateStep;
 use siphon_shared::riffle::VodView;
 use zgui::prelude::*;
 use zgui::reactive::LocalStorage;
@@ -951,7 +952,15 @@ fn App(
     let toasts = use_toaster();
     let first_toasts = toasts;
     let dismiss = Rc::clone(&intents);
-    let update = Rc::clone(&intents);
+    let install = UnsyncCallback::new({
+        let intents = Rc::clone(&intents);
+        move |()| match offer.get_untracked() {
+            Some(offer) if !offer.installer => crate::notify::open_browser(&offer.page_url),
+            _ => {
+                intents.send(Request::ApplyUpdate);
+            }
+        }
+    });
     let home_state = state.clone();
     let home_view = view_state.clone();
     let watch_state = state.clone();
@@ -1052,29 +1061,29 @@ fn App(
             if move || offer.get().is_some() {
                 row(class = "banner") {
                     text(class = "banner__text") {
-                        {move || offer.get().map_or_else(String::new, |update| format!("Update to {}", update.version))}
+                        {move || offer.get().map_or_else(String::new, |update| match update.step {
+                            UpdateStep::Offered => format!("Update to {}", update.version),
+                            UpdateStep::Downloading(percent) => {
+                                format!("Downloading {}: {percent}%", update.version)
+                            }
+                            UpdateStep::Installing => {
+                                format!("Installing {}. Siphon closes and opens again.", update.version)
+                            }
+                        })}
                     }
                     spacer()
-                    control(
-                        class = "btn btn-dark",
-                        tabindex = Focus::Sequential,
-                        on:click = {
-                            let update = Rc::clone(&update);
-                            move |_| match offer.get_untracked() {
-                                Some(offer) if !offer.installer => {
-                                    crate::notify::open_browser(&offer.page_url);
-                                }
-                                _ => {
-                                    update.send(Request::ApplyUpdate);
-                                }
-                            }
+                    if move || offer.get().is_some_and(|offer| offer.step == UpdateStep::Offered) {
+                        control(
+                            class = "btn btn-dark",
+                            tabindex = Focus::Sequential,
+                            on:click = move |_| install.run(())
+                        ) {
+                            {move || if offer.get().is_some_and(|offer| offer.installer) {
+                                "Install"
+                            } else {
+                                "Open release page"
+                            }}
                         }
-                    ) {
-                        {move || if offer.get().is_some_and(|offer| offer.installer) {
-                            "Install"
-                        } else {
-                            "Open release page"
-                        }}
                     }
                 }
             }

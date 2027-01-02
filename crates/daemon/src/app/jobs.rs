@@ -190,7 +190,13 @@ pub enum JobDone {
     /// The trust files were read again, and whether they had changed.
     TrustRefreshed(Result<bool, quic::Error>),
     UpdateCheckFinished(Result<update::Release, update::UpdateError>),
+    /// How much of the installer is here, in percent.
+    UpdateProgress(u8),
     UpdateDownloadFinished(Result<PathBuf, update::UpdateError>),
+    /// The installer ended and this process still runs, so it did not install.
+    UpdateInstallerEnded(Result<Option<i32>, update::UpdateError>),
+    /// The last run started an update to this version, and this is an older one.
+    UpdateUnfinished(semver::Version),
     SubscribeCheckDue(Topic, NanoId, Generation),
     /// A websocket attempt finished, or failed (`None`).
     Connected(Peer, Generation, Option<Box<WsStream>>),
@@ -474,6 +480,9 @@ impl App {
                 self.launch_ready_installer();
             }
             JobDone::UpdateCheckFinished(result) => self.on_update_check_finished(result),
+            JobDone::UpdateProgress(percent) => self.on_update_progress(percent),
+            JobDone::UpdateInstallerEnded(result) => self.on_update_installer_ended(result),
+            JobDone::UpdateUnfinished(version) => self.on_update_unfinished(&version),
             JobDone::UpdateDownloadFinished(result) => self.finish_update_download(result),
             JobDone::SubscribeCheckDue(topic, sub_id, attempt) => {
                 let unconfirmed = matches!(
